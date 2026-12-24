@@ -1,0 +1,18 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# build / reports
+/target
+/reports
+
+# local agent tooling state (machine-specific paths, not part of the port)
+.claude/
+.opencode/
+.swarm/
+.claude-flow/
+.mcp.json
+opencode.json
+
+.DS_Store

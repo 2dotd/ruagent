@@ -1,0 +1,98 @@
+# ruagent-cli — port of `main.go`, `cmd/root`, `pkg/teamloader`, `pkg/cli`, `pkg/userconfig`, `pkg/version`
+
+Owner: `ru-cli`. Build: `CARGO_TARGET_DIR=target/ru-cli cargo test -p ruagent-cli`.
+
+## Status
+
+| Area | Go source | Rust module | State |
+|---|---|---|---|
+| Entry point | `main.go` | `src/main.rs` | ported (SIGINT/SIGTERM → cancel, `StatusError` → exit code) |
+| Root command | `cmd/root/root.go` | `cmd::root` | ported: persistent flags, dir precedence, first-run banner, groups help, default→`run`, unknown command → status 1 |
+| Command tree + flags | `cmd/root/*.go` | `cmd::root::{run,new,eval,serve,…}` | **all commands/flags/defaults/help text** parsed; backends stubbed |
+| `version` | `cmd/root/version.go`, `pkg/version` | `cmd::root::version`, `version` | ported |
+| `alias add/list/remove` | `cmd/root/alias.go` | `cmd::root::alias` | ported (real) |
+| `toolsets` | `cmd/root/toolsets.go`, `pkg/teamloader/toolsets/catalog.go` | `cmd::root::toolsets`, `teamloader::toolsets::catalog` | ported (real) |
+| `sandbox allow/deny/list` | `cmd/root/sandbox_cmd.go` | `cmd::root::sandbox_cmd` | ported (userconfig allowlist) |
+| `run` pre-dispatch validation | `cmd/root/run.go`, `flags.go` | `cmd::root::run`, `cmd::root::flags` | ported: safety, `--last`/`--exec`, `--remote-auth-token`, session-workingdir-root, theme `auto`, gateway/default-model precedence, `--env-from-file`, `--working-dir` chdir, `--on-event` parsing |
+| `run --exec` / TUI | `run.go`, `pkg/cli/runner.go` | — | **not implemented yet** (needs ru-runtime/ru-model) |
+| `serve api/a2a/acp/ag-ui/ahp/chat/mcp` | `cmd/root/{api,a2a,…}.go` | `cmd::root::serve` | flags + preflight validation (loopback/auth/safety); servers not implemented yet |
+| `share push/pull`, `new`, `eval`, `models`, `setup`, `doctor`, `debug *`, `plans *`, `sessions diff`, `board`, `getting-started`, `__askpass` | resp. files | resp. modules | flags complete, backends return `not implemented yet` |
+| userconfig | `pkg/userconfig` | `userconfig` | ported: load/save/update with file lock, legacy migration, aliases, sandbox allowlist, settings, safety validation |
+| teamloader | `pkg/teamloader` | `teamloader` | catalog only; loader waits for ru-config / ru-model / ru-tools APIs |
+| pkg/cli printer | `pkg/cli/printer.go` | `cli::printer` | `Printer` ported; tool call formatting deferred with runner |
+
+## Patterns and mapping
+
+| Go pattern | Rust mapping |
+|---|---|
+| cobra command tree (`newXxxCmd()` per file) | clap derive: one `Args`/`Subcommand` struct per Go file, same `Use`, `Short`, `Long`, `Example`, aliases, hidden flags |
+| `PersistentFlags()` on root | `#[arg(global = true)]` on `RootFlags` |
+| `PersistentPreRunE` chain (root → gateway pre-run) | explicit `root::pre_run()` then `flags::gateway_pre_run()` called in the same order before dispatch (`runParentPreRun` ordering preserved) |
+| `cobra.Group` ("Core/Diagnose/Advanced Commands:") | `root::GROUPS` table + generated root help via `override_help` |
+| `cmd.Flags().Changed(x)` | `Changed` set built from `ArgMatches::value_source == CommandLine` |
+| `NoOptDefVal` (`--fake-stream`, `--record`, `--agent-picker`, `--worktree`, mcp `--attach`) | `num_args(0..=1)` + `default_missing_value` + `require_equals(true)` (pflag only takes the value from `--flag=value`) |
+| Go bools accepting `--flag=false` | `go_bool` arg style (`num_args 0..=1`, `require_equals`, `default_missing_value "true"`) on run/alias/sandbox flags |
+| `StringSlice` vs `StringArray` | `value_delimiter(',')` + append vs plain append |
+| `time.Duration` flags | `flags::parse_go_duration` (`1h30m`, `500ms`, `0`) |
+| `MarkFlagsMutuallyExclusive` / `MarkFlagsOneRequired` / `MarkFlagRequired` | `conflicts_with_all` / `ArgGroup(required)` / `required = true` |
+| `cli.StatusError{StatusCode}` | `error::StatusError { code, status }`, mapped to the process exit code in `main` |
+| `RuntimeError` wrapper | `error::RuntimeError` |
+| `paths.SetXxxDir` overrides (atomic globals) | `compat::paths` (same API names as ru-config `paths::*`) |
+| `environment.Provider` / `MapEnvProvider` / env files | `compat::environment` (same names as ru-config) |
+| `userconfig.Update` + flock | `userconfig::update` with `fs2`-free `libc::flock` retry loop (5s timeout, 20ms) |
+| `atomicfile.Write` | write temp file in same dir + rename, mode 0600 |
+| `telemetry.TrackCommand` | no-op (telemetry crate is a later wave) |
+
+## Deviations
+
+- **Shims** `compat::{paths, environment, safety}`: ru-config is not compiled yet; the shim mirrors its announced API (`paths::{cache_dir, config_dir, data_dir, home_dir, set_*}`, `environment::{Provider, MapEnvProvider, OsEnvProvider}`) and will be replaced by `ruagent_config::*` when it lands. Other ruagent crates are not depended on yet so their in-progress state cannot break this crate's build.
+- **Help layout**: clap renders flags differently from cobra; command names, descriptions, groups, examples and flag help strings are identical, column layout is not.
+- **Error text for flag conflicts / unknown flags** comes from clap, not cobra (tests assert presence + flag names only).
+- **userconfig comments**: goccy/go-yaml preserves comments on round trip; serde_yaml cannot. Unknown keys are preserved (`#[serde(flatten)] extra`), comments are not.
+- **userconfig typed config fields** (`default_model`, `providers`, `settings.permissions`, `settings.hooks`, `markdown_transformers`) are kept as `serde_yaml::Value` until ru-config's `latest` types land; `default_model` shorthand `provider/model` is still interpreted.
+- Docker CLI plugin mode (`plugin.Run`, `docker agent` naming) is not ported: ruagent always runs standalone; `version` prints `ruagent version …`.
+- Self-update, OTel, DMR docker connection, keyring registration: deferred (no-op), `is_management_invocation` / `is_resume_instance_invocation` ported for later use.
+
+## Test ledger
+
+| Go test | Rust test | Status |
+|---|---|---|
+| config_dir_test `TestResolveConfigDir_Precedence` | `root::tests::resolve_config_dir_precedence` | ported |
+| data_dir_test `TestResolveDataDir_Precedence` | `root::tests::resolve_data_dir_precedence` | ported |
+| data_dir_test `TestDataDir_RootCommand` (8 rows) | `tests/cli_dirs.rs::data_dir_*` | adapted: asserts data dir + session.db path; history part skipped (pkg/history not ported) |
+| safety_test `TestValidateSafetyFlag` | `run::tests::validate_safety_flag` | ported |
+| selfupdate_test `TestIsManagementInvocation` | `root::tests::is_management_invocation` | ported (`__complete*` + `docker-cli-plugin-metadata` names kept) |
+| askpass_test `TestIsAskpassInvocation`, `TestAskpassIsManagementInvocation` | `root::tests::askpass_*` | ported |
+| program_resume_test `TestIsResumeInstanceInvocation` | `root::tests::is_resume_instance_invocation` | ported |
+| session_db_test `TestSessionDBPath_FollowsDataDir`, `_ExplicitFlagWins` | `flags::tests::session_db_path_*` | ported; `TestCreateSessionRequest_*` deferred (backend) |
+| session_workingdir_root_test (3) | `serve::tests::api_session_workingdir_root_flag`, `run::tests::run_session_workingdir_root_hidden`, `flags::tests::validate_session_workingdir_root` | ported |
+| run_last_test `TestRunLastRequiresExec` | `run::tests::last_requires_exec` | ported; `TestRunLastFlagConfig` adapted (flag parse); `TestRunLastWithRecordedThinking` deferred (needs runtime + cassette) |
+| backend_auth_test `TestRemoteAuthTokenRequiresRemote` | `run::tests::remote_auth_token_requires_remote` | ported; `TestRemoteBackendAuthentication` deferred |
+| flags_test `TestGatewayLogic` (8 rows) | `flags::tests::gateway_logic_*` | ported |
+| flags_test `TestCanonize` (7 rows) | `flags::tests::canonize` | ported |
+| flags_test `TestDefaultModelLogic` (4 rows) | `flags::tests::default_model_logic` | ported |
+| flags_test `TestEnvFromFileErrorsAbortPreRun` (2) | `flags::tests::env_from_file_*` | ported |
+| flags_test `TestSetupWorkingDirectory_*` (2) | `flags::tests::setup_working_directory_*` | ported |
+| flags_test `TestGatewayFlags_CallsAncestorPersistentPreRunE`, `_RunsParentBeforeMaterialisingEnvProvider` | `flags::tests::pre_run_order` | adapted (ordering is explicit in Rust) |
+| flags_test `TestGatewayFlags_SeedsUserConfigProviders` | `flags::tests::seeds_user_config_providers` | ported (providers as Value) |
+| a2a_test `TestIsLoopbackListenAddr` (9 rows) | `serve::tests::is_loopback_listen_addr` | ported |
+| acp_test `TestACPArgs` (5 rows) | `serve::tests::acp_args` | ported; `TestACPWithoutAgent` deferred |
+| alias_test (4) | `alias::tests::*` | ported |
+| toolsets_cmd_test (4) | `toolsets::tests::*` | ported |
+| catalog_test `TestBuiltinToolsetsHaveSummaries` | `teamloader::toolsets::catalog::tests::have_summaries` | ported; registry-sync test deferred to ru-tools registry; docs-nav test skipped (docs not ported) |
+| run_event_hooks_test `TestParseOnEventFlags`, `_BadFormat` | `run::tests::parse_on_event_*` | ported; `TestBoundedWriter_*` deferred |
+| eval_test (7 flag tests) | `eval::tests::*` | ported |
+| eval_baseline_test `TestEvalCmd_BaselineFlagsAreRegistered`, `TestEvalCmd_RejectsTooLargeTolerance` | `eval::tests::baseline_*` | ported; `TestCheckBaseline_*` deferred (evaluation pkg) |
+| sessions_test `TestSessionsCmd_HasDiffSubcommand`, `TestSessionsDiffCmd_FlagsAreRegistered` | `sessions::tests::*` | ported; replay tests deferred |
+| getting_started_test `TestGettingStarted_RegisteredOnRoot` | `root::tests::getting_started_registered` | ported |
+| plans_test `TestPlansCommand_RegisteredOnRoot` + guard flag validation | `plans::tests::*` | ported; plan store tests deferred |
+| debug_test `TestDebug_ListedInRootHelp`, `TestDebug_VisibleInAdvancedGroup`, `TestDebug_JSONFlagsAreIndependent` | `debug::tests::*` | ported; `TestDebugConfig_*` deferred (ru-config) |
+| mcp_test `TestMCPHTTPSafetyAndAuthenticationFlagsRequireHTTP`, `TestMCPKeepAlive*` (3), `TestMCPHTTPRejectsUnauthenticatedNonLoopbackBind` | `serve::tests::mcp_*` | ported (validation layer) |
+| chat_test, ahp_test, agui_test validation tests | `serve::tests::{chat,ahp,agui}_*` | ported where validation is pre-backend |
+| userconfig_test (alias / migration / atomic write / gateway / sandbox hosts / credential helper / safety) | `userconfig::tests::*` | ported; Hooks/Permissions/MarkdownTransformers/AnthropicSpeed round-trips adapted to `Value` |
+| sandbox_cmd_test `TestSandboxAllowDenyList` | `sandbox_cmd::tests::allow_deny_list` | ported |
+| all other cmd/root tests (TUI, picker, sandbox, doctor, setup, models, debug tool, resume, worktree, plans store, otel, dmr…) | — | deferred: backend packages not ported (tracked per wave in INVENTORY.md) |
+| pkg/teamloader tests (34 files) | — | deferred until ru-config/ru-model/ru-tools land |
+| e2e/ | `tests/e2e_cli.rs` | CLI-surface e2e via `assert_cmd` now; cassette-replay exec tests deferred to runtime |
+
+Added Rust-only edge cases (`tests/cli_surface.rs`): unknown flag, unknown command (status 1), missing positional, too many args, `-a` without value, invalid `--safety`, invalid `--format`, invalid duration, mutually exclusive flags, `--env-from-file` missing file, config/data dir env precedence, unicode alias names rejected, empty alias list JSON is `[]`.

@@ -1,0 +1,110 @@
+name: ruagent-test
+
+x-rust: &rust
+  image: ruagent-test:latest
+  working_dir: /work
+  volumes:
+    - ..:/work
+    - cargo-registry:/usr/local/cargo/registry
+    - cargo-git:/usr/local/cargo/git
+    - target-cache:/cache/target
+  network_mode: none   # tests must be hermetic; deps are fetched by the `fetch` service
+
+x-go: &go
+  image: golang:1.27.4-bookworm
+  working_dir: /src
+  environment: &goenv
+    GOFLAGS: -mod=mod
+    GOTOOLCHAIN: local
+    OPENAI_API_KEY: ""
+    ANTHROPIC_API_KEY: ""
+    GOOGLE_API_KEY: ""
+  volumes:
+    - ../../docker-agent:/src:ro
+    - go-cache:/root/.cache/go-build
+    - go-mod:/go/pkg/mod
+    - ../reports:/reports
+
+services:
+  fetch:
+    <<: *rust
+    build:
+      context: .
+      dockerfile: test.Dockerfile
+    network_mode: bridge
+    command: cargo fetch
+
+  # Unit + integration tests for every crate (or CRATE="ruagent-a ruagent-b").
+  unit:
+    <<: *rust
+    environment:
+      CRATE: ${CRATE:-}
+      REPORT: ${REPORT:-unit}
+    command: >
+      bash -c 'P=""; for c in $$CRATE; do P="$$P -p $$c"; done; P=$${P:---workspace};
+      cargo nextest run $$P --config-file docker/nextest.toml --profile ci --no-fail-fast;
+      rc=$$?; mkdir -p reports; cp /cache/target/nextest/ci/junit.xml reports/junit-$$REPORT.xml 2>/dev/null; exit $$rc'
+
+  doc:
+    <<: *rust
+    command: cargo test --workspace --doc
+
+  lint:
+    <<: *rust
+    command: bash -c 'cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings'
+
+  # Line coverage (workspace); summary JSON + lcov into reports/.
+  cov:
+    <<: *rust
+    environment:
+      CARGO_LLVM_COV_TARGET_DIR: /cache/target/llvm-cov
+    command: >
+      bash -c 'mkdir -p reports;
+      cargo llvm-cov nextest --workspace --config-file docker/nextest.toml --profile ci --no-fail-fast
+      --lcov --output-path reports/lcov.info; rc=$$?;
+      cargo llvm-cov report --json --summary-only --output-path reports/coverage.json || true;
+      exit $$rc'
+
+  # E2E: build the binary, then run the cli crate e2e tests against it (cassette replay, no network).
+  e2e:
+    <<: *rust
+    environment:
+      RUAGENT_BIN: /cache/target/debug/ruagent
+    command: >
+      bash -c 'cargo build -p ruagent-cli --bin ruagent &&
+      cargo nextest run -p ruagent-cli --config-file docker/nextest.toml --profile ci -E "test(/e2e/)";
+      rc=$$?; mkdir -p reports; cp /cache/target/nextest/ci/junit.xml reports/junit-e2e.xml 2>/dev/null; exit $$rc'
+
+  # Downloads docker-agent Go modules into the go-mod volume (only networked Go step).
+  go-fetch:
+    <<: *go
+    network_mode: bridge
+    command: go mod download
+
+  # Reference: run the Go tests of a docker-agent package (PKG=./pkg/config/...) offline,
+  # producing reports/go-ref-$LABEL.json; run-tests.sh turns it into a TSV.
+  go-ref:
+    <<: *go
+    network_mode: none
+    environment:
+      <<: *goenv
+      GOPROXY: "off"
+      PKG: ${PKG:-./pkg/chat/...}
+      LABEL: ${LABEL:-chat}
+    command: bash -c 'go test -json -count=1 -timeout 15m $$PKG > /reports/go-ref-$$LABEL.json; exit $$?'
+
+  # Offline jq post-processing of go-ref JSON (golang image has no jq).
+  go-ref-tsv:
+    <<: *rust
+    environment:
+      LABEL: ${LABEL:-chat}
+    command: >
+      bash -c 'jq -r "select(.Action==\"pass\" or .Action==\"fail\" or .Action==\"skip\") | select(.Test)
+      | [.Action,.Package,.Test] | @tsv" reports/go-ref-$$LABEL.json | sort -u -k2,3 > reports/go-ref-$$LABEL.tsv'
+
+volumes:
+  cargo-registry:
+  cargo-git:
+  target-cache:
+  go-cache:
+  go-mod:
