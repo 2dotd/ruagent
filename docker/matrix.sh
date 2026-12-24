@@ -1,0 +1,22 @@
+#!/bin/bash
+# Runs inside the ruagent-test container. Per crate: fmt --check, clippy -D warnings, nextest.
+# Per-crate (not --workspace) so one crate that fails to compile does not hide the others.
+# Output: reports/matrix/<crate>.{fmt,clippy,test}.log, reports/junit-<crate>.xml, reports/matrix.tsv
+set -u
+cd /work
+mkdir -p reports/matrix
+OUT=reports/matrix.tsv
+printf 'crate\tfmt_rc\tclippy_rc\ttest_rc\n' > "$OUT"
+CRATES="${CRATE:-$(for d in crates/*/; do sed -n 's/^name *= *"\(.*\)"/\1/p' "$d/Cargo.toml" | head -1; done)}"
+for c in $CRATES; do
+  L=reports/matrix/$c
+  cargo fmt -p "$c" -- --check > "$L.fmt.log" 2>&1; f=$?
+  cargo clippy -p "$c" --all-targets --color never -- -D warnings > "$L.clippy.log" 2>&1; k=$?
+  rm -f /cache/target/nextest/ci/junit.xml
+  cargo nextest run -p "$c" --config-file docker/nextest.toml --profile ci --no-fail-fast --no-tests=pass --color never \
+    > "$L.test.log" 2>&1; t=$?
+  cp /cache/target/nextest/ci/junit.xml "reports/junit-$c.xml" 2>/dev/null || rm -f "reports/junit-$c.xml"
+  printf '%s\t%s\t%s\t%s\n' "$c" "$f" "$k" "$t" >> "$OUT"
+  echo "$c fmt=$f clippy=$k test=$t"
+done
+python3 docker/status.py
