@@ -4,7 +4,16 @@
 pub mod atomicfile;
 pub mod backoff;
 pub mod concurrent;
+pub mod configsize;
 pub mod effort;
+pub mod fsx;
+pub mod memoize;
+pub mod mermaid;
 pub mod modelerrors;
+pub mod path;
 pub mod paths;
+pub mod reference;
 pub mod safety;
+pub mod shellpath;
+pub mod sqliteutil;
+pub mod version;
