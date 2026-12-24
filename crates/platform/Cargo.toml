@@ -1,0 +1,41 @@
+[package]
+name = "ruagent-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ruagent-core.workspace = true
+ruagent-config.workspace = true
+ruagent-support.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2"] }
+bytes = "1"
+# ru-platform-b (attachment, desktop, hubauth, telemetry, js, …)
+regex = "1"
+base64 = "0.22"
+sha2 = "0.10"
+hex = "0.4"
+url = "2"
+rand = "0.8"
+fs4 = { version = "0.13", features = ["sync"] }
+boa_engine = { version = "0.20", optional = true }
+opentelemetry = { version = "0.27", features = ["trace", "metrics", "logs"] }
+
+[features]
+default = ["js"]
+# Mirrors Go build tag docker_agent_no_js_expansion (expand_off.go).
+js = ["dep:boa_engine"]
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tempfile.workspace = true
+wiremock = "0.6"
