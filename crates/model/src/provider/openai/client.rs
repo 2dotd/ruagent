@@ -41,6 +41,8 @@ pub struct Client {
     api_key: Option<String>,
     query: Vec<(String, String)>,
     warn_thinking_ignored: Once,
+    /// Created eagerly when `transport: websocket` can be honoured.
+    pub(crate) ws_pool: Option<super::ws::WsPool>,
 }
 
 impl std::fmt::Debug for Client {
@@ -212,6 +214,44 @@ pub fn claude_schema_instruction(so: &crate::config::StructuredOutput) -> Result
     Ok(s)
 }
 
+/// Go `getTransport`: "sse" (default) or "websocket".
+pub fn get_transport(cfg: &ModelConfig) -> String {
+    cfg.provider_opts
+        .get("transport")
+        .and_then(Value::as_str)
+        .map_or_else(|| "sse".to_owned(), str::to_lowercase)
+}
+
+/// Go `webSocketEnabled`: WebSocket dials bypass the HTTP middleware chain,
+/// so SSE is used behind a gateway, a transport wrapper, or for titles.
+pub fn web_socket_enabled(cfg: &ModelConfig, opts: &options::ModelOptions) -> bool {
+    get_transport(cfg) == "websocket"
+        && opts.gateway().is_empty()
+        && opts.transport_wrapper().is_none()
+        && !opts.generating_title()
+        && cfg.provider != "opencode"
+}
+
+/// Go `buildWSHeaderFn`: same auth as the HTTP client plus custom headers.
+fn ws_header_fn(cfg: &ModelConfig, api_key: Option<String>, source: Option<TokenSource>) -> super::ws::HeaderFn {
+    let headers = build_header_map(cfg);
+    Arc::new(move |ctx: &Context| {
+        let (headers, api_key, source, ctx) = (headers.clone(), api_key.clone(), source.clone(), ctx.clone());
+        Box::pin(async move {
+            let key = match source {
+                Some(s) => Some(s(&ctx).await.map_err(Error::Provider)?),
+                None => api_key,
+            };
+            let mut h: Vec<(String, String)> = Vec::new();
+            if let Some(k) = key.filter(|k| !k.is_empty()) {
+                h.push(("Authorization".into(), format!("Bearer {k}")));
+            }
+            h.extend(headers);
+            Ok(h)
+        })
+    })
+}
+
 impl Client {
     /// Go `NewClient`.
     pub async fn new(
@@ -269,6 +309,8 @@ impl Client {
                 .or_else(|| std::env::var("OPENAI_API_KEY").ok().filter(|k| !k.is_empty()));
         }
 
+        let ws_enabled = web_socket_enabled(&cfg, &global);
+        let ws_header_fn = ws_enabled.then(|| ws_header_fn(&cfg, api_key.clone(), global.token_source().cloned()));
         let lookup = catalog::lookup(&cfg.provider);
         let query = lookup
             .query_params
@@ -286,12 +328,14 @@ impl Client {
         let http = global.wrap_transport(http);
 
         tracing::debug!(model = %cfg.model, "OpenAI client created successfully");
+        let ws_pool = ws_header_fn.map(|f| super::ws::WsPool::new(super::ws::http_to_ws_url(&base_url), f));
         Ok(Self {
             cfg: Config::new(cfg, global, env, base_url),
             http,
             api_key,
             query,
             warn_thinking_ignored: Once::new(),
+            ws_pool,
         })
     }
 

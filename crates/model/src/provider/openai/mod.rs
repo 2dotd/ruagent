@@ -8,6 +8,7 @@ pub mod responses;
 pub mod schema;
 pub mod state;
 pub mod tool_search;
+pub mod ws;
 
 pub use client::Client;
 pub use responses::ResponseStreamAdapter;

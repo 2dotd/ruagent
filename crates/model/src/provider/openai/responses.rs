@@ -313,10 +313,23 @@ impl Client {
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<MessageStream> {
-        if self.uses_websocket_transport() {
-            tracing::debug!(model = %self.cfg.model_config.model, "WebSocket transport is not supported yet, using SSE");
-        }
         let body = self.build_responses_request(ctx, messages, tools)?;
+        if ruagent_core::chat::has_unstored(messages) {
+            // A WebSocket response is chained to the next one, with its input.
+        } else if let Some(pool) = &self.ws_pool {
+            let mut ws_body = body.as_object().cloned().unwrap_or_default();
+            if self.preserves_response_state() {
+                // Full-history replay must not also chain connection history.
+                ws_body.insert("previous_response_id".into(), Value::Null);
+            }
+            match pool.stream(ctx, ws_body).await {
+                Ok(events) => return Ok(self.response_adapter(ctx, events).into_stream()),
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(err) => tracing::warn!(error = %err, "WebSocket stream failed, falling back to SSE"),
+            }
+        } else if self.uses_websocket_transport() {
+            tracing::debug!(model = %self.cfg.model_config.model, "WebSocket transport requested but unavailable here, using SSE");
+        }
         let req = self.build_post("responses", &body)?;
         let resp = self.send(ctx, req).await?;
         let events = oaistream::events_from_response(resp);
