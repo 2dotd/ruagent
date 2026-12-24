@@ -1,0 +1,22 @@
+[package]
+name = "ruagent-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ruagent-core.workspace = true
+ruagent-support.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+tracing.workspace = true
+serde_ignored = "0.1.14"
+regex = "1.13.2"
+url = "2.5.9"
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  together_model:
+    provider: togetherai
+    model: Qwen/Qwen3.7-Plus
+
+agents:
+  root:
+    model: together_model
+    description: Assistant using Together AI
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      - type: filesystem
+      - type: shell
+      - type: think
