@@ -1,110 +1,205 @@
 # crates/tools — port plan & ledger
 
-Owner: `ru-tools`. Ports docker-agent `pkg/tools` (except `mcp/`, `a2a/`, and
-`lifecycle/` which ru-mcp writes into `crates/tools/src/lifecycle/`),
-`pkg/tools/builtin/**`, `pkg/permissions`, `pkg/toolapproval`.
+Owner: `ru-tools`. Ports docker-agent `pkg/tools` (non-MCP), `pkg/tools/builtin/**`
+and `pkg/permissions`. Also owned by ru-tools: `crates/core/src/schema.rs`,
+`crates/core/src/elicitation.rs` (moved down to break cycles) and `crates/memory`.
 
-Scale: ~63k Go LOC, ~1237 top-level `Test*` funcs in scope (≈1160 excluding
-lifecycle). Ported in waves; each wave must be green (test + clippy + fmt)
-before the next.
+Out of scope (layout v2): `pkg/tools/lifecycle` → `crates/tools/src/lifecycle/`
+(ru-mcp), `pkg/toolapproval`, `builtin/agent`, `builtin/modelpicker` →
+`crates/runtime`, `builtin/mcpcatalog` → `crates/mcp`, `builtin/rag` → rag crate.
+Leaf utils (`safety`, `fsx`, `path`, `shellpath`, `modelerrors`, `backoff`) come
+from `crates/support` (ru-support); telemetry/genai, js, skills, toolinstall,
+upstream, useragent, attachment come from ru-platform-b. Both stay stubbed behind
+traits until they publish.
+
+Scale: ~63k Go LOC, ~1237 top-level `Test*` funcs (≈1000 in scope after layout v2).
+Ported in waves; each wave goes green (test + clippy + fmt) before the next.
+
+## Public API (frozen)
+
+Consumers (ACP in wave 4, runtime, teamloader, mcp) may rely on the items below.
+Changes need a coordinator heads-up. Items marked *(W2)*/*(W4)* are frozen
+signatures that land in that wave.
+
+### Toolset contract and capability discovery
+
+- `ruagent_core::tools::ToolSet` (`tools`, `provide`, `unwrap_toolset`, `children`) — core.
+- Capability traits in `ruagent_tools::capabilities`: `Startable`, `Runnable`,
+  `StartReporter`, `Restartable`, `Instructable`, `Named`, `Describer`, `Kinder`,
+  `Elicitable`, `OAuthCapable`, `Catalog`, `ChangeSubscriber`, `Mergeable`
+  (+ `MergeSibling`), `Subscribers<T>`, `ChangeSubscribers`, `get_instructions`,
+  `configure_handlers`.
+- `provide_caps!(self, cap, dyn CapA, dyn CapB, Self)`: body of `ToolSet::provide`.
+- `ruagent_tools::graph::{as_, walk, find, find_all}` — Go `As`, `Walk`, `Find`, `FindAll`.
+  `as_::<dyn Cap>` / `as_::<ConcreteType>` walk the `unwrap_toolset` chain.
+
+### Wrapping and interception
+
+Every decorator holds `Arc<dyn ToolSet>`, implements `ToolSet`, returns the inner
+toolset from `unwrap_toolset()`, and provides only its own capabilities plus `Self`.
+Inner capabilities stay reachable through `graph::as_`.
+
+| Decorator | Constructor | Go |
+|---|---|---|
+| `wrap::MapToolsToolSet` | `wrap::map_tools(inner, \|ctx, tool\| -> Option<Tool>)` | the embed-and-override pattern (`acp.FilesystemToolset`) |
+| `named::NamedToolSet` | `named::with_name(inner, name)` | `tools.WithName` |
+| `startable::StartableToolSet` *(W2)* | `StartableToolSet::new(inner, StartableOpts)` | `tools.NewStartable` |
+| `toon::ToonToolSet` *(W2)* | `toon::wrap(inner, spec)` | `toon.Wrap` |
+
+**How to intercept fs/shell tools (ACP):** build the stock toolset and wrap it:
+
+```rust
+let fs = Arc::new(builtin::filesystem::ToolSet::new(working_dir, builtin::filesystem::Opts::default()));
+let acp_fs = ruagent_tools::wrap::map_tools(fs.clone(), move |ctx, mut tool| {
+    match tool.name.as_str() {
+        builtin::filesystem::TOOL_NAME_READ_FILE if !can_read => None,      // hide
+        builtin::filesystem::TOOL_NAME_READ_FILE => {                        // reroute
+            tool.handler = Some(acp_read_handler.clone());
+            tool.description = "Read a text file through the ACP client…".into();
+            Some(tool)
+        }
+        _ => Some(tool),
+    }
+});
+```
+
+Path validation stays with the stock toolset:
+`builtin::filesystem::ToolSet::resolve_and_check_path(&self, &str) -> Result<PathBuf>` *(W4)*.
+
+### Tool-name constants (landed)
+
+`ruagent_tools::builtin::<pkg>::TOOL_NAME_*`, a 1:1 port of the Go `ToolName*`
+consts (`ToolNameReadFile` → `TOOL_NAME_READ_FILE`, `ToolNameLSPHover` →
+`TOOL_NAME_LSP_HOVER`). Packages: backgroundjobs, calculator, datetime, deferred,
+environment, fetch, filesystem, git, handoff, lsp, memory, openurl, plan, random,
+scheduler, sessioncontext, shell, skills, tasks, think, todo, transfertask,
+userprompt, webhook.
+
+Filesystem: `TOOL_NAME_READ_FILE` `read_file`, `TOOL_NAME_READ_MULTIPLE_FILES`
+`read_multiple_files`, `TOOL_NAME_WRITE_FILE` `write_file`, `TOOL_NAME_EDIT_FILE`
+`edit_file`, `TOOL_NAME_LIST_DIRECTORY` `list_directory`, `TOOL_NAME_DIRECTORY_TREE`
+`directory_tree`, `TOOL_NAME_SEARCH_FILES_CONTENT` `search_files_content`,
+`TOOL_NAME_MKDIR` `create_directory`, `TOOL_NAME_RMDIR` `remove_directory`.
+Shell: `TOOL_NAME_SHELL` `shell`; background jobs: `TOOL_NAME_RUN_BACKGROUND_JOB`
+`run_background_job`.
+
+### Wire types *(W4; JSON names = Go tags)*
+
+- `builtin::filesystem::types`: `ReadFileArgs{path, line?: i64, limit?: i64}`,
+  `ReadFileMeta{path, lineCount, error?}`, `ReadMultipleFilesArgs{paths, json?}`,
+  `ReadMultipleFilesMeta{files}`, `WriteFileArgs{path, content}`,
+  `Edit{oldText, newText}`, `EditFileArgs{path, edits}`,
+  `parse_edit_file_args(&[u8])`, `validate_read_file_range(line, limit)`,
+  `Commands`/`Command`, `count_matches_up_to`.
+- `builtin::filesystem::{ToolSet, Opts}` with `with_post_edit_commands`,
+  `with_ignore_vcs`, `with_agents_ignore`, `with_allow_list`, `with_deny_list`;
+  `ToolSet::new_from_config(&latest::Toolset, &RuntimeConfig)`.
+- `builtin::shell::types::RunShellArgs{cmd, cwd?, timeout?}` (accepts the
+  `command` alias); `builtin::shell::{ToolSet, DEFAULT_TIMEOUT}` (10 min).
+
+### Other landed helpers
+
+`handler::{new_handler, new_runtime_handler, unmarshal_tool_arguments, result_json,
+result_json_with_options}`, `aijson::unmarshal`, `description::{add_description_parameter,
+filter_read_only, extract_description}`, `deferrals::DeferralTracker`,
+`catalog::without_search_only`, `result_meta::decode_result_meta`,
+`interactive::{without_interactive_prompts, interactive_prompts_allowed,
+AuthorizationRequiredError, OAuthDeclinedError, is_authorization_required,
+is_oauth_declined}`, `start_errors::{PartialStartError, TotalStartError,
+is_partial_start}`, `elicitation::{HandlerScope, with_handler_scope,
+without_handler_scope, scoped_elicitation_handler, …}`, `errors::{find, join, Joined}`,
+`permissions::{Checker, Decision, merge, from_agents_ignore, build_permission_pattern,
+scoped_permission_pattern, always_allow_label, shadowed_ask_patterns}`.
 
 ## Module map (Go → Rust)
 
-| Go | Rust module | Wave |
+| Go | Rust | Status |
 |---|---|---|
-| `tools/tools.go` (NewHandler, UnmarshalToolArguments, ResultJSON) | `tools::handler` | 1 |
-| `github.com/docker/aijson` (vendored dep) | `tools::aijson` | 1 |
-| `tools/schema.go`, `schema_order.go`, `tool_json.go` | `tools::schema` | 1 |
-| `tools/description.go` | `tools::description` | 1 |
-| `tools/deferrals.go` | `tools::deferrals` | 1 |
-| `tools/catalog.go` | `tools::catalog` | 1 (fn) / 2 (trait) |
-| `tools/result_meta.go` | `tools::result_meta` | 1 |
-| `tools/interactive.go`, `elicitation.go` | `tools::interactive`, `tools::elicitation` | 1 |
-| `tools/startable_backoff.go` | `tools::startable::backoff` | 1 |
-| `tools/capabilities.go` (Subscribers, ChangeSubscribers) | `tools::capabilities` | 1 (registry) / 2 (traits) |
-| `tools/workingdir`, `tools/toolsetpath` | `tools::workingdir`, `tools::toolsetpath` | 1 |
-| `pkg/toolapproval` | `tools::toolapproval` | 1 |
-| `pkg/permissions` | `tools::permissions` | 1 |
-| `pkg/safety` (subset: IsCommandTool, CommandArg, ContainsShellMetacharacter) | `tools::support::safety` | 1 |
-| `pkg/fsx` agentsignore (subset) | `tools::support::fsx` | 1 |
-| `pkg/path` (ExpandPath, ValidatePathInDirectory) | `tools::support::path` | 1 |
-| `tools/graph.go`, `named.go`, `merge.go`, `status.go`, `displaynames.go` | `tools::graph`, `tools::named`, … | 2 |
-| `tools/startable.go`, `runnable.go`, `start_coordinator.go`, `disposal.go` | `tools::startable`, `tools::start_coordinator`, `tools::disposal` | 2 |
-| `tools/handler_scope.go` | `tools::handler_scope` | 2 |
-| `tools/toon` (+ `github.com/alpkeskin/gotoon` encoder) | `tools::toon` | 2 |
-| `tools/codemode` (goja JS) | `tools::codemode` | 5 (needs JS engine decision) |
-| builtin think, todo, memory, userprompt, transfertask, handoff, calculator, datetime, random, environment, file, structuredoutput, modelpicker, sessioncontext | `tools::builtin::<name>` | 3 |
-| builtin filesystem, shell (+script_shell, askpass, processgroup), fetch, git, backgroundjobs, tasks, scheduler, webhook, openurl, openapi, api | `tools::builtin::<name>` | 4 |
-| builtin lsp, mcpcatalog, rag, skills, plan, agent, deferred | `tools::builtin::<name>` | 5 (cross-crate deps) |
-
-`pkg/safety`, `pkg/fsx`, `pkg/path` have no owner yet; only the subsets
-permissions/filesystem need are ported under `tools::support` and should move
-to their owning crate once one exists.
+| `github.com/docker/aijson` | `tools::aijson` | ✅ |
+| `tools/tools.go` (NewHandler, UnmarshalToolArguments, ResultJSON) | `tools::handler` | ✅ |
+| `tools/schema.go`, `schema_order.go`, `tool_json.go` | `core::schema` (re-exported as `tools::schema`) | ✅ |
+| `tools/elicitation.go` | `core::elicitation` | ✅ |
+| `tools/handler_scope.go` | `tools::elicitation` | ✅ |
+| `tools/description.go` | `tools::description` | ✅ |
+| `tools/deferrals.go` | `tools::deferrals` | ✅ |
+| `tools/catalog.go` | `core::schema::without_search_only` + `capabilities::Catalog` | ✅ |
+| `tools/result_meta.go` | `tools::result_meta` | ✅ |
+| `tools/interactive.go` | `tools::interactive` | ✅ |
+| `tools/startable.go` start errors | `tools::start_errors` | ✅ |
+| `tools/capabilities.go`, `named.go`, `merge.go`, `status.go` traits | `tools::capabilities`, `tools::named` | ✅ (Statable waits for lifecycle StateInfo) |
+| `tools/graph.go` + `As` | `tools::graph` | ✅ |
+| `pkg/permissions` | `tools::permissions` | ✅ |
+| embed-and-override pattern | `tools::wrap` | ✅ |
+| builtin tool-name consts | `tools::builtin::<pkg>` | ✅ |
+| `tools/startable.go`, `startable_backoff.go`, `runnable.go`, `start_coordinator.go`, `disposal.go` | `tools::startable`, `tools::start_coordinator`, `tools::disposal` | W2 |
+| `tools/toon` (+ gotoon encoder) | `tools::toon` | W2 |
+| `tools/workingdir`, `tools/toolsetpath` | `tools::workingdir`, `tools::toolsetpath` | W2 |
+| `tools/codemode` (goja JS) | `tools::codemode` | W5 (JS engine from ru-platform-b) |
+| builtin think, todo, memory, userprompt, transfertask, handoff, calculator, datetime, random, environment, file, structuredoutput, sessioncontext | `tools::builtin::<pkg>` | W3 |
+| builtin filesystem, shell (+script_shell, askpass, processgroup), fetch, git, backgroundjobs, tasks, scheduler, webhook, openurl, openapi, api | `tools::builtin::<pkg>` | W4 |
+| builtin lsp, skills, plan, deferred | `tools::builtin::<pkg>` | W5 |
+| local `safety`/`fsx`/`path` subsets | `tools::support` | temporary until `crates/support` publishes |
 
 ## Patterns and their Rust mapping
 
 | Go pattern | Rust mapping |
 |---|---|
-| `ToolSet` interface + optional interfaces checked with type assertion (`Startable`, `Runnable`, `Restartable`, `StartReporter`, `Statable`, `Named`, `Instructable`, `Describer`, `Kinder`, `Catalog`, `ChangeSubscriber`, `Elicitable`, `OAuthCapable`, `Mergeable`) | Separate small traits in `tools::capabilities`; discovery via the proposed core hook `ToolSet::provide(self: Arc<Self>, TypeId) -> Option<Box<dyn Any>>` returning `Arc<dyn Cap>` (safe, object-safe, works across crates). |
-| `Unwrapper` + `As[T]` walking decorator chains | `ToolSet::unwrap_toolset() -> Option<Arc<dyn ToolSet>>`; `tools::graph::as_cap::<dyn Cap>(&ts)` loops provide → unwrap. |
-| `Composite` + `Walk`/`Find`/`FindAll` | `ToolSet::children()`; dedupe by `Arc::as_ptr` address (Go dedupes comparable pointers). |
-| Decorators embedding `tools.ToolSet` (namedToolSet, toonTools, StartableToolSet, filters) | Wrapper structs holding `Arc<dyn ToolSet>` and implementing `ToolSet` + `unwrap_toolset`. |
-| Functional options (`StartableOption`, `WithStartRetryJitter`, `WithStartRetryClock`) | `StartableOpts` builder with `with_start_retry_jitter`, `with_start_retry_clock`. |
-| `context.Context` cancellation + values (handler scope, `WithoutInteractivePrompts`) | Proposed `core::Context` (CancellationToken + typed values). |
-| `lifecycleMutex` (chan-based, `LockContext`, `TryLock`) | `tokio::sync::Mutex` (`lock`, `try_lock`, `select!` on cancel for LockContext). |
-| `NewHandler[T]` generic handler + aijson repair | `handler::new_handler::<T, F>(schema, f)`: aijson repair driven by the tool's JSON schema instead of reflection. |
-| `jsonschema.For[T]` reflection | Hand-written `serde_json::json!` schemas matching jsonschema-go output (golden-checked against Go dumps where possible). |
-| Sentinel errors (`ErrRecallNotSupported`, …), typed errors (`PartialStartError`, `AuthorizationRequiredError`) | `thiserror` enums/structs with identical `Display` text; `is_*` helpers walk `std::error::Error::source`. |
-| `slog` structured logging | `tracing` events with same names (`tool_input_repaired`). |
+| `ToolSet` plus optional interfaces found by type assertion | Small capability traits; discovery through `ToolSet::provide(self: Arc<Self>, TypeId)` returning `Box<Arc<dyn Cap>>` (safe, object-safe, works across crates). |
+| `Unwrapper` + `As[T]` | `unwrap_toolset()` + `graph::as_` (provide, then unwrap, in a loop). |
+| `Composite` + `Walk`/`Find`/`FindAll` | `children()`; shared nodes deduped by `Arc` allocation address (Go dedupes comparable pointers). |
+| Decorators embedding `tools.ToolSet` | Wrapper structs holding `Arc<dyn ToolSet>` (see Public API). |
+| Functional options | `Opts` structs with `with_*` builders, same names/defaults. |
+| `context.Context` values + cancel | `core::Context` (CancellationToken + typed values): handler scope, `WithoutInteractivePrompts`. |
+| `lifecycleMutex` (`LockContext`, `TryLock`) | `tokio::sync::Mutex` (`lock`, `try_lock`, `select!` on cancel) — W2. |
+| `NewHandler[T]` + aijson | `handler::new_handler::<T>(schema, f)`; repairs driven by the tool schema. |
+| `jsonschema.For[T]` reflection | Hand-written `json!` schemas matching jsonschema-go output. |
+| Sentinel / typed errors, `errors.As`, `errors.Join` | thiserror types with Go `Display` text, carried in `core::Error::Other(anyhow)`; `errors::find` walks anyhow chains, `source()` and `Joined` trees. |
+| `slog` | `tracing` with the same event names (`tool_input_repaired`). |
 
 ## Deviations
 
-1. **Schema property order**: Go stores declaration order under
-   `x-docker-agent-property-order` and re-emits it on marshal. Rust keeps a
-   Map that preserves insertion order (`serde_json` `preserve_order`), so the order
-   key is never produced. `schema_property_names` still honours the key when it
-   arrives from a Go peer. Cross-crate effect: enabling `preserve_order` turns
-   every `serde_json::Map` in the workspace into an insertion-ordered map (the
-   coordinator has been told).
-2. **aijson without reflection**: repairs are driven by the destination's JSON
-   schema (`type: array` + scalar `items`, primitive `type`) rather than by Go
-   reflection. Same four repairs, same order, same "return the original error"
-   rule.
-3. **toolapproval::resume_request** returns a local `ResumeDecision` enum:
-   `crates/runtime` depends on tools, so tools can't name `runtime::ResumeRequest`.
-   The runtime maps it 1:1.
-4. **Permissions glob regex**: the Go `regexp` (RE2) is replaced by the `regex`
-   crate, which has the same syntax for the constructs emitted.
-
-## Blocking core proposal (sent to coordinator)
-
-`ToolSet::provide/unwrap_toolset/children`, removal of default start/stop
-(Startable becomes a capability), `core::Context`, ctx-taking `ToolHandler`,
-`ToolRuntime` additions (check_skill_content, confirm_and_run, supports), and
-the `-` (skipped) Tool fields (`delegation`, `allow_repeated_calls`, `deferred`,
-`in_catalog`, `search_only`, `add_description_parameter`, …). Waves 2+ wait on it.
+1. **Schema property order**: Go keeps declaration order under
+   `x-docker-agent-property-order`; Rust uses serde_json `preserve_order`
+   (enabled workspace-wide). The side key is still honoured on input and stripped
+   on output.
+2. **aijson without reflection**: repairs are driven by the destination JSON
+   schema. Same four repairs, same order, and the original error is returned on
+   failure. Go's case-insensitive field matching is not reproduced.
+3. **`describe_toolset` fallback**: Go prints `%T`; `dyn ToolSet` has no type
+   name, so the fallback is the toolset `Name`, then `"toolset"`.
+4. **`Decision(99).String() == "unknown"`** is not representable: the Rust enum is closed.
+5. **`arg_to_string`** formats `serde_json::Value` (Go: `any`). NaN/Inf can't
+   appear in JSON values, so they are tested on the float formatter directly.
+6. **Glob regex**: Go RE2 is replaced by the `regex` crate (same syntax for the
+   emitted constructs). `&`/`~` are also escaped inside classes because the `regex`
+   crate reserves them.
+7. **`decode_result_meta`** takes `Option<&Value>`; Go's in-process typed values
+   are covered by integral-float normalisation (Go marshals `float64(3)` as `3`).
 
 ## Test ledger
 
 Status: ✅ ported · 🟡 adapted · ⏭ skipped (reason) · ⏳ pending wave.
 
-### Wave 1
-
-| Go test | Rust test | Status |
+| Go test file | Rust tests | Status |
 |---|---|---|
-| aijson `*_test.go` (all) | `aijson::tests::*` | see module |
-| `schema_test.go` (12) | `schema::tests::*` | see module |
-| `schema_order_test.go` (2) | `schema::tests::ordered_*` | 🟡 order via preserve_order |
-| `description_test.go` (4) | `description::tests::*` | see module |
-| `deferrals_test.go` (6) | `deferrals::tests::*` | see module |
-| `catalog_test.go` (1) | `catalog::tests::*` | see module |
-| `result_meta_test.go` (1) | `result_meta::tests::*` | see module |
-| `startable_backoff_test.go` compute/retryable cases | `startable::backoff::tests::*` | see module (gate cases ⏳ W2) |
-| `interactive_test.go` (1) | `interactive::tests::*` | see module |
-| `capabilities_test.go` Subscribers cases | `capabilities::tests::*` | see module |
-| `workingdir_test.go` (2) | `workingdir::tests::*` | see module |
-| `toolapproval_test.go` (3) | `toolapproval::tests::*` | see module |
-| `permissions/*_test.go` (31) | `permissions::tests::*` | see module |
-
-The per-module status is filled in as each module lands (exact names in the
-"Rust test" column of the module's section below).
+| aijson `aijson_test.go` (15) | `aijson::tests::*` (15 + 5 edge cases) | ✅ (strictInt → serde `i64`; embedded → `#[serde(flatten)]`; nil-destination n/a) |
+| `schema_test.go` (12) | `core::schema::tests::*` | ✅ + composition, null required, non-object edge cases |
+| `schema_order_test.go` (2) | `core::schema::tests::{ordered_schema_properties_applies_side_key, declaration_order_survives_tool_round_trip}` | 🟡 order is native |
+| `description_test.go` (4) | `description::tests::*` | ✅ + null params, read-only filter |
+| `deferrals_test.go` (6) | `deferrals::tests::*` | ✅ + concurrency |
+| `catalog_test.go` (1) | `catalog::tests::without_search_only_cases` | ✅ |
+| `result_meta_test.go` (1) | `result_meta::tests::decode_result_meta_cases` | 🟡 (`chan`/typed-pointer inputs n/a) |
+| `interactive_test.go` (1) | `interactive::tests::is_authorization_required_probe_order` | 🟡 outcome per row (Go also counts `As` probes; Rust walks the chain once) |
+| `capabilities_test.go` (5) | `capabilities::tests::*` | ✅ |
+| `graph_test.go` (7) | `graph::tests::*` | ✅ (typed-nil and non-comparable rows n/a: `Arc` is never null and always has an address) |
+| `named_test.go` (4) | `named::tests::*` | 🟡 `UnwrapReachesInnerCapabilities` uses a plain wrapper until StartableToolSet lands (W2) |
+| `handler_scope_test.go` (2) | `elicitation::tests::*` | ✅ + oauth notify |
+| `tools_test.go` handler cases | `handler::tests::*` | partial; rest ⏳ W2 |
+| `permissions_test.go` (13) | `permissions::tests::*` | ✅ + glob edge cases |
+| `command_test.go` (5) | `permissions::tests::command_*` | ✅ |
+| `grant_test.go` (3) | `permissions::tests::{build_permission_pattern_rows, always_allow_label_rows, scoped_permission_pattern_rows}` | ✅ |
+| `ask_shadow_test.go` (3) | `permissions::tests::shadowed_ask_*` | ✅ |
+| `agentsignore_test.go` (7) | `permissions::tests::from_agents_ignore_*`, `permission_globs_for_rows` | ✅ |
+| `startable*_test.go`, `runnable*_test.go`, `start_coordinator_test.go`, `disposal*_test.go`, `stop_result_test.go` | — | ⏳ W2 |
+| `toon_test.go`, `workingdir_test.go` | — | ⏳ W2 |
+| builtin/** | — | ⏳ W3–W5 |

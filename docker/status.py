@@ -13,7 +13,7 @@ R = "reports"
 
 def junit(crate):
     path = f"{R}/junit-{crate}.xml"
-    if not os.path.exists(path):
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
         return None
     root = ET.parse(path).getroot()
     passed = failed = skipped = 0

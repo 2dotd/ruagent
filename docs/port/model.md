@@ -1,6 +1,6 @@
 # Port: `crates/model` (owner: ru-model)
 
-Sources (docker-agent, read-only): `pkg/model/provider/**`, `pkg/httpclient`, `pkg/modelinfo`, `pkg/modelsdev`.
+Sources (docker-agent, read-only): `pkg/model/provider/**`, `pkg/rag/{types,prompts}` → `crates/model`; `pkg/httpclient`, `pkg/modelinfo`, `pkg/modelsdev`, `pkg/chatgpt`, `pkg/model/provider/catalog` → `crates/platform` (layout v2; ru-model owns those dirs plus platform's lib.rs/Cargo.toml).
 Size: ~27k Go source lines, ~50k Go test lines (211 test files). Porting happens in waves, in priority order.
 
 ## 1. Go structure → Rust modules
@@ -10,7 +10,7 @@ Size: ~27k Go source lines, ~50k Go test lines (211 test files). Porting happens
 | `provider/contracts` (`Config`, `Provider`, `ServingStream`, embedding/rerank ifaces) | `provider::contracts` | 1 | ported (embedding/rerank traits declared, unimplemented) |
 | `provider/options` (`ModelOptions`, `Opt`, `With*`, `Apply`, `FromModelOptions`, `Clone`) | `provider::options` | 1 | ported |
 | `provider/base` (`Config` alias, desktop-token message) | `provider::base` | 1 | ported (gateway/opencode deferred) |
-| `provider/catalog` + `providers.json` | `provider::catalog` (same embedded JSON, `include_str!`) | 1 | ported |
+| `provider/catalog` + `providers.json` | `ruagent_platform::catalog` (re-exported as `provider::catalog`) | 1 | ported |
 | `provider/providerutil` (`GetProviderOpt*`, sampling keys, `MergeExtraBody`) | `provider::providerutil` | 1 | ported |
 | `provider/factory.go`, `defaults.go`, `provider.go` (`Registry`, `Factory`, `applyProviderDefaults`, `resolveProviderType`) | `provider::factory`, `provider::defaults`, `provider` | 1 | ported (router branch → wave 4) |
 | `provider/oaistream` (stream adapter, message conversion, merge, error-body middleware, error wrap, reasoning replay) | `provider::oaistream::{adapter,messages,middleware,wrap,reasoning_replay}` | 2 | ported (document attachments deferred) |
@@ -20,13 +20,12 @@ Size: ~27k Go source lines, ~50k Go test lines (211 test files). Porting happens
 | `provider/anthropic` | `provider::anthropic` | 3 | in progress |
 | `provider/gemini`, `vertexai`, `bedrock`, `dmr` | `provider::{gemini,vertexai,bedrock,dmr}` | 4–5 | not started |
 | `provider/rulebased`, router in `factory.go`, `clone.go`, `context_window.go`, `instrument.go` | `provider::{rulebased,clone,context_window,instrument}` | 4 | not started |
-| `httpclient` (client builder, SSE filter, SSRF guard, desktop transport, egress) | `httpclient::{sse,middleware,retry}` | 1 | SSE decoder + middleware + SDK-equivalent retry ported; SSRF/egress/desktop deferred |
-| `modelinfo` (name predicates, caps, thinking levels) | `modelinfo` | 1 (subset) | predicates used by wave 1–3 ported |
-| `modelsdev` (`ID`, `CanonicalProviderID`, `Store`) | `modelsdev` | 1 (subset) | `ID`, canonical IDs, in-memory `Store` stub |
-| `pkg/effort` (not in scope, dependency) | `effort` | 1 | ported (full; it is small) |
-| `pkg/modelerrors` (not in scope, dependency) | `modelerrors` | 1 (subset) | `StatusError`, `WrapHTTPError`, `RetryAfterFromHeaders`. Should move to the crate that owns `pkg/modelerrors` |
-| `pkg/config/latest` model types (owned by ru-config) | `config` (**local mirror**, one module) | — | mirror; swap to `ruagent_config::latest` when it compiles |
-| `pkg/environment` `Provider` (owned by ru-config) | `config::environment` (mirror) | — | same signature ru-config announced: async `get(name) -> Option<String>` |
+| `httpclient` (client builder, SSE filter, SSRF guard, desktop transport, egress) | `ruagent_platform::httpclient::{sse}` | 1 | SSE decoder + middleware chain (with `Context`) + SDK-equivalent retry ported; SSRF/egress/desktop deferred |
+| `modelinfo` (name predicates, attachment caps, support resolution) | `ruagent_platform::modelinfo` | 1 | predicates + `ModelCapabilities`/`resolve_caps`/support resolution ported |
+| `modelsdev` (`ID`, `CanonicalProviderID`, `Store`) | `ruagent_platform::modelsdev` | 1 (subset) | `ID`, canonical IDs, in-memory `Store` stub |
+| `pkg/effort`, `pkg/modelerrors` (owned by ru-support) | `effort`, `modelerrors` re-export `ruagent_support` | — | switched |
+| `pkg/config/latest` model types (owned by ru-config) | `config` re-exports `ruagent_config::latest` + `ModelConfigExt` | — | switched |
+| `pkg/environment` `Provider` (owned by ru-config) | `config::environment` (local mirror) | — | swap to `ruagent_platform::environment` when it exists |
 
 ## 2. Design patterns and how they map
 
@@ -40,8 +39,8 @@ Size: ~27k Go source lines, ~50k Go test lines (211 test files). Porting happens
 | `WithHTTPTransportWrapper(RoundTripper)` | options | `with_http_middleware(Arc<dyn Middleware>)`: reqwest has no RoundTripper, so the wrapper becomes an outermost middleware |
 | `ssestream.Stream[T]` + `Recv()/Close()` adapters | oaistream/anthropic | `httpclient::sse::Decoder` (spec-compliant incremental parser over a byte stream). Adapters keep `recv() -> Option<Result<_>>` and are exposed as `MessageStream` via `futures::stream::unfold`. `io.EOF` → stream end (`None`) |
 | SDK retry loop (openai-go/anthropic-sdk-go: 2 retries, 408/409/429/5xx, `x-should-retry`, `retry-after(-ms)`, exponential backoff 0.5s→8s with jitter) | SDKs | `httpclient::retry::send_with_retry`, same policy. `WithMaxRetries(0)` for title generation maps to `RetryPolicy::none()` |
-| `context.Context` cancellation | everywhere | Dropping the `MessageStream` aborts the HTTP body. `httpclient::cancellable(stream, CancellationToken)` ends a stream with `Error::Cancelled` |
-| `*modelerrors.StatusError` (status, Retry-After) | wrap.go | `modelerrors::StatusError` inside `ruagent_core::Error::Other(anyhow)` so the runtime can `downcast_ref::<StatusError>()` |
+| `context.Context` cancellation + values | everywhere | `ruagent_core::Context` is passed to `create_chat_completion_stream`, every middleware and `HttpClient::send`. `ctx.cancelled()` aborts in-flight requests and streams with `Error::Cancelled`. Per-request values (session id, …) ride on `ctx.value::<T>()`. Dropping the stream also aborts the body |
+| `*modelerrors.StatusError` (status, Retry-After) | wrap.go | `ruagent_support::modelerrors::StatusError` → `ruagent_core::Error::Status { status, retry_after, message }` via core `From<StatusError>` |
 | Embedded `providers.json` (`//go:embed`) | catalog | `include_str!` + `OnceLock` |
 | `slog.Debug/Warn` | everywhere | `tracing::debug!/warn!` with the same message text |
 
@@ -57,18 +56,20 @@ Size: ~27k Go source lines, ~50k Go test lines (211 test files). Porting happens
 
 ## 4. Deviations
 
-1. **Core `Provider` lacks `BaseConfig()`.** Added `contracts::ModelProvider` (extends core `Provider`). Registry returns `Arc<dyn ModelProvider>`. Proposal sent to coordinator: add `fn base_config(&self) -> Option<&dyn Any>` or move `ModelProvider` into core.
-2. **Core `MessageDelta` has no `function_call` and `MessagePart` has no `document`.** The legacy `function_call` delta is dropped. Document attachments (oaistream/attachments.go) are deferred until core gains `Document`. Proposal sent.
-3. **Core `FinishReason` is a closed enum.** Unknown provider finish reasons map to `None`, where Go passes the raw string through.
-4. **Errors**: there is no `StatusError` variant in core `Error`, so it is carried in `Error::Other(anyhow)`. The runtime must downcast. Proposal: `Error::Status { status, retry_after, message }`.
-5. **No ctx parameter on the core trait**: cancellation works by dropping the stream (or `cancellable`).
+1. **Core `Provider` lacks `BaseConfig()`.** Added `contracts::ModelProvider: Provider + Any` (`base_config`, `set_dispatch_config`, `set_provider_rebuilder`, `as_any`) in place of Go's optional-interface type assertions. Registry returns `Arc<dyn ModelProvider>`.
+2. **`catalog` lives in `ruagent_platform`**, not `crates/model`: Go `modelinfo` imports `provider/catalog`, and modelinfo sits in platform, so leaving catalog in model would create a crate cycle. `model::provider::catalog` re-exports it.
+3. **`From<StatusError> for core::Error` lives in core** (orphan rule forbids it in model/platform); core depends on support for it.
+4. **`CapsWith` is variadic in Go** (`image, pdf, audio...`); Rust `caps_with(image, pdf, audio, video)` takes all four explicitly.
+5. **Capability lookups have no 10s timeout**: the Rust `Store` is in-memory, so there is nothing to bound. This will be revisited when the HTTP-backed store is ported.
 6. **RoundTripper wrapper** → outermost middleware (reqwest has no transport injection point).
 7. **Numbers in `provider_opts`** are `serde_json::Value`. The original `Number` is forwarded unchanged so the wire bytes match Go (`40`, not `40.0`).
-8. Workspace `Cargo.lock` changes because this crate adds dependencies (reqwest, wiremock, …). That is unavoidable in a workspace.
+8. **`FnMiddleware` closures were dropped**: HRTB closure inference cannot tie `&Context` and `Next<'_>` lifetimes, so middlewares are small structs implementing `Middleware`.
+9. **No nil `*Registry`**: Go's "provider registry is required" check has no Rust equivalent (an `Arc<Registry>` is never null), so that test is skipped.
+10. Workspace `Cargo.lock` changes because this crate adds dependencies (reqwest, wiremock, …). That is unavoidable in a workspace.
 
 ## 5. Deferred (tracked)
 
-Responses API + WebSocket pool, ChatGPT subscription auth, models gateway (`base/gateway.go`) + Docker Desktop token, OpenCode session, prompt-cache breakpoints, hosted tool search / deferred tools, Claude structured-output instruction shim, embeddings, rerank, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), `modelinfo` caps / thinking-level resolution against the store, document attachments.
+Responses API + WebSocket pool, ChatGPT subscription auth, models gateway (`base/gateway.go`) + Docker Desktop token, OpenCode session, prompt-cache breakpoints, hosted tool search / deferred tools, Claude structured-output instruction shim, embeddings, rerank, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), thinking-level resolution against the store, rule-based router + instrument wrapper (factory returns a typed error for `routing:` today), document attachments.
 
 ## 6. Test ledger
 
