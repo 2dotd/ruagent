@@ -11,20 +11,20 @@ Dependency order (lower never imports higher): support → core → config → p
 | Crate | Ports (docker-agent) | Owner agent |
 |---|---|---|
 | `crates/support` | leaf utils (+ `pkg/version`, handed over by ru-cli): `atomicfile`, `concurrent`, `paths`, `path`, `shellpath`, `safety`, `effort`, `modelerrors`, `sqliteutil`, … (INVENTORY §support) | `ru-support` |
-| `crates/core` | `pkg/chat`, tool/provider *types & contracts* (subset of `pkg/tools`, `provider/contracts`) | coordinator only |
+| `crates/core` | `pkg/chat`, tool/provider *types & minimal contracts*, embedding/rerank contracts, `rag/types.Document` | coordinator; except `src/schema.rs` (`tools/schema.go`+`schema_order.go`) and `src/elicitation.rs` (ElicitationHandler) + `ToolType`/`WithoutSearchOnly` → `ru-tools` |
 | `crates/config` | **schema only**: `config/latest`, `config/types`, `v0…v15`, `legacy`, `hcl`, `httprelay`, `pkg/hooks/events` | `ru-config` |
 | `crates/platform` | `src/environment/` (`ru-config`); `src/httpclient/`, `src/chatgpt/`, `src/modelsdev/`, `src/modelinfo/` (`ru-model`) | split by module dir |
 | `crates/platform` (part B) | `desktop/**`, `hubauth`, `useragent`, `telemetry/**`, `attachment`, `evaluator`, `js`, `upstream`, `cache`, `harness`, `promptattach`, `userconfig` (module by `ru-cli`) | `ru-platform-b` (own module dirs) |
 | `crates/fake` | `pkg/fake` (VCR proxy), `pkg/recording` | `ru-qa-e2e` |
 | `crates/platform-ext` | `skills`, `promptfiles`, `toolinstall`, `snapshot`, `worktree`, `workspacemedia`, `gateway`, `content`, `remote`, `protect`, `modelsgateway`, `evaluator/provider` | `ru-platform-b` |
-| `crates/model` | `pkg/model/**`, `pkg/rag/types` | `ru-model` |
+| `crates/model` | `pkg/model/**` (full `provider/contracts` extends core `Provider`), `pkg/rag/types`, `pkg/rag/prompts` | `ru-model` (`provider/catalog` lives in platform, re-exported) |
 | `crates/configload` | `pkg/config` root (loader, validation), `config/sources`, `config/ocisource`, `pkg/oci` | `ru-config` |
 | `crates/hooks` | `pkg/hooks`, `pkg/hooks/builtins` | `ru-runtime` |
 | `crates/memory` | `pkg/memory/**` | `ru-tools` |
-| `crates/tools` | `pkg/tools` root (non-MCP), `pkg/tools/builtin/**` except `agent` & `mcpcatalog`, `pkg/permissions` | `ru-tools` (except `src/lifecycle/` ← `pkg/tools/lifecycle`, owned by `ru-mcp`) |
+| `crates/tools` | `pkg/tools` root (non-MCP), `pkg/tools/builtin/**` except `agent`, `mcpcatalog` & `rag` (→ wave-3 rag crate), `pkg/permissions` | `ru-tools` (except `src/lifecycle/` ← `pkg/tools/lifecycle`, owned by `ru-mcp`) |
 | `crates/mcp` | `pkg/tools/mcp`, `pkg/tools/builtin/mcpcatalog` | `ru-mcp` |
 | `crates/runtime` | `pkg/runtime`, `pkg/session`, `pkg/agent`, `pkg/team`, `pkg/compaction`, `pkg/toolapproval`, `pkg/tools/builtin/agent`, `pkg/sessiontitle`, `pkg/plans`, `pkg/modelpicker` | `ru-runtime` |
-| `crates/teamloader` | `pkg/teamloader`, `bootstrap`, `creator`, `embeddedchat`, `codingharness`, `internal/serveteam` | `ru-cli` |
+| `crates/teamloader` | `pkg/teamloader`, `pkg/servesafety`, `bootstrap`, `creator`, `embeddedchat`, `codingharness`, `internal/serveteam` | `ru-cli` |
 | `crates/app` | wave 5 `pkg/app`; now only `src/cli/` ← `pkg/cli` (runner/printer) | `ru-cli` (src/cli only) |
 | `crates/cli` | `cmd/root`, `main.go` (+ `e2e/` tests by `ru-qa-e2e`) | `ru-cli` |
 | `docker/`, `crates/*/tests/` QA suites | Docker test env, cross-crate & e2e tests | `ru-qa-unit`, `ru-qa-e2e` |
