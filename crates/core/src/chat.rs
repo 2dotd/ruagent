@@ -204,10 +204,81 @@ impl Usage {
     }
 }
 
+/// Ordered Responses API output kept for stateless continuation (`pkg/chat/openai.go`).
+/// `source` scopes the opaque state to the originating provider and model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct OpenAIResponse {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output: Vec<serde_json::Value>,
+}
+
+/// Raw-state format this build writes and reads (`ProviderStateVersion` in Go).
+pub const PROVIDER_STATE_VERSION: i64 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CacheDiagnostics {
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub missed_input_tokens: i64,
+}
+
+/// An assistant response exactly as the provider returned it, replayed in wire order
+/// while still valid (`pkg/chat/provider_message.go`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ProviderState {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub version: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_diagnostics: Option<CacheDiagnostics>,
+    /// Raw provider content (Go `json.RawMessage`, not omitempty).
+    #[serde(default)]
+    pub content: serde_json::Value,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_context: Option<serde_json::Value>,
+}
+
+/// Prefix of the synthetic user message that carries a compaction summary into the prompt.
+pub const SUMMARY_MESSAGE_PREFIX: &str = "Session Summary: ";
+
+/// Outcome of a provider-native conversation compaction (`pkg/chat/compaction.go`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CompactionResult {
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_context: Option<serde_json::Value>,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default)]
+    pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub iterations: Vec<Usage>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Message {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message_id: String,
+    #[serde(default)]
     pub role: MessageRole,
     #[serde(default)]
     pub content: String,
@@ -239,6 +310,25 @@ pub struct Message {
     pub finish_reason: Option<FinishReason>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub cache_control: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_response: Option<OpenAIResponse>,
+    /// Raw provider response replayed while still valid (Go `ProviderState`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_state: Option<ProviderState>,
+    /// Set on the synthetic compaction-summary message (Go `Compaction`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionResult>,
+    /// Display metadata kept out of model input (Go `ToolResultMeta any`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_result_meta: Option<serde_json::Value>,
+    /// Given for this request only: nothing may persist it (`Message.Unstored` in Go).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unstored: bool,
+}
+
+/// Reports whether a request carries an [`Message::unstored`] message.
+pub fn has_unstored(messages: &[Message]) -> bool {
+    messages.iter().any(|m| m.unstored)
 }
 
 impl Message {
@@ -289,6 +379,10 @@ pub struct MessageDelta {
     pub function_call: Option<FunctionCall>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_response: Option<OpenAIResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_state: Option<ProviderState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
