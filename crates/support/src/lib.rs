@@ -7,3 +7,4 @@ pub mod concurrent;
 pub mod effort;
 pub mod modelerrors;
 pub mod paths;
+pub mod safety;

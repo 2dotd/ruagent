@@ -440,4 +440,53 @@ mod tests {
         let s: S = convert_schema(&Value::Null).unwrap();
         assert_eq!(s.ty, "object");
     }
+
+    #[test]
+    fn ordered_schema_properties_applies_side_key() {
+        let mut s = json!({"properties":{"content":{"type":"string"},"description":{"type":"string"},"path":{"type":"string"}},
+            SCHEMA_PROPERTY_ORDER:["path","content"],"required":["content","description","path"]})
+        .as_object()
+        .unwrap()
+        .clone();
+        ordered_schema_properties(&mut s);
+        let out = serde_json::to_string(&s).unwrap();
+        assert!(out.find("\"path\":").unwrap() < out.find("\"content\":").unwrap());
+        assert!(!out.contains(SCHEMA_PROPERTY_ORDER));
+        assert_eq!(
+            schema_property_names(&s),
+            ["path", "content", "description"]
+        );
+    }
+
+    #[test]
+    fn declaration_order_survives_tool_round_trip() {
+        use crate::tools::Tool;
+        let params = json!({"type":"object","properties":{
+            "second":{"type":"string"},"zulu":{"type":"string"},
+            "alpha":{"type":["null","array"],"items":{"type":"object","properties":{"zulu":{"type":"string"},"alpha":{"type":"string"}}}}},
+            "required":["zulu","alpha"]});
+        // Go appends "description" via AddDescriptionParameter (a tools-crate helper).
+        let mut params = Value::Object(schema_to_map(&params).unwrap());
+        params["properties"]["description"] = json!({"type": "string"});
+        let mut tool = Tool {
+            name: "ordered".into(),
+            parameters: params,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let data = serde_json::to_string(&tool).unwrap();
+            assert!(!data.contains(SCHEMA_PROPERTY_ORDER));
+            assert!(data.find("\"second\":").unwrap() < data.find("\"zulu\":").unwrap());
+            assert!(data.find("\"second\":").unwrap() < data.find("\"alpha\":").unwrap());
+            let decoded: Tool = serde_json::from_str(&data).unwrap();
+            let m = schema_to_map(&decoded.parameters).unwrap();
+            assert_eq!(
+                schema_property_names(&m),
+                ["second", "zulu", "alpha", "description"]
+            );
+            let child = m["properties"]["alpha"]["items"].as_object().unwrap();
+            assert_eq!(schema_property_names(child), ["zulu", "alpha"]);
+            tool = decoded;
+        }
+    }
 }

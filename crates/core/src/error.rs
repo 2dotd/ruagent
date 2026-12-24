@@ -38,6 +38,18 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Lets providers use `?` on `modelerrors::StatusError` (Go: the error value itself).
+/// A zero Retry-After means "absent", as in Go.
+impl From<ruagent_support::modelerrors::StatusError> for Error {
+    fn from(e: ruagent_support::modelerrors::StatusError) -> Self {
+        Error::Status {
+            status: e.status_code,
+            retry_after: (!e.retry_after.is_zero()).then_some(e.retry_after),
+            message: e.to_string(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,6 +71,33 @@ mod tests {
         assert_eq!(
             Error::CallTimeout("2s".into()).to_string(),
             "tool call timed out after 2s"
+        );
+    }
+
+    #[test]
+    fn from_support_status_error_maps_fields_and_zero_retry_after() {
+        use ruagent_support::modelerrors::StatusError;
+        let e: Error = StatusError::new(503, "upstream down").into();
+        match e {
+            Error::Status {
+                status,
+                retry_after,
+                ref message,
+            } => {
+                assert_eq!(status, 503);
+                assert_eq!(retry_after, None, "zero Retry-After must map to None");
+                assert!(
+                    message.contains("503"),
+                    "message keeps Go Display text: {message}"
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let mut se = StatusError::new(429, "slow down");
+        se.retry_after = std::time::Duration::from_secs(7);
+        let e: Error = se.into();
+        assert!(
+            matches!(e, Error::Status { status: 429, retry_after: Some(d), .. } if d.as_secs() == 7)
         );
     }
 
