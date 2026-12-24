@@ -1,0 +1,31 @@
+//! Port of `pkg/model/provider/openai`: the OpenAI client (Chat Completions
+//! and Responses API over SSE). See docs/port/model.md for what is pending.
+
+pub mod client;
+pub mod headers;
+pub mod prompt_cache;
+pub mod responses;
+pub mod schema;
+pub mod state;
+pub mod tool_search;
+
+pub use client::Client;
+pub use responses::ResponseStreamAdapter;
+pub use schema::convert_parameters_to_schema;
+
+use std::sync::Arc;
+
+use ruagent_core::{Context, Result};
+
+use crate::config::{environment, ModelConfig};
+use crate::provider::options::Opt;
+
+/// Go `openai.NewClient`, shaped for [`crate::provider::adapt`].
+pub async fn new_client(
+    ctx: Context,
+    cfg: ModelConfig,
+    env: Arc<dyn environment::Provider>,
+    opts: Vec<Opt>,
+) -> Result<Client> {
+    Client::new(&ctx, cfg, env, opts).await
+}

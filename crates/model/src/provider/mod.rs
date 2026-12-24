@@ -5,7 +5,10 @@
 pub mod contracts;
 pub mod defaults;
 pub mod factory;
+pub mod oaistream;
+pub mod openai;
 pub mod options;
+pub mod providers;
 pub mod providerutil;
 
 /// `pkg/model/provider/catalog`, hosted in `ruagent-platform` (modelinfo imports it).

@@ -87,6 +87,28 @@ impl Config {
         self.model_config.track_usage.unwrap_or(true)
     }
 
+    /// Go `Config.CapsOverride`: user-declared `capabilities` win over models.dev.
+    pub fn caps_override(&self) -> Option<crate::modelinfo::CapsOverride> {
+        self.model_config
+            .capabilities
+            .as_ref()
+            .map(|c| crate::modelinfo::CapsOverride {
+                image: c.image,
+                pdf: c.pdf,
+                audio: c.audio,
+                video: c.video,
+            })
+    }
+
+    /// Go `Config.ResolveCaps` (attachment capabilities for this model).
+    pub fn resolve_caps(&self) -> crate::modelinfo::ModelCapabilities {
+        crate::modelinfo::resolve_caps(
+            self.model_options.models_dev_store(),
+            &self.id(),
+            self.caps_override().as_ref(),
+        )
+    }
+
     /// `NativeToolSearchEnabled`: opt-in and gated to the default endpoint.
     pub fn native_tool_search_enabled(&self) -> bool {
         if !catalog::is_default_endpoint(&self.model_config.provider, self.endpoint())
