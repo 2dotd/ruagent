@@ -2,6 +2,7 @@
 # Usage: docker/run-tests.sh <target> [arg]
 #   unit [crate…]        nextest for the workspace or the given crates (junit → reports/junit-unit.xml)
 #   quick                unit for crates changed since the last quick run (+ ruagent-itest)
+#   matrix [crate…]      per-crate fmt/clippy/nextest → reports/STATUS.md
 #   lint                 fmt --check + clippy -D warnings
 #   doc | e2e | cov      doctests | cli e2e | llvm-cov (reports/coverage.json, lcov.info)
 #   go-ref <pkg> [label] Go reference tests, offline → reports/go-ref-<label>.tsv
@@ -41,10 +42,11 @@ case "$TARGET" in
           touch "$STAMP"
           echo "quick: ${CRATES:-<workspace>}"
           CRATE="$CRATES" REPORT=quick $C run --rm unit ;;
+  matrix) CRATE="$ARG" $C run --rm matrix ;;
   lint)   $C run --rm lint ;;
   doc)    $C run --rm doc ;;
   e2e)    $C run --rm e2e ;;
-  cov)    $C run --rm cov ;;
+  cov)    $C run --rm cov && $C run --rm --entrypoint python3 matrix docker/status.py ;;
   all)    rc=0
           $C run --rm lint || rc=1
           $C run --rm unit || rc=1

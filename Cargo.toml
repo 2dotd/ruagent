@@ -21,6 +21,9 @@ ruagent-configload = { path = "crates/configload" }
 ruagent-hooks = { path = "crates/hooks" }
 ruagent-memory = { path = "crates/memory" }
 ruagent-teamloader = { path = "crates/teamloader" }
+ruagent-platform-ext = { path = "crates/platform-ext" }
+ruagent-fake = { path = "crates/fake" }
+ruagent-app = { path = "crates/app" }
 anyhow = "1"
 thiserror = "1"
 async-trait = "0.1"

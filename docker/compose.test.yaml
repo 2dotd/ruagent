@@ -45,6 +45,13 @@ services:
       cargo nextest run $$P --config-file docker/nextest.toml --profile ci --no-fail-fast;
       rc=$$?; mkdir -p reports; cp /cache/target/nextest/ci/junit.xml reports/junit-$$REPORT.xml 2>/dev/null; exit $$rc'
 
+  # Per-crate fmt/clippy/nextest + reports/STATUS.md (CRATE="a b" to limit).
+  matrix:
+    <<: *rust
+    environment:
+      CRATE: ${CRATE:-}
+    command: bash docker/matrix.sh
+
   doc:
     <<: *rust
     command: cargo test --workspace --doc

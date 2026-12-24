@@ -6,7 +6,7 @@ Shared instructions for OpenCode (`AGENTS.md`) and Claude Code (`CLAUDE.md` impo
 
 `ruagent` is built by studying the **docker-agent** source as the reference implementation:
 
-- Reference repo (read-only): `/Users/votiendat/WorkSpace/research_agent/docker-agent`
+- Reference repo (read-only): `../docker-agent` (sibling checkout of https://github.com/docker/docker-agent)
 - Reference guide: `docker-agent/AGENTS.md`, docs in `docker-agent/docs/`, config schema `docker-agent/agent-schema.json`
 - Never modify files under `docker-agent/` — read it, then implement in `ruagent/`
 
