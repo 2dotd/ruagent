@@ -9,6 +9,13 @@ pub enum Error {
     Tool { name: String, message: String },
     #[error("cancelled")]
     Cancelled,
+    /// Go `modelerrors.StatusError`: HTTP status from a provider, with optional Retry-After.
+    #[error("{message}")]
+    Status {
+        status: u16,
+        retry_after: Option<std::time::Duration>,
+        message: String,
+    },
     /// Go `ErrRecallNotSupported`.
     #[error("recall is not supported by this host")]
     RecallNotSupported,
@@ -52,6 +59,19 @@ mod tests {
         assert_eq!(
             Error::CallTimeout("2s".into()).to_string(),
             "tool call timed out after 2s"
+        );
+    }
+
+    #[test]
+    fn status_error_displays_message_and_keeps_fields() {
+        let e = Error::Status {
+            status: 429,
+            retry_after: Some(std::time::Duration::from_secs(3)),
+            message: "rate limited".into(),
+        };
+        assert_eq!(e.to_string(), "rate limited");
+        assert!(
+            matches!(e, Error::Status { status: 429, retry_after: Some(d), .. } if d.as_secs() == 3)
         );
     }
 }

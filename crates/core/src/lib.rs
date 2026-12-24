@@ -5,8 +5,10 @@
 
 pub mod chat;
 pub mod context;
+pub mod elicitation;
 pub mod error;
 pub mod provider;
+pub mod schema;
 pub mod tools;
 
 pub use context::Context;

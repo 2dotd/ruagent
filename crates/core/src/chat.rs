@@ -20,6 +20,7 @@ pub enum MessagePartType {
     Text,
     ImageUrl,
     File,
+    Document,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,16 +59,112 @@ pub struct MessagePart {
     pub image_url: Option<MessageImageUrl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<MessageFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<Document>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Go `chat.MaxInlineBinarySize`.
+pub const MAX_INLINE_BINARY_SIZE: usize = 20 * 1024 * 1024;
+
+/// Go `chat.ArtifactRootKind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArtifactRootKind {
+    Workspace,
+}
+
+/// Go `chat.DocumentSource`: exactly one of the fields should be set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DocumentSource {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub inline_text: String,
+    /// Go `[]byte` → base64 string in JSON.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "base64_bytes")]
+    pub inline_data: Vec<u8>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub artifact_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_root: Option<ArtifactRootKind>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub artifact_owner_session_id: String,
+}
+
+/// Go `chat.Document`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Document {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub size: i64,
+    #[serde(default)]
+    pub source: DocumentSource,
+}
+
+mod base64_bytes {
+    use base64::Engine;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(v))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let s = Option::<String>::deserialize(d)?.unwrap_or_default();
+        base64::engine::general_purpose::STANDARD
+            .decode(s)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Go `chat.FinishReason` is a string type, so unknown provider values pass through as `Other`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FinishReason {
     Stop,
     Length,
     ToolCalls,
     Refusal,
     Null,
+    Other(String),
+}
+
+impl FinishReason {
+    pub fn as_str(&self) -> &str {
+        match self {
+            FinishReason::Stop => "stop",
+            FinishReason::Length => "length",
+            FinishReason::ToolCalls => "tool_calls",
+            FinishReason::Refusal => "refusal",
+            FinishReason::Null => "null",
+            FinishReason::Other(s) => s,
+        }
+    }
+}
+
+impl From<&str> for FinishReason {
+    fn from(s: &str) -> Self {
+        match s {
+            "stop" => FinishReason::Stop,
+            "length" => FinishReason::Length,
+            "tool_calls" => FinishReason::ToolCalls,
+            "refusal" => FinishReason::Refusal,
+            "null" => FinishReason::Null,
+            other => FinishReason::Other(other.to_string()),
+        }
+    }
+}
+
+impl Serialize for FinishReason {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for FinishReason {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(FinishReason::from(String::deserialize(d)?.as_str()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -188,6 +285,8 @@ pub struct MessageDelta {
     pub reasoning_content: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub thinking_signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function_call: Option<FunctionCall>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
 }
@@ -303,6 +402,72 @@ mod tests {
         let s = serde_json::to_string(&m).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), m);
         assert!(s.contains(r#""finish_reason":"tool_calls""#));
+    }
+
+    #[test]
+    fn finish_reason_known_and_unknown_roundtrip() {
+        for (raw, want) in [
+            ("stop", FinishReason::Stop),
+            ("length", FinishReason::Length),
+            ("tool_calls", FinishReason::ToolCalls),
+            ("refusal", FinishReason::Refusal),
+            ("null", FinishReason::Null),
+            (
+                "content_filter",
+                FinishReason::Other("content_filter".into()),
+            ),
+            ("", FinishReason::Other(String::new())),
+        ] {
+            let got: FinishReason = serde_json::from_value(serde_json::json!(raw)).unwrap();
+            assert_eq!(got, want, "parse {raw:?}");
+            assert_eq!(
+                serde_json::to_value(&got).unwrap(),
+                serde_json::json!(raw),
+                "emit {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn delta_function_call_omitted_when_none() {
+        let v = serde_json::to_value(MessageDelta::default()).unwrap();
+        assert!(v.get("function_call").is_none());
+    }
+
+    #[test]
+    fn document_inline_data_is_base64_like_go_bytes() {
+        let d = Document {
+            name: "a.pdf".into(),
+            mime_type: "application/pdf".into(),
+            size: 3,
+            source: DocumentSource {
+                inline_data: vec![1, 2, 3],
+                ..Default::default()
+            },
+        };
+        let v = serde_json::to_value(&d).unwrap();
+        assert_eq!(v["source"]["inline_data"], "AQID");
+        assert_eq!(serde_json::from_value::<Document>(v).unwrap(), d);
+    }
+
+    #[test]
+    fn document_empty_source_omits_fields_and_bad_base64_errors() {
+        let v = serde_json::to_value(Document::default()).unwrap();
+        assert_eq!(v, serde_json::json!({"name":"","mime_type":"","source":{}}));
+        let bad = serde_json::json!({"name":"x","mime_type":"y","source":{"inline_data":"!!"}});
+        assert!(serde_json::from_value::<Document>(bad).is_err());
+    }
+
+    #[test]
+    fn message_part_document_type_tag() {
+        let p = MessagePart {
+            kind: Some(MessagePartType::Document),
+            text: String::new(),
+            image_url: None,
+            file: None,
+            document: Some(Document::default()),
+        };
+        assert_eq!(serde_json::to_value(&p).unwrap()["type"], "document");
     }
 
     #[test]
