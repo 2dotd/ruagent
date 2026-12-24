@@ -7,6 +7,7 @@ pub mod error;
 pub mod godur;
 pub mod hook_events;
 pub mod latest;
+pub mod legacy;
 pub mod strict;
 pub mod types;
 pub mod versions;
