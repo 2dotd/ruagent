@@ -1,0 +1,38 @@
+[package]
+name = "ruagent-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ruagent_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ruagent"
+path = "src/main.rs"
+
+# Further sibling crates (configload/model/tools/mcp/runtime/app) are wired in
+# as they land; see docs/port/cli.md "Deviations".
+[dependencies]
+ruagent-core.workspace = true
+ruagent-teamloader.workspace = true
+ruagent-support.workspace = true
+ruagent-config.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+tokio.workspace = true
+clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
+clap_complete = "4.5"
+regex = "1"
+libc = "0.2"
+unicode-width = "0.1"
+
+[dev-dependencies]
+tempfile.workspace = true
+pretty_assertions.workspace = true
+assert_cmd = "2"
+predicates = "3"

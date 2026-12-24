@@ -1,0 +1,23 @@
+[package]
+name = "ruagent-itest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Cross-crate integration tests (owner: ru-qa-unit). Tests only; no library API."
+
+[dependencies]
+
+[dev-dependencies]
+ruagent-core.workspace = true
+ruagent-config.workspace = true
+ruagent-model.workspace = true
+ruagent-runtime.workspace = true
+ruagent-tools.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+tokio.workspace = true
+pretty_assertions.workspace = true

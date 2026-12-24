@@ -1,0 +1,600 @@
+//! Port of `cmd/root/run.go` (flag surface + pre-dispatch validation) and
+//! `run_event_hooks.go` (`--on-event` parsing). Execution needs ruagent-runtime
+//! and is reported as not implemented yet.
+
+use std::io::IsTerminal;
+use std::time::Duration;
+
+use clap::Args;
+
+use super::flags::{
+    gateway_pre_run, parse_go_bool, parse_go_duration, validate_session_working_dir_root,
+    RuntimeConfig, RuntimeConfigFlags,
+};
+use super::Ctx;
+use crate::error::{CliError, Result};
+use crate::userconfig;
+
+pub const WORKTREE_AUTO_NAME: &str = "auto";
+pub const AGENT_PICKER_DEFAULTS_SPEC: &str = "defaults";
+pub const THEME_AUTO: &str = "auto";
+
+/// Go `addRunOrExecFlags` (cobra `PersistentFlags` on `run`).
+#[derive(Args, Debug, Clone)]
+pub struct RunExecFlags {
+    /// Name of the agent to run (defaults to the team's first agent)
+    #[arg(
+        short = 'a',
+        long = "agent",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub agent: String,
+    /// Automatically approve all tool calls without prompting (same as --safety autonomous)
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = parse_go_bool)]
+    pub yolo: bool,
+    /// Safety mode for tool approval: strict (ask for everything), balanced (auto-approve safe calls), restricted (auto-approve safe calls, deny the rest — for unattended runs), or autonomous (approve everything)
+    #[arg(
+        long,
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub safety: String,
+    /// Hide tool call results
+    #[arg(long = "hide-tool-results", num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = parse_go_bool)]
+    pub hide_tool_results: bool,
+    /// Attach an image file to the message
+    #[arg(
+        long,
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub attach: String,
+    /// Append file contents to the prompt (repeatable)
+    #[arg(long = "prompt-file", value_name = "stringArray", action = clap::ArgAction::Append)]
+    pub prompt_file: Vec<String>,
+    /// Override agent model: [agent=]provider/model (repeatable)
+    #[arg(long = "model", value_name = "stringArray", action = clap::ArgAction::Append)]
+    pub model: Vec<String>,
+    /// Initialize the agent without executing anything
+    #[arg(long = "dry-run", num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = parse_go_bool)]
+    pub dry_run: bool,
+    /// Use remote runtime with specified address
+    #[arg(long, value_name = "string", default_value = "", hide_default_value = true,
+          conflicts_with_all = ["sandbox", "session_db", "session", "record", "fake", "worktree", "worktree_pr", "worktree_base", "cloud"])]
+    pub remote: String,
+    /// Bearer token for --remote (defaults to DOCKER_AGENT_REMOTE_AUTH_TOKEN)
+    #[arg(
+        long = "remote-auth-token",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub remote_auth_token: String,
+    /// Path to the session database (default: <data-dir>/session.db)
+    #[arg(
+        short = 's',
+        long = "session-db",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub session_db: String,
+    /// Continue from a previous session by ID or relative offset (e.g., -1 for last session). An explicit ID that does not exist yet is created with that ID.
+    #[arg(
+        long,
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true,
+        allow_hyphen_values = true
+    )]
+    pub session: String,
+    /// Resume a previously reported interactive terminal instance by ID
+    #[arg(
+        long = "resume-instance",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub resume_instance: String,
+    /// Replay AI responses from cassette file (for testing)
+    #[arg(
+        long,
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true,
+        conflicts_with = "record"
+    )]
+    pub fake: String,
+    /// Simulate streaming with delay in ms between chunks (default 15ms if no value given)
+    #[arg(long = "fake-stream", value_name = "int", num_args = 0..=1, require_equals = true, default_missing_value = "15", default_value_t = 0)]
+    pub fake_stream: i64,
+    /// Record AI API interactions to cassette file and generate a TUI e2e test from the session (auto-generates filename if empty)
+    #[arg(long, value_name = "string", num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "", hide_default_value = true)]
+    pub record: String,
+    /// Exit TUI after first assistant response completes
+    #[arg(long = "exit-after-response", hide = true)]
+    pub exit_after_response: bool,
+    /// Expose this run's control plane on the given address (e.g. 127.0.0.1:0)
+    #[arg(long, value_name = "string", default_value = "", hide = true)]
+    pub listen: String,
+    /// Restrict the working_dir of sessions created via the --listen control plane to this directory and its descendants (empty = no restriction)
+    #[arg(
+        long = "session-workingdir-root",
+        value_name = "string",
+        default_value = "",
+        hide = true
+    )]
+    pub session_workingdir_root: String,
+    /// Run shell command on event: --on-event <type>=<cmd> (or *=<cmd> for any). Repeatable.
+    #[arg(long = "on-event", value_name = "stringArray", action = clap::ArgAction::Append)]
+    pub on_event: Vec<String>,
+    /// Write CPU profile to file
+    #[arg(long, value_name = "string", default_value = "", hide = true)]
+    pub cpuprofile: String,
+    /// Write memory profile to file
+    #[arg(long, value_name = "string", default_value = "", hide = true)]
+    pub memprofile: String,
+    /// Force TUI mode even when not in a terminal
+    #[arg(long = "force-tui", hide = true)]
+    pub force_tui: bool,
+    /// Start the interactive getting-started tour in the TUI
+    #[arg(long, hide = true)]
+    pub tour: bool,
+    /// Use a simplified TUI with minimal chrome
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = parse_go_bool)]
+    pub lean: bool,
+    /// Application name shown in the TUI in place of "docker agent"
+    #[arg(
+        long = "app-name",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub app_name: String,
+    /// Comma-separated list of slash commands to hide and disable in the TUI (e.g. /cost,/eval,/model)
+    #[arg(long = "disable-commands", value_name = "strings", value_delimiter = ',', action = clap::ArgAction::Append)]
+    pub disable_commands: Vec<String>,
+    /// Show the sidebar in the TUI (set --sidebar=false to hide it)
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "true", value_parser = parse_go_bool)]
+    pub sidebar: bool,
+    /// Preselect a TUI theme by name, or "auto" to match the terminal's light/dark background (overrides the theme from user config; ignored outside the interactive TUI)
+    #[arg(
+        long,
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub theme: String,
+    /// Run the agent inside a Docker sandbox using sbx
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = parse_go_bool,
+          conflicts_with_all = ["worktree", "worktree_pr", "worktree_base"])]
+    pub sandbox: bool,
+    /// Local sandbox OCI image, or cloud template name with --cloud
+    #[arg(
+        long,
+        value_name = "string",
+        default_value = "docker/docker-agent-sbx-templates:latest",
+        conflicts_with = "sandbox_kit"
+    )]
+    pub template: String,
+    /// Do not stage a docker-agent kit (skills, prompt files) when running in a sandbox
+    #[arg(long = "no-kit")]
+    pub no_kit: bool,
+    /// Use a cloud sandbox (implies --sandbox; no host files or credentials are uploaded)
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = parse_go_bool,
+          conflicts_with_all = ["worktree", "worktree_pr", "worktree_base"])]
+    pub cloud: bool,
+    /// Sandbox workload kit reference (directory, ZIP, git, or OCI; must provide docker-agent)
+    #[arg(
+        long = "sandbox-kit",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub sandbox_kit: String,
+    /// Additional sandbox mixin kit reference (repeatable)
+    #[arg(long = "kit", value_name = "stringArray", action = clap::ArgAction::Append)]
+    pub kit: Vec<String>,
+    /// Sandbox kit argument KEY=VALUE (repeatable)
+    #[arg(long = "kit-arg", value_name = "stringArray", action = clap::ArgAction::Append)]
+    pub kit_arg: Vec<String>,
+    /// Cloud sandbox time-to-live; stopped on expiry
+    #[arg(long = "sandbox-ttl", value_name = "duration", default_value = "1h0m0s", value_parser = parse_go_duration)]
+    pub sandbox_ttl: Duration,
+    /// Show a full-screen picker to choose an agent before launching. Optional comma-separated list of agent refs; "defaults" (or no value) offers the built-in agents plus any configs in ~/.agents
+    #[arg(long = "agent-picker", value_name = "string", num_args = 0..=1, require_equals = true, default_missing_value = AGENT_PICKER_DEFAULTS_SPEC, default_value = "", hide_default_value = true)]
+    pub agent_picker: String,
+    /// Run the agent in a fresh git worktree of the working directory (isolates changes from your checkout). Optionally name it: --worktree=my-name
+    #[arg(short = 'w', long, value_name = "string", num_args = 0..=1, require_equals = true, default_missing_value = WORKTREE_AUTO_NAME, default_value = "", hide_default_value = true,
+          conflicts_with = "worktree_pr")]
+    pub worktree: String,
+    /// Run the agent in a git worktree checked out on an existing GitHub pull request (number or URL). Continues the PR's branch; requires the GitHub CLI (gh).
+    #[arg(
+        long = "worktree-pr",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub worktree_pr: String,
+    /// Branch the --worktree from this ref instead of the current HEAD (e.g. main, origin/main). A remote-tracking ref is fetched first so the worktree starts from the latest remote state.
+    #[arg(
+        long = "worktree-base",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true,
+        conflicts_with = "worktree_pr"
+    )]
+    pub worktree_base: String,
+    /// Open the session in read-only mode (view conversation history but prevent new messages)
+    #[arg(long = "session-read-only")]
+    pub session_read_only: bool,
+
+    // --exec only
+    /// Execute without a TUI
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = parse_go_bool)]
+    pub exec: bool,
+    /// Hide the tool calls in the output
+    #[arg(long = "hide-tool-calls")]
+    pub hide_tool_calls: bool,
+    /// Output results in JSON format
+    #[arg(long)]
+    pub json: bool,
+    /// Print only the final agent answer (requires --exec); with --json, emit a JSON value
+    #[arg(long)]
+    pub last: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+#[command(
+    about = "Run an agent",
+    long_about = "Run an agent with the specified configuration and prompt",
+    after_help = r#"Examples:
+  ruagent run ./agent.yaml
+  ruagent run ./team.yaml --agent root
+  ruagent run # project config or built-in default agent
+  ruagent run default # built-in coding agent
+  ruagent run minimal # small general-purpose configuration
+  ruagent run ./echo.yaml "INSTRUCTIONS"
+  ruagent run ./echo.yaml "First question" "Follow-up question"
+  echo "INSTRUCTIONS" | ruagent run ./echo.yaml -
+  ruagent run ./agent.yaml --record  # Records session + generates a TUI e2e test"#
+)]
+pub struct RunCmd {
+    /// [<agent-file>|<registry-ref>] [message]...
+    #[arg(value_name = "ARGS")]
+    pub args: Vec<String>,
+    #[command(flatten)]
+    pub flags: RunExecFlags,
+    #[command(flatten)]
+    pub runtime: RuntimeConfigFlags,
+}
+
+pub fn validate_safety_flag(value: &str) -> Result<()> {
+    match value {
+        "" | "strict" | "balanced" | "restricted" | "autonomous" => Ok(()),
+        _ => Err(CliError::usage(format!(
+            "invalid --safety value {value:?} (valid: strict, balanced, restricted, autonomous)"
+        ))),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnEventHook {
+    pub event_type: String,
+    pub command: String,
+}
+
+/// Go `parseOnEventFlags`: `<event-type>=<command>`, type non-empty.
+pub fn parse_on_event_flags(specs: &[String]) -> Result<Vec<OnEventHook>> {
+    specs
+        .iter()
+        .map(|s| match s.find('=') {
+            Some(i) if i >= 1 => Ok(OnEventHook {
+                event_type: s[..i].into(),
+                command: s[i + 1..].into(),
+            }),
+            _ => Err(CliError::usage(format!(
+                "--on-event expects <event-type>=<command>, got {s:?}"
+            ))),
+        })
+        .collect()
+}
+
+impl RunCmd {
+    pub fn run(self, ctx: &mut Ctx<'_, '_>) -> Result<()> {
+        let mut rc = RuntimeConfig::from(&self.runtime);
+        gateway_pre_run(&mut rc, &userconfig::load)?;
+        self.validate(ctx)?;
+        Err(CliError::not_implemented(
+            if self.flags.exec { "run --exec" } else { "run" },
+            "agent execution requires ruagent-runtime",
+        ))
+    }
+
+    /// Validation performed by Go `runRunCommand` before any backend work.
+    pub fn validate(&self, ctx: &Ctx<'_, '_>) -> Result<()> {
+        let f = &self.flags;
+        if !f.remote_auth_token.is_empty() && f.remote.is_empty() {
+            return Err(CliError::usage("--remote-auth-token requires --remote"));
+        }
+        if f.last && !f.exec {
+            return Err(CliError::usage("--last requires --exec"));
+        }
+        // Theme names are validated against the TUI theme registry once the
+        // TUI is ported; "auto" is always accepted.
+        validate_safety_flag(&f.safety)?;
+        validate_session_working_dir_root(&f.session_workingdir_root)?;
+        parse_on_event_flags(&f.on_event)?;
+
+        let use_tui = !f.exec && (f.force_tui || std::io::stdout().is_terminal());
+        if ctx.changed.get("agent_picker") && !use_tui {
+            return Err(CliError::usage(
+                "--agent-picker requires an interactive terminal and cannot be used with --exec",
+            ));
+        }
+        if f.cloud && ctx.changed.get("sandbox") && !f.sandbox {
+            return Err(CliError::usage(
+                "--cloud cannot be combined with --sandbox=false",
+            ));
+        }
+        let sandboxed = f.sandbox || f.cloud;
+        if sandboxed && (ctx.changed.get("worktree") || ctx.changed.get("worktree_pr")) {
+            return Err(CliError::usage(
+                "--worktree/--worktree-pr cannot be combined with a sandboxed run",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmd::root::{build_command, Changed, Io, RootFlags};
+    use clap::FromArgMatches;
+
+    fn parse(args: &[&str]) -> std::result::Result<(RunCmd, clap::ArgMatches), clap::Error> {
+        let m = build_command().try_get_matches_from(["ruagent", "run"].iter().chain(args))?;
+        let sub = m.subcommand_matches("run").unwrap().clone();
+        Ok((RunCmd::from_arg_matches(&sub)?, sub))
+    }
+
+    fn validate(args: &[&str]) -> Result<()> {
+        let (cmd, m) = parse(args).map_err(|e| CliError::usage(e.to_string()))?;
+        let (mut i, mut o, mut e) = (std::io::empty(), Vec::new(), Vec::new());
+        let mut io = Io {
+            stdin: &mut i,
+            stdout: &mut o,
+            stderr: &mut e,
+        };
+        let ctx = Ctx {
+            io: &mut io,
+            root: RootFlags::default(),
+            changed: Changed(Some(&m)),
+        };
+        cmd.validate(&ctx)
+    }
+
+    #[test]
+    fn validate_safety_flag_rows() {
+        for v in ["", "strict", "balanced", "restricted", "autonomous"] {
+            assert!(validate_safety_flag(v).is_ok(), "{v}");
+        }
+        assert_eq!(
+            validate_safety_flag("unsafe").unwrap_err().to_string(),
+            r#"invalid --safety value "unsafe" (valid: strict, balanced, restricted, autonomous)"#
+        );
+    }
+
+    #[test]
+    fn last_requires_exec() {
+        let err = validate(&["--last", "agent.yaml", "hello"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--last requires --exec"), "{err}");
+        assert!(validate(&["--exec", "--last", "agent.yaml", "hello"]).is_ok());
+    }
+
+    #[test]
+    fn last_flag_config() {
+        let (cmd, _) = parse(&["--exec", "--last", "--json", "a.yaml"]).unwrap();
+        assert!(cmd.flags.last && cmd.flags.json && cmd.flags.exec);
+    }
+
+    #[test]
+    fn remote_auth_token_requires_remote() {
+        let err = validate(&["--remote-auth-token", "tok", "a.yaml"])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "--remote-auth-token requires --remote");
+        assert!(validate(&[
+            "--remote",
+            "http://x",
+            "--remote-auth-token",
+            "tok",
+            "a.yaml"
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn run_session_workingdir_root_hidden() {
+        let cmd = build_command();
+        let run = cmd.find_subcommand("run").unwrap();
+        let arg = run
+            .get_arguments()
+            .find(|a| a.get_long() == Some("session-workingdir-root"))
+            .unwrap();
+        assert!(arg.is_hide_set());
+        assert_eq!(arg.get_default_values(), [""]);
+        assert!(validate(&["--session-workingdir-root", "  ", "a.yaml"]).is_err());
+    }
+
+    #[test]
+    fn parse_on_event() {
+        let specs = vec![
+            "stream_started=echo hi".to_string(),
+            "*=cat".to_string(),
+            "x=a=b".to_string(),
+        ];
+        let hooks = parse_on_event_flags(&specs).unwrap();
+        assert_eq!(
+            hooks[0],
+            OnEventHook {
+                event_type: "stream_started".into(),
+                command: "echo hi".into()
+            }
+        );
+        assert_eq!(hooks[1].event_type, "*");
+        assert_eq!(hooks[2].command, "a=b");
+        assert!(parse_on_event_flags(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_on_event_bad_format() {
+        for bad in ["noequals", "=cmd"] {
+            let err = parse_on_event_flags(&[bad.to_string()])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("--on-event expects <event-type>=<command>"),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn defaults() {
+        let (cmd, _) = parse(&[]).unwrap();
+        let f = cmd.flags;
+        assert!(f.sidebar);
+        assert_eq!(f.template, "docker/docker-agent-sbx-templates:latest");
+        assert_eq!(f.sandbox_ttl, Duration::from_secs(3600));
+        assert_eq!(f.fake_stream, 0);
+        assert_eq!(f.record, "");
+        assert!(cmd.args.is_empty());
+    }
+
+    #[test]
+    fn no_opt_default_values() {
+        let (cmd, _) = parse(&[
+            "--fake-stream",
+            "--record",
+            "--agent-picker",
+            "--worktree",
+            "a.yaml",
+        ])
+        .unwrap();
+        assert_eq!(cmd.flags.fake_stream, 15);
+        assert_eq!(cmd.flags.record, "true");
+        assert_eq!(cmd.flags.agent_picker, AGENT_PICKER_DEFAULTS_SPEC);
+        assert_eq!(cmd.flags.worktree, WORKTREE_AUTO_NAME);
+        assert_eq!(
+            cmd.args,
+            vec!["a.yaml"],
+            "NoOptDefVal flags never consume the next argument"
+        );
+        let (cmd, _) = parse(&["--fake-stream=40", "--worktree=mine"]).unwrap();
+        assert_eq!(cmd.flags.fake_stream, 40);
+        assert_eq!(cmd.flags.worktree, "mine");
+    }
+
+    #[test]
+    fn go_bool_flags_accept_explicit_values() {
+        let (cmd, m) = parse(&["--sidebar=false", "--sandbox=false", "--yolo"]).unwrap();
+        assert!(!cmd.flags.sidebar);
+        assert!(!cmd.flags.sandbox);
+        assert!(cmd.flags.yolo);
+        assert!(
+            Changed(Some(&m)).get("sandbox"),
+            "explicit false is still Changed"
+        );
+        assert!(!Changed(Some(&m)).get("lean"));
+    }
+
+    #[test]
+    fn repeatable_and_slice_flags() {
+        let (cmd, _) = parse(&[
+            "--model",
+            "a=openai/x",
+            "--model",
+            "anthropic/y",
+            "--disable-commands",
+            "/cost,/eval",
+            "--disable-commands=/model",
+            "--env-from-file",
+            "a.env,b.env",
+            "--flavor",
+            "x,y",
+        ])
+        .unwrap();
+        assert_eq!(cmd.flags.model, vec!["a=openai/x", "anthropic/y"]);
+        assert_eq!(cmd.flags.disable_commands, vec!["/cost", "/eval", "/model"]);
+        assert_eq!(cmd.runtime.env_from_file, vec!["a.env", "b.env"]);
+        assert_eq!(
+            cmd.runtime.flavor,
+            vec!["x,y"],
+            "StringArray does not split"
+        );
+    }
+
+    #[test]
+    fn mutually_exclusive_flags() {
+        for pair in [
+            ["--fake=c.yaml", "--record=r.yaml"],
+            ["--remote=http://x", "--sandbox"],
+            ["--remote=http://x", "--session-db=s.db"],
+            ["--remote=http://x", "--session=-1"],
+            ["--remote=http://x", "--worktree"],
+            ["--sandbox", "--worktree"],
+            ["--worktree", "--worktree-pr=1"],
+            ["--worktree-base=main", "--worktree-pr=1"],
+            ["--cloud", "--remote=http://x"],
+            ["--template=x", "--sandbox-kit=y"],
+        ] {
+            assert!(parse(&pair).is_err(), "{pair:?} must conflict");
+        }
+        assert!(parse(&["--sandbox", "--template=x"]).is_ok());
+    }
+
+    #[test]
+    fn sandbox_validation() {
+        assert_eq!(
+            validate(&["--cloud", "--sandbox=false"])
+                .unwrap_err()
+                .to_string(),
+            "--cloud cannot be combined with --sandbox=false"
+        );
+        assert!(validate(&["--cloud"]).is_ok());
+    }
+
+    #[test]
+    fn agent_picker_requires_tui() {
+        let err = validate(&["--exec", "--agent-picker"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--agent-picker requires an interactive terminal"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn invalid_values_rejected_by_parser() {
+        assert!(parse(&["--sandbox-ttl", "forever"]).is_err());
+        assert!(parse(&["--fake-stream=abc"]).is_err());
+        assert!(parse(&["--sidebar=maybe"]).is_err());
+        assert!(parse(&["-a"]).is_err(), "-a needs a value");
+        assert!(parse(&["--nope"]).is_err());
+    }
+
+    #[test]
+    fn session_accepts_negative_offset() {
+        let (cmd, _) = parse(&["--session", "-1", "a.yaml"]).unwrap();
+        assert_eq!(cmd.flags.session, "-1");
+    }
+}

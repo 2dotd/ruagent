@@ -1,0 +1,1146 @@
+//! Port of `cmd/root/serve.go` and its subcommands (`a2a.go`, `acp.go`,
+//! `agui.go`, `ahp.go`, `api.go`, `chat.go`, `mcp.go`): complete flag surface
+//! and the validation each RunE performs before starting a server. The servers
+//! are later-wave crates and report not implemented yet.
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use clap::{Args, Subcommand};
+use regex::Regex;
+
+use super::flags::{
+    gateway_pre_run, parse_go_duration, validate_session_working_dir_root, RuntimeConfig,
+    RuntimeConfigFlags,
+};
+use super::run::validate_safety_flag;
+use super::Ctx;
+use crate::compat::references::{is_oci_reference, is_url_reference};
+use crate::error::{CliError, Result};
+use crate::userconfig;
+
+pub const ATTACH_LATEST: &str = "latest";
+
+#[derive(Args, Debug)]
+#[command(
+    about = "Start an agent as a server",
+    subcommand_required = true,
+    arg_required_else_help = true
+)]
+pub struct ServeCmd {
+    #[command(subcommand)]
+    pub command: ServeSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ServeSubcommand {
+    A2a(A2aCmd),
+    Acp(AcpCmd),
+    #[command(name = "ag-ui")]
+    AgUi(AgUiCmd),
+    Ahp(AhpCmd),
+    Api(ApiCmd),
+    Chat(ChatCmd),
+    Mcp(McpCmd),
+}
+
+#[derive(Args, Debug, Clone)]
+#[command(
+    about = "Start an agent as an A2A (Agent-to-Agent) server",
+    long_about = "Start an A2A server that exposes the agent via the Agent-to-Agent protocol",
+    after_help = "Examples:\n  ruagent serve a2a ./agent.yaml\n  ruagent serve a2a myorg/agent:tag --listen 127.0.0.1:9090"
+)]
+pub struct A2aCmd {
+    #[arg(value_name = "agent-file|registry-ref")]
+    pub agent_file: String,
+    /// Name of the agent to run (defaults to the team's first agent)
+    #[arg(
+        short = 'a',
+        long,
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub agent: String,
+    /// Address to listen on
+    #[arg(
+        short = 'l',
+        long,
+        value_name = "string",
+        default_value = "127.0.0.1:8082"
+    )]
+    pub listen: String,
+    /// Path to the session database (default: <data-dir>/session.db)
+    #[arg(
+        short = 's',
+        long = "session-db",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub session_db: String,
+    /// Tool safety policy (strict, balanced, restricted, autonomous)
+    #[arg(
+        long,
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub safety: String,
+    /// Bearer token required for all A2A requests
+    #[arg(
+        long = "auth-token",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub auth_token: String,
+    /// Allowed browser origin(s), comma-separated; empty disables CORS
+    #[arg(
+        long = "cors-origin",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub cors_origin: String,
+    /// Allow unauthenticated non-loopback binding (insecure)
+    #[arg(long = "insecure-no-auth")]
+    pub insecure_no_auth: bool,
+    /// Allow push-notification webhooks to loopback/private addresses (disables SSRF guard; enables HTTP(S)_PROXY for webhooks)
+    #[arg(long = "push-allow-private")]
+    pub push_allow_private: bool,
+    /// Let clients approve or reject tool calls out-of-band via the A2A input-required flow (default: deny)
+    #[arg(long = "tool-approval")]
+    pub tool_approval: bool,
+    #[command(flatten)]
+    pub runtime: RuntimeConfigFlags,
+}
+
+#[derive(Args, Debug, Clone)]
+#[command(
+    about = "Start an agent as an ACP (Agent Client Protocol) server",
+    long_about = "Start an ACP server that exposes the agent via the Agent Client Protocol. Uses the default built-in agent when no agent is specified.",
+    after_help = "Examples:\n  ruagent serve acp\n  ruagent serve acp ./agent.yaml\n  ruagent serve acp ./team.yaml\n  ruagent serve acp myorg/agent:tag"
+)]
+pub struct AcpCmd {
+    #[arg(value_name = "agent-file|registry-ref", num_args = 0..=1)]
+    pub agent_file: Option<String>,
+    /// Path to the session database (default: <data-dir>/session.db)
+    #[arg(
+        short = 's',
+        long = "session-db",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub session_db: String,
+    #[command(flatten)]
+    pub runtime: RuntimeConfigFlags,
+}
+
+#[derive(Args, Debug, Clone)]
+#[command(
+    about = "Start an agent as an AG-UI server",
+    long_about = "Start an HTTP server that exposes the agent through the AG-UI protocol:
+POST a RunAgentInput to /ag-ui and the run is streamed back as AG-UI events
+over Server-Sent Events, for any AG-UI client SDK to consume.",
+    after_help = "Examples:\n  ruagent serve ag-ui ./agent.yaml\n  ruagent serve ag-ui ./team.yaml --agent reviewer\n  ruagent serve ag-ui myorg/agent:tag --listen 127.0.0.1:9090"
+)]
+pub struct AgUiCmd {
+    #[arg(value_name = "agent-file|registry-ref")]
+    pub agent_file: String,
+    /// Name of the agent to run (defaults to the team's first agent)
+    #[arg(
+        short = 'a',
+        long,
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub agent: String,
+    /// Address to listen on
+    #[arg(
+        short = 'l',
+        long,
+        value_name = "string",
+        default_value = "127.0.0.1:8084"
+    )]
+    pub listen: String,
+    /// Path to the session database (default: <data-dir>/session.db)
+    #[arg(
+        short = 's',
+        long = "session-db",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub session_db: String,
+    /// Tool safety policy (strict, balanced, restricted, autonomous)
+    #[arg(
+        long,
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub safety: String,
+    /// Bearer token required for all AG-UI requests
+    #[arg(
+        long = "auth-token",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub auth_token: String,
+    /// Allowed browser origin(s), comma-separated; empty disables CORS
+    #[arg(
+        long = "cors-origin",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub cors_origin: String,
+    /// Allow unauthenticated non-loopback binding (insecure)
+    #[arg(long = "insecure-no-auth")]
+    pub insecure_no_auth: bool,
+    /// Let clients approve or reject tool calls through AG-UI interrupts (default: deny)
+    #[arg(long = "tool-approval")]
+    pub tool_approval: bool,
+    /// Let clients answer the agent's MCP elicitations through AG-UI interrupts (default: decline)
+    #[arg(long)]
+    pub elicitation: bool,
+    /// Give the agent the client's shared state, and tools to change it (default: the state is ignored)
+    #[arg(long = "shared-state")]
+    pub shared_state: bool,
+    /// Maximum request body size in bytes; larger requests are rejected with HTTP 413
+    #[arg(long = "max-request-size", value_name = "int", default_value_t = 32 << 20, allow_hyphen_values = true)]
+    pub max_request_size: i64,
+    #[command(flatten)]
+    pub runtime: RuntimeConfigFlags,
+}
+
+#[derive(Args, Debug, Clone)]
+#[command(
+    about = "Start an agent as an AHP (Agent Host Protocol) server",
+    long_about = "Start a WebSocket server that exposes the agents through the Agent Host
+Protocol. Each agent of the team is an agent provider; clients create
+sessions and chats, stream turns, and approve tool calls, with state
+synchronized across every connected client.",
+    after_help = "Examples:\n  ruagent serve ahp ./agent.yaml\n  ruagent serve ahp ./team.yaml --agent reviewer\n  ruagent serve ahp myorg/agent:tag --listen 127.0.0.1:9090 --safety balanced"
+)]
+pub struct AhpCmd {
+    #[arg(value_name = "agent-file|registry-ref")]
+    pub agent_file: String,
+    /// Name of the agent to serve (all agents if not specified)
+    #[arg(
+        short = 'a',
+        long,
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub agent: String,
+    /// Address to listen on
+    #[arg(
+        short = 'l',
+        long,
+        value_name = "string",
+        default_value = "127.0.0.1:8085"
+    )]
+    pub listen: String,
+    /// Tool safety policy (strict, balanced, restricted, autonomous)
+    #[arg(
+        long,
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub safety: String,
+    /// Bearer token required to open a connection
+    #[arg(
+        long = "auth-token",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub auth_token: String,
+    /// Allow unauthenticated non-loopback binding (insecure)
+    #[arg(long = "insecure-no-auth")]
+    pub insecure_no_auth: bool,
+    #[command(flatten)]
+    pub runtime: RuntimeConfigFlags,
+}
+
+#[derive(Args, Debug, Clone)]
+#[command(about = "Start the API server")]
+pub struct ApiCmd {
+    #[arg(value_name = "agent-file|agents-dir")]
+    pub agents_path: String,
+    /// Address to listen on
+    #[arg(
+        short = 'l',
+        long,
+        value_name = "string",
+        default_value = "127.0.0.1:8080"
+    )]
+    pub listen: String,
+    /// Path to the session database
+    #[arg(
+        short = 's',
+        long = "session-db",
+        value_name = "string",
+        default_value = "session.db"
+    )]
+    pub session_db: String,
+    /// Auto-pull OCI reference every N minutes (0 = disabled)
+    #[arg(long = "pull-interval", value_name = "int", default_value_t = 0)]
+    pub pull_interval: i64,
+    /// Replay AI responses from cassette file (for testing)
+    #[arg(
+        long,
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true,
+        conflicts_with = "record"
+    )]
+    pub fake: String,
+    /// Record AI API interactions to cassette file
+    #[arg(
+        long,
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub record: String,
+    /// Bearer token required for API requests (required for non-loopback TCP listeners)
+    #[arg(
+        long = "auth-token",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub auth_token: String,
+    /// Restrict the working_dir of sessions created via POST /api/sessions to this directory and its descendants (empty = no restriction; recommended for multi-user deployments)
+    #[arg(
+        long = "session-workingdir-root",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub session_workingdir_root: String,
+    /// Merge consecutive streaming deltas (text, reasoning, tool-call arguments, tool output) arriving within this window into one SSE event
+    #[arg(long = "stream-coalesce-window", value_name = "duration", default_value = "50ms", value_parser = parse_go_duration)]
+    pub stream_coalesce_window: Duration,
+    /// TCP host:port to expose Go pprof endpoints at /debug/pprof/ (e.g. 127.0.0.1:6060); also set via DOCKER_AGENT_PPROF_ADDR
+    #[arg(
+        long = "pprof-addr",
+        value_name = "string",
+        default_value = "",
+        hide = true
+    )]
+    pub pprof_addr: String,
+    #[command(flatten)]
+    pub runtime: RuntimeConfigFlags,
+}
+
+#[derive(Args, Debug, Clone)]
+#[command(
+    about = "Start an agent as an OpenAI-compatible chat completions server",
+    long_about = "Start an HTTP server that exposes the agent through an OpenAI-compatible
+API at /v1/chat/completions and /v1/models. This lets tools that already
+speak OpenAI's chat protocol (such as Open WebUI) drive a docker-agent
+agent without any custom integration.",
+    after_help = "Examples:\n  ruagent serve chat ./agent.yaml\n  ruagent serve chat ./team.yaml --agent reviewer\n  ruagent serve chat myorg/agent:tag --listen 127.0.0.1:9090"
+)]
+pub struct ChatCmd {
+    #[arg(value_name = "agent-file|registry-ref")]
+    pub agent_file: String,
+    /// Name of the agent to expose (all agents if not specified)
+    #[arg(
+        short = 'a',
+        long,
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub agent: String,
+    /// Address to listen on
+    #[arg(
+        short = 'l',
+        long,
+        value_name = "string",
+        default_value = "127.0.0.1:8083"
+    )]
+    pub listen: String,
+    /// Allowed CORS origin (e.g. https://example.com); empty disables CORS entirely
+    #[arg(
+        long = "cors-origin",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub cors_origin: String,
+    /// Required Bearer token clients must present (Authorization: Bearer <token>); empty disables auth
+    #[arg(
+        long = "api-key",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub api_key: String,
+    /// Read the API key from this environment variable instead of the command line
+    #[arg(
+        long = "api-key-env",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub api_key_env: String,
+    /// Tool safety policy (strict, balanced, restricted, autonomous)
+    #[arg(
+        long,
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub safety: String,
+    /// Allow unauthenticated non-loopback binding (insecure)
+    #[arg(long = "insecure-no-auth")]
+    pub insecure_no_auth: bool,
+    /// Per-request timeout (covers model + tool calls + streaming)
+    #[arg(long = "request-timeout", value_name = "duration", default_value = "5m0s", value_parser = parse_go_duration)]
+    pub request_timeout: Duration,
+    /// Cache up to N conversations server-side, keyed by X-Conversation-Id (0 disables; clients must resend full history)
+    #[arg(long = "conversations-max", value_name = "int", default_value_t = 0)]
+    pub conversations_max: i64,
+    /// Idle TTL after which a cached conversation is evicted
+    #[arg(long = "conversation-ttl", value_name = "duration", default_value = "30m0s", value_parser = parse_go_duration)]
+    pub conversation_ttl: Duration,
+    /// Maximum number of idle runtimes pooled per agent (0 disables pooling)
+    #[arg(long = "max-idle-runtimes", value_name = "int", default_value_t = 4)]
+    pub max_idle_runtimes: i64,
+    #[command(flatten)]
+    pub runtime: RuntimeConfigFlags,
+}
+
+#[derive(Args, Debug, Clone)]
+#[command(
+    about = "Start an agent as an MCP (Model Context Protocol) server",
+    long_about = "Start an MCP server that exposes the agent via the Model Context Protocol. By default, uses stdio transport. Use --http to start a streaming HTTP server instead. Use --attach to expose a running TUI's session instead of an agent file.",
+    after_help = "Examples:
+  ruagent serve mcp ./agent.yaml
+  ruagent serve mcp ./team.yaml
+  ruagent serve mcp myorg/agent:tag
+  ruagent serve mcp ./agent.yaml --http --listen 127.0.0.1:9090
+  ruagent serve mcp --attach                              # the most recent TUI run
+  ruagent serve mcp --attach=<session-id>                 # a specific TUI tab, including a spawned one"
+)]
+pub struct McpCmd {
+    #[arg(value_name = "agent-file|registry-ref", num_args = 0..=1)]
+    pub agent_file: Option<String>,
+    /// Name of the agent to run (all agents if not specified)
+    #[arg(
+        short = 'a',
+        long,
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub agent: String,
+    /// Use streaming HTTP transport instead of stdio
+    #[arg(long)]
+    pub http: bool,
+    /// Address to listen on
+    #[arg(
+        short = 'l',
+        long,
+        value_name = "string",
+        default_value = "127.0.0.1:8081"
+    )]
+    pub listen: String,
+    /// Attach to a running TUI run by pid, address, or session id, including a tab spawned after the run started; pass a target as --attach=<target>, or --attach alone for the most recent run
+    #[arg(long, value_name = "string", num_args = 0..=1, require_equals = true, default_missing_value = ATTACH_LATEST, default_value = "", hide_default_value = true)]
+    pub attach: String,
+    /// Tool safety policy (strict, balanced, restricted, autonomous); only valid with --http
+    #[arg(
+        long,
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub safety: String,
+    /// Bearer token required for HTTP MCP requests; only valid with --http
+    #[arg(
+        long = "auth-token",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub auth_token: String,
+    /// Allow unauthenticated non-loopback HTTP binding (insecure); only valid with --http
+    #[arg(long = "insecure-no-auth")]
+    pub insecure_no_auth: bool,
+    /// Override the MCP tool identifier clients call (defaults to agent name); only valid when exposing a single agent
+    #[arg(
+        long = "tool-name",
+        value_name = "string",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub tool_name: String,
+    /// Interval between MCP keep-alive pings (e.g. 30s); 0 disables keep-alive; only valid when serving an agent over stdio (not --http or --attach)
+    #[arg(long = "mcp-keepalive", value_name = "duration", default_value = "0s", value_parser = parse_go_duration)]
+    pub mcp_keepalive: Duration,
+    #[command(flatten)]
+    pub runtime: RuntimeConfigFlags,
+}
+
+/// Go `isLoopbackListenAddr`.
+pub fn is_loopback_listen_addr(addr: &str) -> bool {
+    if addr.starts_with("unix://") {
+        return true;
+    }
+    let Some((host, _port)) = split_host_port(addr) else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Go `net.SplitHostPort` (enough for listen addresses).
+fn split_host_port(addr: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = addr.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let port = rest[end + 1..].strip_prefix(':')?;
+        return Some((&addr[..end + 2], port));
+    }
+    let (h, p) = addr.rsplit_once(':')?;
+    (!h.contains(':')).then_some((h, p))
+}
+
+/// Go `httpsec.ParseOrigins`: comma list of literal origins or `~regex`.
+pub fn parse_origins(spec: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        if let Some(pattern) = entry.strip_prefix('~') {
+            Regex::new(pattern)
+                .map_err(|e| CliError::usage(format!("invalid CORS regex {pattern:?}: {e}")))?;
+        } else {
+            validate_origin(entry)?;
+        }
+        out.push(entry.to_string());
+    }
+    if out.is_empty() {
+        return Err(CliError::usage("no usable CORS origins"));
+    }
+    Ok(out)
+}
+
+fn validate_origin(origin: &str) -> Result<()> {
+    if origin == "*" {
+        return Ok(());
+    }
+    let bad = || {
+        CliError::usage(format!(
+            "invalid CORS origin {origin:?}: must be scheme://host[:port]"
+        ))
+    };
+    let (scheme, rest) = origin.split_once("://").ok_or_else(bad)?;
+    if !(scheme == "http" || scheme == "https") || rest.is_empty() || rest.contains(['/', '?', '#'])
+    {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+fn validate_cors(origin: &str) -> Result<()> {
+    if origin.is_empty() {
+        return Ok(());
+    }
+    parse_origins(origin)
+        .map(|_| ())
+        .map_err(|e| CliError::usage(format!("invalid --cors-origin: {e}")))
+}
+
+fn pre_run(rt: &RuntimeConfigFlags) -> Result<RuntimeConfig> {
+    let mut rc = RuntimeConfig::from(rt);
+    gateway_pre_run(&mut rc, &userconfig::load)?;
+    Ok(rc)
+}
+
+fn not_implemented(name: &str) -> CliError {
+    CliError::not_implemented(
+        &format!("serve {name}"),
+        "server backends are a later porting wave",
+    )
+}
+
+impl A2aCmd {
+    pub fn validate(&self) -> Result<()> {
+        validate_safety_flag(&self.safety)?;
+        validate_cors(&self.cors_origin)?;
+        if !is_loopback_listen_addr(&self.listen)
+            && self.auth_token.is_empty()
+            && !self.insecure_no_auth
+        {
+            return Err(CliError::usage(
+                "non-loopback A2A listeners require --auth-token or --insecure-no-auth",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl AgUiCmd {
+    pub fn validate(&self) -> Result<()> {
+        validate_safety_flag(&self.safety)?;
+        if self.max_request_size <= 0 {
+            return Err(CliError::usage("--max-request-size must be positive"));
+        }
+        validate_cors(&self.cors_origin)?;
+        if !is_loopback_listen_addr(&self.listen)
+            && self.auth_token.is_empty()
+            && !self.insecure_no_auth
+        {
+            return Err(CliError::usage(
+                "non-loopback AG-UI listeners require --auth-token or --insecure-no-auth",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Go `toolApprovalWarning` for the explicitly requested policy.
+    pub fn warnings(&self) -> Vec<&'static str> {
+        let mut w = Vec::new();
+        if self.tool_approval {
+            match self.safety.as_str() {
+                "restricted" => w.push("Warning: --tool-approval has no effect with the restricted safety policy: calls that need approval are denied, not interrupted. Use --safety balanced or strict."),
+                "autonomous" => w.push("Warning: --tool-approval has no effect with the autonomous safety policy: every call runs without approval. Use --safety balanced or strict."),
+                _ => {}
+            }
+        }
+        if self.shared_state && !self.tool_approval && self.safety == "strict" {
+            w.push("Warning: --shared-state has no effect with the strict safety policy without --tool-approval: every state change asks for approval, and is denied. Add --tool-approval, or use --safety balanced.");
+        }
+        w
+    }
+}
+
+impl AhpCmd {
+    pub fn validate(&self) -> Result<()> {
+        validate_safety_flag(&self.safety)?;
+        if !is_loopback_listen_addr(&self.listen)
+            && self.auth_token.is_empty()
+            && !self.insecure_no_auth
+        {
+            return Err(CliError::usage(
+                "non-loopback AHP listeners require --auth-token or --insecure-no-auth",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ChatCmd {
+    pub fn validate(&self) -> Result<()> {
+        validate_safety_flag(&self.safety)?;
+        let mut api_key = self.api_key.clone();
+        if !self.api_key_env.is_empty() {
+            api_key = std::env::var(&self.api_key_env).unwrap_or_default();
+            if api_key.is_empty() {
+                return Err(CliError::usage(format!(
+                    "environment variable {:?} is empty or not set",
+                    self.api_key_env
+                )));
+            }
+        }
+        if !is_loopback_listen_addr(&self.listen) && api_key.is_empty() && !self.insecure_no_auth {
+            return Err(CliError::usage(
+                "non-loopback chat listeners require --api-key, --api-key-env, or --insecure-no-auth",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ApiCmd {
+    pub fn validate(&self) -> Result<()> {
+        validate_session_working_dir_root(&self.session_workingdir_root)?;
+        if self.pull_interval > 0
+            && !is_oci_reference(&self.agents_path)
+            && !is_url_reference(&self.agents_path)
+        {
+            return Err(CliError::usage(
+                "--pull-interval flag can only be used with OCI or URL references, not local files",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl McpCmd {
+    /// Go `runMCPCommand` validation. Returns the effective attach target
+    /// (`--attach <id>` is honoured as a positional target, like Go).
+    pub fn validate(&mut self) -> Result<()> {
+        if !self.attach.is_empty() {
+            if self.http
+                || !self.safety.is_empty()
+                || !self.auth_token.is_empty()
+                || self.insecure_no_auth
+            {
+                return Err(CliError::usage(
+                    "--http-only safety and authentication flags cannot be used with --attach",
+                ));
+            }
+            if !self.mcp_keepalive.is_zero() {
+                return Err(CliError::usage(
+                    "--mcp-keepalive cannot be used with --attach: the attach proxy ignores runtime configuration",
+                ));
+            }
+            if self.attach == ATTACH_LATEST {
+                if let Some(target) = self.agent_file.take() {
+                    self.attach = target;
+                }
+            }
+            return Ok(());
+        }
+        if !self.http
+            && (!self.safety.is_empty() || !self.auth_token.is_empty() || self.insecure_no_auth)
+        {
+            return Err(CliError::usage(
+                "--safety, --auth-token, and --insecure-no-auth require --http",
+            ));
+        }
+        if self.http && !self.mcp_keepalive.is_zero() {
+            return Err(CliError::usage("--mcp-keepalive is not supported with --http: stateless HTTP MCP does not support server-initiated keep-alive pings; use the stdio transport instead"));
+        }
+        validate_safety_flag(&self.safety)?;
+        if self.agent_file.is_none() {
+            return Err(CliError::usage("agent file is required (or use --attach)"));
+        }
+        if self.http
+            && !is_loopback_listen_addr(&self.listen)
+            && self.auth_token.is_empty()
+            && !self.insecure_no_auth
+        {
+            return Err(CliError::usage(
+                "non-loopback MCP HTTP listeners require --auth-token or --insecure-no-auth",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ServeCmd {
+    pub fn run(self, ctx: &mut Ctx<'_, '_>) -> Result<()> {
+        match self.command {
+            ServeSubcommand::A2a(c) => {
+                pre_run(&c.runtime)?;
+                c.validate()?;
+                Err(not_implemented("a2a"))
+            }
+            ServeSubcommand::Acp(c) => {
+                pre_run(&c.runtime)?;
+                Err(not_implemented("acp"))
+            }
+            ServeSubcommand::AgUi(c) => {
+                pre_run(&c.runtime)?;
+                c.validate()?;
+                for w in c.warnings() {
+                    writeln!(ctx.out(), "{w}")?;
+                }
+                Err(not_implemented("ag-ui"))
+            }
+            ServeSubcommand::Ahp(c) => {
+                pre_run(&c.runtime)?;
+                c.validate()?;
+                Err(not_implemented("ahp"))
+            }
+            ServeSubcommand::Api(c) => {
+                pre_run(&c.runtime)?;
+                c.validate()?;
+                Err(not_implemented("api"))
+            }
+            ServeSubcommand::Chat(c) => {
+                pre_run(&c.runtime)?;
+                c.validate()?;
+                Err(not_implemented("chat"))
+            }
+            ServeSubcommand::Mcp(mut c) => {
+                pre_run(&c.runtime)?;
+                c.validate()?;
+                Err(not_implemented("mcp"))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmd::root::build_command;
+    use crate::test_support::{lock, EnvGuard};
+    use clap::FromArgMatches;
+
+    fn serve(args: &[&str]) -> std::result::Result<ServeSubcommand, clap::Error> {
+        let m = build_command().try_get_matches_from(["ruagent", "serve"].iter().chain(args))?;
+        let s = m.subcommand_matches("serve").unwrap();
+        Ok(ServeCmd::from_arg_matches(s)?.command)
+    }
+
+    fn mcp(args: &[&str]) -> McpCmd {
+        match serve(&[&["mcp"], args].concat()).unwrap() {
+            ServeSubcommand::Mcp(c) => c,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn is_loopback_listen_addr_rows() {
+        for (addr, want) in [
+            ("127.0.0.1:8082", true),
+            ("[::1]:8082", true),
+            ("localhost:8082", true),
+            ("unix:///tmp/agent.sock", true),
+            ("unix://", true),
+            (":8082", false),
+            ("0.0.0.0:8082", false),
+            ("[::]:8082", false),
+            ("192.168.1.1:8082", false),
+            ("127.0.0.1", false),
+            ("LOCALHOST:1", true),
+        ] {
+            assert_eq!(is_loopback_listen_addr(addr), want, "{addr}");
+        }
+    }
+
+    #[test]
+    fn acp_args() {
+        for (name, args, want_err) in [
+            ("default", vec![], false),
+            ("builtin", vec!["coder"], false),
+            ("file", vec!["agent.yaml"], false),
+            ("registry", vec!["myorg/agent:tag"], false),
+            ("too many", vec!["agent.yaml", "other.yaml"], true),
+        ] {
+            let r = serve(&[&["acp"], args.as_slice()].concat());
+            assert_eq!(r.is_err(), want_err, "{name}");
+        }
+    }
+
+    #[test]
+    fn exact_args_commands() {
+        for sub in ["a2a", "ag-ui", "ahp", "api", "chat"] {
+            assert!(serve(&[sub]).is_err(), "{sub} requires one arg");
+            assert!(
+                serve(&[sub, "a.yaml", "b.yaml"]).is_err(),
+                "{sub} rejects two"
+            );
+            assert!(serve(&[sub, "a.yaml"]).is_ok(), "{sub}");
+        }
+    }
+
+    #[test]
+    fn defaults() {
+        match serve(&["api", "a.yaml"]).unwrap() {
+            ServeSubcommand::Api(c) => {
+                assert_eq!(c.listen, "127.0.0.1:8080");
+                assert_eq!(c.session_db, "session.db");
+                assert_eq!(c.stream_coalesce_window, Duration::from_millis(50));
+            }
+            _ => unreachable!(),
+        }
+        match serve(&["chat", "a.yaml"]).unwrap() {
+            ServeSubcommand::Chat(c) => {
+                assert_eq!(c.listen, "127.0.0.1:8083");
+                assert_eq!(c.request_timeout, Duration::from_secs(300));
+                assert_eq!(c.conversation_ttl, Duration::from_secs(1800));
+                assert_eq!(c.max_idle_runtimes, 4);
+            }
+            _ => unreachable!(),
+        }
+        match serve(&["ag-ui", "a.yaml"]).unwrap() {
+            ServeSubcommand::AgUi(c) => assert_eq!(
+                (c.listen.as_str(), c.max_request_size),
+                ("127.0.0.1:8084", 32 << 20)
+            ),
+            _ => unreachable!(),
+        }
+        assert_eq!(mcp(&["a.yaml"]).listen, "127.0.0.1:8081");
+    }
+
+    #[test]
+    fn api_session_workingdir_root_flag() {
+        let cmd = build_command();
+        let api = cmd
+            .find_subcommand("serve")
+            .unwrap()
+            .find_subcommand("api")
+            .unwrap();
+        let arg = api
+            .get_arguments()
+            .find(|a| a.get_long() == Some("session-workingdir-root"))
+            .unwrap();
+        assert!(!arg.is_hide_set());
+        assert_eq!(arg.get_default_values(), [""]);
+        match serve(&[
+            "api",
+            "a.yaml",
+            "--session-workingdir-root",
+            "/srv/workspaces",
+        ])
+        .unwrap()
+        {
+            ServeSubcommand::Api(c) => assert_eq!(c.session_workingdir_root, "/srv/workspaces"),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn api_pull_interval_requires_remote_ref() {
+        let ServeSubcommand::Api(c) =
+            serve(&["api", "./agent.yaml", "--pull-interval", "5"]).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("--pull-interval"));
+        let ServeSubcommand::Api(c) =
+            serve(&["api", "myorg/agent:tag", "--pull-interval", "5"]).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(c.validate().is_ok());
+        assert!(serve(&["api", "a.yaml", "--fake=a", "--record=b"]).is_err());
+    }
+
+    #[test]
+    fn mcp_http_safety_and_authentication_flags_require_http() {
+        for flags in [
+            vec!["--safety", "strict"],
+            vec!["--auth-token", "t"],
+            vec!["--insecure-no-auth"],
+        ] {
+            let mut c = mcp(&[&["a.yaml"], flags.as_slice()].concat());
+            assert_eq!(
+                c.validate().unwrap_err().to_string(),
+                "--safety, --auth-token, and --insecure-no-auth require --http"
+            );
+        }
+        assert!(mcp(&["a.yaml", "--http", "--safety", "strict"])
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn mcp_keepalive() {
+        assert!(
+            mcp(&["a.yaml", "--mcp-keepalive", "30s"])
+                .validate()
+                .is_ok(),
+            "accepted for stdio"
+        );
+        let err = mcp(&["a.yaml", "--http", "--mcp-keepalive", "30s"])
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--mcp-keepalive is not supported with --http"));
+        let err = mcp(&["--attach", "--mcp-keepalive", "30s"])
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--mcp-keepalive cannot be used with --attach"));
+    }
+
+    #[test]
+    fn mcp_attach() {
+        let mut c = mcp(&["--attach"]);
+        c.validate().unwrap();
+        assert_eq!(c.attach, ATTACH_LATEST);
+        let mut c = mcp(&["--attach", "sess-123"]);
+        c.validate().unwrap();
+        assert_eq!(
+            c.attach, "sess-123",
+            "space-separated value selects the named tab"
+        );
+        let mut c = mcp(&["--attach=abc"]);
+        c.validate().unwrap();
+        assert_eq!(c.attach, "abc");
+        let err = mcp(&["--attach", "--http"])
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot be used with --attach"));
+    }
+
+    #[test]
+    fn mcp_requires_agent_file_and_auth_for_public_http() {
+        assert!(mcp(&[])
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("agent file is required"));
+        let err = mcp(&["a.yaml", "--http", "--listen", "0.0.0.0:9000"])
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "non-loopback MCP HTTP listeners require --auth-token or --insecure-no-auth"
+        );
+        assert!(mcp(&[
+            "a.yaml",
+            "--http",
+            "-l",
+            "0.0.0.0:9000",
+            "--auth-token",
+            "t"
+        ])
+        .validate()
+        .is_ok());
+    }
+
+    #[test]
+    fn chat_validation() {
+        let _g = lock();
+        let ServeSubcommand::Chat(c) = serve(&["chat", "a.yaml", "-l", "0.0.0.0:1"]).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("non-loopback chat listeners require --api-key"));
+        let _e = EnvGuard::set("RUAGENT_TEST_CHAT_KEY", "");
+        let ServeSubcommand::Chat(c) =
+            serve(&["chat", "a.yaml", "--api-key-env", "RUAGENT_TEST_CHAT_KEY"]).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            c.validate().unwrap_err().to_string(),
+            r#"environment variable "RUAGENT_TEST_CHAT_KEY" is empty or not set"#
+        );
+        let _e2 = EnvGuard::set("RUAGENT_TEST_CHAT_KEY", "k");
+        let ServeSubcommand::Chat(c) = serve(&[
+            "chat",
+            "a.yaml",
+            "-l",
+            "0.0.0.0:1",
+            "--api-key-env",
+            "RUAGENT_TEST_CHAT_KEY",
+        ])
+        .unwrap() else {
+            unreachable!()
+        };
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn ahp_validation() {
+        let ServeSubcommand::Ahp(c) = serve(&["ahp", "a.yaml", "--safety", "nope"]).unwrap() else {
+            unreachable!()
+        };
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("invalid --safety value"));
+        let ServeSubcommand::Ahp(c) = serve(&["ahp", "a.yaml", "-l", "0.0.0.0:1"]).unwrap() else {
+            unreachable!()
+        };
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("non-loopback AHP listeners"));
+    }
+
+    #[test]
+    fn agui_validation_and_warnings() {
+        let ServeSubcommand::AgUi(c) =
+            serve(&["ag-ui", "a.yaml", "--max-request-size", "0"]).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            c.validate().unwrap_err().to_string(),
+            "--max-request-size must be positive"
+        );
+        let ServeSubcommand::AgUi(c) =
+            serve(&["ag-ui", "a.yaml", "--cors-origin", "not-an-origin"]).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .starts_with("invalid --cors-origin"));
+        let ServeSubcommand::AgUi(c) = serve(&["ag-ui", "a.yaml", "--cors-origin", ",,"]).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(c.validate().is_err());
+        let ServeSubcommand::AgUi(c) = serve(&[
+            "ag-ui",
+            "a.yaml",
+            "--tool-approval",
+            "--safety",
+            "autonomous",
+        ])
+        .unwrap() else {
+            unreachable!()
+        };
+        assert!(c.warnings()[0].contains("autonomous safety policy"));
+        let ServeSubcommand::AgUi(c) =
+            serve(&["ag-ui", "a.yaml", "--shared-state", "--safety", "strict"]).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(c.warnings()[0].contains("--shared-state has no effect"));
+        let ServeSubcommand::AgUi(c) =
+            serve(&["ag-ui", "a.yaml", "-l", "0.0.0.0:1", "--insecure-no-auth"]).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn a2a_validation() {
+        let ServeSubcommand::A2a(c) = serve(&["a2a", "a.yaml", "-l", "0.0.0.0:1"]).unwrap() else {
+            unreachable!()
+        };
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("non-loopback A2A listeners"));
+        let ServeSubcommand::A2a(c) = serve(&[
+            "a2a",
+            "a.yaml",
+            "--cors-origin",
+            "https://a.example.com, ~^https://.*\\.example\\.com$",
+        ])
+        .unwrap() else {
+            unreachable!()
+        };
+        assert!(c.validate().is_ok());
+        let ServeSubcommand::A2a(c) = serve(&["a2a", "a.yaml", "--cors-origin", "~("]).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("invalid CORS regex"));
+    }
+}
