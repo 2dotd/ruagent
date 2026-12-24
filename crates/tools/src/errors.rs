@@ -107,9 +107,61 @@ pub fn any_core(err: &Error, pred: &dyn Fn(&Error) -> bool) -> bool {
     walk(err, pred)
 }
 
+/// A retained error handed out more than once (`core::Error` is not
+/// `Clone`). The original stays reachable through [`find`] and [`any_core`].
+#[derive(Debug, Clone)]
+pub struct SharedError(pub std::sync::Arc<Error>);
+
+impl std::fmt::Display for SharedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl StdError for SharedError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&*self.0)
+    }
+}
+
+/// Wraps a retained error for another caller.
+pub fn shared(e: &std::sync::Arc<Error>) -> Error {
+    Error::Other(anyhow::Error::new(SharedError(e.clone())))
+}
+
+/// Go `context.DeadlineExceeded` (core `Context` carries no deadline).
+pub fn deadline_exceeded() -> Error {
+    crate::lifecycle::Error::sentinel(crate::lifecycle::Sentinel::DeadlineExceeded).into()
+}
+
+/// `errors.Is(err, context.DeadlineExceeded)`.
+pub fn is_deadline_exceeded(err: &Error) -> bool {
+    find::<crate::lifecycle::Error>(err)
+        .is_some_and(|e| e.is(crate::lifecycle::Sentinel::DeadlineExceeded))
+}
+
+/// `errors.Is(err, context.Canceled)`.
+pub fn is_canceled(err: &Error) -> bool {
+    any_core(err, &|e| matches!(e, Error::Cancelled))
+        || find::<crate::lifecycle::Error>(err)
+            .is_some_and(|e| e.is(crate::lifecycle::Sentinel::Canceled))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_error_keeps_cause_reachable() {
+        let inner = std::sync::Arc::new(Error::from(anyhow::Error::new(Needle(7))));
+        let e = shared(&inner);
+        assert_eq!(e.to_string(), "needle 7");
+        assert_eq!(find_in::<Needle>(&e).map(|n| n.0), Some(7));
+        let c = shared(&std::sync::Arc::new(Error::Cancelled));
+        assert!(is_canceled(&c));
+        assert!(is_deadline_exceeded(&deadline_exceeded()));
+        assert!(!is_deadline_exceeded(&c));
+    }
 
     #[derive(Debug, thiserror::Error)]
     #[error("needle {0}")]

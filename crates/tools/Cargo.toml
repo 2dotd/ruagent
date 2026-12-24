@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 ruagent-core.workspace = true
 ruagent-config.workspace = true
+ruagent-support.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
