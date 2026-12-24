@@ -1,0 +1,712 @@
+//! Port of docker-agent `pkg/runtime/runtime.go` (`LocalRuntime`, `Opt`s,
+//! `NewLocalRuntime`, the `Runtime` methods), `startup_info.go`,
+//! `persistence.go` (store writes, `emitError`), `pause.go`,
+//! `agent_router.go` (current-agent slot) and `pricing/pricing.go`
+//! (`ComputeMessageCost`).
+//!
+//! Deviations: no tracer/telemetry, MCP apps, harnesses, budgets,
+//! live-session registry, elicitation bridge, background agents, model
+//! switcher or provider registry yet (packages not ported). The models.dev
+//! store is reached through the small [`ModelStore`] trait.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use ruagent_core::chat::Usage as ChatUsage;
+use ruagent_core::provider::ModelId;
+use ruagent_core::tools::Tool;
+use ruagent_core::{Context, Error, Result};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use super::cooldown_manager::Clock;
+use super::event::{AgentDetails, Event, EventSink, Usage};
+use super::fallback::FallbackExecutor;
+use super::hooks::HookDispatcher;
+use super::message_queue::{
+    InMemoryMessageQueue, MessageQueue, QueueStatus, QueuedMessage,
+    DEFAULT_FOLLOW_UP_QUEUE_CAPACITY, DEFAULT_STEER_QUEUE_CAPACITY,
+};
+use super::resume::{ElicitationAction, ResumeRequest};
+use super::toolexec::{Approval, NamedChecker, ResumeChannel};
+use super::{
+    CurrentAgentInfo, PermissionsInfo, Runtime, ERR_FOLLOW_UP_QUEUE_FULL, ERR_STEER_QUEUE_FULL,
+};
+use crate::agent::Agent;
+use crate::session::store::{InMemorySessionStore, Store};
+use crate::session::{self, Session, SharedSession};
+use crate::team::Team;
+
+/// Go `defaultMaxOverflowCompactions`.
+pub const DEFAULT_MAX_OVERFLOW_COMPACTIONS: i32 = 1;
+
+/// Go `modelsdev.Cost` (USD per 1M tokens).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ModelCost {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+}
+
+/// The parts of Go `modelsdev.Model` the runtime uses.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelDefinition {
+    pub name: String,
+    /// Context window in tokens; 0 when unknown.
+    pub context_limit: i64,
+    pub cost: Option<ModelCost>,
+}
+
+/// Go `runtime.ModelStore` (narrowed to `GetModel`).
+#[async_trait]
+pub trait ModelStore: Send + Sync {
+    async fn get_model(&self, ctx: &Context, id: &ModelId) -> Result<ModelDefinition>;
+}
+
+/// Go `pricing.ComputeMessageCost`: `None` = unpriced.
+pub fn compute_message_cost(usage: Option<&ChatUsage>, m: Option<&ModelDefinition>) -> Option<f64> {
+    let (u, c) = (usage?, m?.cost?);
+    Some(
+        (u.input_tokens as f64 * c.input
+            + u.output_tokens as f64 * c.output
+            + u.cached_input_tokens as f64 * c.cache_read
+            + u.cache_write_tokens as f64 * c.cache_write)
+            / 1e6,
+    )
+}
+
+pub(crate) struct Inner {
+    pub(crate) team: Team,
+    pub(crate) current_agent: RwLock<String>,
+    pub(crate) resume: Arc<ResumeChannel>,
+    pub(crate) session_store: Arc<dyn Store>,
+    pub(crate) model_store: Option<Arc<dyn ModelStore>>,
+    pub(crate) session_compaction: bool,
+    pub(crate) max_overflow_compactions: i32,
+    pub(crate) fallback: FallbackExecutor,
+    pub(crate) steer_queue: Arc<dyn MessageQueue>,
+    pub(crate) follow_up_queue: Arc<dyn MessageQueue>,
+    pub(crate) hooks: Option<Arc<dyn HookDispatcher>>,
+    pub(crate) approval: Option<Arc<dyn Approval>>,
+    pub(crate) permissions: Vec<NamedChecker>,
+    pub(crate) permissions_info: Option<PermissionsInfo>,
+    pub(crate) startup_info_emitted: AtomicBool,
+    pub(crate) pause: Mutex<Option<CancellationToken>>,
+    pub(crate) active_compactions: Mutex<HashSet<String>>,
+    pub(crate) now: Clock,
+}
+
+/// Go `LocalRuntime`. Cheap to clone; clones share state.
+#[derive(Clone)]
+pub struct LocalRuntime {
+    pub(crate) inner: Arc<Inner>,
+}
+
+/// Go `Opt`s for `NewLocalRuntime`.
+pub struct LocalRuntimeBuilder {
+    team: Team,
+    current_agent: String,
+    session_store: Option<Arc<dyn Store>>,
+    model_store: Option<Arc<dyn ModelStore>>,
+    session_compaction: bool,
+    max_overflow_compactions: i32,
+    retry_on_rate_limit: bool,
+    stream_idle_timeout: Option<Duration>,
+    now: Option<Clock>,
+    steer_queue: Option<Arc<dyn MessageQueue>>,
+    follow_up_queue: Option<Arc<dyn MessageQueue>>,
+    hooks: Option<Arc<dyn HookDispatcher>>,
+    approval: Option<Arc<dyn Approval>>,
+    permissions: Vec<NamedChecker>,
+    permissions_info: Option<PermissionsInfo>,
+}
+
+impl LocalRuntimeBuilder {
+    pub fn with_current_agent(mut self, name: impl Into<String>) -> Self {
+        self.current_agent = name.into();
+        self
+    }
+    pub fn with_session_store(mut self, s: Arc<dyn Store>) -> Self {
+        self.session_store = Some(s);
+        self
+    }
+    pub fn with_model_store(mut self, s: Arc<dyn ModelStore>) -> Self {
+        self.model_store = Some(s);
+        self
+    }
+    pub fn with_session_compaction(mut self, v: bool) -> Self {
+        self.session_compaction = v;
+        self
+    }
+    /// Negative values clamp to 0.
+    pub fn with_max_overflow_compactions(mut self, n: i32) -> Self {
+        self.max_overflow_compactions = n.max(0);
+        self
+    }
+    /// Go `WithRetryOnRateLimit`: retry 429s on the same model when no
+    /// fallbacks are configured.
+    pub fn with_retry_on_rate_limit(mut self) -> Self {
+        self.retry_on_rate_limit = true;
+        self
+    }
+    pub fn with_stream_idle_timeout(mut self, d: Duration) -> Self {
+        self.stream_idle_timeout = Some(d);
+        self
+    }
+    pub fn with_clock(mut self, now: Clock) -> Self {
+        self.now = Some(now);
+        self
+    }
+    pub fn with_steer_queue(mut self, q: Arc<dyn MessageQueue>) -> Self {
+        self.steer_queue = Some(q);
+        self
+    }
+    pub fn with_follow_up_queue(mut self, q: Arc<dyn MessageQueue>) -> Self {
+        self.follow_up_queue = Some(q);
+        self
+    }
+    pub fn with_hooks(mut self, h: Arc<dyn HookDispatcher>) -> Self {
+        self.hooks = Some(h);
+        self
+    }
+    /// Go `WithToolApproval`.
+    pub fn with_tool_approval(mut self, a: Arc<dyn Approval>) -> Self {
+        self.approval = Some(a);
+        self
+    }
+    /// Team-tier permission checkers (agent YAML + user config).
+    pub fn with_permissions(mut self, checkers: Vec<NamedChecker>, info: Option<PermissionsInfo>) -> Self {
+        self.permissions = checkers;
+        self.permissions_info = info;
+        self
+    }
+
+    /// Go `NewLocalRuntime`: the current agent must exist and have a model.
+    pub fn build(self) -> Result<LocalRuntime> {
+        let name = if self.current_agent.is_empty() {
+            self.team.default_agent()?.name().to_string()
+        } else {
+            self.current_agent
+        };
+        let a = self.team.agent(&name)?;
+        if a.model().is_none() {
+            return Err(Error::Config(format!("agent {} has no valid model", a.name())));
+        }
+        let now = self.now.unwrap_or_else(|| Arc::new(Utc::now));
+        let mut fallback = FallbackExecutor::new(now.clone());
+        fallback.retry_on_rate_limit = self.retry_on_rate_limit;
+        fallback.stream_idle_timeout = self.stream_idle_timeout;
+        Ok(LocalRuntime {
+            inner: Arc::new(Inner {
+                team: self.team,
+                current_agent: RwLock::new(name),
+                resume: Arc::new(ResumeChannel::default()),
+                session_store: self
+                    .session_store
+                    .unwrap_or_else(|| Arc::new(InMemorySessionStore::new())),
+                model_store: self.model_store,
+                session_compaction: self.session_compaction,
+                max_overflow_compactions: self.max_overflow_compactions,
+                fallback,
+                steer_queue: self
+                    .steer_queue
+                    .unwrap_or_else(|| Arc::new(InMemoryMessageQueue::new(DEFAULT_STEER_QUEUE_CAPACITY))),
+                follow_up_queue: self.follow_up_queue.unwrap_or_else(|| {
+                    Arc::new(InMemoryMessageQueue::new(DEFAULT_FOLLOW_UP_QUEUE_CAPACITY))
+                }),
+                hooks: self.hooks,
+                approval: self.approval,
+                permissions: self.permissions,
+                permissions_info: self.permissions_info,
+                startup_info_emitted: AtomicBool::new(false),
+                pause: Mutex::new(None),
+                active_compactions: Mutex::new(HashSet::new()),
+                now,
+            }),
+        })
+    }
+}
+
+impl LocalRuntime {
+    /// Go `NewLocalRuntime(ctx, team, opts...)`.
+    pub fn builder(team: Team) -> LocalRuntimeBuilder {
+        LocalRuntimeBuilder {
+            team,
+            current_agent: String::new(),
+            session_store: None,
+            model_store: None,
+            session_compaction: true,
+            max_overflow_compactions: DEFAULT_MAX_OVERFLOW_COMPACTIONS,
+            retry_on_rate_limit: false,
+            stream_idle_timeout: None,
+            now: None,
+            steer_queue: None,
+            follow_up_queue: None,
+            hooks: None,
+            approval: None,
+            permissions: Vec::new(),
+            permissions_info: None,
+        }
+    }
+
+    pub fn team(&self) -> &Team {
+        &self.inner.team
+    }
+
+    pub(crate) fn current_name(&self) -> String {
+        self.inner.current_agent.read().unwrap().clone()
+    }
+
+    /// Go `CurrentAgent`.
+    pub fn current_agent(&self) -> Arc<Agent> {
+        self.inner
+            .team
+            .agent(&self.current_name())
+            .or_else(|_| self.inner.team.default_agent())
+            .expect("team validated at build")
+    }
+
+    /// Go `resolveSessionAgent`: a pinned session runs its own agent.
+    pub fn resolve_session_agent(&self, sess: &SharedSession) -> Arc<Agent> {
+        let pinned = sess.read().unwrap().agent_name.clone();
+        if !pinned.is_empty() {
+            if let Ok(a) = self.inner.team.agent(&pinned) {
+                return a;
+            }
+        }
+        self.current_agent()
+    }
+
+    pub(crate) fn set_current(&self, name: &str) {
+        *self.inner.current_agent.write().unwrap() = name.into();
+    }
+
+    pub(crate) fn now_rfc3339(&self) -> String {
+        (self.inner.now)().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
+    /// Go `persist` / `writeStore`: store failures are logged, never fatal.
+    /// Sub-sessions are persisted with their parent.
+    pub(crate) fn is_persisted(sess: &SharedSession) -> bool {
+        !sess.read().unwrap().is_sub_session()
+    }
+
+    pub(crate) async fn store_message(&self, sess: &SharedSession, msg: &session::Message) {
+        if !Self::is_persisted(sess) {
+            return;
+        }
+        let id = sess.read().unwrap().id.clone();
+        if let Err(e) = self.inner.session_store.add_message(&id, msg).await {
+            tracing::warn!(session_id = %id, error = %e, "Failed to persist message");
+        }
+    }
+
+    pub(crate) async fn store_usage(&self, sess: &SharedSession) {
+        if !Self::is_persisted(sess) {
+            return;
+        }
+        let (id, i, o, c) = {
+            let s = sess.read().unwrap();
+            (s.id.clone(), s.input_tokens, s.output_tokens, s.total_cost())
+        };
+        if let Err(e) = self.inner.session_store.update_session_tokens(&id, i, o, c).await {
+            tracing::warn!(session_id = %id, error = %e, "Failed to persist usage");
+        }
+    }
+
+    pub(crate) async fn store_session_metadata(&self, sess: &SharedSession) {
+        if !Self::is_persisted(sess) {
+            return;
+        }
+        let snap = sess.read().unwrap().clone();
+        if let Err(e) = self.inner.session_store.update_session(&snap).await {
+            tracing::warn!(session_id = %snap.id, error = %e, "Failed to persist session");
+        }
+    }
+
+    /// Go `addMessage`: records, persists and emits MessageAdded.
+    pub(crate) async fn add_message(
+        &self,
+        sess: &SharedSession,
+        msg: session::Message,
+        agent: &str,
+        events: &EventSink,
+    ) {
+        let sid = {
+            let mut s = sess.write().unwrap();
+            s.add_message(msg.clone());
+            s.id.clone()
+        };
+        self.store_message(sess, &msg).await;
+        events.emit(Event::message_added(&sid, &msg, agent));
+    }
+
+    /// Go `emitError`.
+    pub(crate) async fn emit_error(&self, sess: &SharedSession, code: &str, msg: &str, events: &EventSink) {
+        let sid = sess.read().unwrap().id.clone();
+        if Self::is_persisted(sess) {
+            let e = session::Error {
+                message: msg.into(),
+                code: code.into(),
+                agent_name: String::new(),
+                created_at: self.now_rfc3339(),
+            };
+            if let Err(err) = self.inner.session_store.add_error(&sid, &e).await {
+                tracing::warn!(session_id = %sid, error = %err, "Failed to persist error");
+            }
+        }
+        events.emit(Event::error_for_session(&sid, code, msg));
+    }
+
+    /// Go `getModel` via the models store.
+    pub(crate) async fn model_definition(&self, ctx: &Context, id: &ModelId) -> Option<ModelDefinition> {
+        let store = self.inner.model_store.as_ref()?;
+        match store.get_model(ctx, id).await {
+            Ok(m) => Some(m),
+            Err(e) => {
+                tracing::debug!(model_id = %id, error = %e, "Failed to get model definition");
+                None
+            }
+        }
+    }
+
+    /// Go `resolveContextLimit` (catalogue lookup only).
+    pub(crate) async fn context_limit(&self, ctx: &Context, id: &ModelId) -> i64 {
+        self.model_definition(ctx, id)
+            .await
+            .map_or(0, |m| m.context_limit)
+    }
+
+    /// Go `getEffectiveModelID`: the pinned fallback during a cooldown.
+    pub(crate) fn effective_model_id(&self, a: &Agent) -> Option<ModelId> {
+        let fallbacks = a.fallback_models();
+        if let Some(s) = self.inner.fallback.cooldowns.get(a.name()) {
+            if let Some(m) = fallbacks.get(s.fallback_index) {
+                return Some(m.id());
+            }
+        }
+        a.configured_models().first().map(|m| m.id())
+    }
+
+    /// Go `SessionUsage`.
+    pub fn session_usage(sess: &Session, context_limit: i64, compaction_threshold: f64) -> Usage {
+        let (i, o) = sess.usage();
+        Usage {
+            input_tokens: i,
+            output_tokens: o,
+            context_length: i + o,
+            context_limit,
+            cost: sess.own_cost() + sess.embedded_sub_session_cost(),
+            compaction_threshold,
+            ..Default::default()
+        }
+    }
+
+    fn agent_details(&self) -> Vec<AgentDetails> {
+        self.inner
+            .team
+            .agents_info()
+            .into_iter()
+            .map(|i| AgentDetails {
+                name: i.name,
+                description: i.description,
+                provider: i.provider,
+                model: i.model,
+            })
+            .collect()
+    }
+
+    pub(crate) fn emit_team_info(&self, current: &str, events: &EventSink) {
+        events.emit(Event::team_info(self.agent_details(), current));
+    }
+
+    pub(crate) fn emit_agent_warnings(a: &Agent, events: &EventSink) {
+        let w = a.drain_warnings();
+        if w.is_empty() {
+            return;
+        }
+        events.emit(Event::warning(&format_tool_warning(a, &w), a.name()));
+    }
+
+    /// Go `isPaused`.
+    pub(crate) fn is_paused(&self) -> bool {
+        self.inner.pause.lock().unwrap().is_some()
+    }
+
+    /// Go `waitIfPaused`: false when cancelled while paused.
+    pub(crate) async fn wait_if_paused(&self, ctx: &Context) -> bool {
+        let tok = self.inner.pause.lock().unwrap().clone();
+        let Some(tok) = tok else { return true };
+        tokio::select! {
+            _ = tok.cancelled() => true,
+            _ = ctx.cancelled() => false,
+        }
+    }
+
+    /// Go `CancelSteer`.
+    pub fn cancel_steer(&self, id: &str) -> bool {
+        self.inner.steer_queue.cancel(id)
+    }
+    /// Go `CancelFollowUp`.
+    pub fn cancel_follow_up(&self, id: &str) -> bool {
+        self.inner.follow_up_queue.cancel(id)
+    }
+
+    /// Go `SetAgentModel` for inline provider instances: an empty list
+    /// clears the override. Model-ref resolution needs the provider
+    /// registry (not ported).
+    pub fn set_agent_model_providers(
+        &self,
+        agent_name: &str,
+        models: Vec<Arc<dyn ruagent_core::provider::Provider>>,
+    ) -> Result<()> {
+        self.inner.team.agent(agent_name)?.set_model_override(models);
+        Ok(())
+    }
+}
+
+/// Go `formatToolWarning`.
+pub(crate) fn format_tool_warning(a: &Agent, warnings: &[String]) -> String {
+    let mut s = format!(
+        "Some toolsets failed to initialize for agent '{}'.\n\nDetails:\n\n",
+        a.name()
+    );
+    for w in warnings {
+        s.push_str(&format!("- {w}\n"));
+    }
+    s.truncate(s.trim_end_matches('\n').len());
+    s
+}
+
+#[async_trait]
+impl Runtime for LocalRuntime {
+    fn current_agent_info(&self, _ctx: &Context) -> CurrentAgentInfo {
+        let a = self.current_agent();
+        CurrentAgentInfo {
+            name: a.name().into(),
+            description: a.description().into(),
+        }
+    }
+
+    fn current_agent_name(&self, _ctx: &Context) -> String {
+        self.current_name()
+    }
+
+    fn set_current_agent(&self, _ctx: &Context, agent_name: &str) -> Result<()> {
+        self.inner.team.agent(agent_name)?;
+        self.set_current(agent_name);
+        Ok(())
+    }
+
+    async fn current_agent_tools(&self, ctx: &Context) -> Result<Vec<Tool>> {
+        self.current_agent().tools(ctx).await
+    }
+
+    async fn restart_toolset(&self, _ctx: &Context, name: &str) -> Result<()> {
+        // Restartable toolsets live in ruagent_tools::lifecycle (not wired).
+        Err(Error::Other(anyhow::anyhow!(
+            "toolset {name:?} not found or not restartable"
+        )))
+    }
+
+    async fn emit_startup_info(&self, ctx: &Context, sess: &SharedSession, events: &EventSink) {
+        if self
+            .inner
+            .startup_info_emitted
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let a = self.current_agent();
+        let model_id = self.effective_model_id(&a);
+        let limit = match &model_id {
+            Some(id) => self.context_limit(ctx, id).await,
+            None => 0,
+        };
+        events.emit(Event::agent_info(
+            a.name(),
+            &model_id.as_ref().map(|m| m.to_string()).unwrap_or_default(),
+            a.description(),
+            a.welcome_message(),
+            limit,
+        ));
+        self.emit_team_info(a.name(), events);
+        let snap = sess.read().unwrap().clone();
+        let (i, o) = snap.usage();
+        if i > 0 || o > 0 {
+            let mut usage =
+                Self::session_usage(&snap, limit, a.compaction_trigger().effective_fraction(limit));
+            if let Some(m) = snap
+                .messages
+                .iter()
+                .rev()
+                .filter_map(|it| it.message.as_ref())
+                .find(|m| m.message.role == ruagent_core::chat::MessageRole::Assistant)
+            {
+                usage.last_message = Some(super::event::MessageUsage {
+                    usage: m.message.usage.clone().unwrap_or_default(),
+                    cost: m.message.cost,
+                    model: m.message.model.clone(),
+                    finish_reason: m.message.finish_reason.clone(),
+                });
+            }
+            events.emit(Event::token_usage(&snap.id, a.name(), usage));
+        }
+        if ctx.is_cancelled() {
+            return;
+        }
+        events.emit(Event::toolset_info(0, true, a.name()));
+        let n = a.tools(ctx).await.map(|t| t.len()).unwrap_or(0);
+        events.emit(Event::toolset_info(n, false, a.name()));
+        Self::emit_agent_warnings(&a, events);
+    }
+
+    fn emit_agent_info(&self, _ctx: &Context, events: &EventSink) {
+        let a = self.current_agent();
+        let model = self
+            .effective_model_id(&a)
+            .map(|m| m.to_string())
+            .unwrap_or_default();
+        events.emit(Event::agent_info(
+            a.name(),
+            &model,
+            a.description(),
+            a.welcome_message(),
+            0,
+        ));
+        self.emit_team_info(a.name(), events);
+    }
+
+    fn reset_startup_info(&self) {
+        self.inner.startup_info_emitted.store(false, Ordering::SeqCst);
+    }
+
+    fn run_stream(&self, ctx: &Context, sess: SharedSession) -> mpsc::UnboundedReceiver<Event> {
+        self.run_stream_with(ctx, sess, None)
+    }
+
+    async fn run(&self, ctx: &Context, sess: SharedSession) -> Result<Vec<session::Message>> {
+        let ctx = ctx.child();
+        let mut rx = self.run_stream(&ctx, sess.clone());
+        let mut err = None;
+        while let Some(e) = rx.recv().await {
+            if let Event::Error { error, .. } = e {
+                err = Some(error);
+                // Cancel before draining so error returns cannot strand the producer.
+                ctx.cancel.cancel();
+                break;
+            }
+        }
+        while rx.recv().await.is_some() {}
+        if let Some(e) = err {
+            return Err(Error::Other(anyhow::anyhow!(e)));
+        }
+        let msgs = sess.read().unwrap().get_all_messages();
+        Ok(msgs)
+    }
+
+    fn resume(&self, _ctx: &Context, req: ResumeRequest) {
+        tracing::debug!(agent = %self.current_name(), kind = ?req.kind, reason = %req.reason, "Resuming runtime");
+        if !self.inner.resume.send(req) {
+            tracing::debug!("Resume channel not ready; resume signal dropped");
+        }
+    }
+
+    fn resume_elicitation(
+        &self,
+        _ctx: &Context,
+        _action: ElicitationAction,
+        _content: serde_json::Map<String, serde_json::Value>,
+        _elicitation_id: Option<&str>,
+    ) -> Result<()> {
+        // Go: errors when no elicitation is pending; the elicitation bridge
+        // (MCP) is not ported, so none ever is.
+        Err(Error::Other(anyhow::anyhow!("no elicitation request in progress")))
+    }
+
+    fn session_store(&self) -> Arc<dyn Store> {
+        self.inner.session_store.clone()
+    }
+
+    async fn summarize(&self, ctx: &Context, sess: &SharedSession, additional_prompt: &str, events: &EventSink) {
+        if let Err(e) = self
+            .compact_with_reason(
+                ctx,
+                sess,
+                additional_prompt,
+                super::session_compaction::COMPACTION_REASON_MANUAL,
+                events,
+            )
+            .await
+        {
+            self.emit_error(sess, "", &e.to_string(), events).await;
+        }
+    }
+
+    async fn update_session_title(&self, _ctx: &Context, sess: &SharedSession, title: &str) -> Result<()> {
+        let id = {
+            let mut s = sess.write().unwrap();
+            s.title = title.into();
+            s.id.clone()
+        };
+        self.inner.session_store.update_session_title(&id, title).await
+    }
+
+    fn permissions_info(&self) -> Option<PermissionsInfo> {
+        self.inner.permissions_info.clone()
+    }
+
+    fn steer(&self, ctx: &Context, msg: QueuedMessage) -> Result<()> {
+        if !self.inner.steer_queue.enqueue(ctx, msg) {
+            return Err(Error::Other(anyhow::anyhow!(ERR_STEER_QUEUE_FULL)));
+        }
+        Ok(())
+    }
+
+    fn follow_up(&self, ctx: &Context, msg: QueuedMessage) -> Result<()> {
+        if !self.inner.follow_up_queue.enqueue(ctx, msg) {
+            return Err(Error::Other(anyhow::anyhow!(ERR_FOLLOW_UP_QUEUE_FULL)));
+        }
+        Ok(())
+    }
+
+    fn queue_status(&self) -> QueueStatus {
+        let (sd, sc) = self.inner.steer_queue.status().unwrap_or_default();
+        let (fd, fc) = self.inner.follow_up_queue.status().unwrap_or_default();
+        QueueStatus {
+            steer_depth: sd,
+            steer_capacity: sc,
+            followup_depth: fd,
+            followup_capacity: fc,
+        }
+    }
+
+    fn toggle_pause(&self, _ctx: &Context) -> Result<bool> {
+        let mut p = self.inner.pause.lock().unwrap();
+        match p.take() {
+            Some(tok) => {
+                tok.cancel();
+                Ok(false)
+            }
+            None => {
+                *p = Some(CancellationToken::new());
+                Ok(true)
+            }
+        }
+    }
+
+    fn set_agent_model(&self, _ctx: &Context, agent_name: &str, model_ref: &str) -> Result<()> {
+        let a = self.inner.team.agent(agent_name)?;
+        if model_ref.is_empty() {
+            a.set_model_override(Vec::new());
+            return Ok(());
+        }
+        Err(super::unsupported())
+    }
+}
