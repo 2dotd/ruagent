@@ -13,6 +13,8 @@ If something is unclear, read these documents and the Go code before asking anyo
 
 ## Hard rules
 
+- **One agent per pane.** Do the work yourself in your own pane. Do not delegate to sub-agents, do not start other agents (no `herdr_link_start`, no sub-agent or orchestration tools, no extra `kiro-cli` sessions), and do not open or split panes or tabs. Ask the coordinator if you think you need help.
+
 - Write only inside the paths listed in your brief and in `docs/port/<crate>.md`. Never edit `../docker-agent/`, other agents' paths, `crates/core`, or the root `Cargo.toml`.
 - **Do not run git commands that change state** (`commit`, `add`, `checkout`, `stash`, `reset`, `clean`, `rebase`). All 8 agents share one working tree. The coordinator commits per crate.
 - Build with your own target dir: `$env:CARGO_TARGET_DIR="target/<your-agent-name>"; cargo test -p <crate>`. Use `-p`, never `--workspace`, so another agent's half-written crate cannot break your build.

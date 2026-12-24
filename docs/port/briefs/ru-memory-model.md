@@ -1,18 +1,19 @@
-# ru-memory-model
+# ru-memory-model (round 2: model providers)
 
-**Owns:** `crates/memory/**`, `crates/model/**`, `docs/port/memory.md`, `docs/port/model.md`.
+**Owns:** `crates/model/**`, `docs/port/model.md`. Small additive edits are allowed in `crates/platform/src/modelinfo` and `crates/platform/src/httpclient` when a provider needs them.
 
-**Part 1: `crates/memory`** (empty stub). Port `../docker-agent/pkg/memory/**` (sqlite store and interfaces) with all its tests. Use `rusqlite` (bundled) and `crates/support::sqliteutil`. Keep the SQL schema identical to Go so existing databases open.
+**Context:** you are a fresh session. Round 1 (memory crate, oaistream, the full OpenAI client, Responses API, WebSocket, prompt cache, tool search) is done and committed on disk. Read `docs/port/model.md` section 7 (hand-off notes: reusable pieces, test helpers, suggested file order) first.
 
-**Part 2: model gaps** listed under "Deferred" in `docs/port/model.md` section 5. Do them in this order:
-1. OpenAI Responses API (`provider/openai` `response_stream.go`, `response_state.go`), currently returns a typed "not ported" error.
-2. Prompt-cache breakpoints, tool search, hosted tools.
-3. OpenAI WebSocket transport and pool.
-4. Models gateway (`provider/base/gateway.go`, `pkg/modelsgateway` in `crates/platform-ext`) and ChatGPT subscription auth (`pkg/chatgpt` in `crates/platform`).
-5. OpenCode session and Docker Desktop token only if time remains.
+**Port (Go, `../docker-agent/pkg/model/provider/`) in this order. Report to the coordinator after each:**
+1. `anthropic` (231 KB source, large test suite). Register it in `providers::new_default_registry`.
+2. `rulebased`, plus the missing parts of `base` and `catalog`, so runtime and teamloader can pick a provider from config.
+3. `gemini`
+4. `vertexai`
+5. `bedrock`
+6. `dmr`
 
-**Rules:** keep wire/JSON names identical to Go. Per-request behaviour goes in middleware, never in client construction. Mock providers with `wiremock`; port the Go httptest cases as the reference for request/response shapes.
+Deferred, do not start: models gateway, ChatGPT subscription auth, OpenCode session, Docker Desktop token, document attachments. They wait for platform-ext modules owned by other agents.
 
-**Tests:** port the matching `*_test.go` for each item before moving to the next. Update the ledger in `docs/port/model.md` (deferred rows become ported/adapted).
+**Rules:** wire/JSON field names identical to Go; per-request behaviour in middleware, never in client construction; `wiremock` for HTTP, no network or keys in tests; port every relevant Go test; keep the ledger in `docs/port/model.md` honest (rows that do not exist are pending). No sub-agents, no extra panes. Do not run state-changing git commands. If your context runs low, stop at a module boundary, update section 7 of `docs/port/model.md`, and tell the coordinator.
 
-**Done when:** memory crate complete; as many model items as the above order reaches are ported, with remaining ones listed as deferred and the reason; tests, clippy and fmt clean for both crates.
+See `docs/port/briefs/README.md` for the common rules.
