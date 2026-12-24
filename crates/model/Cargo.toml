@@ -1,0 +1,28 @@
+[package]
+name = "ruagent-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ruagent-core.workspace = true
+ruagent-platform.workspace = true
+ruagent-config.workspace = true
+ruagent-support.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2"] }
+bytes = "1"
+http = "1"
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tempfile.workspace = true
+wiremock = "0.6"

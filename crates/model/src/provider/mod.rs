@@ -1,0 +1,18 @@
+//! Port of `pkg/model/provider`: contracts, options, defaults and the factory
+//! registry. Concrete providers are separate modules registered explicitly
+//! (Go `providers.NewDefaultRegistry`).
+
+pub mod contracts;
+pub mod defaults;
+pub mod factory;
+pub mod options;
+pub mod providerutil;
+
+/// `pkg/model/provider/catalog`, hosted in `ruagent-platform` (modelinfo imports it).
+pub use ruagent_platform::catalog;
+
+pub use contracts::{Config, ModelProvider};
+pub use factory::{adapt, Factory, Registry};
+pub use ruagent_core::provider::Provider;
+
+pub const NO_DESKTOP_TOKEN_ERROR_MESSAGE: &str = "failed to get Docker Desktop token for Gateway. Is Docker Desktop running and are you signed in?";

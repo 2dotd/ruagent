@@ -1,0 +1,1005 @@
+//! Port of docker-agent `pkg/session/session.go` (core model + prompt assembly).
+//!
+//! Deviations:
+//! - Go `Session` embeds `sync.RWMutex` and is shared as `*Session`. Here
+//!   `Session` is a plain serde value and the runtime shares it as
+//!   [`SharedSession`] (`Arc<RwLock<Session>>`); never hold the lock across
+//!   an `.await`.
+//! - Stream-retry bookkeeping (`RetryOf`, `StreamRetryHistory`) needs chat
+//!   fields absent from `ruagent-core`; [`conversation_items`] is therefore
+//!   the identity for now.
+//! - Toolset instructions (`tools.GetInstructions`) are a `ruagent-tools`
+//!   capability and are not yet added to the invariant system messages.
+
+pub mod store;
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, RwLock};
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use ruagent_core::chat::{Message as ChatMessage, MessagePartType, MessageRole, Usage};
+use ruagent_core::tools::ToolCall;
+use serde::{Deserialize, Serialize};
+
+use crate::agent::Agent;
+
+pub type SharedSession = Arc<RwLock<Session>>;
+
+pub const TOOL_CONTENT_PLACEHOLDER: &str = "[content truncated]";
+pub const TOOL_RESULT_TRUNCATION_MARKER: &str = "\n[...tool result truncated: middle omitted...]\n";
+/// Go `chat.SummaryMessagePrefix`.
+pub const SUMMARY_MESSAGE_PREFIX: &str = "Session Summary: ";
+
+pub fn summary_message_content(summary: &str) -> String {
+    format!("{SUMMARY_MESSAGE_PREFIX}{summary}")
+}
+
+pub(crate) fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// Go `session.Message`.
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
+pub struct Message {
+    /// Database row id (Go `json:"-"`).
+    #[serde(skip)]
+    pub id: i64,
+    pub agent_name: String,
+    pub message: ChatMessage,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub implicit: bool,
+}
+
+/// Accepts the legacy `agentName` key like Go's custom `UnmarshalJSON`.
+impl<'de> Deserialize<'de> for Message {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            agent_name: String,
+            #[serde(default, rename = "agentName")]
+            legacy: String,
+            #[serde(default)]
+            message: ChatMessage,
+            #[serde(default)]
+            implicit: bool,
+        }
+        let r = Raw::deserialize(d)?;
+        Ok(Message {
+            id: 0,
+            agent_name: if r.agent_name.is_empty() {
+                r.legacy
+            } else {
+                r.agent_name
+            },
+            message: r.message,
+            implicit: r.implicit,
+        })
+    }
+}
+
+impl Message {
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::new_user(content.into(), false)
+    }
+    pub fn implicit_user(content: impl Into<String>) -> Self {
+        Self::new_user(content.into(), true)
+    }
+    fn new_user(content: String, implicit: bool) -> Self {
+        let message_id = if implicit {
+            String::new()
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
+        Self {
+            implicit,
+            message: ChatMessage {
+                role: MessageRole::User,
+                message_id,
+                content,
+                created_at: now_rfc3339(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            message: ChatMessage {
+                created_at: now_rfc3339(),
+                ..ChatMessage::system(content)
+            },
+            ..Default::default()
+        }
+    }
+    pub fn agent(agent_name: impl Into<String>, message: ChatMessage) -> Self {
+        Self {
+            agent_name: agent_name.into(),
+            message,
+            ..Default::default()
+        }
+    }
+}
+
+/// Go `session.Error`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Error {
+    pub message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_at: String,
+}
+
+pub const TERMINATION_REASON_BUDGET_EXCEEDED: &str = "budget_exceeded";
+
+/// Go `session.Termination`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Termination {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub budget: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub limit: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub used: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub max: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub config_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+}
+
+fn is_zero_i(n: &usize) -> bool {
+    *n == 0
+}
+fn is_zero_f(n: &f64) -> bool {
+    *n == 0.0
+}
+
+/// Go `session.Item` (evaluation / auxiliary-usage / routing variants deferred).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Item {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_session: Option<Box<Session>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Error>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination: Option<Termination>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "is_zero_i")]
+    pub first_kept_entry: usize,
+    #[serde(default, skip_serializing_if = "is_zero_f")]
+    pub cost: f64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    /// Not persisted: set by [`Session::add_live_sub_session`].
+    #[serde(skip)]
+    pub live_attached: bool,
+}
+
+impl Item {
+    pub fn message(m: Message) -> Self {
+        Self {
+            message: Some(m),
+            ..Default::default()
+        }
+    }
+    pub fn sub_session(s: Session) -> Self {
+        Self {
+            sub_session: Some(Box::new(s)),
+            ..Default::default()
+        }
+    }
+    pub fn error(e: Error) -> Self {
+        Self {
+            error: Some(e),
+            ..Default::default()
+        }
+    }
+    pub fn termination(t: Termination) -> Self {
+        Self {
+            termination: Some(t),
+            ..Default::default()
+        }
+    }
+    pub fn summary(summary: impl Into<String>, first_kept_entry: usize) -> Self {
+        Self {
+            summary: summary.into(),
+            first_kept_entry,
+            ..Default::default()
+        }
+    }
+    pub fn is_message(&self) -> bool {
+        self.message.is_some()
+    }
+}
+
+/// Go `ConversationItems` (identity until retry history is ported).
+pub fn conversation_items(items: &[Item]) -> &[Item] {
+    items
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Go `session.Session`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub messages: Vec<Item>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub tools_approved: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub non_interactive: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tool_approval: bool,
+    #[serde(default)]
+    pub hide_tool_results: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub working_dir: String,
+    /// Go field has no JSON tag, so the key is the Go field name.
+    #[serde(rename = "SendUserMessage", default = "default_true")]
+    pub send_user_message: bool,
+    #[serde(default)]
+    pub max_iterations: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub max_consecutive_tool_calls: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub max_old_tool_call_tokens: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub max_tool_result_tokens: i32,
+    #[serde(default)]
+    pub starred: bool,
+    #[serde(default)]
+    pub input_tokens: i64,
+    #[serde(default)]
+    pub output_tokens: i64,
+    #[serde(default)]
+    pub cost: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached_files: Vec<String>,
+    #[serde(skip)]
+    pub excluded_tools: Vec<String>,
+    #[serde(skip)]
+    pub agent_name: String,
+    #[serde(skip)]
+    pub parent_id: String,
+    #[serde(skip)]
+    pub delegation_lineage: Vec<String>,
+}
+
+fn is_zero_i32(n: &i32) -> bool {
+    *n == 0
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Session::new()
+    }
+}
+
+impl Session {
+    /// Go `session.New()` with no options: origin "run", SendUserMessage true.
+    pub fn new() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            origin: "run".into(),
+            title: String::new(),
+            messages: Vec::new(),
+            created_at: Utc::now(),
+            tools_approved: false,
+            non_interactive: false,
+            tool_approval: false,
+            hide_tool_results: false,
+            working_dir: String::new(),
+            send_user_message: true,
+            max_iterations: 0,
+            max_consecutive_tool_calls: 0,
+            max_old_tool_call_tokens: 0,
+            max_tool_result_tokens: 0,
+            starred: false,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost: 0.0,
+            attributes: BTreeMap::new(),
+            attached_files: Vec::new(),
+            excluded_tools: Vec::new(),
+            agent_name: String::new(),
+            parent_id: String::new(),
+            delegation_lineage: Vec::new(),
+        }
+    }
+
+    // --- Go functional options as consuming builders ---------------------
+
+    pub fn with_user_message(mut self, content: impl Into<String>) -> Self {
+        self.add_message(Message::user(content));
+        self
+    }
+    pub fn with_implicit_user_message(mut self, content: impl Into<String>) -> Self {
+        self.add_message(Message::implicit_user(content));
+        self
+    }
+    pub fn with_system_message(mut self, content: impl Into<String>) -> Self {
+        self.add_message(Message::system(content));
+        self
+    }
+    pub fn with_messages(mut self, items: Vec<Item>) -> Self {
+        self.messages = items;
+        self
+    }
+    pub fn with_max_iterations(mut self, n: i32) -> Self {
+        self.max_iterations = n;
+        self
+    }
+    pub fn with_max_consecutive_tool_calls(mut self, n: i32) -> Self {
+        self.max_consecutive_tool_calls = n;
+        self
+    }
+    pub fn with_max_old_tool_call_tokens(mut self, n: i32) -> Self {
+        self.max_old_tool_call_tokens = n;
+        self
+    }
+    pub fn with_max_tool_result_tokens(mut self, n: i32) -> Self {
+        self.max_tool_result_tokens = n;
+        self
+    }
+    pub fn with_tools_approved(mut self, v: bool) -> Self {
+        self.tools_approved = v;
+        self
+    }
+    pub fn with_non_interactive(mut self, v: bool) -> Self {
+        self.non_interactive = v;
+        self
+    }
+    pub fn with_tool_approval(mut self, v: bool) -> Self {
+        self.tool_approval = v;
+        self
+    }
+    pub fn with_working_dir(mut self, d: impl Into<String>) -> Self {
+        self.working_dir = d.into();
+        self
+    }
+    pub fn with_title(mut self, t: impl Into<String>) -> Self {
+        self.title = t.into();
+        self
+    }
+    pub fn with_send_user_message(mut self, v: bool) -> Self {
+        self.send_user_message = v;
+        self
+    }
+    pub fn with_parent_id(mut self, id: impl Into<String>) -> Self {
+        self.parent_id = id.into();
+        self
+    }
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = id.into();
+        self
+    }
+    pub fn with_origin(mut self, o: impl Into<String>) -> Self {
+        self.origin = o.into();
+        self
+    }
+
+    pub fn shared(self) -> SharedSession {
+        Arc::new(RwLock::new(self))
+    }
+
+    // --- mutation ---------------------------------------------------------
+
+    /// Appends a message, capping oversized tool results and stripping
+    /// request-assembly marks. Returns the item index.
+    pub fn add_message(&mut self, mut msg: Message) -> usize {
+        if !msg.implicit
+            && msg.message.role == MessageRole::User
+            && msg.message.message_id.is_empty()
+            && msg.id == 0
+        {
+            msg.message.message_id = uuid::Uuid::new_v4().to_string();
+        }
+        cap_tool_result_content(&mut msg.message, self.max_tool_result_tokens);
+        msg.message.cache_control = false;
+        self.messages.push(Item::message(msg));
+        self.messages.len() - 1
+    }
+
+    pub fn add_sub_session(&mut self, sub: Session) {
+        self.messages.push(Item::sub_session(sub));
+    }
+
+    pub fn add_live_sub_session(&mut self, sub: Session) {
+        let mut item = Item::sub_session(sub);
+        item.live_attached = true;
+        self.messages.push(item);
+    }
+
+    pub fn add_error(&mut self, e: Error) {
+        self.messages.push(Item::error(e));
+    }
+
+    pub fn add_termination(&mut self, t: Termination) {
+        self.messages.push(Item::termination(t));
+    }
+
+    pub fn termination(&self) -> Option<&Termination> {
+        self.messages
+            .iter()
+            .rev()
+            .find_map(|i| i.termination.as_ref())
+    }
+
+    pub fn set_usage(&mut self, input: i64, output: i64) {
+        self.input_tokens = input;
+        self.output_tokens = output;
+    }
+
+    pub fn usage(&self) -> (i64, i64) {
+        (self.input_tokens, self.output_tokens)
+    }
+
+    /// Go `ApplyCompaction`: records the summary item and resets usage.
+    pub fn apply_compaction(&mut self, input: i64, output: i64, item: Item) {
+        self.input_tokens = input;
+        self.output_tokens = output;
+        self.messages.push(item);
+    }
+
+    pub fn set_attribute(&mut self, k: impl Into<String>, v: impl Into<String>) {
+        self.attributes.insert(k.into(), v.into());
+    }
+
+    /// Absolute, non-empty, de-duplicated paths only.
+    pub fn add_attached_file(&mut self, abs: &str) {
+        if abs.is_empty()
+            || !std::path::Path::new(abs).is_absolute()
+            || self.attached_files.iter().any(|p| p == abs)
+        {
+            return;
+        }
+        self.attached_files.push(abs.into());
+    }
+
+    // --- read accessors ---------------------------------------------------
+
+    pub fn last_summary(&self) -> &str {
+        self.messages
+            .iter()
+            .rev()
+            .find(|i| !i.summary.is_empty())
+            .map(|i| i.summary.as_str())
+            .unwrap_or("")
+    }
+
+    /// Non-system messages including sub-sessions, in order.
+    pub fn get_all_messages(&self) -> Vec<Message> {
+        let mut out = Vec::new();
+        for item in &self.messages {
+            if let Some(m) = &item.message {
+                if m.message.role != MessageRole::System {
+                    out.push(m.clone());
+                }
+            } else if let Some(s) = &item.sub_session {
+                out.extend(s.get_all_messages());
+            }
+        }
+        out
+    }
+
+    pub fn get_all_errors(&self) -> Vec<Error> {
+        let mut out = Vec::new();
+        for item in &self.messages {
+            if let Some(e) = &item.error {
+                out.push(e.clone());
+            } else if let Some(s) = &item.sub_session {
+                out.extend(s.get_all_errors());
+            }
+        }
+        out
+    }
+
+    pub fn own_messages(&self) -> Vec<Message> {
+        self.messages
+            .iter()
+            .filter_map(|i| i.message.as_ref())
+            .filter(|m| m.message.role != MessageRole::System)
+            .cloned()
+            .collect()
+    }
+
+    pub fn own_message_count(&self) -> usize {
+        self.messages
+            .iter()
+            .filter(|i| {
+                i.message
+                    .as_ref()
+                    .is_some_and(|m| m.message.role != MessageRole::System)
+            })
+            .count()
+    }
+
+    pub fn get_last_assistant_message_content(&self) -> String {
+        self.last_content_by_role(MessageRole::Assistant)
+            .unwrap_or_default()
+    }
+
+    pub fn get_last_user_message_content(&self) -> String {
+        self.last_content_by_role(MessageRole::User)
+            .unwrap_or_default()
+    }
+
+    /// Up to `n` most recent non-blank user messages, oldest first.
+    pub fn get_last_user_messages(&self, n: usize) -> Vec<String> {
+        if n == 0 {
+            return Vec::new();
+        }
+        let users: Vec<String> = self
+            .get_all_messages()
+            .into_iter()
+            .filter(|m| m.message.role == MessageRole::User)
+            .map(|m| m.message.content.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect();
+        let skip = users.len().saturating_sub(n);
+        users.into_iter().skip(skip).collect()
+    }
+
+    fn last_content_by_role(&self, role: MessageRole) -> Option<String> {
+        for item in self.messages.iter().rev() {
+            if let Some(m) = &item.message {
+                let msg = &m.message;
+                if msg.role == MessageRole::System || is_usage_only_message(msg) {
+                    continue;
+                }
+                if msg.role == role {
+                    return Some(msg.content.trim().to_string());
+                }
+            } else if let Some(s) = &item.sub_session {
+                if let Some(c) = s.last_content_by_role(role) {
+                    return Some(c);
+                }
+            }
+        }
+        None
+    }
+
+    /// Cost of message items in this session only.
+    pub fn own_cost(&self) -> f64 {
+        self.messages
+            .iter()
+            .map(|i| i.cost + i.message.as_ref().map_or(0.0, |m| m.message.cost))
+            .sum()
+    }
+
+    /// Recursive cost of sub-sessions that were embedded (not live-attached).
+    pub fn embedded_sub_session_cost(&self) -> f64 {
+        self.messages
+            .iter()
+            .filter(|i| !i.live_attached)
+            .filter_map(|i| i.sub_session.as_ref())
+            .map(|s| s.total_cost())
+            .sum()
+    }
+
+    pub fn total_cost(&self) -> f64 {
+        self.own_cost()
+            + self
+                .messages
+                .iter()
+                .filter_map(|i| i.sub_session.as_ref())
+                .map(|s| s.total_cost())
+                .sum::<f64>()
+    }
+
+    // --- prompt assembly --------------------------------------------------
+
+    fn summary_message(&self, item: &Item) -> ChatMessage {
+        ChatMessage {
+            role: MessageRole::User,
+            content: summary_message_content(&item.summary),
+            created_at: now_rfc3339(),
+            ..Default::default()
+        }
+    }
+
+    fn summary_start(items: &[Item]) -> (Option<usize>, usize) {
+        let last = items.iter().rposition(|i| !i.summary.is_empty());
+        let mut start = last.map_or(0, |i| i + 1);
+        if let Some(li) = last {
+            let kept = items[li].first_kept_entry;
+            if kept > 0 && kept < li {
+                start = kept;
+            }
+        }
+        (last, start)
+    }
+
+    /// Messages for the compactor plus their item indices and the item count.
+    pub fn compaction_input(&self) -> (Vec<ChatMessage>, Vec<usize>, usize) {
+        let items = conversation_items(&self.messages);
+        let (last, start) = Self::summary_start(items);
+        let mut messages = Vec::new();
+        let mut idx = Vec::new();
+        if let Some(li) = last {
+            messages.push(self.summary_message(&items[li]));
+            idx.push(li);
+        }
+        for (i, item) in items.iter().enumerate().skip(start) {
+            let Some(m) = &item.message else { continue };
+            if m.message.role == MessageRole::System {
+                continue;
+            }
+            let mut msg = m.message.clone();
+            msg.cost = 0.0;
+            msg.cache_control = false;
+            messages.push(msg);
+            idx.push(i);
+        }
+        (messages, idx, items.len())
+    }
+
+    pub fn get_messages(&self, a: &Agent) -> Vec<ChatMessage> {
+        self.get_messages_and_last_summary(a, &[]).0
+    }
+
+    pub fn get_messages_with_extras(&self, a: &Agent, extra: &[ChatMessage]) -> Vec<ChatMessage> {
+        self.get_messages_and_last_summary(a, extra).0
+    }
+
+    /// Go `getMessages`: invariant system prompts (cache checkpoint), turn
+    /// extras (second checkpoint), summary, conversation, then trimming,
+    /// truncation, normalization, sanitization and the tool-result cap.
+    pub fn get_messages_and_last_summary(
+        &self,
+        a: &Agent,
+        extra: &[ChatMessage],
+    ) -> (Vec<ChatMessage>, String) {
+        let mut messages = build_invariant_system_messages(a);
+        mark_last_cache_control(&mut messages);
+
+        let items = conversation_items(&self.messages);
+        let (last, start) = Self::summary_start(items);
+        let summary = last.map(|i| items[i].summary.clone()).unwrap_or_default();
+
+        if !extra.is_empty() {
+            let from = messages.len();
+            messages.extend(extra.iter().cloned());
+            mark_last_cache_control(&mut messages[from..]);
+        }
+        if let Some(li) = last {
+            messages.push(self.summary_message(&items[li]));
+        }
+        for item in items.iter().skip(start) {
+            if let Some(m) = &item.message {
+                if !is_usage_only_message(&m.message) {
+                    messages.push(m.message.clone());
+                }
+            }
+        }
+
+        if a.num_history_items() > 0 {
+            messages = trim_messages(messages, a.num_history_items() as usize);
+        }
+        if self.max_old_tool_call_tokens > 0 {
+            messages = truncate_old_tool_content(messages, self.max_old_tool_call_tokens as usize);
+        }
+        messages = normalize_message_content(messages);
+        messages = sanitize_tool_calls(messages);
+        if self.max_tool_result_tokens > 0 {
+            for m in &mut messages {
+                cap_tool_result_content(m, self.max_tool_result_tokens);
+            }
+        }
+        (messages, summary)
+    }
+}
+
+fn mark_last_cache_control(messages: &mut [ChatMessage]) {
+    if let Some(last) = messages.last_mut() {
+        last.cache_control = true;
+    }
+}
+
+fn agent_roster(agents: &[Arc<Agent>]) -> (String, String) {
+    let mut text = String::new();
+    let mut ids = Vec::new();
+    for a in agents {
+        text.push_str(&format!(
+            "Name: {} | Description: {}\n",
+            a.name(),
+            a.description()
+        ));
+        ids.push(a.name().to_string());
+    }
+    (text, ids.join(", "))
+}
+
+/// Go `buildInvariantSystemMessages`.
+pub fn build_invariant_system_messages(a: &Agent) -> Vec<ChatMessage> {
+    let mut out = Vec::new();
+    if a.has_sub_agents() {
+        let (text, ids) = agent_roster(a.sub_agents());
+        out.push(ChatMessage::system(format!(
+            "You are a multi-agent system, make sure to answer the user query in the most helpful way possible. You have access to these sub-agents:\n{text}\nIMPORTANT: You can ONLY transfer tasks to the agents listed above using their ID. The valid agent names are: {ids}. You MUST NOT attempt to transfer to any other agent IDs - doing so will cause system errors.\n\nIf you are the best to answer the question according to your description, you can answer it.\n\nIf another agent is better for answering the question according to its description, call `transfer_task` function to transfer the question to that agent using the agent's ID. When transferring, do not generate any text other than the function call.\n\nWhen the task involves files, always include their absolute paths in the `task` description (never just bare filenames). Sub-agents start in a fresh session and do not see the conversation history or files attached by the user, so a non-absolute path may resolve to the wrong file or force the sub-agent to scan the filesystem.\n\n"
+        )));
+    }
+    if !a.handoffs().is_empty() {
+        let (text, ids) = agent_roster(a.handoffs());
+        out.push(ChatMessage::system(format!(
+            "You are part of a multi-agent team. Your goal is to answer the user query in the most helpful way possible.\n\nAvailable agents in your team:\n{text}\nYou can hand off the conversation to any of these agents at any time by using the `handoff` function with their ID. The valid agent IDs are: {ids}.\n\nWhen to hand off:\n- If another agent's description indicates they are better suited for the current task or question\n- If the user explicitly asks for a specific agent\n- If you need specialized capabilities that another agent provides\n\nIf you are the best agent to handle the current request based on your capabilities, respond directly. When handing off to another agent, only handoff without talking about the handoff."
+        )));
+    }
+    if !a.instruction().is_empty() {
+        out.push(ChatMessage::system(a.instruction()));
+    }
+    out
+}
+
+/// Empty assistant turns kept only for accounting.
+pub fn is_usage_only_message(m: &ChatMessage) -> bool {
+    m.role == MessageRole::Assistant
+        && m.usage.is_some()
+        && m.content.trim().is_empty()
+        && m.multi_content.is_empty()
+        && m.tool_calls.is_empty()
+        && m.function_call.is_none()
+}
+
+/// Go `trimMessages`: keeps system and user messages, drops the oldest
+/// others, and drops tool results orphaned by a removed assistant turn.
+pub fn trim_messages(messages: Vec<ChatMessage>, max_items: usize) -> Vec<ChatMessage> {
+    let (system, conv): (Vec<_>, Vec<_>) = messages
+        .iter()
+        .cloned()
+        .partition(|m| m.role == MessageRole::System);
+    if conv.len() <= max_items {
+        return messages;
+    }
+    let to_remove = conv.len() - max_items;
+    let mut removed = HashSet::new();
+    let mut orphan_ids = HashSet::new();
+    for (i, m) in conv.iter().enumerate() {
+        if removed.len() >= to_remove {
+            break;
+        }
+        if m.role == MessageRole::User {
+            continue;
+        }
+        removed.insert(i);
+        if m.role == MessageRole::Assistant {
+            orphan_ids.extend(m.tool_calls.iter().map(|t| t.id.clone()));
+        }
+    }
+    let mut out = system;
+    for (i, m) in conv.into_iter().enumerate() {
+        if removed.contains(&i)
+            || (m.role == MessageRole::Tool && orphan_ids.contains(&m.tool_call_id))
+        {
+            continue;
+        }
+        out.push(m);
+    }
+    out
+}
+
+fn is_text_part(kind: Option<MessagePartType>) -> bool {
+    kind.is_none() || kind == Some(MessagePartType::Text)
+}
+
+/// Go `normalizeMessageContent`: drops whitespace-only non-tool messages and
+/// whitespace-only text parts.
+pub fn normalize_message_content(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut out = Vec::with_capacity(messages.len());
+    for mut m in messages {
+        if m.role == MessageRole::Tool {
+            out.push(m);
+            continue;
+        }
+        if !m.multi_content.is_empty() {
+            m.multi_content
+                .retain(|p| !(is_text_part(p.kind) && p.text.trim().is_empty()));
+            if m.multi_content.is_empty() {
+                continue;
+            }
+            out.push(m);
+            continue;
+        }
+        if m.content.trim().is_empty() && m.tool_calls.is_empty() && m.function_call.is_none() {
+            continue;
+        }
+        out.push(m);
+    }
+    out
+}
+
+/// Go `sanitizeToolCalls`: synthesizes missing tool results and drops
+/// orphaned or duplicate ones.
+pub fn sanitize_tool_calls(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut pending: Vec<ToolCall> = Vec::new();
+    let mut pending_ids: HashSet<String> = HashSet::new();
+    let mut result_ids: HashSet<String> = HashSet::new();
+
+    fn flush(
+        out: &mut Vec<ChatMessage>,
+        pending: &mut Vec<ToolCall>,
+        pids: &mut HashSet<String>,
+        rids: &mut HashSet<String>,
+    ) {
+        for tc in pending.drain(..) {
+            if !tc.id.is_empty() && !rids.contains(&tc.id) {
+                out.push(ChatMessage::tool_result(tc.id, "No result provided", true));
+            }
+        }
+        pids.clear();
+        rids.clear();
+    }
+
+    for m in messages {
+        match m.role {
+            MessageRole::Tool => {
+                if m.tool_call_id.is_empty()
+                    || !pending_ids.contains(&m.tool_call_id)
+                    || result_ids.contains(&m.tool_call_id)
+                {
+                    continue;
+                }
+                result_ids.insert(m.tool_call_id.clone());
+            }
+            MessageRole::Assistant if !m.tool_calls.is_empty() => {
+                flush(&mut out, &mut pending, &mut pending_ids, &mut result_ids);
+                pending = m.tool_calls.clone();
+                pending_ids.extend(
+                    pending
+                        .iter()
+                        .filter(|t| !t.id.is_empty())
+                        .map(|t| t.id.clone()),
+                );
+                out.push(m);
+                continue;
+            }
+            MessageRole::User | MessageRole::Assistant => {
+                flush(&mut out, &mut pending, &mut pending_ids, &mut result_ids)
+            }
+            MessageRole::System => {}
+        }
+        out.push(m);
+    }
+    flush(&mut out, &mut pending, &mut pending_ids, &mut result_ids);
+    out
+}
+
+/// ~4 chars per token (Go `approximateTokens`).
+pub fn approximate_tokens(s: &str) -> usize {
+    s.len() / 4
+}
+
+/// Replaces older tool results with a placeholder once the budget is spent.
+pub fn truncate_old_tool_content(
+    mut messages: Vec<ChatMessage>,
+    max_tokens: usize,
+) -> Vec<ChatMessage> {
+    if messages.is_empty() || max_tokens == 0 {
+        return messages;
+    }
+    let mut budget = max_tokens;
+    for m in messages.iter_mut().rev() {
+        if m.role == MessageRole::Tool {
+            let t = approximate_tokens(&m.content);
+            if budget >= t {
+                budget -= t;
+            } else {
+                m.content = TOOL_CONTENT_PLACEHOLDER.into();
+                budget = 0;
+            }
+        }
+    }
+    messages
+}
+
+fn tool_result_textual_bytes(m: &ChatMessage) -> usize {
+    let mut total = m.content.len();
+    let mut dup_seen = false;
+    for p in &m.multi_content {
+        if is_text_part(p.kind) {
+            if !dup_seen && p.text == m.content {
+                dup_seen = true;
+            } else {
+                total += p.text.len();
+            }
+        }
+    }
+    total
+}
+
+/// Go `capToolResultContent` (document parts not modelled in core).
+pub fn cap_tool_result_content(m: &mut ChatMessage, max_tokens: i32) {
+    if max_tokens <= 0 || m.role != MessageRole::Tool {
+        return;
+    }
+    let max_tokens = max_tokens as usize;
+    if tool_result_textual_bytes(m) / 4 <= max_tokens {
+        return;
+    }
+    let original = m.content.clone();
+    m.content = truncate_middle_out(&original, max_tokens);
+    let mut remaining = (max_tokens * 4).saturating_sub(m.content.len());
+    let mut synced = false;
+    for p in &mut m.multi_content {
+        if !is_text_part(p.kind) {
+            continue;
+        }
+        if !synced && p.text == original {
+            p.text = m.content.clone();
+            synced = true;
+        } else {
+            let kept = truncate_middle_out_bytes(&p.text, remaining);
+            remaining = remaining.saturating_sub(kept.len());
+            p.text = kept;
+        }
+    }
+}
+
+pub fn truncate_middle_out(content: &str, max_tokens: usize) -> String {
+    if max_tokens == 0 || approximate_tokens(content) <= max_tokens {
+        return content.to_string();
+    }
+    truncate_middle_out_bytes(content, max_tokens * 4)
+}
+
+/// Keeps head and tail within `budget` bytes on char boundaries.
+pub fn truncate_middle_out_bytes(content: &str, budget: usize) -> String {
+    if content.len() <= budget {
+        return content.to_string();
+    }
+    if let Some(keep) = budget
+        .checked_sub(TOOL_RESULT_TRUNCATION_MARKER.len())
+        .filter(|k| *k >= 2)
+    {
+        let (head, tail) = middle_out_cut(content, keep);
+        if head > 0 && tail < content.len() {
+            return format!(
+                "{}{TOOL_RESULT_TRUNCATION_MARKER}{}",
+                &content[..head],
+                &content[tail..]
+            );
+        }
+    }
+    let Some(keep) = budget.checked_sub(3) else {
+        return String::new();
+    };
+    let (head, tail) = middle_out_cut(content, keep);
+    format!("{}...{}", &content[..head], &content[tail..])
+}
+
+fn middle_out_cut(content: &str, keep: usize) -> (usize, usize) {
+    let mut head = keep.div_ceil(2);
+    while head > 0 && !content.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = content.len() - keep / 2;
+    while tail < content.len() && !content.is_char_boundary(tail) {
+        tail += 1;
+    }
+    (head, tail)
+}
+
+#[cfg(test)]
+mod tests;

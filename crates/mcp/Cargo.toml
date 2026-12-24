@@ -1,0 +1,47 @@
+[package]
+name = "ruagent-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ruagent-core.workspace = true
+ruagent-tools.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+rmcp = { version = "3.17.0", default-features = false, features = [
+    "base64",
+    "client",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+    "reqwest",
+] }
+base64 = "0.22"
+url = "2"
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tempfile.workspace = true
+rmcp = { version = "3.17.0", default-features = false, features = [
+    "base64",
+    "client",
+    "server",
+    "macros",
+    "transport-io",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+    "transport-streamable-http-server",
+    "reqwest",
+] }
+axum = "0.8"
+
+[[example]]
+name = "stdio_test_server"
+path = "examples/stdio_test_server.rs"

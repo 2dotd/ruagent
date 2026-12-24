@@ -1,0 +1,16 @@
+[package]
+name = "ruagent-teamloader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Sibling crates (config/configload/platform/model/tools/mcp/runtime/support)
+# are added as the loader is ported; only what compiles today is depended on.
+[dependencies]
+ruagent-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tempfile.workspace = true

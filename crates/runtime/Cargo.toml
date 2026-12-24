@@ -1,0 +1,29 @@
+[package]
+name = "ruagent-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ruagent-core.workspace = true
+ruagent-support.workspace = true
+ruagent-config.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json = { version = "1", features = ["raw_value"] }
+tokio.workspace = true
+tracing.workspace = true
+tokio-util.workspace = true
+uuid = { version = "1.10.0", features = ["v4"] }
+chrono = { version = "0.4.38", default-features = false, features = ["clock", "std", "serde"] }
+regex = "1.10.6"
+rand = "0.8.5"
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tempfile.workspace = true
+tokio = { version = "1", features = ["full", "test-util"] }
