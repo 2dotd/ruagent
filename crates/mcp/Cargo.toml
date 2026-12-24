@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 ruagent-core.workspace = true
 ruagent-tools.workspace = true
+ruagent-platform.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
@@ -25,6 +26,8 @@ rmcp = { version = "3.17.0", default-features = false, features = [
 ] }
 base64 = "0.22"
 url = "2"
+# Same major as rmcp's transport client.
+reqwest = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 pretty_assertions.workspace = true
@@ -34,6 +37,7 @@ rmcp = { version = "3.17.0", default-features = false, features = [
     "client",
     "server",
     "macros",
+    "elicitation",
     "transport-io",
     "transport-child-process",
     "transport-streamable-http-client-reqwest",
@@ -41,6 +45,8 @@ rmcp = { version = "3.17.0", default-features = false, features = [
     "reqwest",
 ] }
 axum = "0.8"
+wiremock = "0.6"
+tokio = { workspace = true, features = ["test-util"] }
 
 [[example]]
 name = "stdio_test_server"
