@@ -11,7 +11,8 @@ Frozen inputs: `ruagent_runtime::runtime::{Event, Runtime}` (docs/port/runtime.m
 | `pkg/api/types.go` | `api` | ported (wire types + 12 round-trip tests) |
 | `pkg/server` `server.go` (routes, handlers, auth/security middleware) | `server::{routes, handlers, security}` | in progress (security: url/mime/csrf/middleware + tests ported; routes/handlers todo) |
 | `pkg/httpsec` | `ruagent_support::httpsec` (qw-c3) | NOT owned here — coordinator decision: `LoopbackHost`/`ValidateListenerAuth`/`BearerAuth`/`ParseOrigins` come from `ruagent_support`; the routes/listen modules wire them through a seam |
-| `pkg/server` `session_manager.go`, `session_release.go` | `server::session_manager` | todo (blocked on runtime APIs — seam traits planned) |
+| `pkg/server` `session_manager.go`, `session_release.go` | `server::{session_manager, session_release, seams}` | in progress — slice 1 ported (manager core: event-log lifecycle, attach/detach, delete chain, recall, persistence; release: await_stream_idle/release_runtime/dispose_team; 6 seam traits). Slice 2: RunSession/CreateSession/Fork + model/safety/title mutators (blocked on qw-a1 teamloader) |
+| `pkg/server` seams (`eventmerge`, `sessiontitle`, `teamloader`, `newRuntime`, recall/elicitation-sink type assertions) | `server::seams` | seam traits + defaults (see §5); real impls land in their owning crates |
 | `pkg/server` `idempotency.go` | `server::idempotency` | ported (3 Go tests 1:1 + 4 edge cases = 7) |
 | `pkg/server` `eventlog.go` (per-session sequenced event log + replay) | `server::eventlog` | ported (12 tests) |
 | `pkg/server` `listen*.go` (TCP, unix socket, fd) | `server::listen` | todo |
@@ -69,11 +70,17 @@ Under `/api` (auth token + security middleware; `requireJSON` on bodies):
 - `security/mime`: full `ParseMediaType`/`FormatMediaType` port, every output cross-verified empirically against go1.26.1. Boundary deviation: Go operates on bytes, so non-UTF-8 parameters pass through lossily; the Rust port takes `&str` (UTF-8 by construction) and is lossy only at that boundary. `ContentLength = -1` (Go test's "unknown length" case) is not reproduced — `requireJSON` never reads the body, so the decision is identical.
 - `security` middleware: non-UTF-8 `Host` header reads as absent (fail-closed); Go's transport rejects such Host headers earlier with 400 (`httpguts.ValidHostHeader`), so reachable-request decisions are unchanged. `localhost` comparison is ASCII-insensitive (Go `strings.EqualFold` is Unicode-aware; non-ASCII "localhost" variants are not a realistic Host-header vector). echo's `DefaultHTTPErrorHandler` shape is reproduced: `{"message": msg}` JSON, and HEAD → status with no body (echo Issue #608).
 - axum layer order: the LAST `.layer()` is the outermost service (runs first). Pinned by `cross_origin_routes_force_post_check` (attacker origin + valid bearer must be 403, not 401 — CSRF before bearer, matching Go's middleware order).
+- `session_manager` locks: Go's `sync.Mutex` guards split by usage — `sm.mux`/`modelSwitch` are Tokio mutexes (held across async store I/O), `eventLogsMu`/`snapshotBoundary`/`titleMu` stay std mutexes (leaf, sync-only), and the `streaming` guard — which Go only ever acquires through TryLock in the manager — is an atomic `TryMutex`; its blocking `Lock` (external attachment holders only) yield-spins instead of parking an OS thread. Go's bare `rt.session`/`rt.cancel` fields (mutated under `modelSwitch`) are `StdMutex` slots on the Arc-shared `activeRuntimes` entry — same discipline, enforced by the type system; critical sections never await.
+- `session_manager`: `WaitReady`/`WaitStopped` report Go `ctx.Err()` as `ruagent_core::Error::Cancelled` (ruagent has no per-context error text); `WaitStopped`'s timeout keeps Go's exact text `timeout waiting for session %s to stop`. ruagent's `Store` trait is ctx-free, so manager methods that thread ctx in Go (`GetSession`, `deleteSession`, `updateActiveSession`) keep the parameter for API parity but do not pass it to the store.
+- `session_manager` recall pump: std lock guards are not `Send`, so the store update reads a snapshot clone of the live session (identical content); Go passes the live `*Session` pointer. `ChatMessage` has no `Recall` field yet (frozen crate, qw-d1), so the recall marker on a recalled message is not persisted (`recalled.Message.Recall = msg.Recall` has no Rust counterpart); the context flag rides on a seam-local `RecallFlag` until qw-d1 lands `runtime.WithRecall`.
+- `session_release`: Go's `defer recover()` around `rt.Close()` becomes a nested `tokio::spawn` whose JoinError panic branch logs the same way; `Close` runs in `spawn_blocking` (sync and may block on background agents) under `tokio::time::timeout` — on timeout the blocking task is detached and keeps running, exactly like Go's goroutine outliving the select. Tests use the real Tokio clock (Go's `Eventually` is wall-clock too; `spawn_blocking` is not governed by paused clocks).
+- `dispose_team`: Go also walks `t.linkedAgents`, `a.ForceHandoff()` and `a.ownedToolsets` (via `Agent.DisposableToolSets`); ruagent's `Agent`/`Team` do not expose those yet (qw-d1), so only the available agent/sub-agent/handoff graph is disposed. Rust `dispose` stops ALL leaf toolsets regardless of started state, so the Go test's `started == 1` assertion (Rust `Agent::tools()` does not start toolsets) is dropped; `stopped == 1` is still pinned.
+- `seams`: `RuntimeFactory` default fails closed ("not wired") — Go's nil `newRuntime` falls back to `runtime.New`, whose ruagent equivalent needs the teamloader pipeline (qw-a1) and elicitation/recall wiring (qw-d1). `EventMerger` default is identity passthrough (Go `eventmerge` not landed; `DEFAULT_COALESCE_WINDOW = 50ms` matches `eventmerge.DefaultWindow`). `TitlePlanner` default reports no eligible title (Go `sessiontitle.Prepare` → nil). `CommandResolver` default has no commands (Go `LookupSessionCommand` miss). `ServerRuntime::set_recall_handler` takes a future-returning handler (Go's `RecallHandler` is sync; recall delivery persists through the async store before the run starts).
 
 ## 6. Test ledger
 
 `pkg/api` has no Go tests; `api::tests` (12) are new round-trip/omitempty tests built from the Go tags.
-Ported so far (all verified with `cargo test --offline -p ruagent-server`, 78 passing total):
+Ported so far (all verified with `cargo test --offline -p ruagent-server`, 86 passing total):
 
 | Module | Rust tests | Go source |
 |---|---|---|
@@ -81,6 +88,7 @@ Ported so far (all verified with `cargo test --offline -p ruagent-server`, 78 pa
 | `eventlog` | 12 | `eventlog_test.go` (11 Go tests → 12 Rust) |
 | `idempotency` | 7 | `idempotency_test.go` (3) + 4 edge cases |
 | `source_loader` | 11 | `source_loader_test.go` (11 of 12; 1 pending teamloader seam) |
+| `session_release` | 8 | `session_release_test.go` (8 of 9; `TestRunSession_RecordsTeamForRelease` pending RunSession, slice 2) |
 | `security::url` | 11 | `net/url` (no Go tests ported; matrix built from `url_test.go` cases + empirical go1.26.1 cross-checks) |
 | `security::mime` | 11 | `mime` (no Go tests ported; every case cross-verified against real go1.26.1 output) |
 | `security::csrf` | 7 | `net/http/csrf.go` Check logic + `security_test.go` browser-mutation matrix at Check level |

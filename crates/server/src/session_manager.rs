@@ -1,0 +1,1424 @@
+//! Port of `pkg/server/session_manager.go` — slice 1: the manager core,
+//! event-log lifecycle, attach/detach, the delete chain and recall.
+//! `RunSession`/`CreateSession`/`ForkSession` and the model/safety/title
+//! mutators land in slice 2; the seams they need are declared in
+//! [`crate::seams`].
+//!
+//! Deviations (docs/port/server.md §5):
+//! - Go's unbuffered `streamChan` becomes an unbounded mpsc in the run path
+//!   (slice 2); backpressure semantics differ.
+//! - Go's synchronous `sync.Mutex` guards split by usage: `sm.mux` and
+//!   `modelSwitch` are held across async store I/O (Tokio mutexes), the
+//!   short critical sections (`eventLogsMu`, `snapshotBoundary`, `titleMu`)
+//!   stay std mutexes, and the `streaming` guard — which Go only ever
+//!   acquires through TryLock — is an atomic flag ([`TryMutex`]) whose
+//!   blocking `Lock` (external attachment holders only) yield-spins.
+//! - `WaitReady` reports Go `ctx.Err()` as [`ruagent_core::Error::Cancelled`]
+//!   (ruagent has no per-context error text).
+//! - The recall pump's session Store calls clone the session for the update
+//!   snapshot: std lock guards are not `Send`, and Go passes the live
+//!   pointer only to read it.
+//! - `ChatMessage` has no `Recall` field yet (frozen crate, qw-d1), so the
+//!   recall marker on a recalled message is not persisted (see
+//!   `recall_session`).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Once, RwLock};
+use std::time::Duration;
+
+use ruagent_configload::config::{RuntimeConfig, Sources};
+use ruagent_core::{Context, Error, Result};
+use ruagent_runtime::runtime::{Event, QueuedMessage};
+use ruagent_runtime::session::store::Store;
+use ruagent_runtime::session::{Message, Session, SharedSession};
+use ruagent_runtime::sessiontitle::Generator;
+use ruagent_runtime::team::Team;
+use tokio::sync::Mutex as TokioMutex;
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+
+use crate::eventlog::{EventLog, SeqEvent, DEFAULT_EVENT_LOG_CAPACITY};
+use crate::idempotency::IdempotencyCache;
+use crate::seams::{
+    self, DEFAULT_COALESCE_WINDOW, EventMerger, IdentityEventMerger, RuntimeFactory, ServerRuntime,
+};
+use crate::session_release::{RELEASE_STREAM_WAIT, await_stream_idle, release_runtime};
+use crate::source_loader::SourceLoader;
+
+/// Go sentinel errors (session_manager.go:1252-1257 and 2475). Fork/export
+/// sentinels (`ErrForkOutOfRange`, `ErrForkInSubSession`,
+/// `ErrInvalidWorkingDir`, `ErrModelSwitchingNotSupported`) join this enum
+/// in slice 2 with their CreateSession/Fork/model callers.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SessionError {
+    /// Go `ErrSessionBusy`.
+    #[error("session is already processing a request")]
+    SessionBusy,
+    /// Go `ErrAgentNotFound`.
+    #[error("agent source not found")]
+    AgentNotFound,
+    /// Go `ErrAgentSourceUnavailable`.
+    #[error("agent source unavailable")]
+    AgentSourceUnavailable,
+    /// Go `ErrSessionNotRunning`.
+    #[error("session not found or not running")]
+    SessionNotRunning,
+}
+
+fn err_session_not_running() -> Error {
+    Error::Other(SessionError::SessionNotRunning.into())
+}
+
+/// Go `errors.Is(err, ErrSessionBusy/ErrAgentNotFound/…)` for the sentinels
+/// above.
+pub fn is_session_error(err: &Error, kind: SessionError) -> bool {
+    match err {
+        Error::Other(e) => e.downcast_ref::<SessionError>() == Some(&kind),
+        _ => false,
+    }
+}
+
+/// Go `concurrent.Map` (pkg/concurrent): a mutex-guarded map with
+/// Load/Store/Delete/LoadOrStore/Range. `Range` iterates a snapshot so a
+/// callback may re-enter the same map (Go's Range body does).
+pub(crate) struct SyncMap<K, V> {
+    map: StdMutex<HashMap<K, V>>,
+}
+
+impl<K, V> Default for SyncMap<K, V> {
+    fn default() -> Self {
+        Self {
+            map: StdMutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<K: Send + Eq + std::hash::Hash + Clone, V: Send + Clone> SyncMap<K, V> {
+    /// Go `Map.Load`. Lookups take any `Q` the key borrows as (Go's map is
+    /// `map[string]V`, so callers pass `&str` against `String` keys).
+    pub(crate) fn load<Q>(&self, k: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: ?Sized + std::hash::Hash + Eq,
+    {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(k)
+            .cloned()
+    }
+    /// Go `Map.Store`.
+    pub(crate) fn store(&self, k: K, v: V) {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).insert(k, v);
+    }
+    /// Go `Map.Delete`.
+    pub(crate) fn delete<Q>(&self, k: &Q)
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: ?Sized + std::hash::Hash + Eq,
+    {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).remove(k);
+    }
+    /// Go `Map.LoadOrStore`: the existing value when present (`true`), else
+    /// the stored one (`false`).
+    #[allow(dead_code)] // consumed by slice 2 (RunSession / model switch)
+    pub(crate) fn load_or_store(&self, k: K, v: V) -> (V, bool) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&k) {
+            return (existing.clone(), true);
+        }
+        map.insert(k.clone(), v.clone());
+        (v, false)
+    }
+    /// Go `Map.Range`: stop when `f` returns false.
+    #[allow(dead_code)] // consumed by slice 2/3 (GetActiveSessions / routes)
+    pub(crate) fn range(&self, mut f: impl FnMut(&K, &V) -> bool) {
+        let snapshot: Vec<(K, V)> = self
+            .map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, v) in snapshot {
+            if !f(&k, &v) {
+                break;
+            }
+        }
+    }
+}
+
+/// Go `sync.Mutex` used exclusively through TryLock/Unlock for the streaming
+/// guard: an atomic flag reproduces that exactly. Go's blocking `Lock` on
+/// this mutex is only used by external stream holders
+/// ([`RuntimeAttachment::lock`]), which yield-spin here instead of parking an
+/// OS thread (documented deviation).
+pub(crate) struct TryMutex {
+    held: AtomicBool,
+}
+
+impl TryMutex {
+    fn new() -> Self {
+        Self {
+            held: AtomicBool::new(false),
+        }
+    }
+    /// Go `sync.Mutex.TryLock`.
+    pub(crate) fn try_lock(&self) -> bool {
+        !self.held.swap(true, Ordering::AcqRel)
+    }
+    /// Go `sync.Mutex.Lock` (yield-spin; see type docs).
+    pub(crate) async fn lock(&self) {
+        loop {
+            if self.try_lock() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+    /// Go `sync.Mutex.Unlock`.
+    pub(crate) fn unlock(&self) {
+        self.held.store(false, Ordering::Release);
+    }
+}
+
+/// Go `activeRuntimes` title-job state (`titleMu` + titleJobID/titleJobCancel/
+/// titleJobInitial).
+#[derive(Default)]
+struct TitleJob {
+    id: u64,
+    cancel: Option<CancellationToken>,
+    initial: bool,
+}
+
+/// Go `activeRuntimes` (session_manager.go:39).
+pub(crate) struct ActiveRuntimes {
+    /// Go `mcpApps`.
+    #[allow(dead_code)] // consumed by RunSession (slice 2)
+    pub(crate) mcp_apps: bool,
+    pub(crate) runtime: Arc<dyn ServerRuntime>,
+    /// Go `team`: the team the server built for this runtime (RunSession),
+    /// stopped on deletion. None for attached runtimes: their embedder owns
+    /// the team.
+    pub(crate) team: Option<Team>,
+    /// Go `done`: closed when the session is deleted/detached. None for
+    /// sessions without lifetime tracking (server-owned).
+    pub(crate) done: Option<CancellationToken>,
+    /// Go `cancel`. StdMutex: Go mutates the bare field under modelSwitch;
+    /// entries are Arc-shared, so the slot is guarded instead (critical
+    /// sections never await — leaf in the lock order).
+    pub(crate) cancel: StdMutex<Option<CancellationToken>>,
+    /// Go `session`: the actual session object used by the runtime.
+    /// StdMutex for the same reason as `cancel`.
+    pub(crate) session: StdMutex<Option<SharedSession>>,
+    /// Go `titleGen`: title generator (includes fallback models).
+    #[allow(dead_code)] // consumed by RunSession/title jobs (slice 2)
+    pub(crate) title_gen: Option<Generator>,
+
+    /// Go `snapshotBoundary`: separates idle snapshot ownership from live
+    /// turn state.
+    pub(crate) snapshot_boundary: StdMutex<()>,
+    /// Go `streaming`: held while a RunStream is in progress; serialises
+    /// concurrent requests.
+    pub(crate) streaming: TryMutex,
+    /// Go `modelSwitch`: serialises model changes with manager-owned session
+    /// persistence. Held across async store I/O, hence a Tokio mutex.
+    pub(crate) model_switch: TokioMutex<()>,
+    /// Go `titleMu` + titleJobID/titleJobCancel/titleJobInitial.
+    title_state: StdMutex<TitleJob>,
+    /// Go `deleting`: set before deletion waits for an in-flight model
+    /// transaction.
+    pub(crate) deleting: AtomicBool,
+    /// Go `closing`: set when the owning view detached; the entry stays
+    /// registered until the stream releases streaming (see
+    /// [`RuntimeAttachment::detach`]).
+    pub(crate) closing: AtomicBool,
+}
+
+impl ActiveRuntimes {
+    /// Go builds these as struct literals with zero values for the omitted
+    /// fields; the constructor keeps the manager and test literals short.
+    pub(crate) fn new(
+        runtime: Arc<dyn ServerRuntime>,
+        team: Option<Team>,
+        done: Option<CancellationToken>,
+        cancel: Option<CancellationToken>,
+        session: Option<SharedSession>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            mcp_apps: false,
+            runtime,
+            team,
+            done,
+            cancel: StdMutex::new(cancel),
+            session: StdMutex::new(session),
+            title_gen: None,
+            snapshot_boundary: StdMutex::new(()),
+            streaming: TryMutex::new(),
+            model_switch: TokioMutex::new(()),
+            title_state: StdMutex::new(TitleJob::default()),
+            deleting: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+        })
+    }
+
+    /// Go reads/writes `rt.session` and `rt.cancel` as bare fields under
+    /// modelSwitch; the Arc-shared entry keeps them in StdMutex slots.
+    /// Go `rt.session` read: the live session handle once the runtime has
+    /// one (set before the first persist; Go reuses it across requests).
+    pub(crate) fn session_handle(&self) -> Option<SharedSession> {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Go `rt.session = sess` (recall pump; RunSession in slice 2).
+    pub(crate) fn set_session(&self, sess: SharedSession) {
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(sess);
+    }
+
+    /// Go pointer identity `rt.session != sess` (updateActiveSession).
+    pub(crate) fn session_is(&self, other: &SharedSession) -> bool {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, other))
+    }
+
+    /// Go `rt.cancel` read: the runtime's cancellation signal.
+    pub(crate) fn cancel_token(&self) -> Option<CancellationToken> {
+        self.cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Go `rt.cancel = cancel` (recall pump; RunSession in slice 2).
+    pub(crate) fn set_cancel(&self, cancel: CancellationToken) {
+        *self.cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel);
+    }
+
+    /// Go `activeRuntimes.startTitleJob`.
+    #[allow(dead_code)] // RunSession (slice 2)
+    fn start_title_job(&self, parent_ctx: &Context, is_initial: bool) -> Option<(Context, u64)> {
+        let mut st = self.title_state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.cancel.is_some() {
+            return None;
+        }
+        st.id += 1;
+        // Go: jobCtx, cancel := context.WithCancel(parentCtx)
+        let job_ctx = parent_ctx.child();
+        let cancel = job_ctx.cancel.clone();
+        st.cancel = Some(cancel);
+        st.initial = is_initial;
+        Some((job_ctx, st.id))
+    }
+
+    /// Go `activeRuntimes.finishTitleJob`.
+    #[allow(dead_code)] // RunSession (slice 2)
+    fn finish_title_job(&self, job_id: u64) {
+        let mut st = self.title_state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.id == job_id {
+            st.cancel = None;
+            st.initial = false;
+        }
+    }
+
+    /// Go `activeRuntimes.cancelTitleJob`: the cancel fires outside the
+    /// lock, like Go.
+    fn cancel_title_job(&self) {
+        let cancel = {
+            let mut st = self.title_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.initial = false;
+            st.cancel.take()
+        };
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
+    }
+
+    /// Go `activeRuntimes.hasInitialTitleJob`.
+    #[allow(dead_code)] // RunSession (slice 2)
+    fn has_initial_title_job(&self) -> bool {
+        let st = self.title_state.lock().unwrap_or_else(|e| e.into_inner());
+        st.cancel.is_some() && st.initial
+    }
+}
+
+/// Go `EventSource` (session_manager.go:193): pushes session events to
+/// `send` for the lifetime of `ctx`. The callback is invoked from request
+/// tasks (e.g. an SSE handler), so it must be safe to call concurrently
+/// across requests.
+pub type EventSource = Arc<dyn Fn(Context, SendFn) + Send + Sync>;
+
+/// Go's `send func(any)` argument (the event log's append).
+pub type SendFn = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// Go `FollowUpInjector` (session_manager.go:199): delivers a follow-up or
+/// idle recall message to the session's owner as if a user had submitted it,
+/// starting a real turn.
+pub type FollowUpInjector = Arc<dyn Fn(Context, String) + Send + Sync>;
+
+/// Go `SessionManagerOpt` (session_manager.go:202).
+pub type SessionManagerOpt = Box<dyn FnOnce(&mut SessionManager) + Send>;
+
+/// Go `WithSessionWorkingDirRoot` (session_manager.go:211): confines the
+/// working_dir accepted by CreateSession (POST /api/sessions) to `root`.
+/// Empty (the default) keeps the API unrestricted. Consumed in slice 2.
+pub fn with_session_working_dir_root(root: impl Into<String>) -> SessionManagerOpt {
+    // Own the root before boxing: the opt must be 'static + Send.
+    let root = root.into();
+    Box::new(move |sm: &mut SessionManager| {
+        sm.session_working_dir_root = root;
+    })
+}
+
+/// Go `WithStreamCoalesceWindow` (session_manager.go:222): how long
+/// streaming deltas are held back so consecutive ones can be sent as a
+/// single SSE event. Zero or negative sends one event per delta. Defaults
+/// to [`DEFAULT_COALESCE_WINDOW`] (Go `eventmerge.DefaultWindow`).
+pub fn with_stream_coalesce_window(window: Duration) -> SessionManagerOpt {
+    Box::new(move |sm: &mut SessionManager| {
+        sm.stream_coalesce_window = window;
+    })
+}
+
+/// Go `pumpedEventLog` (session_manager.go:278): couples an event log with
+/// the pump that feeds it from a registered [`EventSource`]. `cancel` stops
+/// the pump (registered sources) or closes the log (lazy logs); the log keeps
+/// buffering events for the session's lifetime so reconnecting clients can
+/// replay.
+pub(crate) struct PumpedEventLog {
+    pub(crate) log: Arc<EventLog<Event>>,
+    pub(crate) cancel: Arc<dyn Fn() + Send + Sync>,
+    /// Go `lazy`: marks a log created on demand by `ensure_event_log` — ring
+    /// buffer only, no pump. [`SessionManager::register_event_source`] adopts
+    /// such a log instead of clobbering it.
+    pub(crate) lazy: bool,
+}
+
+/// SessionManager manages sessions for the HTTP API server and the --listen
+/// control plane.
+///
+/// Go `SessionManager` (session_manager.go:102).
+pub struct SessionManager {
+    #[allow(dead_code)] // MCP-apps mode routing (slice 2)
+    mcp_apps: bool,
+    pub(crate) runtime_sessions: SyncMap<String, Arc<ActiveRuntimes>>,
+    pub(crate) deleted_sessions: SyncMap<String, Arc<ActiveRuntimes>>,
+    pub(crate) event_logs: SyncMap<String, Arc<PumpedEventLog>>,
+    session_store: Arc<dyn Store>,
+    /// Go `Sources`: the wrapped (refreshing) sources. Consumed by
+    /// runtimeForSession (slice 2).
+    #[allow(dead_code)]
+    sources: Sources,
+
+    #[allow(dead_code)] // consumed by runtimeForSession (slice 2)
+    run_config: RuntimeConfig,
+
+    /// Go `sessionWorkingDirRoot` (see `with_session_working_dir_root`).
+    /// Consumed by CreateSession (slice 2).
+    #[allow(dead_code)]
+    session_working_dir_root: String,
+
+    /// Go `newRuntime` (test seam): replaces the runtime constructor in
+    /// runtimeForSession. Consumed in slice 2.
+    #[allow(dead_code)]
+    new_runtime: Option<Arc<dyn RuntimeFactory>>,
+
+    /// Go `beforeRunModelSwitch`: test seam for the RunSession lock
+    /// boundary (slice 2).
+    #[allow(dead_code)]
+    before_run_model_switch: Option<Arc<dyn Fn() + Send + Sync>>,
+
+    /// Go `beforePersistActiveSession`: test seam for the persistence lock
+    /// boundary.
+    before_persist_active_session: Option<Arc<dyn Fn() + Send + Sync>>,
+
+    #[allow(dead_code)] // refresh loop (slice 2+)
+    refresh_interval: Duration,
+
+    /// Go `streamCoalesceWindow`: merges streaming deltas served over HTTP;
+    /// zero disables merging.
+    stream_coalesce_window: Duration,
+
+    /// Seam for Go's package-level `eventmerge.Coalesce` (not landed);
+    /// identity passthrough until it is (see [`crate::seams`]).
+    event_merger: Arc<dyn EventMerger>,
+
+    mux: TokioMutex<()>,
+
+    /// Go `eventLogsMu`: serialises event-log lifecycle transitions
+    /// (ensureEventLog, RegisterEventSource, dropEventLog) together with
+    /// `deletedEventLogs`. Reads of `eventLogs` stay lock-free. Leaf lock:
+    /// `mux` may be held when acquiring it, never the reverse.
+    event_logs_mu: StdMutex<()>,
+
+    /// Go `deletedEventLogs`: tombstones deleted session IDs so a stale
+    /// elicitation-sink closure cannot lazily recreate an event log
+    /// (#3584 review). Permanent: session IDs are never reused.
+    deleted_event_logs: StdMutex<HashSet<String>>,
+
+    /// Go `eventLogLastSeq`: remembers the last sequence number each
+    /// session's detached event log reached, so a same-ID reattachment
+    /// continues the numbering (#4909 review). Dropped with the session
+    /// (dropEventLog).
+    event_log_last_seq: StdMutex<HashMap<String, u64>>,
+
+    /// Go `sessionReady` + `sessionReadyOnce`.
+    session_ready: CancellationToken,
+    session_ready_once: Once,
+
+    /// Go `pendingSafetyDefaults` (see session_manager.go:176). Consumed by
+    /// applyAuthorSafetyDefault (slice 2); deletion clears it (slice 1).
+    #[allow(dead_code)]
+    pending_safety_defaults: SyncMap<String, ()>,
+
+    /// Go `followUpInjectors` (session_manager.go:178).
+    pub(crate) follow_up_injectors: SyncMap<String, FollowUpInjector>,
+
+    /// Go `followUpKeys` (session_manager.go:184): deduplicates follow-up
+    /// requests per session by Idempotency-Key. Consumed by
+    /// FollowUpSession (slice 2); deletion/detach clear it (slice 1).
+    #[allow(dead_code)]
+    follow_up_keys: SyncMap<String, Arc<IdempotencyCache>>,
+}
+
+/// Go `NewSessionManager` (session_manager.go:229).
+///
+/// Deviation: async — Go's `newSourceLoader` starts a goroutine, ruagent's
+/// [`SourceLoader::new`] performs the initial load inline.
+pub async fn new_session_manager(
+    ctx: &Context,
+    sources: Sources,
+    session_store: Arc<dyn Store>,
+    refresh_interval: Duration,
+    run_config: RuntimeConfig,
+    opts: Vec<SessionManagerOpt>,
+) -> Arc<SessionManager> {
+    // Go: loaders[name] = newSourceLoader(ctx, source, refreshInterval)
+    let mut loaders: Sources = Sources::new();
+    for (name, source) in sources {
+        let loader = SourceLoader::new(ctx, source, refresh_interval).await;
+        loaders.insert(name, loader);
+    }
+
+    let mut sm = SessionManager {
+        mcp_apps: false,
+        runtime_sessions: SyncMap::default(),
+        deleted_sessions: SyncMap::default(),
+        event_logs: SyncMap::default(),
+        session_store,
+        sources: loaders,
+        run_config,
+        session_working_dir_root: String::new(),
+        new_runtime: None,
+        before_run_model_switch: None,
+        before_persist_active_session: None,
+        refresh_interval,
+        stream_coalesce_window: DEFAULT_COALESCE_WINDOW,
+        event_merger: Arc::new(IdentityEventMerger),
+        mux: TokioMutex::new(()),
+        event_logs_mu: StdMutex::new(()),
+        deleted_event_logs: StdMutex::new(HashSet::new()),
+        event_log_last_seq: StdMutex::new(HashMap::new()),
+        session_ready: CancellationToken::new(),
+        session_ready_once: Once::new(),
+        pending_safety_defaults: SyncMap::default(),
+        follow_up_injectors: SyncMap::default(),
+        follow_up_keys: SyncMap::default(),
+    };
+
+    for opt in opts {
+        opt(&mut sm);
+    }
+
+    Arc::new(sm)
+}
+
+impl SessionManager {
+    /// Go `markReady`.
+    fn mark_ready(&self) {
+        self.session_ready_once
+            .call_once(|| self.session_ready.cancel());
+    }
+
+    /// Go `WaitReady` (session_manager.go:265): blocks until at least one
+    /// session has been attached or created, or ctx is cancelled.
+    pub async fn wait_ready(&self, ctx: &Context) -> Result<()> {
+        tokio::select! {
+            _ = self.session_ready.cancelled() => Ok(()),
+            _ = ctx.cancelled() => Err(Error::Cancelled),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Event-log lifecycle (session_manager.go:314-506, 658-669).
+    // -----------------------------------------------------------------------
+
+    /// Go `RegisterEventSource` (session_manager.go:314): attaches an event
+    /// source for `session_id` and immediately starts pumping its events
+    /// into a per-session event log.
+    ///
+    /// A lazily-created log that already exists is adopted rather than
+    /// replaced: its buffered events, sequence numbers and connected
+    /// listeners all survive, and only the lifetime owner changes. The pump
+    /// runs for the session's lifetime (until DeleteSession or the source
+    /// returns), buffering events even when no client is connected.
+    ///
+    /// Registering for a deleted session is a no-op: the registration is
+    /// serialised with dropEventLog under `event_logs_mu` and gated on the
+    /// `deleted_event_logs` tombstone, so a registration racing
+    /// DeleteSession/BatchDeleteSessions can neither store a log nobody will
+    /// ever tear down nor start a pump for a session that is gone — `src` is
+    /// never invoked. The pump context is only created after the tombstone
+    /// check, so a rejected registration leaves nothing behind.
+    pub fn register_event_source(&self, session_id: &str, src: EventSource) {
+        let _guard = self.event_logs_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if self
+            .deleted_event_logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(session_id)
+        {
+            return;
+        }
+        // Continue the sequence of the session's previous log, if it had
+        // one: a reattached session must not restart a reconnecting
+        // client's cursor.
+        let mut start_seq = self
+            .event_log_last_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .copied()
+            .unwrap_or(0);
+        let mut log: Option<Arc<EventLog<Event>>> = None;
+        if let Some(pe) = self.event_logs.load(session_id) {
+            if pe.lazy {
+                log = Some(pe.log.clone());
+            } else {
+                let seq = pe.log.last_seq();
+                if seq > start_seq {
+                    start_seq = seq;
+                }
+            }
+        }
+        let log =
+            log.unwrap_or_else(|| Arc::new(EventLog::new_at(DEFAULT_EVENT_LOG_CAPACITY, start_seq)));
+        // Go: pumpCtx, cancel := context.WithCancel(context.Background())
+        let token = CancellationToken::new();
+        let mut pump_ctx = Context::background();
+        pump_ctx.cancel = token.clone();
+        let log_for_pump = log.clone();
+        let send: SendFn = Arc::new(move |ev: Event| log_for_pump.append(ev));
+        let log_for_close = log.clone();
+        self.event_logs.store(
+            session_id.to_string(),
+            Arc::new(PumpedEventLog {
+                log,
+                cancel: Arc::new(move || token.cancel()),
+                lazy: false,
+            }),
+        );
+
+        // Go: go func() { defer log.close("session ended"); src(pumpCtx, log.append) }()
+        tokio::spawn(async move {
+            src(pump_ctx, send);
+            log_for_close.close("session ended");
+        });
+    }
+
+    /// Go `HasEventSource` (session_manager.go:345).
+    pub fn has_event_source(&self, session_id: &str) -> bool {
+        self.event_logs.load(session_id).is_some()
+    }
+
+    /// Go `ensureEventLog` (session_manager.go:376): returns the session's
+    /// log, creating a bare one (ring buffer only, no pump) if none is
+    /// registered yet. An existing log is always reused, never replaced.
+    ///
+    /// Returns None — and creates nothing — once the session has been
+    /// deleted: creation is serialised with dropEventLog under
+    /// `event_logs_mu` and gated on the tombstone, so a stale
+    /// elicitation-sink closure cannot resurrect a log for a session whose
+    /// runtime is gone (#3584 review). The lock-free fast path is safe
+    /// without the tombstone check: a log that deletion is concurrently
+    /// tearing down is closed before it is removed, and appends to a closed
+    /// log are no-ops.
+    pub(crate) fn ensure_event_log(&self, session_id: &str) -> Option<Arc<PumpedEventLog>> {
+        if let Some(pe) = self.event_logs.load(session_id) {
+            return Some(pe);
+        }
+
+        let _guard = self.event_logs_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if self
+            .deleted_event_logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(session_id)
+        {
+            return None;
+        }
+        if let Some(pe) = self.event_logs.load(session_id) {
+            return Some(pe);
+        }
+        let start_seq = self
+            .event_log_last_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .copied()
+            .unwrap_or(0);
+        let log = Arc::new(EventLog::new_at(DEFAULT_EVENT_LOG_CAPACITY, start_seq));
+        let log_close = log.clone();
+        // Go: cancel closes the log instead of being a no-op — there is no
+        // external source pump to stop, but DeleteSession/BatchDeleteSessions
+        // call pe.cancel() unconditionally expecting it to end the log's
+        // lifetime; a no-op would leave a connected SSE request blocked
+        // forever after deletion.
+        let pe = Arc::new(PumpedEventLog {
+            log,
+            cancel: Arc::new(move || log_close.close("session ended")),
+            lazy: true,
+        });
+        self.event_logs.store(session_id.to_string(), pe.clone());
+        Some(pe)
+    }
+
+    /// Go `dropEventLog` (session_manager.go:400): tombstones `session_id`
+    /// and tears down its event log, if any. Serialised with
+    /// ensureEventLog/RegisterEventSource under `event_logs_mu` so that once
+    /// it returns, no event log for the session exists or can ever be
+    /// created again. Callers may hold `mux`.
+    fn drop_event_log(&self, session_id: &str) {
+        let _guard = self.event_logs_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.deleted_event_logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id.to_string());
+        self.event_log_last_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+        if let Some(pe) = self.event_logs.load(session_id) {
+            (pe.cancel)();
+            self.event_logs.delete(session_id);
+        }
+    }
+
+    /// Go `detachEventLog` (session_manager.go:658): removes the session's
+    /// event log without marking the session as deleted, so a later
+    /// AttachRuntime can register a fresh one. The log's last sequence number
+    /// is remembered so a same-ID reattachment continues the numbering.
+    fn detach_event_log(&self, session_id: &str) {
+        let _guard = self.event_logs_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pe) = self.event_logs.load(session_id) {
+            self.event_log_last_seq
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session_id.to_string(), pe.log.last_seq());
+            (pe.cancel)();
+            self.event_logs.delete(session_id);
+        }
+    }
+
+    /// Go `appendSessionEvent` (session_manager.go:414): appends `event` to
+    /// the session's event log, creating it on demand if this is the first
+    /// out-of-band event. Events for a deleted session are dropped.
+    pub(crate) fn append_session_event(&self, session_id: &str, event: Event) {
+        if let Some(pe) = self.ensure_event_log(session_id) {
+            pe.log.append(event);
+        }
+    }
+
+    /// Go `appendTitleEvent` (session_manager.go:421): only API-owned
+    /// runtimes may create a replay log; attached views own their log's
+    /// lifetime.
+    #[allow(dead_code)] // RunSession/title jobs (slice 2)
+    pub(crate) fn append_title_event(&self, rs: &ActiveRuntimes, id: &str, event: Event) {
+        if rs.done.is_none() {
+            self.append_session_event(id, event);
+        } else if let Some(pe) = self.event_logs.load(id) {
+            pe.log.append(event);
+        }
+    }
+
+    /// Go `sessionElicitationSink` (session_manager.go:437): the
+    /// OnElicitationRequest handler runtimeForSession registers on every
+    /// API/server-created runtime — it appends the event to the session's
+    /// (lazily created) event log, giving out-of-band elicitations
+    /// (chiefly from detached background jobs) a session-scoped route to any
+    /// client streaming GET /api/sessions/:id/events, instead of the runtime
+    /// treating an absent sink as "no UI" and auto-declining (#3584).
+    pub fn session_elicitation_sink(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Arc<dyn Fn(Event) + Send + Sync> {
+        let sm = self.clone();
+        let id = session_id.to_string();
+        Arc::new(move |ev: Event| sm.append_session_event(&id, ev))
+    }
+
+    /// Go `LastEventSeq` (session_manager.go:459): the most recent event
+    /// sequence number for the session, so a snapshot can advertise the
+    /// exact point from which a client should tail. (0, false) when no
+    /// event log exists.
+    pub fn last_event_seq(&self, session_id: &str) -> (u64, bool) {
+        match self.event_logs.load(session_id) {
+            Some(pe) => (pe.log.last_seq(), true),
+            None => (0, false),
+        }
+    }
+
+    /// Go `StreamEvents` (session_manager.go:499): replays and tails the
+    /// events buffered for the session, calling `send` for each one with its
+    /// sequence number. With `since`, only events newer than `since` are
+    /// replayed before tailing. Blocks until ctx is cancelled, the session
+    /// is deleted, or the source ends. Returns false when no event log is
+    /// registered.
+    pub async fn stream_events(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        since: Option<u64>,
+        mut send: impl FnMut(SeqEvent<Event>),
+    ) -> bool {
+        match self.event_logs.load(session_id) {
+            Some(pe) => {
+                pe.log.stream(ctx, since, &mut send).await;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Go `RegisterFollowUpInjector` (session_manager.go:471): registers
+    /// `fn` as the follow-up delivery path for an attached session.
+    pub fn register_follow_up_injector(&self, session_id: &str, fn_: FollowUpInjector) {
+        self.follow_up_injectors.store(session_id.to_string(), fn_);
+    }
+
+    // -----------------------------------------------------------------------
+    // Recall (session_manager.go:479-491, 1659-1740).
+    // -----------------------------------------------------------------------
+
+    /// Go `registerRecallHandler` (session_manager.go:479). Go resolves an
+    /// optional `recallHandlerSetter` interface; every [`ServerRuntime`]
+    /// carries `set_recall_handler` (default no-op for runtimes without the
+    /// capability), so registration always happens and unsupported runtimes
+    /// ignore it — the same outcome as Go's failed assertion.
+    fn register_recall_handler(self: &Arc<Self>, session_id: &str, rt: &Arc<dyn ServerRuntime>) {
+        let sm = self.clone();
+        let sid = session_id.to_string();
+        rt.set_recall_handler(Some(Arc::new(move |ctx: Context, msg: QueuedMessage| {
+            let sm = sm.clone();
+            let sid = sid.clone();
+            Box::pin(async move {
+                match sm.recall_session(&ctx, &sid, msg).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!(
+                            session_id = %sid,
+                            error = %e,
+                            "Failed to handle tool recall"
+                        );
+                        false
+                    }
+                }
+            })
+        })));
+    }
+
+    /// Go `recallSession` (session_manager.go:1659).
+    pub async fn recall_session(
+        self: &Arc<Self>,
+        ctx: &Context,
+        session_id: &str,
+        msg: QueuedMessage,
+    ) -> Result<()> {
+        if let Some(inject) = self.follow_up_injectors.load(session_id) {
+            inject(seams::with_recall(ctx, msg.recall), msg.content.clone());
+            return Ok(());
+        }
+
+        let Some(rt) = self.runtime_sessions.load(session_id) else {
+            return Err(err_session_not_running());
+        };
+        if rt.closing.load(Ordering::Acquire) {
+            return Err(err_session_not_running());
+        }
+        // Go: snapshotBoundary.Lock(); acquired := streaming.TryLock();
+        // snapshotBoundary.Unlock()
+        let acquired = {
+            let _boundary = rt
+                .snapshot_boundary
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            rt.streaming.try_lock()
+        };
+        if !acquired {
+            return rt.runtime.steer(ctx, msg);
+        }
+
+        // Go: runCtx, runCancel := context.WithCancel(context.WithoutCancel(ctx))
+        let run_ctx = ctx.without_cancel().child();
+        let run_cancel = run_ctx.cancel.clone();
+
+        let model_switch = rt.model_switch.lock().await;
+        if !self.runtime_active(session_id, &rt) {
+            drop(model_switch);
+            self.unlock_stream(session_id, &rt).await;
+            run_cancel.cancel();
+            return Err(err_session_not_running());
+        }
+        let sess = match rt.session_handle() {
+            Some(sess) => sess,
+            None => match self.session_store.get_session(session_id).await {
+                Ok(sess) => Arc::new(RwLock::new(sess)),
+                Err(e) => {
+                    drop(model_switch);
+                    self.unlock_stream(session_id, &rt).await;
+                    run_cancel.cancel();
+                    return Err(e);
+                }
+            },
+        };
+        {
+            let mut guard = sess.write().unwrap_or_else(|e| e.into_inner());
+            let recalled = Message::user(msg.content.clone());
+            // Go: recalled.Message.Recall = msg.Recall — ruagent's
+            // ChatMessage has no Recall field yet (frozen crate, qw-d1);
+            // documented deviation.
+            guard.add_message(recalled);
+        }
+        // Go passes the live *Session to UpdateSession; std guards are not
+        // Send, so the update reads a snapshot clone (identical content).
+        let snapshot = sess.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Err(e) = self.session_store.update_session(&snapshot).await {
+            drop(model_switch);
+            self.unlock_stream(session_id, &rt).await;
+            run_cancel.cancel();
+            return Err(e);
+        }
+        rt.set_session(sess.clone());
+        // Same rule as RunSession: never clobber an attached runtime's
+        // attach-lifetime cancel with a per-stream cancel.
+        if rt.done.is_none() {
+            rt.set_cancel(run_cancel.clone());
+        }
+        drop(model_switch);
+
+        self.ensure_event_log(session_id);
+        let skip_mirrored_elicitation = rt.runtime.mirrors_elicitation_on_run_stream();
+
+        let sm = self.clone();
+        let rt = rt.clone();
+        let sid = session_id.to_string();
+        let outer_ctx = ctx.clone();
+        tokio::spawn(async move {
+            // Go: defer rt.unlockStream(...); defer runCancel() — LIFO, so
+            // persist (body) runs first, then runCancel, then unlockStream.
+            // Merge before appending so replay sequence numbers name merged
+            // events. The log must still get the events emitted while the
+            // run is torn down, hence the uncancelled context.
+            let mut stream = sm.event_merger.coalesce(
+                run_ctx.without_cancel(),
+                rt.runtime.run_stream(&run_ctx, sess.clone()),
+                sm.stream_coalesce_window,
+            );
+            while let Some(ev) = stream.recv().await {
+                // Already appended exactly once via the
+                // OnElicitationRequest sink (see runtimeForSession); skip
+                // the best-effort RunStream mirror copy so the event log
+                // doesn't carry the same request twice (#3584).
+                if matches!(ev, Event::ElicitationRequest { .. }) && skip_mirrored_elicitation {
+                    continue;
+                }
+                if matches!(ev, Event::McpApp { .. }) {
+                    continue; // Host-only payloads never enter the replay log.
+                }
+                sm.append_session_event(&sid, ev);
+            }
+            // Go: warn unless the persist failed because the session is
+            // gone (deletion racing the recall pump is expected there).
+            if let Err(e) = sm
+                .persist_active_session(&outer_ctx.without_cancel(), &sid, &rt, &sess)
+                .await
+            {
+                if !is_session_error(&e, SessionError::SessionNotRunning) {
+                    tracing::warn!(
+                        session_id = %sid,
+                        error = %e,
+                        "Failed to persist recalled session"
+                    );
+                }
+            }
+            run_cancel.cancel();
+            sm.unlock_stream(&sid, &rt).await;
+        });
+
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Attach / detach (session_manager.go:530-652).
+    // -----------------------------------------------------------------------
+
+    /// Go `AttachRuntime` (session_manager.go:530): registers a pre-built
+    /// runtime + session under `session_id` so that subsequent calls
+    /// (RunSession, Steer, Resume...) reuse it instead of building one from
+    /// agentFilename.
+    ///
+    /// The internal cancellation signal is fired by [`SessionManager::delete_session`]
+    /// and by [`RuntimeAttachment::detach`]; SSE streams and other
+    /// lifetime-bound consumers use it (via [`SessionManager::stream_events`])
+    /// to terminate when the session is detached.
+    ///
+    /// Deviation: async — Go's AttachRuntime takes `sm.mux` synchronously;
+    /// ruagent's mux is a Tokio mutex (held across awaits elsewhere).
+    pub async fn attach_runtime(
+        self: &Arc<Self>,
+        // Go derives the attach context via WithCancel(WithoutCancel(ctx)):
+        // only its cancellation matters (values never flow through the
+        // stored token), so the fresh token below is equivalent.
+        _ctx: &Context,
+        session_id: &str,
+        rt: Arc<dyn ServerRuntime>,
+        sess: SharedSession,
+    ) -> Arc<RuntimeAttachment> {
+        // Go: ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+        let token = CancellationToken::new();
+        let rs = ActiveRuntimes::new(
+            rt,
+            None,
+            Some(token.clone()),
+            Some(token),
+            Some(sess),
+        );
+        // Serialise the registration with Detach/finishDetach: a detach for
+        // a previous attachment must observe either the old entry or this
+        // one, never a half-swapped state.
+        {
+            let _mux = self.mux.lock().await;
+            self.runtime_sessions.store(session_id.to_string(), rs.clone());
+        }
+        self.register_recall_handler(session_id, &rs.runtime);
+        self.mark_ready();
+        Arc::new(RuntimeAttachment {
+            sm: self.clone(),
+            session_id: session_id.to_string(),
+            rs,
+        })
+    }
+
+    /// Go `finishDetach` (session_manager.go:632): drops a closing
+    /// attachment's runtimeSessions entry once its streaming guard is
+    /// released. The identity check keeps a late finish for a replaced
+    /// attachment from deleting its replacement.
+    ///
+    /// finishDetach only ever completes a teardown opportunistically and
+    /// never blocks: it uses TryLock because the guard may be held by a live
+    /// stream, and it is the guard's release that has to call back here.
+    /// Every holder of `rs.streaming` therefore releases it through
+    /// [`RuntimeAttachment::unlock`] or [`SessionManager::unlock_stream`],
+    /// which invoke finishDetach after releasing; a plain release would drop
+    /// the guard without retrying and could leak a closed attachment in
+    /// GET /api/sessions?active=true forever (#4909 review).
+    pub(crate) async fn finish_detach(
+        &self,
+        session_id: &str,
+        rs: &Arc<ActiveRuntimes>,
+    ) {
+        if !rs.closing.load(Ordering::Acquire) {
+            return;
+        }
+        if !rs.streaming.try_lock() {
+            return; // a stream is still running; its release calls finishDetach again.
+        }
+        // Go holds the streaming guard across the mux acquisition (deferred
+        // Unlock runs last).
+        let _mux = self.mux.lock().await;
+        if let Some(current) = self.runtime_sessions.load(session_id) {
+            if Arc::ptr_eq(&current, rs) {
+                self.runtime_sessions.delete(session_id);
+            }
+        }
+        rs.streaming.unlock();
+    }
+
+    /// Go `activeRuntimes.unlockStream` (session_manager.go:649): releases
+    /// the attachment's stream guard and completes a pending detach once the
+    /// stream has stopped.
+    pub(crate) async fn unlock_stream(&self, session_id: &str, rs: &Arc<ActiveRuntimes>) {
+        rs.streaming.unlock();
+        self.finish_detach(session_id, rs).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Delete chain (session_manager.go:1112-1249, 2613).
+    // -----------------------------------------------------------------------
+
+    /// Go `DeleteSession` (session_manager.go:1117): deletes a session by
+    /// ID. It cancels the runtime context and removes the session from all
+    /// registries. Callers that need to wait for the stream to fully stop
+    /// should call [`SessionManager::wait_stopped`] afterwards. The runtime
+    /// and toolsets the server built for the session are released in the
+    /// background once the stream has ended; wait_stopped does not wait for
+    /// that.
+    pub async fn delete_session(
+        self: &Arc<Self>,
+        ctx: &Context,
+        session_id: &str,
+    ) -> Result<()> {
+        self.delete_session_inner(ctx, session_id, true).await
+    }
+
+    /// Go `deleteSession` (session_manager.go:1136).
+    async fn delete_session_inner(
+        self: &Arc<Self>,
+        ctx: &Context,
+        session_id: &str,
+        track_stopped: bool,
+    ) -> Result<()> {
+        let mux = self.mux.lock().await;
+        let sess = self.session_store.get_session(session_id).await?;
+        let Some(session_runtime) = self.runtime_sessions.load(&sess.id) else {
+            // Go: no active runtime — plain store delete + finish.
+            self.session_store.delete_session(session_id).await?;
+            self.finish_session_deletion(ctx, &sess.id, None, track_stopped);
+            return Ok(());
+        };
+        session_runtime.deleting.store(true, Ordering::Release);
+        drop(mux);
+
+        // Go: modelSwitch serialises the store delete with in-flight model
+        // transactions.
+        let model_switch = session_runtime.model_switch.lock().await;
+        if let Err(e) = self.session_store.delete_session(session_id).await {
+            session_runtime.deleting.store(false, Ordering::Release);
+            return Err(e);
+        }
+        drop(model_switch);
+
+        let _mux = self.mux.lock().await;
+        self.finish_session_deletion(ctx, &sess.id, Some(&session_runtime), track_stopped);
+        Ok(())
+    }
+
+    /// Go `runBatchDelete` (session_manager.go:1123).
+    pub(crate) async fn run_batch_delete<F, Fut>(
+        ctx: &Context,
+        session_ids: &[String],
+        delete_session: F,
+    ) -> (usize, Vec<String>)
+    where
+        F: Fn(Context, String) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let mut deleted = 0;
+        let mut failed = Vec::new();
+        for session_id in session_ids {
+            match delete_session(ctx.clone(), session_id.clone()).await {
+                Ok(()) => deleted += 1,
+                Err(_) => failed.push(session_id.clone()),
+            }
+        }
+        (deleted, failed)
+    }
+
+    /// Go `finishSessionDeletion` (session_manager.go:1172): removes manager
+    /// state after the store row is gone. The caller holds `mux`.
+    fn finish_session_deletion(
+        self: &Arc<Self>,
+        ctx: &Context,
+        session_id: &str,
+        session_runtime: Option<&Arc<ActiveRuntimes>>,
+        track_stopped: bool,
+    ) {
+        if let Some(session_runtime) = session_runtime {
+            // Server-owned runtimes (done == None) carry the manager's own
+            // elicitation sink (see runtimeForSession); clear it so a
+            // detached background job that elicits after this point hits the
+            // runtime's headless fast-decline path ("no sink means no UI")
+            // and terminates, instead of parking a waiter forever on a
+            // request nobody can answer or route anymore. Attached runtimes'
+            // sinks belong to their embedder (pkg/app) and outlive this
+            // session, so they are left alone.
+            if session_runtime.done.is_none() {
+                session_runtime.runtime.on_elicitation_request(None);
+                session_runtime.runtime.on_background_event(None);
+            }
+            if let Some(cancel) = session_runtime.cancel_token() {
+                cancel.cancel();
+            }
+            session_runtime.cancel_title_job();
+            if let Some(current) = self.runtime_sessions.load(session_id) {
+                if Arc::ptr_eq(&current, session_runtime) {
+                    self.runtime_sessions.delete(session_id);
+                }
+            }
+            if track_stopped {
+                self.deleted_sessions
+                    .store(session_id.to_string(), session_runtime.clone());
+            }
+            // Attached runtimes (done != None) are stopped by their embedder.
+            let server_owned = session_runtime.done.is_none();
+            if track_stopped || server_owned {
+                // Detached from the request: teardown must outlive it.
+                let sm = self.clone();
+                let rs = session_runtime.clone();
+                let sid = session_id.to_string();
+                let cleanup_ctx = ctx.without_cancel();
+                tokio::spawn(async move {
+                    // Background cleanup prevents leaks when the caller
+                    // omits ?wait=true.
+                    let ended = await_stream_idle(&rs, RELEASE_STREAM_WAIT).await;
+                    if track_stopped {
+                        sm.deleted_sessions.delete(&sid);
+                    }
+                    if server_owned {
+                        if !ended {
+                            warn!(
+                                session_id = %sid,
+                                "Releasing runtime of deleted session while its stream is still running"
+                            );
+                        }
+                        release_runtime(&cleanup_ctx, &sid, &rs).await;
+                    }
+                });
+            }
+        }
+        self.drop_event_log(session_id);
+        self.follow_up_injectors.delete(session_id);
+        self.follow_up_keys.delete(session_id);
+        self.pending_safety_defaults.delete(session_id);
+    }
+
+    /// Go `WaitStopped` (session_manager.go:1225): blocks until the
+    /// session's runtime stream has fully exited (streaming mutex released),
+    /// the timeout fires, or ctx is cancelled (e.g. client disconnect).
+    /// Should be called after DeleteSession. Returns Ok(()) when the stream
+    /// has stopped.
+    pub async fn wait_stopped(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        let Some(rs) = self.deleted_sessions.load(session_id) else {
+            return Ok(()); // already cleaned up
+        };
+
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        let mut ticker = tokio::time::interval(Duration::from_millis(50));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            if rs.streaming.try_lock() {
+                rs.streaming.unlock();
+                self.deleted_sessions.delete(session_id);
+                return Ok(());
+            }
+            tokio::select! {
+                _ = ctx.cancelled() => return Err(Error::Cancelled),
+                _ = &mut deadline => {
+                    return Err(Error::Other(anyhow::anyhow!(
+                        "timeout waiting for session {session_id} to stop"
+                    )))
+                }
+                _ = ticker.tick() => {},
+            }
+        }
+    }
+
+    /// Go `runtimeActive` (session_manager.go:1508).
+    fn runtime_active(&self, session_id: &str, rs: &Arc<ActiveRuntimes>) -> bool {
+        if rs.deleting.load(Ordering::Acquire) || rs.closing.load(Ordering::Acquire) {
+            return false;
+        }
+        match self.runtime_sessions.load(session_id) {
+            Some(active) => Arc::ptr_eq(&active, rs),
+            None => false,
+        }
+    }
+
+    /// Go `BatchDeleteSessions` (session_manager.go:2613): deletes multiple
+    /// sessions in a single operation.
+    pub async fn batch_delete_sessions(
+        self: &Arc<Self>,
+        ctx: &Context,
+        session_ids: &[String],
+    ) -> (usize, Vec<String>) {
+        let sm = self.clone();
+        Self::run_batch_delete(ctx, session_ids, move |ctx, session_id| {
+            let sm = sm.clone();
+            async move { sm.delete_session_inner(&ctx, &session_id, false).await }
+        })
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Persistence (session_manager.go:1827-1850).
+    // -----------------------------------------------------------------------
+
+    /// Go `persistActiveSession` (session_manager.go:1827).
+    pub(crate) async fn persist_active_session(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        rs: &Arc<ActiveRuntimes>,
+        sess: &SharedSession,
+    ) -> Result<()> {
+        self.update_active_session(ctx, session_id, rs, sess, None, None)
+            .await
+    }
+
+    /// Go `updateActiveSession` (session_manager.go:1831): `update`/
+    /// `rollback` are the caller's session mutations (ToggleYolo, safety
+    /// policy, ...), run under the model-switch lock so they cannot
+    /// interleave with a model change or persist half-applied.
+    pub(crate) async fn update_active_session(
+        &self,
+        _ctx: &Context, // ruagent's Store is ctx-free; kept for Go API parity
+        session_id: &str,
+        rs: &Arc<ActiveRuntimes>,
+        sess: &SharedSession,
+        // Go passes bare `func()` values; Rust owns them as boxed
+        // FnOnce + Send so the future stays Send across the model-switch
+        // await (a `&dyn Fn()` is not Send: `dyn Fn()` is not Sync).
+        update: Option<Box<dyn FnOnce() + Send>>,
+        rollback: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<()> {
+        if let Some(hook) = &self.before_persist_active_session {
+            hook();
+        }
+        let _model_switch = rs.model_switch.lock().await;
+        // Go: rt.session != sess — pointer identity.
+        if !self.runtime_active(session_id, rs) || !rs.session_is(sess) {
+            return Err(err_session_not_running());
+        }
+        if let Some(update) = update {
+            update();
+        }
+        // Go hands the live *Session to the store; std guards are not Send,
+        // so the update reads a snapshot clone (identical content).
+        let snapshot = sess.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Err(e) = self.session_store.update_session(&snapshot).await {
+            if let Some(rollback) = rollback {
+                rollback();
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Read path (session_manager.go:672-677).
+    // -----------------------------------------------------------------------
+
+    /// Go `GetSession` (session_manager.go:672): the live session clone when
+    /// a runtime is attached, else the stored session. `_ctx`: ruagent's
+    /// `Store` is ctx-free (Go threads ctx into the store); kept for API
+    /// parity with Go and future cancellation-aware stores.
+    pub async fn get_session(&self, _ctx: &Context, id: &str) -> Result<Session> {
+        if let Some(rs) = self.runtime_sessions.load(id) {
+            if let Some(sess) = rs.session_handle() {
+                return Ok(sess.read().unwrap_or_else(|e| e.into_inner()).clone());
+            }
+        }
+        self.session_store.get_session(id).await
+    }
+}
+
+/// Go `RuntimeAttachment` (session_manager.go:554): the handle returned by
+/// [`SessionManager::attach_runtime`]. It is the stream guard callers hold
+/// for the duration of every direct RunStream call (#3590), and it
+/// identifies the attachment for [`RuntimeAttachment::detach`], so a cleanup
+/// that races a same-ID replacement can only ever tear down the attachment
+/// it owns.
+///
+/// Deviation: Go implements `sync.Locker` (blocking `Lock`/`Unlock`); the
+/// Rust guard yield-spins (see [`TryMutex`]) and both operations are async
+/// because finishing a detach takes the manager's Tokio `mux`.
+pub struct RuntimeAttachment {
+    sm: Arc<SessionManager>,
+    session_id: String,
+    rs: Arc<ActiveRuntimes>,
+}
+
+impl RuntimeAttachment {
+    /// Go `RuntimeAttachment.Lock` (#3590 stream guard).
+    pub async fn lock(&self) {
+        self.rs.streaming.lock().await;
+    }
+
+    /// Go `RuntimeAttachment.Unlock`: releases the attachment's stream
+    /// guard. When the attachment was detached while its stream was still
+    /// running, this is where the manager can finally drop the registration:
+    /// the #3590 busy guard is no longer needed once the stream has stopped.
+    pub async fn unlock(&self) {
+        self.rs.streaming.unlock();
+        self.sm.finish_detach(&self.session_id, &self.rs).await;
+    }
+
+    /// Go `RuntimeAttachment.Detach` (session_manager.go:589): releases this
+    /// attachment — the attach context is cancelled, the recall handler and
+    /// the follow-up injector/key cache are unregistered, and the event log
+    /// is torn down, while the persisted session and its history are left
+    /// alone. It is idempotent.
+    ///
+    /// Detach is scoped to the attachment it is called on: a same-ID
+    /// AttachRuntime replaces the registration, so a stale cleanup for the
+    /// old attachment must not touch the replacement — Detach no-ops unless
+    /// this attachment is still the one registered for the session ID.
+    ///
+    /// The runtimeSessions entry is not dropped until the attachment's
+    /// stream has stopped. AddMessage and UpdateMessage take their #3590
+    /// busy decision from that entry, so deleting it while the old stream
+    /// still holds the guard would let a REST edit interleave with the very
+    /// stream it has to be rejected against. Until teardown the entry is
+    /// marked closing, which also makes the owning run reject new work (see
+    /// `runtime_active`).
+    pub async fn detach(&self) {
+        // Go takes sm.mux for the whole registration flip.
+        {
+            let _mux = self.sm.mux.lock().await;
+            match self.sm.runtime_sessions.load(&self.session_id) {
+                Some(current) if Arc::ptr_eq(&current, &self.rs) => {}
+                // stale cleanup: the ID now belongs to a replacement attachment.
+                _ => return,
+            }
+            if self
+                .rs
+                .closing
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                // an earlier Detach is already waiting for the stream to stop.
+                return;
+            }
+            if let Some(cancel) = self.rs.cancel_token() {
+                cancel.cancel();
+            }
+            self.rs.cancel_title_job();
+            self.rs.runtime.set_recall_handler(None);
+            self.sm.follow_up_injectors.delete(&self.session_id);
+            self.sm.follow_up_keys.delete(&self.session_id);
+            self.sm.detach_event_log(&self.session_id);
+        }
+
+        // With no stream in progress the attachment is gone right away;
+        // otherwise the stream's unlock finishes the detach once the guard
+        // is released.
+        self.sm.finish_detach(&self.session_id, &self.rs).await;
+    }
+}
+
+// Slice-2 tests (session_manager_test.go) land in `session_manager/tests.rs`;
+// slice 1's tests all live in `session_release/tests.rs`, mirroring Go's
+// session_release_test.go, which holds every release/delete test.

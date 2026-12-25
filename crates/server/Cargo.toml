@@ -10,6 +10,7 @@ ruagent-config.workspace = true
 ruagent-configload.workspace = true
 ruagent-runtime.workspace = true
 ruagent-support.workspace = true
+ruagent-tools.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
