@@ -36,9 +36,11 @@ struct Token {
 
 const SYNTAX_CACHE_SIZE: usize = 128;
 
+type SyntaxCache = HashMap<(String, String), Vec<Token>>;
+
 static STYLE_CACHE: Mutex<Option<HashMap<TokenType, AnsiStyle>>> = Mutex::new(None);
 /// Bounded like Go's 128-entry LRU; cleared wholesale when full.
-static SYNTAX_CACHE: Mutex<Option<HashMap<(String, String), Vec<Token>>>> = Mutex::new(None);
+static SYNTAX_CACHE: Mutex<Option<SyntaxCache>> = Mutex::new(None);
 
 pub(crate) fn clear_caches() {
     *STYLE_CACHE.lock().unwrap() = None;

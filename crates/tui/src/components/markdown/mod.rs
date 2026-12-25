@@ -365,11 +365,8 @@ fn contains_hidden_control(s: &str) -> bool {
     let b = s.as_bytes();
     for i in 0..b.len() {
         match b[i] {
-            b'\r' => {
-                if b.get(i + 1) != Some(&b'\n') {
-                    return true;
-                }
-            }
+            b'\r' if b.get(i + 1) == Some(&b'\n') => {}
+            b'\r' => return true,
             0x1b => return true,
             c if is_control_byte(c) => return true,
             _ => {}

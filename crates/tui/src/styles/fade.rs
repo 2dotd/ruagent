@@ -264,10 +264,8 @@ fn fade_color(code: i64, params: &[Param]) -> (i64, (u8, u8, u8), usize) {
         if params.len() > 1 {
             let kind = params[1].get(0);
             if kind == 2 || kind == 5 {
-                if let Some((parsed, c)) = read_style_color(params) {
-                    if let Some(rgb) = c {
-                        return (code, rgb, parsed);
-                    }
+                if let Some((parsed, Some(rgb))) = read_style_color(params) {
+                    return (code, rgb, parsed);
                 }
             }
         }
@@ -288,9 +286,11 @@ fn fade_color(code: i64, params: &[Param]) -> (i64, (u8, u8, u8), usize) {
     }
 }
 
+type Rgb = (u8, u8, u8);
+
 /// `ansi.ReadStyleColor` for RGB (2) and indexed (5) colors, the only kinds
 /// `fadeColor` asks for. Returns the parameters consumed and the color.
-fn read_style_color(params: &[Param]) -> Option<(usize, Option<(u8, u8, u8)>)> {
+fn read_style_color(params: &[Param]) -> Option<(usize, Option<Rgb>)> {
     if params.len() < 2 {
         return None;
     }

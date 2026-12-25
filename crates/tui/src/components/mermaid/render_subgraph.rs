@@ -143,6 +143,8 @@ fn merge_bounds(a: Bounds, b: Bounds) -> Bounds {
 
 fn draw_subgraph_box(grid: &mut [Canvas], b: Bounds, text: &str) {
     let (l, t, r, bt) = (b.left as usize, b.top as usize, b.right as usize, b.bottom as usize);
+    // Indexes two rows (t and bt) at column x.
+    #[allow(clippy::needless_range_loop)]
     for x in l + 1..r {
         if grid[t][x] == " " {
             grid[t][x] = "─".into();

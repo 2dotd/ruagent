@@ -456,10 +456,8 @@ impl Style {
         let strikethrough_spaces = self.strikethrough_spaces.unwrap_or(false)
             || (strikethrough && self.strikethrough_spaces.unwrap_or(true));
         let style_whitespace = reverse;
-        let use_space_styler = (underline && !underline_spaces)
-            || (strikethrough && !strikethrough_spaces)
-            || underline_spaces
-            || strikethrough_spaces;
+        let use_space_styler =
+            underline || underline_spaces || strikethrough || strikethrough_spaces;
 
         if self.is_empty() {
             return convert_tabs(s);

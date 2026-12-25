@@ -119,7 +119,7 @@ pub fn string_width(s: &str) -> usize {
             i += 1;
             continue;
         }
-        if c.is_ascii() && b.get(i + 1).is_none_or(|n| n.is_ascii()) {
+        if c.is_ascii() && b.get(i + 1).map_or(true, |n| n.is_ascii()) {
             width += 1;
             i += 1;
             continue;

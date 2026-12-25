@@ -241,7 +241,7 @@ fn graph_labels(edges: &[Edge], nodes: &Labels) -> Vec<String> {
     }
     // Longest first so the longest matching label wins; ties are equal-length
     // prefixes of the same text, so their order does not matter.
-    labels.sort_by(|a, b| b.len().cmp(&a.len()));
+    labels.sort_by_key(|b| std::cmp::Reverse(b.len()));
     labels
 }
 

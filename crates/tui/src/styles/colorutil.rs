@@ -292,10 +292,10 @@ pub(crate) fn derive_emphasis_bg(hex: &str) -> Color {
     };
     let (h, mut s, mut l) = rgb_to_hsl(r, g, b);
     if l < 0.5 {
-        s = (s * 1.35).max(0.30).min(0.45);
+        s = (s * 1.35).clamp(0.30, 0.45);
         l = (l + 0.08).min(0.34);
     } else {
-        s = (s * 1.35).max(0.35).min(0.55);
+        s = (s * 1.35).clamp(0.35, 0.55);
         l = (l - 0.09).max(0.72);
     }
     let (nr, ng, nb) = hsl_to_rgb(h, s, l);
