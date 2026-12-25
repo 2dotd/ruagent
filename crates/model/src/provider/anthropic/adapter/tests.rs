@@ -204,7 +204,8 @@ fn usage(input: i64, cached: i64, write: i64, output: i64, reasoning: i64) -> Us
 #[tokio::test]
 async fn test_stream_usage_preserves_cumulative_counts() {
     let start_usage = json!({"input_tokens":100,"cache_read_input_tokens":300,"cache_creation_input_tokens":20,"output_tokens":1,"output_tokens_details":{"thinking_tokens":1}});
-    let cases: Vec<(&str, Option<Value>, Vec<Value>, Vec<Usage>)> = vec![
+    type Case<'a> = (&'a str, Option<Value>, Vec<Value>, Vec<Usage>);
+    let cases: Vec<Case> = vec![
         ("output-only delta preserves start counts", Some(start_usage.clone()), vec![json!({"output_tokens":25})], vec![usage(100, 300, 20, 25, 1)]),
         (
             "deltas replace cumulative counts",

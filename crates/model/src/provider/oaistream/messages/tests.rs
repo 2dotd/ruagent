@@ -316,7 +316,8 @@ fn test_tool_attachments_follow_complete_results() {
     let failure = Message::tool_result("A", "read failed", true);
     let user = Message::user("continue");
     let empty_assistant = Message::assistant(" \n");
-    let cases: Vec<(&str, Vec<Message>, Vec<&str>, Vec<&str>)> = vec![
+    type Case<'a> = (&'a str, Vec<Message>, Vec<&'a str>, Vec<&'a str>);
+    let cases: Vec<Case> = vec![
         ("reverse completion", vec![assistant.clone(), image_msg("B"), image_msg("A")], vec!["assistant", "tool", "tool", "user", "user"], vec!["B", "A"]),
         ("tool error", vec![assistant.clone(), image_msg("B"), failure.clone()], vec!["assistant", "tool", "tool", "user"], vec!["B"]),
         ("empty assistant", vec![assistant.clone(), image_msg("B"), empty_assistant, image_msg("A")], vec!["assistant", "tool", "tool", "user", "user"], vec!["B", "A"]),

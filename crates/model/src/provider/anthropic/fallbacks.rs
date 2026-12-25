@@ -187,7 +187,7 @@ fn sent_request_shape(cfg: &ModelConfig) -> RequestShape {
 /// Go `validateFallbackSpec`: rules the API enforces with a 400.
 pub fn validate_fallback_spec(cfg: &ModelConfig) -> Result<()> {
     let spec = parse_fallbacks(&cfg.provider_opts)?;
-    if spec.models.iter().any(|m| *m == cfg.model) {
+    if spec.models.contains(&cfg.model) {
         return Err(Error::Provider(format!(
             "anthropic: fallback {:?} is the same as the model",
             cfg.model

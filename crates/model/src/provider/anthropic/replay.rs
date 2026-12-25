@@ -43,7 +43,7 @@ fn skip(b: &Value) -> bool {
 /// SDK `ContentBlockUnion.ToParam` on raw JSON: response-only nulls dropped.
 fn to_param(b: &Value, beta: bool) -> Option<Value> {
     let kind = str_of(b, "type");
-    if !KNOWN_BLOCKS.contains(&kind) && !(beta && BETA_ONLY_BLOCKS.contains(&kind)) {
+    if !(KNOWN_BLOCKS.contains(&kind) || beta && BETA_ONLY_BLOCKS.contains(&kind)) {
         return None;
     }
     let obj: Map<String, Value> = b

@@ -194,7 +194,8 @@ async fn collect_finish(a: &mut StreamAdapter) -> (Vec<String>, Vec<bool>, Optio
 
 #[tokio::test]
 async fn held_finish_reason() {
-    let cases: Vec<(&str, String, bool, Vec<&str>, Vec<bool>)> = vec![
+    type Case<'a> = (&'a str, String, bool, Vec<&'a str>, Vec<bool>);
+    let cases: Vec<Case> = vec![
         ("length then usage chunk", format!("{CHUNK_CONTENT}{}{CHUNK_USAGE_ONLY}{CHUNK_DONE}", finish_chunk("length")), true, vec!["length"], vec![true]),
         ("stop then usage chunk", format!("{CHUNK_CONTENT}{}{CHUNK_USAGE_ONLY}{CHUNK_DONE}", finish_chunk("stop")), true, vec!["stop"], vec![true]),
         ("tool_calls then usage chunk", format!("{CHUNK_CONTENT}{}{CHUNK_USAGE_ONLY}{CHUNK_DONE}", finish_chunk("tool_calls")), true, vec!["tool_calls", "tool_calls"], vec![false, true]),

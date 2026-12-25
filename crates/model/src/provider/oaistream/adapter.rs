@@ -77,22 +77,21 @@ impl StreamAdapter {
         if self.done {
             return None;
         }
-        let chunk = loop {
-            match self.events.next().await {
-                None => break None,
+        // One event per recv: exhausted stream or `[DONE]` yields None.
+        let chunk = match self.events.next().await {
+            None => None,
+            Some(Err(e)) => {
+                self.done = true;
+                return Some(Err(e));
+            }
+            Some(Ok(ev)) => match decode_sse_json::<ChatCompletionChunk>(&ev) {
+                None => None,
                 Some(Err(e)) => {
                     self.done = true;
                     return Some(Err(e));
                 }
-                Some(Ok(ev)) => match decode_sse_json::<ChatCompletionChunk>(&ev) {
-                    None => break None,
-                    Some(Err(e)) => {
-                        self.done = true;
-                        return Some(Err(e));
-                    }
-                    Some(Ok(c)) => break Some(c),
-                },
-            }
+                Some(Ok(c)) => Some(c),
+            },
         };
         let Some(chunk) = chunk else {
             self.done = true;
