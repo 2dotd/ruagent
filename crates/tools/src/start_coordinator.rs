@@ -170,7 +170,7 @@ mod tests {
             }
         }
         let ts = StartableToolSet::new(Arc::new(Wedged), Default::default());
-        let rx = start_tool_sets(&Context::background(), &[ts.clone()], Duration::from_secs(1));
+        let rx = start_tool_sets(&Context::background(), std::slice::from_ref(&ts), Duration::from_secs(1));
         let mut rx = rx;
         assert_eq!(rx.pop().unwrap().await.unwrap().kind, StartOutcomeKind::TimedOut);
 
