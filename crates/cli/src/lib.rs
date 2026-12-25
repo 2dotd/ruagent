@@ -4,6 +4,7 @@
 pub mod cmd;
 pub mod compat;
 pub mod error;
+pub mod selfupdate;
 
 // Layout v2 moved these modules to their owning crates. They are compiled in
 // from there until `ruagent-support` exports `version` and `ruagent-platform`
@@ -46,3 +47,22 @@ pub(crate) mod test_lock {
 
 #[cfg(test)]
 pub(crate) mod test_support;
+
+#[cfg(test)]
+mod tests {
+    /// Port of ruagent-platform's `global_state_mutators_share_one_lock`
+    /// (crates/platform/src/lib.rs); the environment-delegate half is omitted
+    /// because the cli crate has no environment::testutil. The `#[path]`-
+    /// included userconfig tests and this crate's env/dir-mutating tests must
+    /// serialize on the one crate-wide lock, or a config dir resolves
+    /// mid-test to another module's temp dir.
+    #[tokio::test]
+    async fn global_state_mutators_share_one_lock() {
+        let held = crate::test_lock::lock().await;
+        assert!(
+            crate::userconfig::test_lock::try_lock().is_none(),
+            "userconfig::test_lock must serialize on the crate-wide lock"
+        );
+        drop(held);
+    }
+}

@@ -30,9 +30,18 @@ clap_complete = "4.5"
 regex = "1"
 libc = "0.2"
 unicode-width = "0.1"
+# selfupdate (port of pkg/selfupdate): GitHub release lookup + verified binary
+# download. reqwest features match the coordinator-approved set; the async
+# client is driven by a current-thread runtime created in `selfupdate::run`
+# (execute() is synchronous, mirroring Go's blocking http.Client).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+semver = "1"
+sha2 = "0.10"
+hex = "0.4"
 
 [dev-dependencies]
 tempfile.workspace = true
 pretty_assertions.workspace = true
 assert_cmd = "2"
 predicates = "3"
+wiremock = "0.6"
