@@ -7,6 +7,7 @@ pub mod promptfiles;
 pub mod remote;
 pub mod snapshot;
 pub mod toolinstall;
+pub mod worktree;
 
 #[cfg(test)]
 pub(crate) mod testenv;
