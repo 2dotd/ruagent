@@ -5,6 +5,7 @@
 pub mod anthropic;
 pub mod contracts;
 pub mod defaults;
+pub mod dmr;
 pub mod factory;
 pub mod oaistream;
 pub mod openai;
