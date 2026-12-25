@@ -9,8 +9,10 @@ Deps: core, support, config, hooks, tools. Not yet wired: `crates/tools`, `crate
 |---|---|---|
 | `pkg/compaction` | `compaction` | done |
 | `pkg/session/session.go`, truncate, cap | `session` | done |
-| `pkg/session/session.go` safety policy, PermissionsConfig | `session::safety` | done |
-| `pkg/session/store.go` | `session::store` (trait, InMemory, SQLite) | trait done; schema not yet Go-identical |
+| `pkg/session/title.go` (title provenance state machine, TitleOrder, conversation extraction) | `session::title` | done (recall filter deferred: core `chat::Message` has no `Recall` field) |
+| `pkg/session/branch.go` (branch/fork, title suffixes, item/sub-session clone) | `session::branch` | done |
+| `pkg/session/session.go` safety policy, PermissionsConfig, ToggleYolo | `session::safety` | done |
+| `pkg/session/store.go` | `session::store` (trait, InMemory, SQLite) | trait done; schema not yet Go-identical; title provenance + model-state columns, title-merge upsert CASE, `get_session_by_origin`, `update_title_state`, migration 2 (legacy-title freeze) done |
 | `pkg/agent` | `agent` (builder `with_*`) | core done |
 | `pkg/team/team.go` | `team` | done (permissions/evaluators deferred) |
 | `pkg/modelerrors`, `pkg/backoff` | `modelerrors` → adapter over `ruagent_support` (+ core `Error::Status`, `wrap`, `overflow_kind_of`) | done |
@@ -28,7 +30,7 @@ Deps: core, support, config, hooks, tools. Not yet wired: `crates/tools`, `crate
 | `toolexec/dispatcher.go`, `approval.go`, `permissions.go`, `loop_detector.go`, `hooks_input.go` | `runtime::toolexec` | done (subset) |
 | `pkg/hooks` dispatch (`hooksExecByAgent`, `buildHooksExecutors`, `notify`) | `runtime::hooks::HookDispatcher` seam + `runtime::hooks_executor::HooksExecutors` over `ruagent_hooks::Executor` | done; wire with `LocalRuntime::builder(team).with_hooks(Arc::new(HooksExecutors::new(&team, wd, env, registry)))` |
 | `pkg/toolapproval` | `toolapproval` | done |
-| `pkg/sessiontitle` | `sessiontitle` | done (no provider clone options) |
+| `pkg/sessiontitle` | `sessiontitle` | done (no provider clone options; `TitleMessageText` assistant tool-payload cut ported) |
 | `pkg/modelpicker` | `modelpicker` (fzf FuzzyMatchV1 port) | done (local `ModelChoice`) |
 | `pkg/plans` | `plans` (`new_service(storage)`, `Service`, `PlansError`) over `ruagent_tools::builtin::plan::Storage` | done |
 | `pkg/tools/builtin/agent` (background agents), `wait.go` | — | deferred: needs background runtime derivation, worktrees |
@@ -78,6 +80,9 @@ Error texts: `ERR_UNSUPPORTED` "operation not supported by this runtime", "steer
 ## Deviations
 
 - Session is shared as `Arc<RwLock<Session>>`; no lock is held across `.await`.
+- `fork_session(&Session, usize)`: Go's nil-parent error is unrepresentable (the reference is always a valid `&Session`); an empty-item clone error is likewise impossible (`Item::default` stands in for Go's error branch).
+- Title recall filtering (`chat.Message.Recall`) deferred with the field itself (core is out of the runtime port's edit scope).
+- Store not-found errors carry the id in the message; `session::store::is_not_found` classifies them (Go's `errors.Is(ErrNotFound)`).
 - Agent parents are `Weak` (Arc graph).
 - Core has no Media, OpenAIResponse, ProviderState, ThoughtSignature, ServerFallback, UsageAttempts, RetryOf; streaming, fallback and recordAssistantMessage skip them.
 - Loop: no routing, harnesses, response cache, durable run records, budgets, structured output, MCP apps, plan/toolset subscriptions, reprobe, per-tool model override, telemetry/OTel.
@@ -87,16 +92,17 @@ Error texts: `ERR_UNSUPPORTED` "operation not supported by this runtime", "steer
 - `sessiontitle`: no provider clone options (MaxTokens 128, NoThinking).
 - `modelpicker`: local `ModelChoice` until `modelcatalog` lands.
 - Cancellation during a tool batch: like Go, the stream's reason stays the last turn's ("continue") because the loop exits at the next cancellation check.
-- **clippy/fmt not run**: neither is installed on this machine (choco `rust` ships only cargo/rustc). Verified with `RUSTFLAGS=-D warnings cargo test --no-run` instead.
+- **clippy/fmt**: `cargo clippy -p ruagent-runtime --all-targets` is clean for every file touched by the session-title wave; pre-existing warnings remain in `modelpicker.rs`, `runtime/event.rs`, `runtime/fallback.rs`, `toolexec/permissions.rs`, `testutil.rs` (and one pre-existing `MutexGuard`-across-await in `sessiontitle.rs` tests).
 
-## Test ledger (215 passing; clippy/fmt not run)
+## Test ledger (250 passing)
 
 | Go test file | Rust | Status |
 |---|---|---|
 | compaction_test.go | compaction/tests.rs (24) | ported (document-text case skipped) |
-| session_test.go, truncate_test.go, add_message_tool_result_cap_test.go | session/tests.rs | ported (attached-files test made OS-aware) |
-| session safety_policy_test.go | session/safety.rs | ported |
-| store_test.go, store_memory_test.go (core cases) | session/store.rs | partial |
+| session_test.go, truncate_test.go, add_message_tool_result_cap_test.go | session/tests.rs | ported (attached-files test made OS-aware); + model-state primitives (snapshot independence, override delete/history, ReplaceModelState) |
+| title_test.go, branch_test.go | session/title.rs (8), session/branch.rs (8) | ported; recall-skip case deferred (no `Recall` field in core) |
+| session safety_policy_test.go | session/safety.rs | ported (incl. all 6 ToggleYolo cases) |
+| store_test.go, store_memory_test.go (core cases) | session/store.rs | partial: + title ownership/refinement suite (both stores), migration-034 legacy freeze (+ freeze-once gate), origin roundtrip/`get_session_by_origin`, agent-model-overrides trio |
 | team tests | team.rs | ported |
 | streaming_test.go, xml_tool_calls_test.go | runtime/streaming/tests.rs | ported, media cases skipped |
 | event_registry_test.go | runtime/event.rs | registry round-trip |

@@ -130,6 +130,27 @@ impl Session {
         }
     }
 
+    /// Go `ToggleYolo`: flips the session between Autonomous and the mode
+    /// that was active before the escalation, so an explicit
+    /// Balanced/Strict choice survives a toggle round-trip. A session that
+    /// was never escalated from a named mode drops back to the legacy
+    /// default. The method is its own inverse, which callers use to roll
+    /// back a toggle whose persistence failed.
+    pub fn toggle_yolo(&mut self) {
+        let mut current = self.get_safety_policy();
+        if current.is_legacy() && self.tools_approved {
+            current = SafetyPolicy::Autonomous;
+        }
+        if current == SafetyPolicy::Autonomous {
+            self.safety_policy = self.prior_safety_policy;
+            self.prior_safety_policy = SafetyPolicy::Legacy;
+        } else {
+            self.prior_safety_policy = current;
+            self.safety_policy = SafetyPolicy::Autonomous;
+        }
+        self.tools_approved = self.safety_policy == SafetyPolicy::Autonomous;
+    }
+
     pub fn is_tools_approved(&self) -> bool {
         self.get_safety_policy() == SafetyPolicy::Autonomous
     }
@@ -208,6 +229,98 @@ mod tests {
         s.append_permission_allow("shell");
         s.append_permission_allow("shell");
         assert_eq!(s.permissions.unwrap().allow, vec!["shell"]);
+    }
+
+    // Go TestToggleYolo_RestoresPriorMode: an explicit balanced choice
+    // survives a toggle round-trip instead of resetting to the legacy
+    // default.
+    #[test]
+    fn toggle_yolo_restores_prior_mode() {
+        let mut s = Session::new().with_safety_policy(SafetyPolicy::Balanced);
+
+        s.toggle_yolo();
+        assert_eq!(s.get_safety_policy(), SafetyPolicy::Autonomous);
+        assert!(s.is_tools_approved());
+
+        s.toggle_yolo();
+        assert_eq!(s.get_safety_policy(), SafetyPolicy::Balanced);
+        assert!(!s.is_tools_approved());
+        assert_eq!(s.prior_safety_policy, SafetyPolicy::Legacy, "toggle memory must be consumed");
+    }
+
+    // Go TestToggleYolo_RestoresRestricted.
+    #[test]
+    fn toggle_yolo_restores_restricted() {
+        let mut s = Session::new().with_safety_policy(SafetyPolicy::Restricted);
+
+        s.toggle_yolo();
+        assert_eq!(s.get_safety_policy(), SafetyPolicy::Autonomous);
+        assert!(s.is_tools_approved());
+
+        s.toggle_yolo();
+        assert_eq!(s.get_safety_policy(), SafetyPolicy::Restricted);
+        assert!(!s.is_tools_approved());
+    }
+
+    // Go TestToggleYolo_LegacyRoundTrip: a session that never chose a named
+    // mode keeps the historical contract — toggle-off lands on the legacy
+    // default, not strict.
+    #[test]
+    fn toggle_yolo_legacy_round_trip() {
+        let mut s = Session::new();
+
+        s.toggle_yolo();
+        assert_eq!(s.get_safety_policy(), SafetyPolicy::Autonomous);
+
+        s.toggle_yolo();
+        assert!(s.safety_policy.is_legacy());
+        assert!(!s.tools_approved);
+    }
+
+    // Go TestToggleYolo_LegacyToolsApprovedSession: a legacy --yolo session
+    // (raw flag, no explicit policy) toggles off to the legacy default.
+    #[test]
+    fn toggle_yolo_legacy_tools_approved_session() {
+        let mut s = Session::new().with_tools_approved(true);
+        assert_eq!(s.get_safety_policy(), SafetyPolicy::Autonomous);
+
+        s.toggle_yolo();
+        assert!(s.safety_policy.is_legacy());
+        assert!(!s.tools_approved);
+    }
+
+    // Go TestToggleYolo_ExplicitSetClearsMemory.
+    #[test]
+    fn toggle_yolo_explicit_set_clears_memory() {
+        let mut s = Session::new().with_safety_policy(SafetyPolicy::Balanced);
+        s.toggle_yolo();
+        assert_eq!(s.prior_safety_policy, SafetyPolicy::Balanced);
+
+        s.set_safety_policy(SafetyPolicy::Strict);
+        assert_eq!(s.prior_safety_policy, SafetyPolicy::Legacy);
+
+        s.toggle_yolo();
+        s.toggle_yolo();
+        assert_eq!(
+            s.get_safety_policy(),
+            SafetyPolicy::Strict,
+            "round-trip must land on the replacing mode, not the stale one"
+        );
+    }
+
+    // Go TestToggleYolo_Involution: ToggleYolo is its own inverse — the
+    // server relies on this to roll back a toggle whose persistence failed.
+    #[test]
+    fn toggle_yolo_involution() {
+        let mut s = Session::new().with_safety_policy(SafetyPolicy::Balanced);
+        s.toggle_yolo(); // escalate: autonomous, remembering balanced
+
+        // A failed off-toggle rolled back by toggling again must restore
+        // the exact pre-rollback state, memory included.
+        s.toggle_yolo();
+        s.toggle_yolo();
+        assert_eq!(s.get_safety_policy(), SafetyPolicy::Autonomous);
+        assert_eq!(s.prior_safety_policy, SafetyPolicy::Balanced);
     }
 
     #[test]

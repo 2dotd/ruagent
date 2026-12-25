@@ -11,10 +11,14 @@
 //! - Toolset instructions (`tools.GetInstructions`) are a `ruagent-tools`
 //!   capability and are not yet added to the invariant system messages.
 
+pub mod branch;
 pub mod safety;
 pub mod store;
+pub mod title;
 
+pub use branch::{branch_session, fork_session, generate_branch_title, generate_fork_title, next_fork_title};
 pub use safety::{PermissionsConfig, SafetyPolicy};
+pub use title::{TitleOrder, TitleSource, TitleState, MAX_AUTO_TITLE_ATTEMPTS, AUTO_TITLE_REFINEMENT_TURN};
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -243,6 +247,19 @@ pub struct Session {
     pub origin: String,
     #[serde(default)]
     pub title: String,
+    /// Go `titleSource` (unexported there; serialized here with a default so
+    /// pre-existing payloads stay compatible).
+    #[serde(default, skip_serializing_if = "TitleSource::is_unset")]
+    pub title_source: TitleSource,
+    /// Go `titleVersion`.
+    #[serde(default)]
+    pub title_version: i64,
+    /// Go `titleAutoAttempts`.
+    #[serde(default)]
+    pub title_auto_attempts: i32,
+    /// Go `titleRefined`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_refined: bool,
     #[serde(default)]
     pub messages: Vec<Item>,
     pub created_at: DateTime<Utc>,
@@ -283,6 +300,12 @@ pub struct Session {
     pub cost: f64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attributes: BTreeMap<String, String>,
+    /// Go `AgentModelOverrides` (`json:"agent_model_overrides,omitempty"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_model_overrides: BTreeMap<String, String>,
+    /// Go `CustomModelsUsed` (`json:"custom_models_used,omitempty"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_models_used: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attached_files: Vec<String>,
     #[serde(skip)]
@@ -312,6 +335,10 @@ impl Session {
             id: uuid::Uuid::new_v4().to_string(),
             origin: "run".into(),
             title: String::new(),
+            title_source: TitleSource::Unset,
+            title_version: 0,
+            title_auto_attempts: 0,
+            title_refined: false,
             messages: Vec::new(),
             created_at: Utc::now(),
             tools_approved: false,
@@ -332,6 +359,8 @@ impl Session {
             output_tokens: 0,
             cost: 0.0,
             attributes: BTreeMap::new(),
+            agent_model_overrides: BTreeMap::new(),
+            custom_models_used: Vec::new(),
             attached_files: Vec::new(),
             excluded_tools: Vec::new(),
             agent_name: String::new(),
@@ -492,6 +521,40 @@ impl Session {
             return;
         }
         self.attached_files.push(abs.into());
+    }
+
+    // --- model state ------------------------------------------------------
+
+    /// Go `ModelStateSnapshot`: independent copies of the session's model
+    /// state.
+    pub fn model_state_snapshot(&self) -> (BTreeMap<String, String>, Vec<String>) {
+        (self.agent_model_overrides.clone(), self.custom_models_used.clone())
+    }
+
+    /// Go `AgentModelOverride`: the override for `agent_name`, if present.
+    pub fn agent_model_override(&self, agent_name: &str) -> Option<&str> {
+        self.agent_model_overrides.get(agent_name).map(String::as_str)
+    }
+
+    /// Go `SetAgentModelOverride`: updates an override and custom-model
+    /// history atomically. An empty `model_ref` deletes the override.
+    pub fn set_agent_model_override(&mut self, agent_name: &str, model_ref: &str) {
+        if model_ref.is_empty() {
+            self.agent_model_overrides.remove(agent_name);
+            return;
+        }
+        self.agent_model_overrides
+            .insert(agent_name.into(), model_ref.into());
+        if model_ref.contains('/') && !self.custom_models_used.iter().any(|m| m == model_ref) {
+            self.custom_models_used.push(model_ref.into());
+        }
+    }
+
+    /// Go `ReplaceModelState`: atomically restores model state from
+    /// independent copies.
+    pub fn replace_model_state(&mut self, overrides: BTreeMap<String, String>, custom_models: Vec<String>) {
+        self.agent_model_overrides = overrides;
+        self.custom_models_used = custom_models;
     }
 
     // --- read accessors ---------------------------------------------------

@@ -44,20 +44,27 @@ pub struct Generator {
     completers: Vec<Arc<dyn Completer>>,
 }
 
-/// Go `session.TitleMessageText` (VisibleAssistantContent is identity: core
-/// has no hidden-content markers).
+/// Go `session.TitleMessageText`. Assistant content is cut at the first
+/// tool-call marker (Go `chat.VisibleAssistantContent`), so hidden tool-call
+/// payloads never reach the title generator.
 pub fn title_message_text(msg: &Message) -> String {
-    let text = msg.content.trim();
-    if !text.is_empty() {
-        return text.into();
+    let mut text = msg.content.trim().to_string();
+    if text.is_empty() {
+        text = msg
+            .multi_content
+            .iter()
+            .filter(|p| p.kind.is_none() || p.kind == Some(MessagePartType::Text))
+            .map(|p| p.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
     }
-    msg.multi_content
-        .iter()
-        .filter(|p| p.kind.is_none() || p.kind == Some(MessagePartType::Text))
-        .map(|p| p.text.trim())
-        .filter(|t| !t.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    if msg.role == MessageRole::Assistant {
+        if let Some((visible, _)) = text.split_once("<tool_call>") {
+            text = visible.trim().to_string();
+        }
+    }
+    text
 }
 
 /// Go `BuildInitialMessages`.
@@ -332,6 +339,24 @@ mod tests {
     fn no_candidates_is_none() {
         assert!(Generator::new(vec![]).is_none());
         assert!(Generator::from_completers(vec![]).is_none());
+    }
+
+    // Go TestVisibleAssistantContentSuppressesToolPayloads (via
+    // session.TitleMessageText's assistant-role cut).
+    #[test]
+    fn assistant_text_suppresses_tool_payloads() {
+        for (content, want) in [
+            ("safe answer", "safe answer"),
+            (r#"<tool_call>{"arguments":"PRIVATE"#, ""),
+            (r#"safe prefix<tool_call>{"arguments":"PRIVATE"#, "safe prefix"),
+            ("safe<tool_call>hidden</tool_call>also hidden", "safe"),
+        ] {
+            let msg = Message::assistant(content);
+            assert_eq!(title_message_text(&msg), want);
+            // The same content is untouched for non-assistant roles.
+            let user = Message::user(content);
+            assert_eq!(title_message_text(&user), content);
+        }
     }
 
     #[tokio::test]

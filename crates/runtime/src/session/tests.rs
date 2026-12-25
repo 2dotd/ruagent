@@ -915,3 +915,58 @@ fn attached_files_absolute_and_deduped() {
     s.add_attached_file(abs);
     assert_eq!(s.attached_files, vec![abs]);
 }
+
+// Go covers SetAgentModelOverride / ModelStateSnapshot / ReplaceModelState
+// through the App tests (pkg/app/model_state_test.go, out of this crate's
+// scope); these pin the Session-level semantics they rely on.
+#[test]
+fn agent_model_override_tracks_custom_history() {
+    let mut s = Session::new();
+    s.set_agent_model_override("root", "openai/gpt-4o");
+    assert_eq!(s.agent_model_override("root"), Some("openai/gpt-4o"));
+    assert_eq!(s.custom_models_used, vec!["openai/gpt-4o".to_string()]);
+
+    // Re-setting the same ref does not duplicate the history entry.
+    s.set_agent_model_override("root", "openai/gpt-4o");
+    assert_eq!(s.custom_models_used, vec!["openai/gpt-4o".to_string()]);
+
+    // A ref without "/" is an override only.
+    s.set_agent_model_override("other", "named-model");
+    assert_eq!(s.agent_model_override("other"), Some("named-model"));
+    assert_eq!(s.custom_models_used.len(), 1);
+
+    // An empty ref deletes the override but keeps the history.
+    s.set_agent_model_override("other", "");
+    assert_eq!(s.agent_model_override("other"), None);
+    assert_eq!(s.custom_models_used.len(), 1);
+}
+
+#[test]
+fn model_state_snapshot_is_independent() {
+    let mut s = Session::new();
+    s.set_agent_model_override("root", "openai/gpt-4o");
+    let (overrides, custom) = s.model_state_snapshot();
+    assert_eq!(overrides["root"], "openai/gpt-4o");
+    assert_eq!(custom, vec!["openai/gpt-4o".to_string()]);
+
+    // Mutating the live session must not reach the snapshot copies.
+    s.set_agent_model_override("root", "openai/gpt-5");
+    assert_eq!(overrides["root"], "openai/gpt-4o");
+    assert_eq!(custom, vec!["openai/gpt-4o".to_string()]);
+}
+
+#[test]
+fn replace_model_state_restores_both_fields() {
+    let mut s = Session::new();
+    s.set_agent_model_override("root", "openai/gpt-4o");
+    let (overrides, custom) = s.model_state_snapshot();
+
+    s.set_agent_model_override("root", "");
+    s.set_agent_model_override("extra", "anthropic/claude");
+    assert!(s.agent_model_override("root").is_none());
+
+    s.replace_model_state(overrides, custom);
+    assert_eq!(s.agent_model_override("root"), Some("openai/gpt-4o"));
+    assert_eq!(s.agent_model_override("extra"), None);
+    assert_eq!(s.custom_models_used, vec!["openai/gpt-4o".to_string()]);
+}
