@@ -58,7 +58,7 @@ Windows note: this machine cannot create symlinks without admin rights, so tests
 | Go test | Rust test | Status |
 |---|---|---|
 | TestMain | n/a | skipped: temp-HOME harness; tests use `CacheDirGuard`/`ConfigDirGuard` |
-| TestMockScriptsShareExecutable | n/a | skipped: tests the POSIX fake-CLI fixture, replaced by `FakeRunner` |
+| TestMockScriptsShareExecutable | `sandbox::tests::mock_scripts_share_executable` | ported (Unix-only, like Go's Windows skip); fixture shares one launcher inode, args/stderr/exit codes asserted (qw-g4 parity audit) |
 | TestEnvForAgentEvaluatorProviderDefaults | `sandbox::tests::env_for_agent_skips_proxy_managed_and_empty` | adapted: the evaluator/provider gathering is behind `EnvVarGatherer` (deviation 7); proxy-managed and empty filtering asserted |
 | TestCleanExtras_DedupesEquivalentPaths | `sandbox::tests::clean_extras_dedupes_equivalent_paths` | ported |
 | TestCleanExtras_FiltersEmptyAndWorkspaceMatches | `sandbox::tests::clean_extras_filters_empty_and_workspace_matches` | ported |
@@ -150,4 +150,4 @@ Extra Rust tests: `allow_hosts_empty_name_is_noop`, `allow_hosts_failure_reports
 
 Extra Rust tests: `manifest_json_matches_go_format` (field order, omitempty, Go time format), `resolve_tool_install_hosts_merges_and_falls_back`, `local_skill_filter_cases`, `copy_opened_file_rejects_escaping_destination`, `promote_replaces_existing_and_reaps_retired`, `seams::tests::*`.
 
-Totals: 83 Go tests: 48 ported, 31 adapted, 4 skipped. Rust: 115 tests passing on Windows.
+Totals: 83 Go tests: 49 ported, 31 adapted, 3 skipped. Rust: 116 tests (qw-g4 parity audit; count from Windows run, re-verify per platform).

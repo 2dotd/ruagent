@@ -520,3 +520,66 @@ async fn env_for_agent_skips_proxy_managed_and_empty() {
         env_for_agent(&ctx, &r, &agent.to_string_lossy(), env, &[], &FailingGatherer).await;
     assert!(flags.is_empty() && vars.is_empty());
 }
+
+/// Port of Go `TestMockScriptsShareExecutable`
+/// (`docker-agent/pkg/sandbox/mock_script_test.go`): the POSIX mock-script
+/// fixture makes every mock name in a directory a symlink to one launcher
+/// executable carrying its own `.script` body, so all mocks share a single
+/// inode while behaving independently. Go skips this on Windows
+/// ("POSIX shell fixture"); `#[cfg(unix)]` mirrors the skip.
+#[cfg(unix)]
+#[test]
+fn mock_scripts_share_executable() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("space ' $dir");
+    std::fs::create_dir(&dir).unwrap();
+
+    // Launcher: byte-identical to pkg/sandbox/testdata/cli.
+    let launcher = dir.join("cli");
+    std::fs::write(&launcher, "#!/bin/sh\n. \"$0.script\"\n").unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Go writeMockScript: body goes to `<name>.script`, the name itself is a
+    // symlink to the shared launcher.
+    let write_mock = |name: &str, body: &str| {
+        std::fs::write(dir.join(format!("{name}.script")), body).unwrap();
+        try_symlink(&launcher, &dir.join(name));
+    };
+    write_mock("docker", "printf '<%s>\n' \"$@\"\nprintf 'diagnostic' >&2\n(exit 7)\n");
+    write_mock("sbx", "exec /bin/sh -c 'printf alternate; exit 9'\n");
+
+    let docker = dir.join("docker");
+    let sbx = dir.join("sbx");
+    // os.SameFile: both names stat to the same device/inode.
+    let first = std::fs::metadata(&docker).unwrap();
+    let second = std::fs::metadata(&sbx).unwrap();
+    assert_eq!((first.dev(), first.ino()), (second.dev(), second.ino()));
+
+    // cmd.CombinedOutput with only PATH set, args passed through literally.
+    let out = base.path().join("combined.log");
+    let log = std::fs::File::create(&out).unwrap();
+    let status = std::process::Command::new(&docker)
+        .args(["", "two words", "$(echo literal)"])
+        .env_clear()
+        .env("PATH", &dir)
+        .stdout(std::process::Stdio::from(log.try_clone().unwrap()))
+        .stderr(std::process::Stdio::from(log))
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(7));
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "<>\n<two words>\n<$(echo literal)>\ndiagnostic"
+    );
+
+    // cmd.Output: stdout captured separately, exit code from the exec'd shell.
+    let out = std::process::Command::new(&sbx)
+        .env_clear()
+        .env("PATH", &dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "alternate");
+}
