@@ -22,7 +22,7 @@ will replace them; no real network or real TTY in tests.
 | `ui/rowalign.go` | `ui/rowalign.rs` | ported (no Go test file; exercised by scrollback tests) |
 | `ui/render.go` | `ui/render.rs` | ported (3/3 + 1/1 mermaid tests) |
 | `ui/editor.go` | `ui/editor.rs` | ported (13/13 tests) |
-| `ui/commands.go` | `ui/commands.rs` | pending — next batch |
+| `ui/commands.go` | `ui/commands.rs` | ported (3/3 tests) |
 | `ui/usage.go` | `ui/usage.rs` | pending — next batch |
 | `ui/settings.go` | `ui/settings.rs` | pending — next batch |
 | `ui/status.go` | `ui/status.rs` | pending — next batch |
@@ -96,10 +96,19 @@ Shims (`src/shims/`, all `pub(crate)`, each naming its Go replacement):
 10. **Editor history store is owned** (`ui/editor.rs`): Go passes an optional
     `*history.History` via a variadic constructor (`editor.go` line 35); the
     Rust port has `Editor::new` / `Editor::new_with_history`.
+11. **`MatchScore` is `Rc<dyn Fn(&str) -> (i64, bool)>`** (`ui/commands.rs`):
+    Go's bare `func` field cannot capture state; the `update.go` producers
+    (`update.go` lines 477, 616) capture per-item values, so the Rust field
+    is boxed. `Command`'s manual `PartialEq` compares every field except the
+    matcher (Go `reflect.DeepEqual` rejects non-nil func pairs; no ported
+    test compares matcher-bearing commands). Scores are `i64` (Go `int`).
+12. **Empty results are `Vec::new()`** (`ui/commands.rs`): Go asserts `Nil`
+    for a no-match filter (`commands_test.go` line 21); the Rust port
+    asserts `is_empty()` — same semantics.
 
 ## Verification against Go
 
-- 51 Rust tests vs 51 Go `func Test` across the six ported test files
+- 54 Rust tests vs 54 Go `func Test` across the seven ported test files
   (ledger below); no Go test skipped.
 - Goldens hit exactly: renderer sequence constants (`seqSyncStart
   \x1b[?2026h`, `seqClearScreen \x1b[2J\x1b[H\x1b[3J`, …), diffLines indices,
@@ -194,6 +203,14 @@ gate step (2026-12-25): Go `func Test` count per file vs matching Rust tests.
 | TestEditorPersistentHistory (tempdir; Go `t.TempDir` → `tempfile::tempdir`) | editor_persistent_history | A |
 | TestEditorHistoryDeduplicates | editor_history_deduplicates | P |
 
+### `ui/commands_test.go` (3 Go tests) → `ui/commands.rs` (3 Rust)
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestFilterCommandsStableOrdering (nil check → is_empty) | filter_commands_stable_ordering | P |
+| TestFilterScopedCommandsStableRanking (capturing matchers via `Rc<RefCell<Vec>>`) | filter_scoped_commands_stable_ranking | P |
+| TestFilterScopedCommandsEmptyQueryPreservesOrder | filter_scoped_commands_empty_query_preserves_order | P |
+
 ### Not test cases
 
 | Go | Rust | Status |
@@ -214,19 +231,20 @@ gate step (2026-12-25): Go `func Test` count per file vs matching Rust tests.
 | `ui/elicitation.go` (+ test) | elicitform package not ported | — |
 | `ui/writefile.go`, `toolstate.go`, `tool_test.go`, `transform_test.go` | follow `tool.go`/`transcript.go` | — |
 | `ui/editor.go` (+ `editor_test.go`) | done — batch 3 (`ui/editor.rs`, 13 tests) | history shim used; test uses `tempfile::tempdir` |
-| `ui/commands.go`, `usage.go`, `settings.go`, `status.go` (+ tests) | none — next batch | status needs toolcommon+path shims (ready) |
+| `ui/commands.go` (+ `commands_test.go`) | done — batch 4 (`ui/commands.rs`, 3 tests) | — |
+| `ui/usage.go`, `settings.go`, `status.go` (+ tests) | none — next batch | status needs toolcommon+path shims (ready) |
 | `ui/terminal.go` (+ `terminal_test.go`, `terminal_unix_test.go`) | none — next batch | crossterm 0.28 approved; pty tests behind a trait, no real TTY |
 | `ui/doc.go` boundary source-scan test | none — planned with next batch | — |
 
 ## Validation status
 
-- `cargo test -p ruagent-leantui`: 51 passed / 0 failed.
+- `cargo test -p ruagent-leantui`: 54 passed / 0 failed.
 - `cargo clippy -p ruagent-leantui --all-targets --no-deps -- -D warnings`: exit 0,
   0 warnings for this crate (the 11 `ruagent-tui` warnings are pre-existing in
   that crate and excluded by `--no-deps`).
 - `cargo check -p ruagent-leantui --all-targets`: clean.
 - Pushed by coordinator: `f674431` (batch 1: manifest, lib.rs, shims,
   `ui/{keys,renderer,style,text,rowalign}` + Cargo.lock), `ac99d3a`
-  (batch 2: `ui/render.rs` + scrollback tests + this ledger).
-- Batch 3 (this ledger update + `ui/editor.rs` + `tempfile` dev-dependency)
-  ready to push.
+  (batch 2: `ui/render.rs` + scrollback tests + this ledger), `54b3e63`
+  (batch 3: `ui/editor.rs`).
+- Batch 4 (this ledger update + `ui/commands.rs`) ready to push.
