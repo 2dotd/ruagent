@@ -19,4 +19,5 @@ pub mod reference;
 pub mod safety;
 pub mod shellpath;
 pub mod sqliteutil;
+pub mod userid;
 pub mod version;
