@@ -113,7 +113,7 @@ fewer tests than Go is not done.
 | session_test.go, truncate_test.go, add_message_tool_result_cap_test.go | session/tests.rs | ported (attached-files test made OS-aware); + model-state primitives (snapshot independence, override delete/history, ReplaceModelState) |
 | title_test.go, branch_test.go | session/title.rs (8), session/branch.rs (8) | ported; recall-skip case deferred (no `Recall` field in core) |
 | session safety_policy_test.go (15 `func Test`s) | session/safety.rs (17 = 15 1:1 + 2 extra) | 1:1: `safety_policy_is_valid`, `safety_policy_normalize`, `min_safety_policy` (20 table cases), `with_safety_policy_syncs_tools_approved`, `with_tools_approved_backfills_safety_policy`, `get_safety_policy`, `set_safety_policy_mid_session`, `set_safety_policy_empty_resets_to_legacy_default`, `with_safety_policy_empty_is_no_op`, `toggle_yolo_restores_prior_mode`, `toggle_yolo_restores_restricted`, `toggle_yolo_legacy_round_trip`, `toggle_yolo_legacy_tools_approved_session`, `toggle_yolo_explicit_set_clears_memory`, `toggle_yolo_involution`; extra: `serde_uses_go_strings`, `append_permission_allow_dedupes`. Fixed `with_safety_policy` to no-op on Legacy/empty, matching Go `WithSafetyPolicy("")` (was overwriting the --yolo backfill). |
-| store_test.go, store_memory_test.go (core cases) | session/store.rs | partial: + title ownership/refinement suite (both stores), migration-034 legacy freeze (+ freeze-once gate), origin roundtrip/`get_session_by_origin`, agent-model-overrides trio |
+| store_test.go, store_memory_test.go (core cases) | session/store.rs | partial: + title ownership/refinement suite (both stores), migration-034 legacy freeze (+ freeze-once gate), origin roundtrip/`get_session_by_origin`, agent-model-overrides trio; see "Store test parity" below for the `store_*_test.go` audit |
 | team tests | team.rs | ported |
 | streaming_test.go, xml_tool_calls_test.go | runtime/streaming/tests.rs | ported, media cases skipped |
 | event_registry_test.go | runtime/event.rs | registry round-trip |
@@ -142,6 +142,26 @@ fewer tests than Go is not done.
 | hooks wiring | runtime/hooks_executor.rs (3) | adapter mapping + no-hooks agent |
 
 Edge cases beyond Go: cancellation while waiting for confirmation, during a slow tool and during fallback backoff; concurrent sessions on one runtime; steer + follow-up in one run; queue-full errors; stale resume decisions; core `Error::Status` classification; unicode in title truncation and model search.
+
+## Store test parity (`pkg/session/store_*_test.go` → `session/store.rs`)
+
+Gate counts (Go `func Test` per file → matching Rust tests in `store.rs` `mod tests`):
+
+| Go file (func Tests) | Rust tests | Status |
+|---|---|---|
+| store_attributes_test.go (7) | — | DEFERRED (mgr-d): Rust `Summary` has no `attributes` field |
+| store_close_test.go (1) `CloseWaitsForInFlightConnection` | — | not representable: rusqlite `Mutex<Connection>`, no pooled checkout to wait on |
+| store_compaction_test.go (5) | `persist_compaction_stores_resulting_cost`, `persist_compaction_missing_row_upserts_across_stores`, `sqlite_persist_compaction_rolls_back_metadata_when_summary_insert_fails`, `sqlite_persist_compaction_snapshots_concurrent_metadata` (adapted: churn on clone, stores take `&Session`); + existing `compaction_summary_and_tokens_persist` | 4/5 ported; `TestCompactionSnapshotKeepsIndependentMetadata` covers Go-internal `compactionSessionSnapshot` — no Rust counterpart fn (snapshot = `Session::clone`, deep by construction); Rust `persist_compaction` cannot mutate the caller (`&Session`), documented in test |
+| store_evaluation_test.go (4) | — | DEFERRED (mgr-d): `Evaluation`/`add_evaluation` not in Rust |
+| store_memory_test.go (8) | `sqlite_from_connection_runs_migrations` (adapted), `sqlite_from_connection_round_trip_with_messages`, `in_memory_add_session_normalizes_imported_prompt_identity` (adapted: stored copy), `session_origin_cannot_change`, `add_session_rejects_conflicting_origin`, existing `session_origin_round_trip_and_lookup`, `concurrent_add_message_ids_unique` | 6/8 ported; `FromDB_NilDB` not representable (rusqlite `Connection` not nullable); `Migration23_LegacySummaryRowsReadAsZeroCost` not representable (baseline schema always has `cost`, no migration replay — see mapping deviations) |
+| store_messageid_race_test.go (1) | existing `concurrent_add_message_ids_unique` (20 concurrent adds both stores + message count) | covered |
+| store_persisted_fields_test.go (3) | `session_persisted_fields_of_defaults`, `session_persisted_fields_of_populated_values`, `session_persisted_fields_of_empty_maps_and_slices_use_defaults` (all adapted: encoding inlined in `upsert_meta`, pinned via raw stored columns; `PermissionsJSON` has no Rust column) | 3/3 ported (adapted) |
+| store_subsession_test.go (8) | `sqlite_add_sub_session_rollback` (both trigger stages), `sqlite_add_sub_session_new_row_rollback`, `sqlite_add_sub_session_after_compaction` (adapted), existing `sub_session_is_embedded_and_reloaded` | 3/8 ported; 5 blocked by **B1** (below) |
+| store_update_message_test.go (1) | `stores_update_message_is_scoped_to_session` | 1/1 ported |
+
+Production fixes landed with this wave (mgr-d decision 2026-12-26): **B2** `persist_compaction` upserts a missing session row and persists the canonical resulting cost (Go `applyCompaction`/snapshot INSERT … ON CONFLICT tokens+cost); **B3** SQLite `update_session` rejects origin reclassification (`ErrOriginMismatch`); **B4** InMemory `add_session` normalizes imported prompt identities (`withPromptID` UUID, on the stored copy); **B5** `upsert_meta` persists `Session.parent_id` when no explicit parent row is given (Go `addSessionTx`).
+
+**B1 DEFERRED to `qw-d1`** (`add_sub_session` lacks Go `saveSubSessionTx` semantics): (a) no `WHERE NOT EXISTS` dedupe of the parent's subsession reference → repeated/concurrent completions duplicate items; (b) no origin/parent conflict checks (`ErrOriginMismatch`/`ErrAlreadyExists`); (c) no `validateSubSessionItems` → a stale snapshot can erase newer stored history; (d) caller's `ParentID` not set after a successful link (Go sets it post-commit). Blocks: `TestSQLiteAddSubSessionExistingRow`, `…NestedExistingRows`, `…RejectsConflictingRow`, `…ConcurrentCompletion`, `…RejectsIncompleteSnapshot`. Port from `docker-agent/pkg/session/store.go` `AddSubSession`/`saveSubSessionTx`/`validateSubSessionItems`/`subSessionItemKey`.
 
 ## Skipped Go runtime tests (and why)
 

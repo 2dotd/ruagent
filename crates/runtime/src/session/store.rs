@@ -14,6 +14,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use ruagent_core::chat::MessageRole;
 use ruagent_core::{Error as CoreError, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -34,6 +35,23 @@ pub struct Summary {
 
 pub fn err_not_found(id: &str) -> CoreError {
     CoreError::Other(anyhow::anyhow!("session not found: {id}"))
+}
+
+/// Go `Session.normalizePromptIDs` (via `Message.withPromptID`): a
+/// non-implicit user message without a prompt identity and without a row id
+/// gets a fresh UUID, so imported transcripts keep a stable identity.
+fn normalize_prompt_ids(s: &mut Session) {
+    for item in &mut s.messages {
+        if let Some(m) = item.message.as_mut() {
+            if !m.implicit
+                && m.message.role == MessageRole::User
+                && m.message.message_id.is_empty()
+                && m.id == 0
+            {
+                m.message.message_id = uuid::Uuid::new_v4().to_string();
+            }
+        }
+    }
 }
 
 /// Go `session.ErrEmptyID`.
@@ -163,7 +181,11 @@ impl Store for InMemorySessionStore {
                 )));
             }
         }
-        g.insert(s.id.clone(), s.clone());
+        let mut fresh = s.clone();
+        // Go mutates the caller's session in normalizePromptIDs; Rust stores
+        // take &Session, so the normalization lands on the stored copy.
+        normalize_prompt_ids(&mut fresh);
+        g.insert(s.id.clone(), fresh);
         Ok(())
     }
     async fn get_session(&self, id: &str) -> Result<Session> {
@@ -265,11 +287,36 @@ impl Store for InMemorySessionStore {
         output: i64,
         item: &Item,
     ) -> Result<()> {
-        self.with(&sess.id, |s| {
-            s.messages.push(item.clone());
-            s.input_tokens = input;
-            s.output_tokens = output;
-        })
+        if sess.id.is_empty() {
+            return Err(err_empty_id());
+        }
+        // Go: a missing row is upserted; an existing row keeps its origin and
+        // takes the canonical compaction cost (total + summary item).
+        let resulting = sess.total_cost() + item.cost;
+        let mut g = self.sessions.lock().unwrap();
+        match g.get_mut(&sess.id) {
+            Some(existing) => {
+                if existing.origin != sess.origin {
+                    return Err(CoreError::Other(anyhow::anyhow!(
+                        "persist compaction {:?}: session origin cannot be changed",
+                        sess.id
+                    )));
+                }
+                existing.messages.push(item.clone());
+                existing.input_tokens = input;
+                existing.output_tokens = output;
+                existing.cost = resulting;
+            }
+            None => {
+                let mut fresh = sess.clone();
+                fresh.messages.push(item.clone());
+                fresh.input_tokens = input;
+                fresh.output_tokens = output;
+                fresh.cost = resulting;
+                g.insert(sess.id.clone(), fresh);
+            }
+        }
+        Ok(())
     }
     async fn add_error(&self, session_id: &str, e: &SessionError) -> Result<()> {
         self.with(session_id, |s| s.add_error(e.clone()))
@@ -469,6 +516,11 @@ fn upsert_meta(conn: &Connection, s: &Session, parent: Option<&str>) -> Result<(
     let attrs = serde_json::to_string(&s.attributes)?;
     let overrides = serde_json::to_string(&s.agent_model_overrides)?;
     let custom = serde_json::to_string(&s.custom_models_used)?;
+    // Go addSessionTx persists Session.ParentID; add_sub_session passes the
+    // parent row explicitly.
+    let parent_id = parent
+        .map(String::from)
+        .or_else(|| (!s.parent_id.is_empty()).then(|| s.parent_id.clone()));
     // Go updateSessionTx: a concurrent or stale writer can never revert a
     // manual title or a newer version; ownership and counters are monotonic.
     conn.execute(
@@ -522,7 +574,7 @@ fn upsert_meta(conn: &Connection, s: &Session, parent: Option<&str>) -> Result<(
             s.input_tokens,
             s.output_tokens,
             s.cost,
-            parent,
+            parent_id,
             overrides,
             custom,
             attrs
@@ -781,7 +833,28 @@ impl Store for SqliteSessionStore {
         })
     }
     async fn update_session(&self, s: &Session) -> Result<()> {
-        self.run(|c| upsert_meta(c, s, None))
+        self.run(|c| {
+            // Go updateSessionTx: reclassifying a persisted session is an
+            // origin mismatch, never a silent overwrite.
+            let stored: Option<String> = c
+                .query_row(
+                    "SELECT origin FROM sessions WHERE id = ?1",
+                    params![s.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            if let Some(o) = stored {
+                if o != s.origin {
+                    return Err(CoreError::Other(anyhow::anyhow!(
+                        "update session {:?}: {}",
+                        s.id,
+                        err_origin_mismatch()
+                    )));
+                }
+            }
+            upsert_meta(c, s, None)
+        })
     }
     async fn set_session_starred(&self, id: &str, starred: bool) -> Result<()> {
         self.run(|c| {
@@ -849,14 +922,46 @@ impl Store for SqliteSessionStore {
         output: i64,
         item: &Item,
     ) -> Result<()> {
+        if s.id.is_empty() {
+            return Err(err_empty_id());
+        }
         self.run(|c| {
             let tx = c.transaction().map_err(sql_err)?;
-            insert_item(&tx, &s.id, item)?;
+            // Go: a missing row is inserted from the snapshot; an existing row
+            // only takes the new tokens and the canonical resulting cost, and
+            // an origin mismatch aborts the whole transaction.
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT origin FROM sessions WHERE id = ?1",
+                    params![s.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            let resulting = s.total_cost() + item.cost;
+            match existing {
+                Some(o) if o != s.origin => {
+                    return Err(CoreError::Other(anyhow::anyhow!(
+                        "persist compaction {:?}: {}",
+                        s.id,
+                        err_origin_mismatch()
+                    )))
+                }
+                Some(_) => {}
+                None => {
+                    let mut snapshot = s.clone();
+                    snapshot.input_tokens = input;
+                    snapshot.output_tokens = output;
+                    snapshot.cost = resulting;
+                    insert_session(&tx, &snapshot, None)?;
+                }
+            }
             tx.execute(
-                "UPDATE sessions SET input_tokens = ?2, output_tokens = ?3 WHERE id = ?1",
-                params![s.id, input, output],
+                "UPDATE sessions SET input_tokens = ?2, output_tokens = ?3, cost = ?4 WHERE id = ?1",
+                params![s.id, input, output, resulting],
             )
             .map_err(sql_err)?;
+            insert_item(&tx, &s.id, item)?;
             tx.commit().map_err(sql_err)
         })
     }
@@ -981,7 +1086,7 @@ impl Store for SqliteSessionStore {
 mod tests {
     use super::*;
     use crate::session::MAX_AUTO_TITLE_ATTEMPTS;
-    use ruagent_core::chat::{Message as ChatMessage, MessageRole};
+    use ruagent_core::chat::{Message as ChatMessage, MessageRole, Usage};
     use std::sync::Arc;
 
     fn stores() -> Vec<(&'static str, Arc<dyn Store>)> {
@@ -1574,5 +1679,547 @@ CREATE TABLE IF NOT EXISTS sessions (
             assert!(retrieved.agent_model_overrides.is_empty(), "{name}");
             assert!(retrieved.custom_models_used.is_empty(), "{name}");
         }
+    }
+
+    fn approx(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    fn agent_chat(content: &str, cost: f64) -> ChatMessage {
+        let mut m = ChatMessage::assistant(content);
+        m.cost = cost;
+        m
+    }
+
+    // Go TestSessionOriginCannotChange (store_memory_test.go): both stores
+    // reject an upsert that attempts to reclassify a persisted session.
+    #[tokio::test]
+    async fn session_origin_cannot_change() {
+        for (name, st) in stores() {
+            let existing = Session::new()
+                .with_id("origin-immutable")
+                .with_origin("run")
+                .with_title("original");
+            st.add_session(&existing).await.unwrap();
+
+            let replacement = Session::new()
+                .with_id("origin-immutable")
+                .with_origin("a2a")
+                .with_title("replacement");
+            let err = st.update_session(&replacement).await.unwrap_err();
+            assert!(err.to_string().contains("origin"), "{name}: {err}");
+
+            let got = st.get_session("origin-immutable").await.unwrap();
+            assert_eq!(got.origin, "run", "{name}");
+            assert_eq!(got.title_snapshot(), "original", "{name}");
+        }
+    }
+
+    // Go TestAddSessionRejectsConflictingOrigin (store_memory_test.go):
+    // adding a duplicate ID cannot reclassify an existing session.
+    #[tokio::test]
+    async fn add_session_rejects_conflicting_origin() {
+        for (name, st) in stores() {
+            let existing = Session::new()
+                .with_id("origin-add-conflict")
+                .with_origin("run")
+                .with_title("original");
+            st.add_session(&existing).await.unwrap();
+
+            let clash = Session::new()
+                .with_id("origin-add-conflict")
+                .with_origin("a2a")
+                .with_title("replacement");
+            assert!(st.add_session(&clash).await.is_err(), "{name}");
+
+            let got = st.get_session("origin-add-conflict").await.unwrap();
+            assert_eq!(got.origin, "run", "{name}");
+            assert_eq!(got.title_snapshot(), "original", "{name}");
+        }
+    }
+
+    // Go TestStoresUpdateMessageIsScopedToSession
+    // (store_update_message_test.go).
+    #[tokio::test]
+    async fn stores_update_message_is_scoped_to_session() {
+        for (name, st) in stores() {
+            let owner = Session::new();
+            let other = Session::new();
+            st.add_session(&owner).await.unwrap();
+            st.add_session(&other).await.unwrap();
+            let message_id = st
+                .add_message(&owner.id, &Message::user("original"))
+                .await
+                .unwrap();
+
+            let err = st
+                .update_message(&other.id, message_id, &Message::user("wrong session"))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("not found"), "{name}: {err}");
+            let stored = st.get_session(&owner.id).await.unwrap();
+            let msgs = stored.get_all_messages();
+            assert_eq!(msgs.len(), 1, "{name}");
+            assert_eq!(msgs[0].message.content, "original", "{name}");
+
+            st.update_message(&owner.id, message_id, &Message::user("updated"))
+                .await
+                .unwrap();
+            let stored = st.get_session(&owner.id).await.unwrap();
+            let msgs = stored.get_all_messages();
+            assert_eq!(msgs.len(), 1, "{name}");
+            assert_eq!(msgs[0].message.content, "updated", "{name}");
+        }
+    }
+
+    // Go TestNewSQLiteSessionStoreFromDB_RunsMigrations
+    // (store_memory_test.go), adapted: rusqlite has no injectable *sql.DB, so
+    // from_connection on a fresh connection exercises the same
+    // migrate-then-use path.
+    #[tokio::test]
+    async fn sqlite_from_connection_runs_migrations() {
+        let store =
+            SqliteSessionStore::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let s = Session::new().with_id("from-db-1").with_title("hello");
+        store.add_session(&s).await.unwrap();
+        let got = store.get_session("from-db-1").await.unwrap();
+        assert_eq!(got.title, "hello");
+    }
+
+    // Go TestNewSQLiteSessionStoreFromDB_RoundTripWithMessages
+    // (store_memory_test.go).
+    #[tokio::test]
+    async fn sqlite_from_connection_round_trip_with_messages() {
+        let store =
+            SqliteSessionStore::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let s = Session::new().with_id("rt-1").with_title("round trip");
+        store.add_session(&s).await.unwrap();
+        store.add_message(&s.id, &Message::user("hello")).await.unwrap();
+        store.add_message(&s.id, &Message::user("world")).await.unwrap();
+        let got = store.get_session(&s.id).await.unwrap();
+        assert_eq!(got.messages.len(), 2);
+        assert_eq!(
+            got.messages[0].message.as_ref().unwrap().message.content,
+            "hello"
+        );
+        assert_eq!(
+            got.messages[1].message.as_ref().unwrap().message.content,
+            "world"
+        );
+    }
+
+    // Go TestPersistCompactionStoresResultingCost
+    // (store_compaction_test.go): the canonical cost comes from items, not
+    // the stale scalar. Go's TokensAndCost() maps to Rust total_cost().
+    #[tokio::test]
+    async fn persist_compaction_stores_resulting_cost() {
+        for (name, st) in stores() {
+            let mut s = Session::new().with_id("cost");
+            s.add_message(Message {
+                message: agent_chat("prior", 1.25),
+                ..Default::default()
+            });
+            // Deliberately stale legacy scalar: canonical cost comes from items.
+            s.input_tokens = 100;
+            s.output_tokens = 20;
+            s.cost = 99.0;
+            st.add_session(&s).await.unwrap();
+
+            let mut summary = Item::summary("summary", 0);
+            summary.cost = 0.75;
+            st.persist_compaction(&s, 7, 0, &summary).await.unwrap();
+            let reloaded = st.get_session(&s.id).await.unwrap();
+            assert_eq!(reloaded.input_tokens, 7, "{name}");
+            assert_eq!(reloaded.output_tokens, 0, "{name}");
+            assert!(approx(reloaded.total_cost(), 2.0), "{name}: {}", reloaded.total_cost());
+            assert_eq!(reloaded.messages.len(), 2, "{name}");
+            assert!(approx(reloaded.messages[1].cost, 0.75), "{name}");
+        }
+    }
+
+    // Go TestPersistCompactionMissingRowUpsertsAcrossStores
+    // (store_compaction_test.go): compaction persists even when the session
+    // row was never added.
+    #[tokio::test]
+    async fn persist_compaction_missing_row_upserts_across_stores() {
+        for (name, st) in stores() {
+            let mut s = Session::new().with_id("missing");
+            s.input_tokens = 50;
+            s.output_tokens = 10;
+            s.cost = 0.5;
+            let mut summary = Item::summary("summary", 0);
+            summary.cost = 0.25;
+            st.persist_compaction(&s, 5, 0, &summary).await.unwrap();
+
+            let reloaded = st.get_session(&s.id).await.unwrap();
+            assert_eq!(reloaded.input_tokens, 5, "{name}");
+            assert_eq!(reloaded.output_tokens, 0, "{name}");
+            assert!(approx(reloaded.total_cost(), 0.25), "{name}: {}", reloaded.total_cost());
+            assert_eq!(reloaded.messages.len(), 1, "{name}");
+            assert_eq!(reloaded.messages[0].summary, "summary", "{name}");
+        }
+    }
+
+    // Go TestInMemoryAddSessionNormalizesImportedPromptIdentity
+    // (store_memory_test.go), adapted: Rust stores take &Session, so the
+    // normalized prompt identity is asserted on the stored copy (Go mutates
+    // the caller in place).
+    #[tokio::test]
+    async fn in_memory_add_session_normalizes_imported_prompt_identity() {
+        let st = InMemorySessionStore::new();
+        let sess = Session {
+            messages: vec![Item::message(Message {
+                message: ChatMessage::new(MessageRole::User, "hello"),
+                ..Default::default()
+            })],
+            ..Session::new()
+        };
+        assert!(
+            sess.messages[0].message.as_ref().unwrap().message.message_id.is_empty()
+        );
+        st.add_session(&sess).await.unwrap();
+        let got = st.get_session(&sess.id).await.unwrap();
+        let message_id = &got.messages[0].message.as_ref().unwrap().message.message_id;
+        assert!(!message_id.is_empty());
+        assert!(uuid::Uuid::parse_str(message_id).is_ok(), "{message_id}");
+    }
+
+    // Go TestSQLitePersistCompactionRollsBackMetadataWhenSummaryInsertFails
+    // (store_compaction_test.go): a trigger aborts the summary insert and the
+    // token metadata update must roll back with it.
+    #[tokio::test]
+    async fn sqlite_persist_compaction_rolls_back_metadata_when_summary_insert_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let mut s = Session::new().with_id("rollback");
+        s.input_tokens = 100;
+        s.output_tokens = 20;
+        s.cost = 1.25;
+        {
+            let st = SqliteSessionStore::open(&path).unwrap();
+            st.add_session(&s).await.unwrap();
+            st.close().await.unwrap();
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_compaction_summary
+                 BEFORE INSERT ON session_items
+                 WHEN NEW.item_type = 'summary'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected summary failure');
+                 END",
+            )
+            .unwrap();
+        }
+        let st = SqliteSessionStore::open(&path).unwrap();
+        let mut summary = Item::summary("must roll back", 0);
+        summary.cost = 0.75;
+        let err = st.persist_compaction(&s, 7, 0, &summary).await.unwrap_err();
+        assert!(
+            err.to_string().contains("injected summary failure"),
+            "{err}"
+        );
+
+        let reloaded = st.get_session(&s.id).await.unwrap();
+        assert_eq!(reloaded.input_tokens, 100);
+        assert_eq!(reloaded.output_tokens, 20);
+        assert!(approx(reloaded.cost, 1.25));
+        assert!(reloaded.messages.is_empty());
+        assert!(s.messages.is_empty(), "live state must not mutate before commit");
+    }
+
+    // Go TestSQLitePersistCompactionSnapshotsConcurrentMetadata
+    // (store_compaction_test.go), adapted: Rust stores take &Session, so the
+    // metadata churn runs on a clone while the store persists the original —
+    // the pinned invariant is that churn cannot break compaction writes.
+    #[tokio::test]
+    async fn sqlite_persist_compaction_snapshots_concurrent_metadata() {
+        let st = SqliteSessionStore::in_memory().unwrap();
+        let s = Session::new().with_id("race");
+        st.add_session(&s).await.unwrap();
+
+        let mut churning = s.clone();
+        let churn = tokio::spawn(async move {
+            for i in 0..200 {
+                churning.set_title("title");
+                churning.tools_approved = i % 2 == 0;
+                churning.attributes.insert("iteration".into(), "value".into());
+            }
+        });
+        let summary = Item::summary("summary", 0);
+        for _ in 0..50 {
+            st.persist_compaction(&s, 7, 0, &summary).await.unwrap();
+        }
+        churn.await.unwrap();
+        let got = st.get_session(&s.id).await.unwrap();
+        assert_eq!(got.input_tokens, 7);
+        assert_eq!(got.messages.len(), 50);
+    }
+
+    // Go TestSQLiteAddSubSessionRollback (store_subsession_test.go): a trigger
+    // aborting either the child's item rewrite or the parent's subsession
+    // reference must roll the whole completion back.
+    #[tokio::test]
+    async fn sqlite_add_sub_session_rollback() {
+        for stage in ["child items", "parent reference"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sessions.db");
+            let (parent_id, before, before_grandchild) = {
+                let st = SqliteSessionStore::open(&path).unwrap();
+                let parent = Session::new().with_id("parent").with_user_message("start");
+                st.add_session(&parent).await.unwrap();
+                let child = Session::new()
+                    .with_id("child")
+                    .with_parent_id(parent.id.clone())
+                    .with_title("original")
+                    .with_user_message("task");
+                st.add_session(&child).await.unwrap();
+                let before = st.get_session("child").await.unwrap();
+                let grandchild = Session::new()
+                    .with_id("grandchild")
+                    .with_parent_id("child")
+                    .with_user_message("nested task");
+                st.update_session(&grandchild).await.unwrap();
+                let before_grandchild = st.get_session("grandchild").await.unwrap();
+                st.close().await.unwrap();
+                (parent.id, before, before_grandchild)
+            };
+            {
+                let conn = Connection::open(&path).unwrap();
+                let condition = if stage == "child items" {
+                    "NEW.session_id = 'child' AND NEW.position = 1"
+                } else {
+                    "NEW.session_id = 'parent' AND NEW.item_type = 'subsession'"
+                };
+                conn.execute_batch(&format!(
+                    "CREATE TRIGGER block_subsession BEFORE INSERT ON session_items
+                     WHEN {condition}
+                     BEGIN SELECT RAISE(ABORT, 'persist blocked'); END"
+                ))
+                .unwrap();
+            }
+            let st = SqliteSessionStore::open(&path).unwrap();
+
+            // Rebuild the in-flight completion snapshot the way the runtime
+            // would: child retitled, extra assistant message, nested child.
+            let mut child = st.get_session("child").await.unwrap();
+            let mut grandchild = st.get_session("grandchild").await.unwrap();
+            grandchild.add_message(Message {
+                message: agent_chat("nested result", 0.10),
+                ..Default::default()
+            });
+            grandchild.input_tokens = 50;
+            grandchild.output_tokens = 10;
+            grandchild.cost = 0.10;
+            child.set_title("completed");
+            child.add_message(Message {
+                message: agent_chat("finished", 0.25),
+                ..Default::default()
+            });
+            child.input_tokens = 100;
+            child.output_tokens = 20;
+            child.cost = 0.25;
+            child.add_sub_session(grandchild);
+
+            let err = st.add_sub_session(&parent_id, &child).await.unwrap_err();
+            assert!(err.to_string().contains("persist blocked"), "{stage}: {err}");
+            let after = st.get_session("child").await.unwrap();
+            assert_eq!(
+                after, before,
+                "{stage}: metadata and the original transcript must both roll back"
+            );
+            let after_grandchild = st.get_session("grandchild").await.unwrap();
+            assert_eq!(
+                after_grandchild, before_grandchild,
+                "{stage}: nested updates must roll back too"
+            );
+            let loaded = st.get_session(&parent_id).await.unwrap();
+            assert_eq!(loaded.messages.len(), 1, "{stage}");
+            assert_eq!(
+                loaded.messages[0].message.as_ref().unwrap().message.content,
+                "start",
+                "{stage}"
+            );
+        }
+    }
+
+    // Go TestSQLiteAddSubSessionNewRowRollback (store_subsession_test.go):
+    // when the subsession link aborts, the freshly inserted child row must
+    // roll back and the caller's session must not be mutated.
+    #[tokio::test]
+    async fn sqlite_add_sub_session_new_row_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        {
+            let st = SqliteSessionStore::open(&path).unwrap();
+            let parent = Session::new().with_id("parent");
+            st.add_session(&parent).await.unwrap();
+            st.close().await.unwrap();
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER block_link BEFORE INSERT ON session_items
+                 WHEN NEW.item_type = 'subsession'
+                 BEGIN SELECT RAISE(ABORT, 'link blocked'); END",
+            )
+            .unwrap();
+        }
+        let st = SqliteSessionStore::open(&path).unwrap();
+        let child = Session::new().with_id("child").with_user_message("task");
+        let err = st.add_sub_session("parent", &child).await.unwrap_err();
+        assert!(err.to_string().contains("link blocked"), "{err}");
+        let err = st.get_session("child").await.unwrap_err();
+        assert!(is_not_found(&err), "{err}");
+        assert!(
+            child.parent_id.is_empty(),
+            "a failed transaction must not mutate the caller's session"
+        );
+    }
+
+    // Go TestSQLiteAddSubSessionAfterCompaction (store_subsession_test.go),
+    // adapted: Go's PersistCompaction appends the summary to the live session
+    // while the Rust store persists it only, so the summary item is pushed
+    // onto the snapshot explicitly before the completion.
+    #[tokio::test]
+    async fn sqlite_add_sub_session_after_compaction() {
+        let st = SqliteSessionStore::in_memory().unwrap();
+        let parent = Session::new().with_id("parent");
+        st.add_session(&parent).await.unwrap();
+        let mut child = Session::new()
+            .with_id("child")
+            .with_parent_id(parent.id.clone())
+            .with_user_message("task");
+        child.add_message(Message {
+            message: agent_chat("before compaction", 0.25),
+            ..Default::default()
+        });
+        st.add_session(&child).await.unwrap();
+
+        let mut summary = Item::summary("summary", 1);
+        summary.cost = 0.05;
+        summary.model = "test/model".into();
+        summary.usage = Some(Usage {
+            input_tokens: 100,
+            output_tokens: 20,
+            ..Default::default()
+        });
+        st.persist_compaction(&child, 40, 0, &summary).await.unwrap();
+        child.messages.push(summary.clone());
+
+        child.add_message(Message {
+            message: agent_chat("finished", 0.10),
+            ..Default::default()
+        });
+        child.input_tokens = 70;
+        child.output_tokens = 5;
+        child.cost = child.total_cost();
+
+        st.add_sub_session(&parent.id, &child).await.unwrap();
+        let loaded = st.get_session(&child.id).await.unwrap();
+        assert_eq!(loaded.messages.len(), 4);
+        assert_eq!(loaded.messages[2], summary);
+        assert_eq!(loaded.get_last_assistant_message_content(), "finished");
+        assert!(approx(loaded.total_cost(), 0.40), "{}", loaded.total_cost());
+        assert!(approx(loaded.cost, 0.40), "{}", loaded.cost);
+        assert_eq!(loaded.input_tokens, 70);
+        assert_eq!(loaded.output_tokens, 5);
+
+        let summaries = st.get_session_summaries().await.unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].id, parent.id);
+    }
+
+    fn raw_persisted_fields(
+        path: &Path,
+        id: &str,
+    ) -> (String, String, String, Option<String>) {
+        let conn = Connection::open(path).unwrap();
+        conn.query_row(
+            "SELECT attributes, agent_model_overrides, custom_models_used, parent_id
+             FROM sessions WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .unwrap()
+    }
+
+    // Go TestSessionPersistedFieldsOf_Defaults
+    // (store_persisted_fields_test.go), adapted: Rust inlines the field
+    // encoding into upsert_meta, so the defaults are pinned through the
+    // stored columns. Go's PermissionsJSON has no Rust counterpart (the
+    // sessions table carries no permissions column).
+    #[tokio::test]
+    async fn session_persisted_fields_of_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let st = SqliteSessionStore::open(&path).unwrap();
+        let s = Session::new().with_id("x");
+        st.add_session(&s).await.unwrap();
+        let (attrs, overrides, custom, parent) = raw_persisted_fields(&path, "x");
+        assert_eq!(attrs, "{}", "nil attributes should default to {{}}");
+        assert_eq!(overrides, "{}", "nil overrides should default to {{}}");
+        assert_eq!(custom, "[]", "nil models should default to []");
+        assert_eq!(parent, None, "empty parent_id must encode as SQL NULL");
+    }
+
+    // Go TestSessionPersistedFieldsOf_PopulatedValues (adapted): the field
+    // encoding is inlined into upsert_meta, so it is pinned through the
+    // stored columns. Go's PermissionsJSON has no Rust counterpart.
+    #[tokio::test]
+    async fn session_persisted_fields_of_populated_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let st = SqliteSessionStore::open(&path).unwrap();
+        let mut s = Session::new().with_id("x");
+        s.parent_id = "parent-1".into();
+        s.attributes
+            .insert("daw.workspace_path".into(), "/workspace".into());
+        s.agent_model_overrides
+            .insert("root".into(), "openai/gpt-5".into());
+        s.custom_models_used.push("openai/gpt-5".into());
+        st.add_session(&s).await.unwrap();
+        let (attrs, overrides, custom, parent) = raw_persisted_fields(&path, "x");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&attrs).unwrap(),
+            serde_json::json!({"daw.workspace_path": "/workspace"})
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&overrides).unwrap(),
+            serde_json::json!({"root": "openai/gpt-5"})
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&custom).unwrap(),
+            serde_json::json!(["openai/gpt-5"])
+        );
+        assert_eq!(parent.as_deref(), Some("parent-1"));
+    }
+
+    // Go TestSessionPersistedFieldsOf_EmptyMapsAndSlicesUseDefaults (adapted):
+    // empty non-nil collections must encode as the schema defaults.
+    #[tokio::test]
+    async fn session_persisted_fields_of_empty_maps_and_slices_use_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let st = SqliteSessionStore::open(&path).unwrap();
+        let s = Session {
+            attributes: std::collections::BTreeMap::new(),
+            agent_model_overrides: std::collections::BTreeMap::new(),
+            custom_models_used: Vec::new(),
+            ..Session::new().with_id("x")
+        };
+        st.add_session(&s).await.unwrap();
+        let (attrs, overrides, custom, _) = raw_persisted_fields(&path, "x");
+        assert_eq!(attrs, "{}");
+        assert_eq!(overrides, "{}");
+        assert_eq!(custom, "[]");
     }
 }
