@@ -48,13 +48,13 @@ fn write_user_message(builder: &mut String, msg: &Message) {
         }
         return;
     }
-    let _ = writeln!(builder, "\n{}", msg.message.content);
+    let _ = write!(builder, "\n{}\n", msg.message.content);
 }
 
 fn write_user_part(builder: &mut String, part: &MessagePart) {
     match part.kind {
         Some(MessagePartType::Text) if !part.text.is_empty() => {
-            let _ = writeln!(builder, "\n{}\n", part.text);
+            let _ = write!(builder, "\n{}\n", part.text);
         }
         Some(MessagePartType::Document) => {
             if let Some(doc) = &part.document {
@@ -64,7 +64,7 @@ fn write_user_part(builder: &mut String, part: &MessagePart) {
                     } else {
                         doc.size
                     };
-                    let _ = writeln!(
+                    let _ = write!(
                         builder,
                         "\n[image: {} ({}, {})]\n",
                         doc.name,
@@ -72,14 +72,14 @@ fn write_user_part(builder: &mut String, part: &MessagePart) {
                         format_bytes(size)
                     );
                 } else if !doc.source.inline_text.is_empty() {
-                    let _ = writeln!(builder, "\n[attachment: {} ({})]\n", doc.name, doc.mime_type);
+                    let _ = write!(builder, "\n[attachment: {} ({})]\n", doc.name, doc.mime_type);
                 } else {
                     let size = if doc.size == 0 {
                         doc.source.inline_data.len() as i64
                     } else {
                         doc.size
                     };
-                    let _ = writeln!(
+                    let _ = write!(
                         builder,
                         "\n[attachment: {} ({}, {})]\n",
                         doc.name,
@@ -93,12 +93,12 @@ fn write_user_part(builder: &mut String, part: &MessagePart) {
         Some(MessagePartType::ImageUrl) => {
             if let Some(image) = &part.image_url {
                 let url: String = image.url.chars().take(60).collect();
-                let _ = writeln!(builder, "\n[image: {}]\n", url);
+                let _ = write!(builder, "\n[image: {}]\n", url);
             }
         }
         Some(MessagePartType::File) => {
             if let Some(file) = &part.file {
-                let _ = writeln!(builder, "\n[file: {}]\n", file.path);
+                let _ = write!(builder, "\n[file: {}]\n", file.path);
             }
         }
         _ => {}
@@ -185,6 +185,210 @@ fn to_json_string(builder: &mut String, input: &str) {
                 builder.push_str(input);
                 builder.push('\n');
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ruagent_core::chat::{Document, DocumentSource, Message as ChatMessage};
+    use ruagent_core::tools::{FunctionCall, ToolCall};
+
+    /// Go `golden.Assert` (gotest.tools/v3) against the copied
+    /// `testdata/transcript/*.golden` files. Goldens carry no trailing
+    /// newline and `plain_text` trims its output, so trailing-newline
+    /// differences are normalized; all interior content is exact.
+    fn assert_golden(content: &str, name: &str) {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/transcript/");
+        let want = std::fs::read_to_string(format!("{path}{name}.golden"))
+            .unwrap_or_else(|e| panic!("golden file {name}.golden: {e}"));
+        assert_eq!(content.trim_end(), want.trim_end(), "golden mismatch: {name}");
+    }
+
+    /// Go `TestSimple`.
+    #[test]
+    fn simple() {
+        let sess = Session::new().with_user_message("Hello");
+        assert_golden(&plain_text(&sess), "simple");
+    }
+
+    /// Go `TestAssistantMessage`.
+    #[test]
+    fn assistant_message() {
+        let mut sess = Session::new().with_user_message("Hello");
+        sess.add_message(Message::agent(
+            "root",
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "Hello to you too".into(),
+                ..Default::default()
+            },
+        ));
+        assert_golden(&plain_text(&sess), "assistant_message");
+    }
+
+    /// Go `TestAssistantMessageWithReasoning`.
+    #[test]
+    fn assistant_message_with_reasoning() {
+        let mut sess = Session::new().with_user_message("Hello");
+        sess.add_message(Message::agent(
+            "root",
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "Hello to you too".into(),
+                reasoning_content: "Hm....".into(),
+                ..Default::default()
+            },
+        ));
+        assert_golden(&plain_text(&sess), "assistant_message_with_reasoning");
+    }
+
+    /// Go `TestToolCalls`.
+    #[test]
+    fn tool_calls() {
+        let mut sess = Session::new().with_user_message("Hello");
+        sess.add_message(Message::agent(
+            "root",
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "Hello to you too".into(),
+                tool_calls: vec![ToolCall {
+                    id: String::new(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "shell".into(),
+                        arguments: r#"{"cmd":"ls"}"#.into(),
+                    },
+                    provider_id: String::new(),
+                }],
+                ..Default::default()
+            },
+        ));
+        sess.add_message(Message::agent(
+            "",
+            ChatMessage {
+                role: MessageRole::Tool,
+                content: ".\n..".into(),
+                ..Default::default()
+            },
+        ));
+        assert_golden(&plain_text(&sess), "tool_calls");
+    }
+
+    /// Go `TestUserMessageWithImageDocument`.
+    #[test]
+    fn user_message_with_image_document() {
+        let mut msg = Message::user("Check this image");
+        msg.message.multi_content = vec![
+            MessagePart {
+                kind: Some(MessagePartType::Text),
+                text: "Check this image".into(),
+                image_url: None,
+                file: None,
+                document: None,
+            },
+            MessagePart {
+                kind: Some(MessagePartType::Document),
+                text: String::new(),
+                image_url: None,
+                file: None,
+                document: Some(Document {
+                    name: "photo.jpg".into(),
+                    mime_type: "image/jpeg".into(),
+                    size: 42000,
+                    source: DocumentSource {
+                        inline_data: vec![0xFF, 0xD8],
+                        ..Default::default()
+                    },
+                }),
+            },
+        ];
+        let mut sess = Session::new();
+        sess.add_message(msg);
+        assert_golden(&plain_text(&sess), "user_message_image_document");
+    }
+
+    /// Go `TestUserMessageWithPDFDocument`.
+    #[test]
+    fn user_message_with_pdf_document() {
+        let mut msg = Message::user("Summarise this PDF");
+        msg.message.multi_content = vec![
+            MessagePart {
+                kind: Some(MessagePartType::Text),
+                text: "Summarise this PDF".into(),
+                image_url: None,
+                file: None,
+                document: None,
+            },
+            MessagePart {
+                kind: Some(MessagePartType::Document),
+                text: String::new(),
+                image_url: None,
+                file: None,
+                document: Some(Document {
+                    name: "report.pdf".into(),
+                    mime_type: "application/pdf".into(),
+                    size: 251658, // ~245 KB
+                    source: DocumentSource {
+                        inline_data: vec![0x25, 0x50, 0x44, 0x46],
+                        ..Default::default()
+                    },
+                }),
+            },
+        ];
+        let mut sess = Session::new();
+        sess.add_message(msg);
+        assert_golden(&plain_text(&sess), "user_message_pdf_document");
+    }
+
+    /// Go `TestUserMessageWithTextDocument`.
+    #[test]
+    fn user_message_with_text_document() {
+        let mut msg = Message::user("Review this file");
+        msg.message.multi_content = vec![
+            MessagePart {
+                kind: Some(MessagePartType::Text),
+                text: "Review this file".into(),
+                image_url: None,
+                file: None,
+                document: None,
+            },
+            MessagePart {
+                kind: Some(MessagePartType::Document),
+                text: String::new(),
+                image_url: None,
+                file: None,
+                document: Some(Document {
+                    name: "readme.md".into(),
+                    mime_type: "text/markdown".into(),
+                    size: 0, // Go zero value; golden omits the size suffix
+                    source: DocumentSource {
+                        inline_text: "# Hello World".into(),
+                        ..Default::default()
+                    },
+                }),
+            },
+        ];
+        let mut sess = Session::new();
+        sess.add_message(msg);
+        assert_golden(&plain_text(&sess), "user_message_text_document");
+    }
+
+    /// Go `TestFormatBytes` (table test).
+    #[test]
+    fn format_bytes() {
+        for (input, want) in [
+            (0i64, "0 B"),
+            (512, "512 B"),
+            (1023, "1023 B"),
+            (1536, "1.5 KB"),
+            (1024 * 1024, "1.0 MB"),
+            (2 * 1024 * 1024, "2.0 MB"),
+            (1536 * 1024, "1.5 MB"),
+        ] {
+            // Qualify: the test fn below shadows the glob-imported helper.
+            assert_eq!(super::format_bytes(input), want, "format_bytes({input})");
         }
     }
 }

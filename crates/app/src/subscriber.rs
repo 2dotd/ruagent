@@ -328,4 +328,34 @@ mod tests {
         let ev = buf.recv(&[&done]).expect("event");
         assert_eq!(ev.kind(), "stream_stopped");
     }
+
+    /// Go `TestEventQueueWakeupAndDrain` (`subscriber_test.go`): the consumer
+    /// wakes on every push and drains the backlog in order; the done token
+    /// releases a blocked `next`.
+    #[test]
+    fn queue_wakeup_and_drain() {
+        let queue = EventQueue::new();
+        let done = CancellationToken::new();
+        let (tx, rx) = std::sync::mpsc::channel::<Event>();
+        let worker_queue = Arc::clone(&queue);
+        let worker_done = done.clone();
+        let worker = std::thread::spawn(move || {
+            while let Some(event) = worker_queue.next(&[&worker_done]) {
+                tx.send(event).expect("test receiver alive");
+            }
+        });
+        for i in 0..10u64 {
+            queue.push(Event::warning(&format!("msg-{i}"), "root"), i);
+            match rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("push must wake the consumer")
+            {
+                Event::Warning { message, .. } => assert_eq!(message, format!("msg-{i}")),
+                other => panic!("unexpected event kind: {}", other.kind()),
+            }
+            assert_eq!(queue.pending_len(), 0, "draining must release the backlog storage");
+        }
+        done.cancel();
+        worker.join().unwrap();
+    }
 }

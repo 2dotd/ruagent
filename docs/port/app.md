@@ -115,12 +115,12 @@ Status reflects the tree as of 2026-12-25: module-internal unit tests exist inli
 
 | Go test file | Rust location | Status |
 |---|---|---|
-| `subscriber_test.go` | `src/tests/subscriber.rs` | NOT YET WRITTEN (EventQueue/BestEffortBuffer unit cases exist inline in `subscriber.rs`) |
+| `subscriber_test.go` | inline in `src/subscriber.rs` | ported inline — `TestEventQueueWakeupAndDrain` → `queue_wakeup_and_drain` (1/1); EventQueue/BestEffortBuffer unit cases also inline |
 | `operation_test.go` | `src/tests/operation.rs` | NOT YET WRITTEN (bus envelope unit cases exist inline in `bus.rs`) |
 | `merge_events_test.go` | inline in `src/eventmerge.rs` | ported inline (4 tests) |
 | `fanout_test.go` | `src/tests/fanout.rs` | NOT YET WRITTEN (needs `app.rs`) |
 | `event_generation_test.go` | `src/tests/event_generation.rs` | NOT YET WRITTEN; 3 cases will need trait methods (PENDING #2) |
-| `reliable_subscriber_test.go` | `src/tests/reliable_subscriber.rs` | NOT YET WRITTEN (needs `app.rs`) |
+| `reliable_subscriber_test.go` | `src/tests/reliable_subscriber.rs` | NOT YET WRITTEN — all 4 tests are App integration tests (`New`/`Start`/`SubscribeReliable`/`sendEvent` + mockRuntime); blocked on `app.rs`, reported to `mgr-a` |
 | `event_lifecycle_test.go` | `src/tests/event_lifecycle.rs` | NOT YET WRITTEN (needs `app.rs`) |
 | `app_test.go` | `src/tests/app.rs` | NOT YET WRITTEN (needs `app.rs` + mock runtime); stream-guard/release-handle cases exist inline in `stream_guard.rs` |
 | `session_lifecycle_test.go` | `src/tests/session_lifecycle.rs` | NOT YET WRITTEN; title cases now unblocked (ledger PENDING #3) |
@@ -130,7 +130,7 @@ Status reflects the tree as of 2026-12-25: module-internal unit tests exist inli
 | `model_state_test.go` | — | unblocked (PENDING #4 resolved), lands with `app.rs` |
 | `skills_fork_test.go` | — | pending (PENDING #2/#6) |
 | `title_generator_test.go` | — | lands with `app.rs` title flow (PENDING #3) |
-| `transcript/transcript_test.go` | `src/tests/transcript.rs` | NOT YET WRITTEN; golden files to copy to `crates/app/testdata/transcript/` |
+| `transcript/transcript_test.go` | inline in `src/transcript.rs` | ported inline (8/8: simple, assistant_message, assistant_message_with_reasoning, tool_calls, user_message_{image,pdf,text}_document, format_bytes); goldens copied to `crates/app/testdata/transcript/` (7 files) |
 | `export/html_test.go` | — | pending (PENDING #10) |
 
 Go's `synctest` has no Rust equivalent; tests use real async with bounded waits
@@ -145,17 +145,21 @@ Gate green 2026-12-25 (`cargo test --offline -p ruagent-app` + `cargo clippy --o
 |---|---|
 | `bus.rs` | 4 |
 | `eventmerge.rs` | 4 |
-| `subscriber.rs` | 3 |
+| `subscriber.rs` | 4 (3 unit + `queue_wakeup_and_drain` = Go `TestEventQueueWakeupAndDrain`) |
 | `stream_guard.rs` | 3 |
 | `undo.rs` | 3 |
 | `side_query.rs` | 1 |
-| `transcript.rs` | 0 (golden-file ports pending) |
-| **total** | **18 passed, 0 failed** |
+| `transcript.rs` | 8 (all of `transcript_test.go`, golden-file asserted) |
+| **total** | **27 passed, 0 failed** |
 
 ## Coordinator messages
 
 - 2026-12-25: status (~40%) sent to `mgr-a`; gaps reported (PENDING #1–#10).
 - 2026-12-25: per-module READY sent to `mgr-a` (bus, eventmerge, subscriber,
   stream_guard, undo, side_query, transcript) with 18-test green gate.
+- 2026-12-25: READY sent for transcript (8/8 golden ports) + subscriber
+  (`TestEventQueueWakeupAndDrain`) gates, 27-test green; flagged that the 4
+  `reliable_subscriber_test.go` cases are App integration tests blocked on
+  `app.rs` (will land in `src/tests/reliable_subscriber.rs`).
 - `cargo fetch` run once (network): `crates/mcp` added `reqwest` `cookies` feature
   (`cookie` crate) without an offline cache entry; lockfile updated. Not a git op.
