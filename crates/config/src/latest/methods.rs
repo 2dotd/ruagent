@@ -407,4 +407,325 @@ mod tests {
         let err = cfg.validate().expect_err("expected error").to_string();
         assert!(err.contains("models.main: cost.input must not be negative"), "{err:?}");
     }
+
+    // ------------------------------------------------------------------
+    // RAG config (Go pkg/config/latest/rag_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestRAGConfig_GetIndexingTimeout (all 3 rows).
+    #[test]
+    fn rag_config_get_indexing_timeout() {
+        // omitted defaults to 30m
+        assert_eq!(
+            RAGConfig::default().get_indexing_timeout(),
+            GoDuration::from_secs(30 * 60)
+        );
+        // explicit 0s is unbounded
+        assert_eq!(
+            RAGConfig {
+                indexing_timeout: Some(Duration(GoDuration::ZERO)),
+                ..Default::default()
+            }
+            .get_indexing_timeout(),
+            GoDuration::ZERO
+        );
+        // explicit value
+        assert_eq!(
+            RAGConfig {
+                indexing_timeout: Some(Duration(GoDuration::from_secs(2 * 60 * 60))),
+                ..Default::default()
+            }
+            .get_indexing_timeout(),
+            GoDuration::from_secs(2 * 60 * 60)
+        );
+    }
+
+    /// Port of Go TestRAGConfig_Validate_IndexingTimeout (all 4 rows).
+    #[test]
+    fn rag_config_validate_indexing_timeout() {
+        // nil is valid (default applies) — Rust has no nil, the default block
+        // stands in for it.
+        RAGConfig::default().validate().expect("default valid");
+        // explicit zero is valid (unbounded)
+        RAGConfig {
+            indexing_timeout: Some(Duration(GoDuration::ZERO)),
+            ..Default::default()
+        }
+        .validate()
+        .expect("zero valid");
+        // positive is valid
+        RAGConfig {
+            indexing_timeout: Some(Duration(GoDuration::from_secs(2 * 60 * 60))),
+            ..Default::default()
+        }
+        .validate()
+        .expect("positive valid");
+        // negative is rejected
+        let err = RAGConfig {
+            indexing_timeout: Some(Duration(GoDuration::from_secs(-1))),
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("negative rejected");
+        assert!(err.contains("indexing_timeout must not be negative"), "{err:?}");
+    }
+
+    // ------------------------------------------------------------------
+    // Agent/Model accessors (Go pkg/config/latest/{redact_secrets,unload,
+    // context_size,context_window,expand_env,capabilities,output_capabilities}_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestRedactSecretsEnabledDefault (all 4 rows). The "nil
+    /// receiver" row has no Rust counterpart (no nil receivers); the default
+    /// block stands in for both nil and omitted-field cases.
+    #[test]
+    fn redact_secrets_enabled_default() {
+        assert!(AgentConfig::default().redact_secrets_enabled(), "omitted defaults to on");
+        assert!(
+            AgentConfig { redact_secrets: Some(true), ..Default::default() }.redact_secrets_enabled(),
+            "explicit true is on"
+        );
+        assert!(
+            !AgentConfig { redact_secrets: Some(false), ..Default::default() }.redact_secrets_enabled(),
+            "explicit false opts out"
+        );
+    }
+
+    /// Port of Go TestRedactSecretsYAMLRoundTrip (all 3 rows).
+    #[test]
+    fn redact_secrets_yaml_round_trip() {
+        let cases: &[(&str, Option<bool>, bool)] = &[
+            ("model: openai/gpt-5\n", None, true),
+            ("model: openai/gpt-5\nredact_secrets: true\n", Some(true), true),
+            ("model: openai/gpt-5\nredact_secrets: false\n", Some(false), false),
+        ];
+        for (i, (src, want_set, want)) in cases.iter().enumerate() {
+            let cfg: AgentConfig =
+                crate::strict::from_slice(src.as_bytes()).unwrap_or_else(|e| panic!("case {i}: {e}"));
+            assert_eq!(cfg.redact_secrets, *want_set, "case {i}: field presence");
+            assert_eq!(cfg.redact_secrets_enabled(), *want, "case {i}: effective value");
+        }
+    }
+
+    /// Port of Go TestModelConfigUnloadAPI (all 4 rows).
+    #[test]
+    fn model_config_unload_api() {
+        let opts = |v: Value| BTreeMap::from([("unload_api".to_string(), v)]);
+        assert_eq!(ModelConfig::default().unload_api(), "");
+        assert_eq!(
+            ModelConfig { provider_opts: BTreeMap::from([("other".to_string(), json!("/foo"))]), ..Default::default() }.unload_api(),
+            "",
+            "key absent"
+        );
+        assert_eq!(
+            ModelConfig { provider_opts: opts(json!("/api/unload")), ..Default::default() }.unload_api(),
+            "/api/unload",
+            "valid path"
+        );
+        assert_eq!(
+            ModelConfig { provider_opts: opts(json!(42)), ..Default::default() }.unload_api(),
+            "",
+            "non-string ignored"
+        );
+    }
+
+    /// Port of Go TestDeclaredContextWindow (all 5 rows).
+    #[test]
+    fn declared_context_window() {
+        let size = |n: i64| Some(n);
+        assert_eq!(ModelConfig::default().declared_context_window(), 0, "neither set");
+        assert_eq!(
+            ModelConfig { context_window: size(200_000), ..Default::default() }.declared_context_window(),
+            200_000,
+            "model-level"
+        );
+        assert_eq!(
+            ModelConfig { context_window: size(0), ..Default::default() }.declared_context_window(),
+            0,
+            "non-positive model-level"
+        );
+        assert_eq!(
+            ModelConfig {
+                provider: "dmr".into(),
+                provider_opts: BTreeMap::from([("context_size".to_string(), json!(8192))]),
+                ..Default::default()
+            }
+            .declared_context_window(),
+            0,
+            "provider_opts is never read"
+        );
+    }
+
+    /// Port of Go TestEffectiveContextWindow (all 8 rows).
+    #[test]
+    fn effective_context_window() {
+        let size = |n: i64| Some(n);
+        let dmr_opts = || BTreeMap::from([("context_size".to_string(), json!(8192))]);
+        assert_eq!(ModelConfig::default().effective_context_window(), 0, "neither set");
+        assert_eq!(
+            ModelConfig { provider: "openai".into(), context_window: size(200_000), ..Default::default() }
+                .effective_context_window(),
+            200_000,
+            "model-level on any provider"
+        );
+        assert_eq!(
+            ModelConfig { provider: "dmr".into(), provider_opts: dmr_opts(), ..Default::default() }
+                .effective_context_window(),
+            8192,
+            "DMR provider_opts"
+        );
+        assert_eq!(
+            ModelConfig { provider: "dmr".into(), context_window: size(200_000), provider_opts: dmr_opts(), ..Default::default() }
+                .effective_context_window(),
+            200_000,
+            "model-level wins over DMR provider_opts"
+        );
+        assert_eq!(
+            ModelConfig { provider: "dmr".into(), context_window: size(0), provider_opts: dmr_opts(), ..Default::default() }
+                .effective_context_window(),
+            8192,
+            "non-positive model-level falls back to DMR provider_opts"
+        );
+        assert_eq!(
+            ModelConfig { provider: "openai".into(), provider_opts: dmr_opts(), ..Default::default() }
+                .effective_context_window(),
+            0,
+            "provider_opts ignored on openai"
+        );
+        assert_eq!(
+            ModelConfig {
+                provider: "gateway".into(),
+                provider_opts: BTreeMap::from([
+                    ("api_type".to_string(), json!("openai_responses")),
+                    ("context_size".to_string(), json!(8192)),
+                ]),
+                ..Default::default()
+            }
+            .effective_context_window(),
+            0,
+            "provider_opts ignored on an openai_responses gateway"
+        );
+    }
+
+    /// Port of Go TestContextSizeFromProviderOpts_YAMLRoundTrip: a
+    /// context_size decoded from YAML (a uint64 in goccy) resolves to its
+    /// value. serde_json numbers cover the same paths.
+    #[test]
+    fn context_size_from_provider_opts_yaml_round_trip() {
+        let opts: BTreeMap<String, Value> =
+            crate::strict::from_slice(b"context_size: 262144\n").expect("parse");
+        assert_eq!(context_size_from_provider_opts(&opts), 262144);
+    }
+
+    /// Port of Go TestModelConfig_ExpandEnv (all 5 subtests). The nil-receiver
+    /// subtest has no Rust counterpart; the nil-expander subtest uses an
+    /// identity closure (equivalent: no markers expand).
+    #[test]
+    fn model_config_expand_env() {
+        let vars: BTreeMap<String, String> = BTreeMap::from([
+            (
+                "NEMOTRON3_MODEL".to_string(),
+                "huggingface.co/unsloth/nemotron-3-nano:Q3_K_M".to_string(),
+            ),
+            ("DMR_BASE_URL".to_string(), "http://localhost:12434/engines/v1".to_string()),
+        ]);
+        let table = |s: &str| -> Result<String, std::convert::Infallible> {
+            let mut out = s.to_string();
+            for (k, v) in &vars {
+                out = out.replace(&format!("${{env.{k}}}"), v);
+                out = out.replace(&format!("${{{k}}}"), v);
+            }
+            Ok(out)
+        };
+
+        // expands model and base_url; token_key must NOT be expanded.
+        let mut m = ModelConfig {
+            provider: "dmr".into(),
+            model: "${env.NEMOTRON3_MODEL}".into(),
+            base_url: "${DMR_BASE_URL}".into(),
+            token_key: "NEMOTRON3_MODEL".into(),
+            ..Default::default()
+        };
+        m.expand_env(table).expect("expand");
+        assert_eq!(m.model, "huggingface.co/unsloth/nemotron-3-nano:Q3_K_M");
+        assert_eq!(m.base_url, "http://localhost:12434/engines/v1");
+        assert_eq!(m.token_key, "NEMOTRON3_MODEL");
+        assert_eq!(m.provider, "dmr");
+
+        // plain values unchanged
+        let mut m = ModelConfig {
+            model: "gpt-4o".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            ..Default::default()
+        };
+        m.expand_env(table).expect("expand");
+        assert_eq!(m.model, "gpt-4o");
+        assert_eq!(m.base_url, "https://api.openai.com/v1");
+
+        // empty fields are no-ops; a "nil" expander (identity) leaves markers.
+        let mut m = ModelConfig { model: "${env.NEMOTRON3_MODEL}".into(), ..Default::default() };
+        m.expand_env(|s: &str| Ok::<_, std::convert::Infallible>(s.to_string()))
+            .expect("identity expand");
+        assert_eq!(m.model, "${env.NEMOTRON3_MODEL}");
+
+        let mut empty = ModelConfig::default();
+        empty.expand_env(table).expect("expand");
+        assert!(empty.model.is_empty());
+        assert!(empty.base_url.is_empty());
+
+        // propagates expander error
+        let mut m = ModelConfig { model: "${env.MISSING}".into(), ..Default::default() };
+        let err = m
+            .expand_env(|_: &str| Err("variable not set"))
+            .expect_err("expander error propagates");
+        assert_eq!(err, "variable not set");
+    }
+
+    /// Adapted port of Go TestModelConfigCloneCopiesCapabilities: Rust Clone
+    /// is a value-based deep copy, so pointer sharing is impossible by
+    /// construction; the test pins that the copied flags survive and that
+    /// mutating the clone leaves the original untouched.
+    #[test]
+    fn model_config_clone_copies_capabilities() {
+        use super::super::types::CapabilitiesConfig;
+        let orig = ModelConfig {
+            provider: "my-proxy".into(),
+            model: "gpt-4o".into(),
+            capabilities: Some(CapabilitiesConfig { image: true, pdf: true, audio: true, video: true }),
+            ..Default::default()
+        };
+        let mut clone = orig.clone();
+        let caps = clone.capabilities.as_mut().expect("capabilities");
+        caps.image = false;
+        assert!(orig.capabilities.as_ref().expect("caps").image, "clone must not share the Capabilities value with the original");
+    }
+
+    /// Adapted port of Go TestModelConfigCloneCopiesOutputCapabilities.
+    #[test]
+    fn model_config_clone_copies_output_capabilities() {
+        use super::super::types::OutputCapabilitiesConfig;
+        let orig = ModelConfig {
+            provider: "google".into(),
+            model: "gemini-2.5-flash-image".into(),
+            output_capabilities: Some(OutputCapabilitiesConfig { image: Some(true) }),
+            ..Default::default()
+        };
+        let mut clone = orig.clone();
+        let caps = clone.output_capabilities.as_mut().expect("output_capabilities");
+        caps.image = Some(false);
+        assert_eq!(
+            orig.output_capabilities.as_ref().expect("caps").image,
+            Some(true),
+            "clone must not share the OutputCapabilities value with the original"
+        );
+    }
+
+    /// Adapted port of Go TestModelConfigCloneNilOutputCapabilities: a model
+    /// with no declaration clones to None, not a zero-value struct.
+    #[test]
+    fn model_config_clone_nil_output_capabilities() {
+        let orig = ModelConfig { provider: "google".into(), model: "gemini-2.5-flash".into(), ..Default::default() };
+        let clone = orig.clone();
+        assert!(clone.output_capabilities.is_none());
+    }
 }

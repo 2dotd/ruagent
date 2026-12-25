@@ -1322,3 +1322,679 @@ list_or_one!(
     HookMatcherConfig,
     "hook event must be a matcher or a list of matchers"
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::types::{BudgetConfig, Config};
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+
+    // ------------------------------------------------------------------
+    // Budget YAML decoding (Go pkg/config/latest/budget_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestBudgetParsesDurationFromYAML.
+    #[test]
+    fn budget_parses_duration_from_yaml() {
+        let src = "\
+agents:
+  root:
+    model: openai/gpt-4o
+    description: d
+    instruction: i
+budget:
+  max_cost: 0.50
+  max_tokens: 100000
+  max_time: 10m
+";
+        let cfg: Config = crate::strict::from_slice(src.as_bytes()).expect("parse");
+        let b = cfg.budget.as_ref().expect("budget");
+        assert!((b.max_cost - 0.50).abs() < 1e-9, "{}", b.max_cost);
+        assert_eq!(b.max_tokens, 100000);
+        assert_eq!(b.max_time.duration(), GoDuration::from_secs(10 * 60));
+        assert!(!BudgetConfig::is_zero(cfg.budget.as_ref()));
+    }
+
+    /// Port of Go TestBudgetAbsentIsUnbudgeted: a nil budget reads as inert,
+    /// not as a zero ceiling.
+    #[test]
+    fn budget_absent_is_unbudgeted() {
+        let src = "\
+agents:
+  root:
+    model: openai/gpt-4o
+    description: d
+    instruction: i
+";
+        let cfg: Config = crate::strict::from_slice(src.as_bytes()).expect("parse");
+        assert!(cfg.budget.is_none());
+        assert!(
+            BudgetConfig::is_zero(cfg.budget.as_ref()),
+            "a nil budget must read as inert, not as a zero ceiling"
+        );
+    }
+
+    /// Port of Go TestNamedBudgetsParseAndBind.
+    #[test]
+    fn named_budgets_parse_and_bind() {
+        let src = "\
+budgets:
+  tight:
+    max_cost: 0.10
+  roomy:
+    max_tokens: 1000000
+    max_time: 30m
+agents:
+  root:
+    model: openai/gpt-4o
+    description: d
+    instruction: i
+    budgets: [tight]
+  developer:
+    model: openai/gpt-4o
+    description: d
+    instruction: i
+    budgets: [tight, roomy]
+";
+        let cfg: Config = crate::strict::from_slice(src.as_bytes()).expect("parse");
+        assert_eq!(cfg.budgets.len(), 2);
+        let tight = cfg.budgets.get("tight").expect("tight");
+        assert!((tight.max_cost - 0.10).abs() < 1e-9, "{}", tight.max_cost);
+        let roomy = cfg.budgets.get("roomy").expect("roomy");
+        assert_eq!(roomy.max_tokens, 1000000);
+        assert_eq!(roomy.max_time.duration(), GoDuration::from_secs(30 * 60));
+
+        let mut by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for a in cfg.agents.iter() {
+            by_name.insert(a.name.clone(), a.budgets.clone());
+        }
+        assert_eq!(by_name.get("root"), Some(&vec!["tight".to_string()]));
+        assert_eq!(
+            by_name.get("developer"),
+            Some(&vec!["tight".to_string(), "roomy".to_string()])
+        );
+    }
+
+    /// Port of Go TestAgentBudgetsRejectsUnknownName. Go rejects at
+    /// `yaml.Unmarshal` time (validation inside UnmarshalYAML); the Rust port
+    /// surfaces the same error from `Config::validate`.
+    #[test]
+    fn agent_budgets_rejects_unknown_name() {
+        let src = "\
+budgets:
+  tight:
+    max_cost: 0.10
+agents:
+  root:
+    model: openai/gpt-4o
+    description: d
+    instruction: i
+    budgets: [tihgt]
+";
+        let cfg: Config = crate::strict::from_slice(src.as_bytes()).expect("parse");
+        let err = cfg.validate().expect_err("expected error").to_string();
+        assert!(err.contains("unknown budget \"tihgt\""), "{err:?}");
+    }
+
+    /// Port of Go TestAgentWithoutBudgetsIsValid.
+    #[test]
+    fn agent_without_budgets_is_valid() {
+        let src = "\
+budgets:
+  tight:
+    max_cost: 0.10
+agents:
+  root:
+    model: openai/gpt-4o
+    description: d
+    instruction: i
+";
+        let cfg: Config = crate::strict::from_slice(src.as_bytes()).expect("parse");
+        assert!(cfg.agents.iter().next().expect("agent").budgets.is_empty());
+    }
+
+    /// Port of Go TestBudgetPartialLeavesOthersUnlimited.
+    #[test]
+    fn budget_partial_leaves_others_unlimited() {
+        let src = "\
+agents:
+  root:
+    model: openai/gpt-4o
+    description: d
+    instruction: i
+budget:
+  max_time: 30s
+";
+        let cfg: Config = crate::strict::from_slice(src.as_bytes()).expect("parse");
+        let b = cfg.budget.as_ref().expect("budget");
+        assert_eq!(b.max_time.duration(), GoDuration::from_secs(30));
+        assert_eq!(b.max_cost, 0.0);
+        assert_eq!(b.max_tokens, 0);
+        assert!(!BudgetConfig::is_zero(cfg.budget.as_ref()));
+    }
+
+    // ------------------------------------------------------------------
+    // Cost round-trip (Go pkg/config/latest/cost_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestModelConfigCostYAMLRoundTrip: a model carrying a cost
+    /// override must not collapse to the "provider/model" shorthand on
+    /// marshal, or the override would be lost.
+    #[test]
+    fn model_config_cost_yaml_round_trip() {
+        const IN: &str = "\
+provider: internal-llm
+model: gpt-4o
+cost:
+  input: 1.25
+  output: 5
+  cache_read: 0.125
+  cache_write: 1.5625
+";
+        let f: FlexibleModelConfig =
+            crate::strict::from_slice(IN.as_bytes()).expect("parse");
+        let cost = f.cost.as_ref().expect("cost should be parsed");
+        assert!((cost.input - 1.25).abs() < 0.0001, "{}", cost.input);
+        assert!((cost.output - 5.0).abs() < 0.0001, "{}", cost.output);
+        assert!((cost.cache_read - 0.125).abs() < 0.0001, "{}", cost.cache_read);
+        assert!(
+            (cost.cache_write - 1.5625).abs() < 0.0001,
+            "{}",
+            cost.cache_write
+        );
+        assert!(
+            !f.is_shorthand_only(),
+            "cost override must defeat shorthand marshalling"
+        );
+
+        let out = serde_yaml::to_string(&f).expect("marshal");
+        let rt: FlexibleModelConfig =
+            crate::strict::from_slice(out.as_bytes()).expect("round-trip parse");
+        let cost = rt.cost.as_ref().expect("cost should survive a marshal round-trip");
+        assert!((cost.input - 1.25).abs() < 0.0001, "{}", cost.input);
+        assert!((cost.output - 5.0).abs() < 0.0001, "{}", cost.output);
+    }
+
+    // ------------------------------------------------------------------
+    // RAG toolset YAML (Go pkg/config/latest/rag_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestRAGToolset_MarshalYAML_IndexingTimeout: an explicit
+    /// "0s" (unbounded) must round-trip distinctly from an omitted field
+    /// (which defaults to 30m via GetIndexingTimeout), so the Go duration
+    /// String() is written directly rather than the Duration's own marshal
+    /// (which renders zero as "").
+    #[test]
+    fn rag_toolset_marshal_yaml_indexing_timeout() {
+        let build = |indexing_timeout: Option<Duration>| RAGToolset(Toolset {
+            r#type: "rag".into(),
+            rag_config: Some(RAGConfig {
+                indexing_timeout,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        // omitted
+        let out = serde_yaml::to_string(&build(None)).expect("marshal");
+        assert!(!out.contains("indexing_timeout"), "{out:?}");
+        // explicit zero (unbounded)
+        let out = serde_yaml::to_string(&build(Some(Duration(GoDuration::ZERO)))).expect("marshal");
+        assert!(out.contains("indexing_timeout: 0s"), "{out:?}");
+        // explicit value
+        let out =
+            serde_yaml::to_string(&build(Some(Duration(GoDuration::from_secs(2 * 60 * 60))))).expect("marshal");
+        assert!(out.contains("indexing_timeout: 2h0m0s"), "{out:?}");
+    }
+
+    /// Port of Go TestRAGToolset_UnmarshalYAML_IndexingTimeout: the
+    /// top-level "rag:" spelling (flattened alongside docs/strategies),
+    /// mirroring the inline "rag_config:" spelling exercised elsewhere.
+    #[test]
+    fn rag_toolset_unmarshal_yaml_indexing_timeout() {
+        let input = "\
+tool:
+  description: test
+indexing_timeout: 2h
+docs: [./docs]
+strategies:
+  - type: bm25
+";
+        let toolset: RAGToolset =
+            crate::strict::from_slice(input.as_bytes()).expect("parse");
+        let cfg = toolset.rag_config.as_ref().expect("rag_config");
+        let explicit = cfg.indexing_timeout.as_ref().expect("explicit indexing_timeout");
+        assert_eq!(explicit.duration(), GoDuration::from_secs(2 * 60 * 60));
+        assert_eq!(cfg.get_indexing_timeout(), GoDuration::from_secs(2 * 60 * 60));
+    }
+
+    /// Port of Go TestRAGConfig_UnmarshalYAML_InlineIndexingTimeout (all 3
+    /// rows): the "rag_config:" inline spelling used directly on an agent's
+    /// toolset.
+    #[test]
+    fn rag_config_unmarshal_yaml_inline_indexing_timeout() {
+        let cases: &[(&str, GoDuration)] = &[
+            ("tool: {}", GoDuration::from_secs(30 * 60)),
+            ("tool: {}\nindexing_timeout: 0s\n", GoDuration::ZERO),
+            ("tool: {}\nindexing_timeout: 2h\n", GoDuration::from_secs(2 * 60 * 60)),
+        ];
+        for (i, (src, want)) in cases.iter().enumerate() {
+            let cfg: RAGConfig =
+                crate::strict::from_slice(src.as_bytes()).unwrap_or_else(|e| panic!("case {i}: {e}"));
+            assert_eq!(cfg.get_indexing_timeout(), *want, "case {i}");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Model capabilities YAML (Go pkg/config/latest/capabilities_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestModelConfigCapabilitiesYAMLRoundTrip.
+    #[test]
+    fn model_config_capabilities_yaml_round_trip() {
+        const IN: &str = "\
+provider: ollama
+model: llava
+capabilities:
+  image: true
+  pdf: false
+";
+        let f: FlexibleModelConfig = crate::strict::from_slice(IN.as_bytes()).expect("parse");
+        let caps = f.capabilities.as_ref().expect("capabilities should be parsed");
+        assert!(caps.image);
+        assert!(!caps.pdf);
+
+        // A model carrying a capabilities override must not collapse to the
+        // "provider/model" shorthand on marshal, or the override would be lost.
+        assert!(!f.is_shorthand_only(), "capabilities override must defeat shorthand marshalling");
+
+        let out = serde_yaml::to_string(&f).expect("marshal");
+        let rt: FlexibleModelConfig =
+            crate::strict::from_slice(out.as_bytes()).expect("round-trip parse");
+        let caps = rt.capabilities.as_ref().expect("capabilities should survive a marshal round-trip");
+        assert!(caps.image);
+        assert!(!caps.pdf);
+    }
+
+    /// Port of Go TestModelConfigCapabilitiesAudioVideoYAMLRoundTrip.
+    #[test]
+    fn model_config_capabilities_audio_video_yaml_round_trip() {
+        const IN: &str = "\
+provider: vision-proxy
+model: gemini-2.5-pro
+capabilities:
+  image: true
+  pdf: true
+  audio: true
+  video: true
+";
+        let f: FlexibleModelConfig = crate::strict::from_slice(IN.as_bytes()).expect("parse");
+        let caps = f.capabilities.as_ref().expect("capabilities should be parsed");
+        assert!(caps.audio);
+        assert!(caps.video);
+
+        let out = serde_yaml::to_string(&f).expect("marshal");
+        let rt: FlexibleModelConfig =
+            crate::strict::from_slice(out.as_bytes()).expect("round-trip parse");
+        let caps = rt.capabilities.as_ref().expect("capabilities should survive a marshal round-trip");
+        assert!(caps.audio);
+        assert!(caps.video);
+    }
+
+    /// Port of Go TestModelConfigCapabilitiesAudioVideoOmittedDefaultsFalse:
+    /// within a present capabilities block, omitted audio/video resolve to
+    /// false rather than falling back to models.dev.
+    #[test]
+    fn model_config_capabilities_audio_video_omitted_defaults_false() {
+        const IN: &str = "\
+provider: ollama
+model: llava
+capabilities:
+  image: true
+  pdf: false
+";
+        let f: FlexibleModelConfig = crate::strict::from_slice(IN.as_bytes()).expect("parse");
+        let caps = f.capabilities.as_ref().expect("capabilities");
+        assert!(!caps.audio);
+        assert!(!caps.video);
+    }
+
+    /// Port of Go TestModelConfigShorthandOnlyWithoutCapabilities.
+    #[test]
+    fn model_config_shorthand_only_without_capabilities() {
+        const IN: &str = "provider: openai\nmodel: gpt-4o\n";
+        let f: FlexibleModelConfig = crate::strict::from_slice(IN.as_bytes()).expect("parse");
+        assert!(f.capabilities.is_none());
+        assert!(f.is_shorthand_only(), "a bare provider/model must still marshal as shorthand");
+    }
+
+    /// Port of Go TestModelConfigBypassModelsGatewayYAMLRoundTrip.
+    #[test]
+    fn model_config_bypass_models_gateway_yaml_round_trip() {
+        const IN: &str = "\
+provider: anthropic
+model: claude-sonnet-5-5
+bypass_models_gateway: true
+";
+        let f: FlexibleModelConfig = crate::strict::from_slice(IN.as_bytes()).expect("parse");
+        assert!(f.bypass_models_gateway, "bypass_models_gateway should be parsed");
+
+        // A model carrying only the bypass flag (plus provider/model) must
+        // not collapse to the shorthand on marshal, or the flag would be lost.
+        assert!(
+            !f.is_shorthand_only(),
+            "bypass_models_gateway must defeat shorthand marshalling"
+        );
+
+        let out = serde_yaml::to_string(&f).expect("marshal");
+        let rt: FlexibleModelConfig =
+            crate::strict::from_slice(out.as_bytes()).expect("round-trip parse");
+        assert!(
+            rt.bypass_models_gateway,
+            "bypass_models_gateway should survive a marshal round-trip; got:\n{out}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Output capabilities YAML (Go pkg/config/latest/output_capabilities_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestModelConfigOutputCapabilitiesYAMLRoundTrip.
+    #[test]
+    fn model_config_output_capabilities_yaml_round_trip() {
+        const IN: &str = "\
+provider: google
+model: gemini-2.5-flash-image
+output_capabilities:
+  image: true
+";
+        let f: FlexibleModelConfig = crate::strict::from_slice(IN.as_bytes()).expect("parse");
+        let out_caps = f.output_capabilities.as_ref().expect("output_capabilities should be parsed");
+        assert_eq!(out_caps.image, Some(true));
+
+        assert!(
+            !f.is_shorthand_only(),
+            "output_capabilities override must defeat shorthand marshalling"
+        );
+
+        let out = serde_yaml::to_string(&f).expect("marshal");
+        let rt: FlexibleModelConfig =
+            crate::strict::from_slice(out.as_bytes()).expect("round-trip parse");
+        let out_caps = rt
+            .output_capabilities
+            .as_ref()
+            .expect("output_capabilities should survive a marshal round-trip");
+        assert_eq!(out_caps.image, Some(true));
+    }
+
+    /// Port of Go TestModelConfigOutputCapabilitiesFalseYAMLRoundTrip: an
+    /// explicit `image: false` is distinguishable from a block without
+    /// `image`.
+    #[test]
+    fn model_config_output_capabilities_false_yaml_round_trip() {
+        const IN: &str = "\
+provider: google
+model: gemini-2.5-flash
+output_capabilities:
+  image: false
+";
+        let f: FlexibleModelConfig = crate::strict::from_slice(IN.as_bytes()).expect("parse");
+        let out_caps = f
+            .output_capabilities
+            .as_ref()
+            .expect("an explicit false block should still be parsed as present");
+        assert_eq!(out_caps.image, Some(false));
+    }
+
+    /// Port of Go TestModelConfigShorthandOnlyWithoutOutputCapabilities.
+    #[test]
+    fn model_config_shorthand_only_without_output_capabilities() {
+        const IN: &str = "provider: openai\nmodel: gpt-4o\n";
+        let f: FlexibleModelConfig = crate::strict::from_slice(IN.as_bytes()).expect("parse");
+        assert!(f.output_capabilities.is_none());
+        assert!(f.is_shorthand_only(), "a bare provider/model must still marshal as shorthand");
+    }
+
+    /// Port of Go TestModelConfigOutputCapabilitiesOmittedStaysNil.
+    #[test]
+    fn model_config_output_capabilities_omitted_stays_nil() {
+        const IN: &str = "provider: google\nmodel: gemini-2.5-flash\n";
+        let f: FlexibleModelConfig = crate::strict::from_slice(IN.as_bytes()).expect("parse");
+        assert!(f.output_capabilities.is_none());
+    }
+
+    /// Port of Go TestModelConfigOutputCapabilitiesEmptyBlockLeavesImageUnset.
+    #[test]
+    fn model_config_output_capabilities_empty_block_leaves_image_unset() {
+        const IN: &str = "\
+provider: google
+model: gemini-2.5-flash-image
+output_capabilities: {}
+";
+        let f: FlexibleModelConfig = crate::strict::from_slice(IN.as_bytes()).expect("parse");
+        let out_caps = f.output_capabilities.as_ref().expect("empty block should still be present");
+        assert_eq!(out_caps.image, None);
+    }
+
+    // ------------------------------------------------------------------
+    // Description YAML (Go pkg/config/latest/description_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestModelConfigDescriptionYAMLRoundTrip.
+    #[test]
+    fn model_config_description_yaml_round_trip() {
+        const IN: &str = "\
+provider: anthropic
+model: claude-haiku-4-5
+description: Fast and cheap; good for summaries.
+";
+        let f: FlexibleModelConfig = crate::strict::from_slice(IN.as_bytes()).expect("parse");
+        assert_eq!(f.description, "Fast and cheap; good for summaries.");
+
+        // A model carrying a description must not collapse to the
+        // "provider/model" shorthand on marshal, or the description would be lost.
+        assert!(
+            !f.is_shorthand_only(),
+            "description must defeat shorthand marshalling"
+        );
+
+        let out = serde_yaml::to_string(&f).expect("marshal");
+        let rt: FlexibleModelConfig =
+            crate::strict::from_slice(out.as_bytes()).expect("round-trip parse");
+        assert_eq!(
+            rt.description, "Fast and cheap; good for summaries.",
+            "description should survive a marshal round-trip; got:\n{out}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Context window YAML (Go pkg/config/latest/context_window_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestModelConfigContextWindowYAMLRoundTrip.
+    #[test]
+    fn model_config_context_window_yaml_round_trip() {
+        const IN: &str = "provider: openai\nmodel: gpt-4o\ncontext_window: 64000\n";
+        let f: FlexibleModelConfig = crate::strict::from_slice(IN.as_bytes()).expect("parse");
+        assert_eq!(f.context_window, Some(64000));
+        assert!(f.provider_opts.is_empty(), "context_window must stay out of provider_opts");
+        assert_eq!(f.declared_context_window(), 64000);
+        assert!(
+            !f.is_shorthand_only(),
+            "context_window must defeat shorthand marshalling"
+        );
+
+        let out = serde_yaml::to_string(&f).expect("marshal");
+        let rt: FlexibleModelConfig =
+            crate::strict::from_slice(out.as_bytes()).expect("round-trip parse");
+        assert_eq!(f.0, rt.0);
+    }
+
+    // ------------------------------------------------------------------
+    // Stream idle timeout (Go pkg/config/latest/stream_idle_timeout_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestStreamIdleTimeoutParsingAndRoundTrip (14 inputs ×
+    /// yaml/json). YAML and JSON both decode through the same buffered
+    /// deserializer, so one input set covers both formats.
+    #[test]
+    fn stream_idle_timeout_parsing_and_round_trip() {
+        let cases: &[(&str, Option<GoDuration>)] = &[
+            ("\"1m30s\"", Some(GoDuration::from_secs(90))),
+            ("\"1ns\"", Some(GoDuration::from_nanos(1))),
+            ("-1", Some(StreamIdleTimeout::DISABLED)),
+            ("0", None),
+            ("-2", None),
+            ("2", None),
+            ("\"-1\"", None),
+            ("\"-1ns\"", None),
+            ("\"0s\"", None),
+            ("\"\"", None),
+            ("\"bogus\"", None),
+            ("1.5", None),
+            ("true", None),
+            ("[]", None),
+        ];
+        for (input, want) in cases {
+            for format in ["yaml", "json"] {
+                let got: Result<StreamIdleTimeout, String> = if format == "yaml" {
+                    serde_yaml::from_str::<StreamIdleTimeout>(input).map_err(|e| e.to_string())
+                } else {
+                    serde_json::from_str::<StreamIdleTimeout>(input).map_err(|e| e.to_string())
+                };
+                match want {
+                    None => assert!(got.is_err(), "{format} {input}: expected error"),
+                    Some(want_dur) => {
+                        let got = got.unwrap_or_else(|e| panic!("{format} {input}: {e}"));
+                        assert_eq!(got.0, *want_dur, "{format} {input}");
+                        // Round-trip: marshal and re-parse in the same format.
+                        let again: StreamIdleTimeout = if format == "yaml" {
+                            let s = serde_yaml::to_string(&got).expect("marshal yaml");
+                            serde_yaml::from_str(&s).expect("re-parse yaml")
+                        } else {
+                            let s = serde_json::to_string(&got).expect("marshal json");
+                            serde_json::from_str(&s).expect("re-parse json")
+                        };
+                        assert_eq!(got, again, "{format} {input} round-trip");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Port of Go TestFlexibleModelTimeoutRoundTrip: a disabled timeout
+    /// marshals as the bare integer -1 (not a duration string) and parses
+    /// back identically.
+    #[test]
+    fn flexible_model_timeout_round_trip() {
+        let original = FlexibleModelConfig(ModelConfig {
+            provider: "openai".into(),
+            model: "gpt".into(),
+            stream_idle_timeout: Some(StreamIdleTimeout::disabled()),
+            ..Default::default()
+        });
+        let data = serde_yaml::to_string(&original).expect("marshal");
+        assert!(data.contains("stream_idle_timeout: -1"), "{data:?}");
+        let result: FlexibleModelConfig =
+            crate::strict::from_slice(data.as_bytes()).expect("unmarshal");
+        assert_eq!(original, result);
+    }
+
+    /// Port of Go TestStreamIdleTimeoutOmittedAndNullInherit (yaml + json ×
+    /// omitted/null): both spellings leave the runtime and model timeouts
+    /// unset (inherit).
+    #[test]
+    fn stream_idle_timeout_omitted_and_null_inherit() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "runtime: {}\nmodels:\n  x: {}\n",
+                r#"{"runtime":{},"models":{"x":{}}}"#,
+            ),
+            (
+                "runtime:\n  stream_idle_timeout: null\nmodels:\n  x:\n    stream_idle_timeout: null\n",
+                r#"{"runtime":{"stream_idle_timeout":null},"models":{"x":{"stream_idle_timeout":null}}}"#,
+            ),
+        ];
+        for (yaml_src, json_src) in cases {
+            for (format, src) in [("yaml", *yaml_src), ("json", *json_src)] {
+                let cfg: Config = if format == "yaml" {
+                    crate::strict::from_slice(src.as_bytes()).expect("yaml parse")
+                } else {
+                    serde_json::from_str(src).expect("json parse")
+                };
+                let rt = cfg.runtime.as_ref().expect("runtime");
+                assert!(rt.stream_idle_timeout.is_none(), "{format}");
+                assert!(cfg.models.get("x").expect("model x").stream_idle_timeout.is_none(), "{format}");
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Auto-injected identity (Go pkg/config/latest/auto_injected_identity_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestAutoInjectedIdentityIsNotConfigurable: strict decoding
+    /// rejects `auto_injected` (unknown field); lenient decoding ignores it
+    /// and the marker stays false — it only ever comes from the runtime.
+    #[test]
+    fn auto_injected_identity_is_not_configurable() {
+        let src = "type: builtin\ncommand: redact_secrets\nauto_injected: true\n";
+        let err = crate::strict::from_slice::<HookDefinition>(src.as_bytes())
+            .expect_err("strict mode must reject auto_injected");
+        assert!(err.to_string().contains("auto_injected"), "{err:?}");
+
+        let hook = crate::strict::lenient(|| crate::strict::from_slice::<HookDefinition>(src.as_bytes()))
+            .expect("lenient mode must ignore auto_injected");
+        assert!(!hook.auto_injected);
+    }
+
+    // ------------------------------------------------------------------
+    // Toolset max_output_bytes round-trip
+    // (Go pkg/config/latest/openapi_output_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestToolsetMaxOutputBytesRoundTrip (3 rows × json/yaml).
+    #[test]
+    fn toolset_max_output_bytes_round_trip() {
+        for value in [None, Some(0), Some(1024)] {
+            let toolset = Toolset {
+                r#type: "openapi".into(),
+                url: "https://api.example.com/spec.yaml".into(),
+                max_output_bytes: value,
+                ..Default::default()
+            };
+
+            // JSON round-trip.
+            let json_data = serde_json::to_string(&toolset).expect("json marshal");
+            let json_fields: serde_json::Map<String, Value> =
+                serde_json::from_str(&json_data).expect("json fields");
+            let from_json: Toolset = serde_json::from_str(&json_data).expect("json parse");
+            assert_eq!(from_json.max_output_bytes, value);
+
+            // YAML round-trip.
+            let yaml_data = serde_yaml::to_string(&toolset).expect("yaml marshal");
+            let yaml_fields: serde_yaml::Mapping =
+                serde_yaml::from_str(&yaml_data).expect("yaml fields");
+            let from_yaml: Toolset =
+                crate::strict::from_slice(yaml_data.as_bytes()).expect("yaml parse");
+            assert_eq!(from_yaml.max_output_bytes, value);
+
+            match value {
+                None => {
+                    assert!(!json_fields.contains_key("max_output_bytes"), "{json_data}");
+                    assert!(
+                        !yaml_fields.contains_key(serde_yaml::Value::String("max_output_bytes".into())),
+                        "{yaml_data}"
+                    );
+                }
+                Some(v) => {
+                    assert_eq!(json_fields.get("max_output_bytes"), Some(&Value::Number(v.into())));
+                    assert_eq!(
+                        yaml_fields.get(serde_yaml::Value::String("max_output_bytes".into())),
+                        Some(&serde_yaml::Value::Number(v.into()))
+                    );
+                }
+            }
+        }
+    }
+}

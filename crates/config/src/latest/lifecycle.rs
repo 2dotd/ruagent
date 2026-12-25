@@ -87,3 +87,42 @@ impl LifecycleConfig {
         this.map(|l| l.call_timeout.0).unwrap_or_default()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::types::LifecycleConfig;
+    use crate::latest::Duration;
+
+    /// Port of Go TestEffectiveCallTimeout (all 4 assertions). The "nil
+    /// config" row maps to `None` (Rust has no nil receivers).
+    #[test]
+    fn effective_call_timeout() {
+        assert_eq!(
+            LifecycleConfig::effective_call_timeout(None),
+            GoDuration::ZERO,
+            "nil config means no timeout"
+        );
+        assert_eq!(
+            LifecycleConfig::effective_call_timeout(Some(&LifecycleConfig::default())),
+            GoDuration::ZERO,
+            "zero value means no timeout"
+        );
+        assert_eq!(
+            LifecycleConfig::effective_call_timeout(Some(&LifecycleConfig {
+                profile: super::LIFECYCLE_PROFILE_STRICT.into(),
+                ..Default::default()
+            })),
+            GoDuration::ZERO,
+            "call_timeout has no profile default, even under strict"
+        );
+        assert_eq!(
+            LifecycleConfig::effective_call_timeout(Some(&LifecycleConfig {
+                call_timeout: Duration(GoDuration::from_secs(45)),
+                ..Default::default()
+            })),
+            GoDuration::from_secs(45),
+            "an explicit value is returned as-is"
+        );
+    }
+}

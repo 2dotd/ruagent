@@ -588,8 +588,8 @@ mod tests {
         AgentConfig, Agents, AuthConfig, Config, CostConfig, FallbackConfig,
         FederationAuthConfig, HookDefinition, HookDefinitions, HooksConfig,
         IdentityTokenSourceConfig, LIFECYCLE_PROFILE_RESILIENT, LIFECYCLE_PROFILE_STRICT,
-        LifecycleConfig, PostEditConfig, ProviderConfig, RAGConfig, Remote, RemoteOAuthConfig,
-        RuntimeDefaults, SafetyMode, ScriptShellToolConfig, Toolset, VERSION,
+        LifecycleConfig, PostEditConfig, ProviderConfig, RAGConfig, RAGToolset, Remote,
+        RemoteOAuthConfig, RuntimeDefaults, SafetyMode, ScriptShellToolConfig, Toolset, VERSION,
         AUTH_TYPE_WORKLOAD_IDENTITY_FEDERATION, Duration, HarnessConfig, ModelConfig,
         OutputCapabilitiesConfig, RoutingRule, StructuredOutput, STRUCTURED_OUTPUT_MODE_NATIVE,
         STRUCTURED_OUTPUT_MODE_TOOL, TaskBudget, ThinkingBudget,
@@ -2129,5 +2129,190 @@ mod tests {
             mode: STRUCTURED_OUTPUT_MODE_TOOL.into(),
             ..Default::default()
         })));
+    }
+
+    /// Port of Go TestConfigValidate_RAGTopLevelIndexingTimeout: pins that a
+    /// top-level "rag:" definition is validated even though it skips
+    /// Toolset.validate() during YAML unmarshaling (see RAGToolset's
+    /// Deserialize) — Config::validate must check it directly.
+    #[test]
+    fn config_validate_rag_top_level_indexing_timeout() {
+        let cfg = Config {
+            rag: BTreeMap::from([(
+                "docs".to_string(),
+                RAGToolset(Toolset {
+                    r#type: "rag".into(),
+                    rag_config: Some(RAGConfig {
+                        indexing_timeout: Some(Duration(GoDuration::from_secs(-1))),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            )]),
+            ..Default::default()
+        };
+        let err = cfg.validate().expect_err("expected error").to_string();
+        assert!(err.contains("rag.docs"), "{err:?}");
+        assert!(err.contains("indexing_timeout must not be negative"), "{err:?}");
+    }
+
+    // ------------------------------------------------------------------
+    // Stream idle timeout in config (Go pkg/config/latest/
+    // stream_idle_timeout_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestStreamIdleTimeoutInConfig: runtime and model-level
+    /// timeouts accept -1/positive durations and reject everything else, and
+    /// Validate surfaces the same rules with field-scoped messages.
+    #[test]
+    fn stream_idle_timeout_in_config() {
+        let fields = [
+            "runtime:\n  stream_idle_timeout: %s\n",
+            "models:\n  x:\n    provider: openai\n    model: gpt\n    stream_idle_timeout: %s\n",
+        ];
+        for field in fields {
+            for value in ["-1", "1m", "0", "-2", "0s", "-2s"] {
+                let src = field.replace("%s", value);
+                let res = crate::latest::parse(src.as_bytes());
+                if value == "-1" || value == "1m" {
+                    res.unwrap_or_else(|e| panic!("{src:?}: unexpected error: {e}"));
+                } else {
+                    assert!(res.is_err(), "{src:?}: expected error");
+                }
+            }
+        }
+        let cfg = Config {
+            runtime: Some(RuntimeDefaults {
+                stream_idle_timeout: Some(StreamIdleTimeout::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = cfg.validate().expect_err("expected error").to_string();
+        assert!(err.contains("runtime.stream_idle_timeout"), "{err:?}");
+
+        let cfg = Config {
+            models: BTreeMap::from([(
+                "x".to_string(),
+                ModelConfig {
+                    stream_idle_timeout: Some(StreamIdleTimeout(GoDuration::from_secs(-2))),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let err = cfg.validate().expect_err("expected error").to_string();
+        assert!(err.contains("models.x.stream_idle_timeout"), "{err:?}");
+
+        let cfg = Config {
+            models: BTreeMap::from([(
+                "x".to_string(),
+                ModelConfig {
+                    first_available: Some(vec!["openai/gpt".into()]),
+                    stream_idle_timeout: Some(StreamIdleTimeout(GoDuration::from_secs(1))),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let err = cfg.validate().expect_err("expected error").to_string();
+        assert!(
+            err.contains("first_available cannot be combined with stream_idle_timeout"),
+            "{err:?}"
+        );
+    }
+
+    /// Port of Go TestContextWindowDecodeDefersProviderValidation: a
+    /// provider_opts context_size decodes fine for any provider (provider
+    /// validation is deferred), but a non-positive model-level context_window
+    /// is rejected at decode-validation time.
+    #[test]
+    fn context_window_decode_defers_provider_validation() {
+        for provider in ["local", "openai"] {
+            let src = format!(
+                "models:\n  m:\n    provider: {provider}\n    model: custom\n    provider_opts:\n      context_size: 8192\n"
+            );
+            crate::latest::parse(src.as_bytes())
+                .unwrap_or_else(|e| panic!("provider {provider}: unexpected error: {e}"));
+        }
+        for value in ["0", "-1"] {
+            let src = format!("models:\n  m:\n    provider: local\n    context_window: {value}\n");
+            let err = crate::latest::parse(src.as_bytes())
+                .expect_err("expected error")
+                .to_string();
+            assert!(err.contains("context_window must be greater than 0"), "{err:?}");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Toolset max_output_bytes validation
+    // (Go pkg/config/latest/openapi_output_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestToolsetMaxOutputBytesValidation (all 7 rows). Go
+    /// surfaces these from `Toolset.validate()`, `Config.Validate()` and the
+    /// YAML parse; the Rust port surfaces them from `Toolset::validate` and
+    /// `Config::validate`/`validate_decoded` (the derived Toolset decoder
+    /// does not validate — deviation documented in the ledger).
+    #[test]
+    fn toolset_max_output_bytes_validation() {
+        let url = "https://api.example.com/spec.yaml".to_string();
+        let cases: &[(&str, Toolset, &str)] = &[
+            ("omitted", Toolset { r#type: "openapi".into(), url: url.clone(), ..Default::default() }, ""),
+            ("disabled", Toolset { r#type: "openapi".into(), url: url.clone(), max_output_bytes: Some(0), ..Default::default() }, ""),
+            ("positive", Toolset { r#type: "openapi".into(), url: url.clone(), max_output_bytes: Some(1024), ..Default::default() }, ""),
+            (
+                "negative",
+                Toolset { r#type: "openapi".into(), url: url.clone(), max_output_bytes: Some(-1), ..Default::default() },
+                "max_output_bytes must not be negative",
+            ),
+            (
+                "shell zero",
+                Toolset { r#type: "shell".into(), max_output_bytes: Some(0), ..Default::default() },
+                "max_output_bytes can only be used with type 'openapi'",
+            ),
+            (
+                "fetch positive",
+                Toolset { r#type: "fetch".into(), max_output_bytes: Some(1024), ..Default::default() },
+                "max_output_bytes can only be used with type 'openapi'",
+            ),
+            (
+                "missing type",
+                Toolset { max_output_bytes: Some(0), ..Default::default() },
+                "max_output_bytes can only be used with type 'openapi'",
+            ),
+        ];
+        for (name, toolset, want) in cases {
+            let inline = Config {
+                agents: Agents(vec![AgentConfig {
+                    name: "root".into(),
+                    toolsets: vec![toolset.clone()],
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            };
+            let named = Config {
+                toolsets: BTreeMap::from([("api".to_string(), toolset.clone())]),
+                ..Default::default()
+            };
+            // YAML round-trip keeps the value intact.
+            let data = serde_yaml::to_string(toolset).expect("marshal");
+            let parsed: Toolset =
+                crate::strict::from_slice(data.as_bytes()).unwrap_or_else(|e| panic!("case {name}: {e}"));
+            assert_eq!(parsed.max_output_bytes, toolset.max_output_bytes, "case {name}");
+
+            if want.is_empty() {
+                toolset.validate().unwrap_or_else(|e| panic!("case {name}: {e}"));
+                inline.validate_decoded().unwrap_or_else(|e| panic!("case {name}: {e}"));
+                named.validate().unwrap_or_else(|e| panic!("case {name}: {e}"));
+            } else {
+                let e = toolset.validate().expect_err(&format!("case {name}: expected error")).to_string();
+                assert!(e.contains(*want), "case {name}: {e:?} lacks {want:?}");
+                let e = inline.validate_decoded().expect_err(&format!("case {name}: inline")).to_string();
+                assert!(e.contains(*want), "case {name}: inline {e:?} lacks {want:?}");
+                let e = named.validate().expect_err(&format!("case {name}: named")).to_string();
+                assert!(e.contains(&format!("toolsets.api: {want}")), "case {name}: named {e:?}");
+            }
+        }
     }
 }

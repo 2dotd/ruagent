@@ -266,3 +266,359 @@ fn reject_routing_cycles(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::types::{AgentRouting, HarnessConfig, HookMatcherConfig};
+    use crate::latest::parse;
+
+    /// Go `routingSource` in pkg/config/latest/routing_test.go.
+    const ROUTING_SOURCE: &str = "\
+evaluators:
+  task_route:
+    provider: typesafe
+    model: jev-latest
+    type: choice
+    instructions: Classify the work required by the request in input.
+    choices:
+      simple: Direct explanations.
+      complex: Hard debugging.
+      unclear: Missing information.
+agents:
+  root:
+    model: openai/gpt-5-mini
+    routing:
+      allowed_agents: [quick, specialist, clarifier]
+      default_agent: clarifier
+    hooks:
+      before_agent_run:
+        - type: evaluator
+          evaluator: task_route
+          routing_policy:
+            routes: {simple: quick, complex: specialist, unclear: clarifier}
+            min_probability: 0.85
+  quick:
+    model: openai/gpt-5-mini
+  specialist:
+    model: openai/gpt-5
+    force_handoff: reviewer
+  reviewer:
+    model: openai/gpt-5
+  clarifier:
+    model: openai/gpt-5-mini
+";
+
+    /// Port of Go TestRoutingConfigRoundTrip.
+    #[test]
+    fn routing_config_round_trip() {
+        let cfg = parse(ROUTING_SOURCE.as_bytes()).expect("parse");
+        let root = cfg.agents.iter().next().expect("root agent");
+        assert_eq!(
+            root.routing,
+            Some(AgentRouting {
+                allowed_agents: vec!["quick".into(), "specialist".into(), "clarifier".into()],
+                default_agent: "clarifier".into(),
+            })
+        );
+        let policy = root
+            .hooks
+            .as_ref()
+            .expect("hooks")
+            .before_agent_run
+            .iter()
+            .next()
+            .expect("hook")
+            .routing_policy
+            .as_ref()
+            .expect("routing_policy");
+        assert_eq!(
+            policy.routes.get("simple").map(String::as_str),
+            Some("quick")
+        );
+        assert_eq!(
+            policy.routes.get("complex").map(String::as_str),
+            Some("specialist")
+        );
+        assert_eq!(
+            policy.routes.get("unclear").map(String::as_str),
+            Some("clarifier")
+        );
+        assert!((policy.min_probability - 0.85).abs() < 1e-9, "{}", policy.min_probability);
+        assert!(!HooksConfig::is_empty(root.hooks.as_ref()));
+        assert!(HooksConfig::has_control_hooks(root.hooks.as_ref()));
+
+        let data = serde_json::to_string(&cfg).expect("json marshal");
+        let decoded: Config = serde_json::from_str(&data).expect("json parse");
+        decoded.validate().expect("validate decoded");
+        assert_eq!(
+            decoded.agents.iter().next().expect("root").routing,
+            root.routing
+        );
+        assert_eq!(decoded.agents.iter().next().expect("root").hooks, root.hooks);
+    }
+
+    /// Port of Go TestRoutingConfigValidation (all 16 rows). Go surfaces
+    /// these errors from `yaml.Unmarshal`; the Rust port surfaces the same
+    /// errors from `latest::parse` (decode + validate), same messages.
+    #[test]
+    fn routing_config_validation() {
+        let cases: &[(&str, &str, &str, &str)] = &[
+            ("valid baseline", "", "", ""),
+            (
+                "unknown field",
+                "min_probability: 0.85",
+                "min_probability: 0.85\n            sneaky: true",
+                "hook event must be",
+            ),
+            ("unknown evaluator", "evaluator: task_route", "evaluator: missing", "unknown evaluator"),
+            (
+                "missing route",
+                "unclear: clarifier}",
+                "}",
+                "missing route for evaluator choice",
+            ),
+            (
+                "extra route",
+                "unclear: clarifier}",
+                "unclear: clarifier, bogus: quick}",
+                "unknown evaluator choice",
+            ),
+            (
+                "destination not allowed",
+                "complex: specialist",
+                "complex: reviewer",
+                "not in routing.allowed_agents",
+            ),
+            (
+                "unknown allowed agent",
+                "allowed_agents: [quick,",
+                "allowed_agents: [ghost, quick,",
+                "unknown local agent",
+            ),
+            (
+                "self route",
+                "allowed_agents: [quick,",
+                "allowed_agents: [root, quick,",
+                "must not include the agent itself",
+            ),
+            (
+                "duplicate allowed",
+                "allowed_agents: [quick,",
+                "allowed_agents: [quick, quick,",
+                "more than once",
+            ),
+            (
+                "default outside allowlist",
+                "default_agent: clarifier",
+                "default_agent: reviewer",
+                "must be in routing.allowed_agents",
+            ),
+            (
+                "missing default",
+                "      default_agent: clarifier\n",
+                "",
+                "routing.default_agent is required",
+            ),
+            (
+                "empty allowlist",
+                "allowed_agents: [quick, specialist, clarifier]",
+                "allowed_agents: []",
+                "must not be empty",
+            ),
+            ("threshold zero", "min_probability: 0.85", "min_probability: 0", "min_probability"),
+            (
+                "threshold above one",
+                "min_probability: 0.85",
+                "min_probability: 1.5",
+                "min_probability",
+            ),
+            (
+                "evaluator policy on control event",
+                "routing_policy:\n            routes: {simple: quick, complex: specialist, unclear: clarifier}\n            min_probability: 0.85",
+                "evaluator_policy:\n            decisions: {simple: allow}\n            min_probability: 0.85\n            fallback: ask",
+                "routing_policy, not evaluator_policy",
+            ),
+            (
+                "model hook",
+                "type: evaluator\n          evaluator: task_route\n          routing_policy:\n            routes: {simple: quick, complex: specialist, unclear: clarifier}\n            min_probability: 0.85",
+                "type: model\n          model: openai/gpt-5-mini\n          prompt: route it",
+                "model hooks cannot select routes",
+            ),
+            (
+                "non-choice evaluator",
+                "type: choice\n    instructions: Classify the work required by the request in input.\n    choices:\n      simple: Direct explanations.\n      complex: Hard debugging.\n      unclear: Missing information.",
+                "type: boolean\n    instructions: Is it hard?",
+                "requires a choice evaluator",
+            ),
+        ];
+        for (name, old, replacement, want) in cases {
+            let mut src = ROUTING_SOURCE.to_string();
+            if !old.is_empty() {
+                assert!(src.contains(*old), "case {name}: source lacks {old:?}");
+                src = src.replacen(old, replacement, 1);
+            }
+            let res = parse(src.as_bytes());
+            if want.is_empty() {
+                res.unwrap_or_else(|e| panic!("case {name}: unexpected error: {e}"));
+            } else {
+                let err = res.expect_err(&format!("case {name}: expected error")).to_string();
+                assert!(err.contains(*want), "case {name}: {err:?} lacks {want:?}");
+            }
+        }
+    }
+
+    /// Port of Go TestRoutingCompositionValidation (all 12 subtests).
+    #[test]
+    fn routing_composition_validation() {
+        let parse_source = || parse(ROUTING_SOURCE.as_bytes()).expect("parse baseline");
+        let command = || HookDefinition {
+            r#type: "command".into(),
+            command: "./select.sh".into(),
+            ..Default::default()
+        };
+
+        // one distinct selector per event
+        let mut cfg = parse_source();
+        let root = cfg.agents.iter_mut().next().expect("root");
+        let hooks = root.hooks.as_mut().expect("hooks");
+        // HookDefinitions derefs to Vec<HookDefinition>; append via the vec.
+        let list: &mut Vec<HookDefinition> = &mut hooks.before_agent_run.0;
+        list.push(command());
+        let err = cfg.validate().expect_err("expected error").to_string();
+        assert!(err.contains("at most one selector"), "{err:?}");
+
+        // identical selectors deduplicate
+        let mut cfg = parse_source();
+        let root = cfg.agents.iter_mut().next().expect("root");
+        let hooks = root.hooks.as_mut().expect("hooks");
+        let first = hooks.before_agent_run.iter().next().expect("hook").clone();
+        let list: &mut Vec<HookDefinition> = &mut hooks.before_agent_run.0;
+        list.push(first);
+        cfg.validate().expect("duplicates deduplicate");
+
+        // hooks require routing
+        let mut cfg = parse_source();
+        cfg.agents.iter_mut().next().expect("root").routing = None;
+        let err = cfg.validate().expect_err("expected error").to_string();
+        assert!(err.contains("require routing.allowed_agents"), "{err:?}");
+
+        // routing requires hooks
+        let mut cfg = parse_source();
+        cfg.agents.iter_mut().next().expect("root").hooks = None;
+        let err = cfg.validate().expect_err("expected error").to_string();
+        assert!(
+            err.contains("routing requires a before_agent_run or after_agent_complete hook"),
+            "{err:?}"
+        );
+
+        // completion hook conflicts with force_handoff (specialist)
+        let mut cfg = parse_source();
+        let specialist = cfg.agents.get_mut(2).expect("specialist");
+        specialist.routing = Some(AgentRouting {
+            allowed_agents: vec!["reviewer".into()],
+            ..Default::default()
+        });
+        specialist.hooks = Some(HooksConfig {
+            after_agent_complete: vec![command()].into(),
+            ..Default::default()
+        });
+        let err = cfg.validate().expect_err("expected error").to_string();
+        assert!(err.contains("cannot be combined with force_handoff"), "{err:?}");
+
+        // command selector may route to any allowed agent
+        let mut cfg = parse_source();
+        let root = cfg.agents.iter_mut().next().expect("root");
+        root.hooks = Some(HooksConfig {
+            before_agent_run: vec![command()].into(),
+            ..Default::default()
+        });
+        root.routing = Some(AgentRouting {
+            allowed_agents: vec!["quick".into()],
+            ..Default::default()
+        });
+        cfg.validate().expect("command selector routes to allowed agents");
+
+        // harness agents cannot be route targets (quick)
+        let mut cfg = parse_source();
+        cfg.agents.get_mut(1).expect("quick").harness = Some(HarnessConfig::default());
+        let err = cfg.validate().expect_err("expected error").to_string();
+        assert!(err.contains("harness agent"), "{err:?}");
+
+        // hook cycles are rejected (quick -> root via completion hook)
+        let mut cfg = parse_source();
+        let quick = cfg.agents.get_mut(1).expect("quick");
+        quick.routing = Some(AgentRouting {
+            allowed_agents: vec!["root".into()],
+            ..Default::default()
+        });
+        quick.force_handoff = String::new();
+        quick.hooks = Some(HooksConfig {
+            after_agent_complete: vec![command()].into(),
+            ..Default::default()
+        });
+        let err = cfg.validate().expect_err("expected error").to_string();
+        assert!(err.contains("routing cycle"), "{err:?}");
+
+        // cycles through forced handoffs are rejected (reviewer -> root)
+        let mut cfg = parse_source();
+        cfg.agents.get_mut(3).expect("reviewer").force_handoff = "root".into();
+        let err = cfg.validate().expect_err("expected error").to_string();
+        assert!(err.contains("routing cycle"), "{err:?}");
+
+        // routing policy is rejected on tool_guard
+        let hooks = HooksConfig {
+            tool_guard: vec![HookMatcherConfig {
+                hooks: vec![HookDefinition {
+                    r#type: "evaluator".into(),
+                    evaluator: "task_route".into(),
+                    routing_policy: Some(RoutingPolicy {
+                        routes: BTreeMap::from([("a".to_string(), "b".to_string())]),
+                        min_probability: 0.5,
+                    }),
+                    ..Default::default()
+                }]
+                .into(),
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        };
+        let err = hooks.validate().expect_err("expected error").to_string();
+        assert!(err.contains("use evaluator_policy, not routing_policy"), "{err:?}");
+
+        // model hooks are rejected on control events
+        let hooks = HooksConfig {
+            after_agent_complete: vec![HookDefinition {
+                r#type: "model".into(),
+                model: "openai/gpt-5-mini".into(),
+                prompt: "route".into(),
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        };
+        let err = hooks.validate().expect_err("expected error").to_string();
+        assert!(err.contains("model hooks cannot select routes"), "{err:?}");
+
+        // routing policy requires an evaluator hook
+        let hooks = HooksConfig {
+            before_agent_run: vec![HookDefinition {
+                r#type: "command".into(),
+                command: "x".into(),
+                routing_policy: Some(RoutingPolicy::default()),
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        };
+        let err = hooks.validate().expect_err("expected error").to_string();
+        assert!(err.contains("evaluator fields require type evaluator"), "{err:?}");
+
+        // plain configs are untouched
+        parse(
+            b"agents:\n  root:\n    model: openai/gpt-5-mini\n    force_handoff: root\n",
+        )
+        .expect("plain config");
+    }
+}
