@@ -8,12 +8,13 @@ Frozen inputs: `ruagent_runtime::runtime::{Event, Runtime}` (docs/port/runtime.m
 
 | Go | Rust | Status |
 |---|---|---|
-| `pkg/api/types.go` | `api` | ported (wire types + round-trip tests) |
-| `pkg/server` `server.go` (routes, handlers, auth/security middleware) | `server::{routes, handlers, security}` | todo |
-| `pkg/server` `session_manager.go`, `session_release.go`, `idempotency.go` | `server::session_manager` | todo |
-| `pkg/server` `eventlog.go` (per-session sequenced event log + replay) | `server::eventlog` | todo |
+| `pkg/api/types.go` | `api` | ported (wire types + 12 round-trip tests) |
+| `pkg/server` `server.go` (routes, handlers, auth/security middleware) | `server::{routes, handlers, security}` | in progress (security: url/mime/csrf ports underway) |
+| `pkg/server` `session_manager.go`, `session_release.go` | `server::session_manager` | todo (blocked on runtime APIs — seam traits planned) |
+| `pkg/server` `idempotency.go` | `server::idempotency` | ported (3 Go tests 1:1 + 4 edge cases = 7) |
+| `pkg/server` `eventlog.go` (per-session sequenced event log + replay) | `server::eventlog` | ported (12 tests) |
 | `pkg/server` `listen*.go` (TCP, unix socket, fd) | `server::listen` | todo |
-| `pkg/server` `source_loader.go` | `server::source_loader` (team-loading seam until teamloader lands) | todo |
+| `pkg/server` `source_loader.go` | `server::source_loader` | ported (11 of 12 Go tests; teamloader-seam test pending) |
 | `pkg/server` `mcp_apps.go` | `server::mcp_apps` | todo |
 | `pkg/runtime/wire` | `wire` | todo |
 | `pkg/runtime/remote` | `remote` (`RemoteRuntime: Runtime` over HTTP + SSE) | todo |
@@ -61,9 +62,19 @@ Under `/api` (auth token + security middleware; `requireJSON` on bodies):
 
 ## 5. Deviations
 
-None yet.
+- `source_loader`: Go stores the `error` value; `configload::Error` is not `Clone`, so the rendered text is kept and re-rendered via `Error::Message` (round-trips exactly for message errors).
+- `source_loader`: Go `TestTeamloaderAdoptsEncryptedConfigThroughSourceLoader` is pending the teamloader `LoadWithConfig` seam (ru-teamloader has not landed it); the decorator-side capability passthrough is covered by `loader_forwards_encrypted_config` + `encrypted_config_follows_refresh` + `encrypted_config_absent`.
 
 ## 6. Test ledger
 
 `pkg/api` has no Go tests; `api::tests` (12) are new round-trip/omitempty tests built from the Go tags.
+Ported so far (all verified with `cargo test --offline -p ruagent-server`, 42 passing total):
+
+| Module | Rust tests | Go source |
+|---|---|---|
+| `api` | 12 | — (new, from Go tags) |
+| `eventlog` | 12 | `eventlog_test.go` (11 Go tests → 12 Rust) |
+| `idempotency` | 7 | `idempotency_test.go` (3) + 4 edge cases |
+| `source_loader` | 11 | `source_loader_test.go` (11 of 12; 1 pending teamloader seam) |
+
 Go packages still to ledger: server (262), runtime/remote (55), chatserver (75), mcp (25), runtime/wire (6).

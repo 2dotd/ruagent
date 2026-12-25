@@ -175,7 +175,7 @@ impl<T: Clone + Send + 'static> EventLog<T> {
     fn backlog(g: &Inner<T>, since: Option<u64>) -> Vec<SeqEvent<T>> {
         g.buf
             .iter()
-            .filter(|e| since.map_or(true, |s| e.seq > s))
+            .filter(|e| since.is_none_or(|s| e.seq > s))
             .cloned()
             .collect()
     }
