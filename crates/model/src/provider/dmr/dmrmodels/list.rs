@@ -22,6 +22,9 @@ const LIST_MODELS_TIMEOUT: Duration = Duration::from_secs(5);
 /// An entry from the OpenAI-compatible models endpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Model {
+    /// Go leaves a missing `id` as "" (encoding/json never errors on absent
+    /// fields); serde needs the explicit default to match.
+    #[serde(default)]
     pub id: String,
     /// Describes the packaged model, not necessarily its running
     /// configuration.
