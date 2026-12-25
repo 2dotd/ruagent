@@ -7,6 +7,7 @@ pub mod concurrent;
 pub mod configsize;
 pub mod effort;
 pub mod fsx;
+pub mod gitbranch;
 pub mod gitroot;
 pub mod lrucache;
 pub mod memoize;
