@@ -19,6 +19,7 @@ module.
 | `pkg/telemetry` | pending | |
 | `pkg/desktop` | pending | |
 | `pkg/environment/expand.go` (+ `pkg/path` subset: `NormalizeEnvRefs`, `ExpandHomeDir`, `ValidatePathInDirectory`) | `environment::{expand, path_util}` | done; `normalize_env_refs`/`expand_home_dir` re-exported from `ruagent_support::path` (DEDUPE 2026-12-26) |
+| `pkg/evaluator` (`evaluator.go`, `terminal.go`, `usage.go`) | `evaluator` | done (core only; `pkg/evaluator/provider` NOT ported — see the evaluator ledger below) |
 
 ## Tests
 
@@ -30,6 +31,80 @@ module.
 | `environment::expand` | 8 | Go `refs_test.go` `TestRefs` (1 func / 7 subcases) → `refs_cases` (same 7 rows); Go `env_files_test.go` `TestExpandAll`, `TestExpandAll_Error`, `TestExpandAll_EmptyValue`, `TestExpand_JSEnvRefAlias` (4 funcs) → `expand_all_os_env`, `expand_all_error`, `expand_all_empty_value`, `expand_js_env_ref_alias`; extra: `os_expand_edge_cases` (stdlib `os.Expand`/`getShellName` rows: lone `$`, `${}`, unterminated `${`, special vars `$1 $@ ${*}`, UTF-8), `normalize_refs`, `to_values_sorted` (Go has no `ToValues` test) |
 | `environment::path_util` | 3 | `validate_path` covers the Go `pkg/path/path_test.go` rows through the local `PathBuf`-returning copy (full 1:1 parity lives in `ruagent_support::path::tests`, audited in `tools.md`); `validate_path_rooted_without_volume_joins_like_go` (Windows-only, Go `filepath.Join` semantics for rooted volume-less paths); `expand_home_passthrough` smoke for the re-export |
 | `attachment` | 20 | All 13 Go test funcs 1:1 with every table subcase kept — `decide_test.go` (2): TestDecide (8 cases) → `decide`, TestDecideExplicitTextIgnoresBinaryMIMECapabilities (4 MIMEs) → `decide_explicit_text_ignores_binary_mime_capabilities`; `envelope_test.go` (8): → `txt_envelope_body_cannot_close_the_envelope`, `txt_envelope_no_delimiter_survives_in_the_body` (14 variants), `txt_envelope_nested_delimiters_leave_no_residue`, `txt_envelope_unrelated_markup_is_preserved` (6 fragments), `txt_envelope_prefix_extending_tag_is_defused`, `txt_envelope_shape`, `txt_envelope_distinct_documents_get_distinct_tags`, `txt_envelope_empty_body`; `redact_test.go` (3): TestRedactPayloads (6 cases + invalid) → `redact_payloads`, TestRedactRequest → `redact_request`, TestRedactPayloadsRegistered (8 cases) → `redact_payloads_registered`. Plus 7 edge tests: `slugify_cases`, `defuse_delimiters_scope_and_stability`, `redact_envelope_cases`, `redact_string_data_uri_cases`, `mentions_and_redacts_arguments`, `redact_payloads_decodes_first_value_only`, `with_plain_text_marks_context_only`. JSON assertions compare parsed `Value`s (testify `JSONEq` semantics); the two tests that MUTATE the global redaction registry hold `crate::test_lock` |
+| `evaluator` | 4 | All 3 Go `evaluator/usage_test.go` tests 1:1 + 1 bonus (no Go test for `terminal.go`/`ProbabilitySumWithin`); full-name ledger below. `evaluator/provider`'s 52 Go tests are BLOCKED — production not ported |
+
+### Tests: `evaluator` ledger
+
+Core `pkg/evaluator` → `crates/platform/src/evaluator` (audited 2026-12-26,
+qw-g4): 3/3 Go tests ported, 3/3 passing; Go has 55 evaluator tests total,
+the other 52 live in `pkg/evaluator/provider`, whose production code was
+never ported (see Deviations).
+
+| Go test | Rust test | Status |
+|---|---|---|
+| `TestUsageObserverContext` | `evaluator::tests::usage_observer_context` | ported |
+| `TestUsageObserverCopiesValues` | `evaluator::tests::usage_observer_copies_values` | ported |
+| `TestResultCostJSON` | `evaluator::tests::result_cost_json` | ported |
+| (no Go test) | `evaluator::tests::terminal_errors_are_detected_through_context` | bonus — `is_terminal` through `anyhow` context chain + `probability_sum_within` boundary rows |
+
+`pkg/evaluator/provider` (52 tests, most `httptest`-driven) — BLOCKED on
+unported production; kept here as full-name rows so a future port has an
+exact checklist:
+
+| Go test (`pkg/evaluator/provider`) | File | Status |
+|---|---|---|
+| `TestNewDefaults` | `provider_test.go` | blocked |
+| `TestNewCustomSettings` | `provider_test.go` | blocked |
+| `TestNewRejectsInvalidConfig` | `provider_test.go` | blocked |
+| `TestNewRejectsInvalidBaseURL` | `provider_test.go` | blocked |
+| `TestNewRejectsMissingEnvironment` | `provider_test.go` | blocked |
+| `TestEvaluateMissingKey` | `provider_test.go` | blocked |
+| `TestEvaluateCanceledBeforeLookup` | `provider_test.go` | blocked |
+| `TestEvaluateTimeoutIncludesKeyLookup` | `provider_test.go` | blocked |
+| `TestEvaluateRejectsInvalidState` | `provider_test.go` | blocked |
+| `TestEvaluatePrimitives` | `typesafe_test.go` | blocked |
+| `TestEvaluateRejectsInvalidAnswers` | `typesafe_test.go` | blocked |
+| `TestEvaluateInvalidResponses` | `typesafe_test.go` | blocked |
+| `TestScoreAllowsBoundaryRounding` | `typesafe_test.go` | blocked |
+| `TestEvaluateTruncatedResponse` | `typesafe_test.go` | blocked |
+| `TestEvaluateHTTPFailures` | `typesafe_test.go` | blocked |
+| `TestEvaluateDoesNotFollowRedirects` | `typesafe_test.go` | blocked |
+| `TestEvaluateCancellationAndTimeout` | `typesafe_test.go` | blocked |
+| `TestEvaluateConcurrentRequestCredentials` | `typesafe_test.go` | blocked |
+| `TestNewSnapshotsCriteria` | `typesafe_test.go` | blocked |
+| `TestEvaluateTransportErrorRedaction` | `typesafe_test.go` | blocked |
+| `TestOpenAIPrimitives` | `openai_test.go` | blocked |
+| `TestOpenAIRejectsInvalidAnswers` | `openai_test.go` | blocked |
+| `TestOpenAIEndpointAndPricing` | `openai_test.go` | blocked |
+| `TestNewExactEndpoint` | `endpoint_test.go` | blocked |
+| `TestNewRejectsInvalidEndpoint` | `endpoint_test.go` | blocked |
+| `TestEvaluateLayaEndpoint` | `endpoint_test.go` | blocked |
+| `TestEvaluateExactEndpointFailures` | `endpoint_test.go` | blocked |
+| `TestEvaluateGateway` | `gateway_test.go` | blocked |
+| `TestGatewayAuthRetry` | `gateway_test.go` | blocked |
+| `TestGatewayBypass` | `gateway_test.go` | blocked |
+| `TestGatewayTrustAndValidation` | `gateway_test.go` | blocked |
+| `TestGatewayExactEndpoint` | `gateway_test.go` | blocked |
+| `TestGatewayFailureNeverCallsUpstream` | `gateway_test.go` | blocked |
+| `TestGatewayPreservesEvidenceOnAuthRetry` | `gateway_test.go` | blocked |
+| `TestGatewayEscapedPrefixes` | `gateway_test.go` | blocked |
+| `TestGoogleRequestShape` | `google_test.go` | blocked |
+| `TestGoogleCredentials` | `google_test.go` | blocked |
+| `TestGoogleTokenSourceUsesBearer` | `google_test.go` | blocked |
+| `TestGoogleDocumentedAnswers` | `google_test.go` | blocked |
+| `TestGoogleRejectsInvalidResponses` | `google_test.go` | blocked |
+| `TestGoogleDoesNotFollowRedirects` | `google_test.go` | blocked |
+| `TestGoogleEndpointAndPricing` | `google_test.go` | blocked |
+| `TestReportedGoogleUsage` | `google_test.go` | blocked |
+| `TestEvaluateUsagePresence` | `usage_test.go` | blocked |
+| `TestEstimateCost` | `usage_test.go` | blocked |
+| `TestEvaluateObservesFailureUsage` | `usage_test.go` | blocked |
+| `TestEvaluateConcurrentObservers` | `usage_test.go` | blocked |
+| `TestNewSnapshotsCost` | `usage_test.go` | blocked |
+| `TestEvaluateResolvedPricing` | `usage_test.go` | blocked |
+| `TestEvaluateObservesOnlyAttemptedRequests` | `usage_test.go` | blocked |
+| `TestReportedOpenAIUsage` | `usage_test.go` | blocked |
+| `TestTempHomeIsolation` | `main_test.go` | blocked |
 
 ## Deviations
 
@@ -111,5 +186,23 @@ module.
   latter is slightly wider, Nl/No besides Nd — exotic numerals in file names
   only). Go's `%q` reason formatting → `{:?}` (identical for ASCII MIME
   types).
+
+- `evaluator`: core ported 1:1 — Go `Result` → `EvaluatorResult` (serde
+  `skip_serializing_if` on `cost`/`confidence`/`probabilities` matches Go's
+  `omitempty` pointer semantics; `result_cost_json` pins the wire shape),
+  `ProbabilitySumWithin` → `probability_sum_within` (same `+1e-9` slack),
+  `TerminalError`/`IsTerminal` → `TerminalError(anyhow::Error)`/`is_terminal`
+  via `Error::chain` (Go walks `errors.As`), and the usage-observer trio
+  (`UsageRecord`, `WithUsageObserver`, `ObserveUsage`) →
+  `with_usage_observer`/`observe_usage`; the observer receives a clone, so
+  it cannot mutate the caller's record — Go achieves the same via deep-copy
+  through its pointer fields, pinned by `usage_observer_copies_values`.
+  `pkg/evaluator/provider` (~800 LOC: typesafe/Laya + OpenAI + Google +
+  gateway + exact-endpoint clients, 52 tests) is NOT ported: INVENTORY.md
+  plans it as `model::evaluator::provider` (must sit above `model`), and
+  WAVES.md §0 lists it as unassigned. Until it lands, the `crates/eval`
+  judge tests inject a recording `FakeEvaluatorFactory`
+  (`crates/eval/src/evaluation/tests/judge_factory.rs`) instead of the real
+  HTTP client.
 
 Validation: `cargo test -p ruagent-platform` (never --workspace).
