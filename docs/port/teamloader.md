@@ -73,9 +73,15 @@ Owner: qw-a1 (herdr `qw-a1`).
 - `tools`: handoff/transfertask/deferred toolset impls (only name constants
   exist); codemode; js expander (`pkg/js`) — optional, `WithExpander` stays
   pluggable. (`pkg/cache` is DONE — ported as `ruagent_platform::cache` on
-  main, commit 0159e42; `build_agent_cache` now uses it.)
+  main, commit 0159e42; `build_agent_cache` now uses it. Shell creator is
+  DONE — `ShellToolSet` impls core `ToolSet` and
+  `registry::tests::create_tool_shell_real_creator` wires it; the remaining
+  `DefaultToolsetCreators` modules — a2a, api, agent, file, mcpcatalog,
+  modelpicker, openapi, rag, mcp — are still pending.)
 - `skills` (glm-c4): `Skill` type + `LoadWithWarningsFromDir` for
-  `filterSkillsByName`/inline skills.
+  `filterSkillsByName`/inline skills. (WIP observed 2026-12-26:
+  `crates/tools/src/skills/` holds expand/frontmatter/http/local modules,
+  uncommitted.)
 
 ## Test ledger
 
@@ -121,8 +127,8 @@ Rust tests live beside the code (`#[cfg(test)]` modules).
 | `TestWithModelOverride_DoesNotMutateOriginal` | `…_does_not_mutate_original` | P |
 | `TestWithModelOverride_Unwrap` | `…_unwrap` | P |
 | `TestWithModelOverride_Instructions` | `…_instructions` | P |
-| `registry_test.go` `testToolsetRegistry` + `TestCreateShellTool` | — | D (needs builtin shell creator wired via defaults; fake-creator tests below cover registry semantics) |
-| `TestCreateBackgroundJobsTool` | — | D (same) |
+| `registry_test.go` `testToolsetRegistry` + `TestCreateShellTool` | `registry::tests::create_tool_shell_real_creator` | A (Go's helper wires 5 real creators — shell/background_jobs/mcp/fetch/lsp; only shell is ported in `ruagent-tools` so far, so the test registers shell via a test-local adapter mirroring Go `shell.Creator` (`builtin/shell/creator.go:15`) until the tools agent lands the production creator API. Fake-creator tests below cover registry semantics meanwhile) |
+| `TestCreateBackgroundJobsTool` | — | D (`backgroundjobs` in `ruagent-tools` is name-constants only; needs its `CreateToolSet` port) |
 | `TestCreateMCPTool_CommandNotFound_CreatesToolsetAnyway` | — | D (needs `ruagent-mcp` creator API) |
 | `TestCreateMCPTool_BareCommandNotFound_CreatesToolsetAnyway` | — | D (same) |
 | `TestCreateMCPTool_WorkingDir_ReachesSubprocess` | — | D (same) |
@@ -157,11 +163,11 @@ the coordinator/manager, Dec 2026.)
 
 ## Test count
 
-110 unit tests pass (104 from the phase-1 + cache + loader modules, 6
-pre-existing servesafety/toolsets-catalog tests), 0 failed, 1 ignored
+111 unit tests pass (105 from the phase-1 + cache + loader + registry modules,
+6 pre-existing servesafety/toolsets-catalog tests), 0 failed, 1 ignored
 doctest. Clippy clean for this crate (`--no-deps -- -D warnings`),
 re-verified 2026-12-26 after the `prepare_config` increment (an earlier
 transient `ruagent-support`/`ruagent-model` break from concurrent agent
 work resolved on its own; this crate's changes were not involved).
 (Per-module: cache 14, diff 9, expander 2, filter 16, instructions 3,
-loader 44, model_override 5, readonly 4, registry 7.)
+loader 44, model_override 5, readonly 4, registry 8.)
