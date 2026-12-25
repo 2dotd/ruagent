@@ -137,6 +137,9 @@ impl FallbackExecutor {
     }
 
     /// Go `handleModelError`.
+    // The argument list mirrors the Go signature 1:1; `execute` below carries
+    // the same allowance, and a params struct would obscure the port mapping.
+    #[allow(clippy::too_many_arguments)]
     async fn handle_model_error(
         &self,
         ctx: &Context,

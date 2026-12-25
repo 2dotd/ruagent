@@ -167,7 +167,7 @@ pub fn filter(choices: &[ModelChoice], query: &str) -> Vec<ModelChoice> {
             _ => None,
         })
         .collect();
-    m.sort_by(|a, b| b.0.cmp(&a.0));
+    m.sort_by_key(|b| std::cmp::Reverse(b.0));
     m.into_iter().map(|(_, c)| c.clone()).collect()
 }
 

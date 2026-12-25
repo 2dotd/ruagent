@@ -18,9 +18,12 @@ use ruagent_core::tools::{
 use ruagent_core::{Context, Error, Result};
 
 /// One scripted chunk: a response, an error, or a stall (for idle tests).
+///
+/// `Resp` is boxed: `MessageStreamResponse` is ~272 bytes and `Chunk` flows
+/// through every scripted-stream test (clippy::large_enum_variant).
 #[derive(Debug, Clone)]
 pub enum Chunk {
-    Resp(MessageStreamResponse),
+    Resp(Box<MessageStreamResponse>),
     Err(String),
     Stall(Duration),
 }
@@ -41,12 +44,16 @@ fn choice(delta: MessageDelta, finish: Option<FinishReason>) -> MessageStreamRes
     }
 }
 
+fn resp(r: MessageStreamResponse) -> Chunk {
+    Chunk::Resp(Box::new(r))
+}
+
 impl StreamBuilder {
     pub fn new() -> Self {
         Self::default()
     }
     pub fn add_content(mut self, c: &str) -> Self {
-        self.chunks.push(Chunk::Resp(choice(
+        self.chunks.push(resp(choice(
             MessageDelta {
                 content: c.into(),
                 ..Default::default()
@@ -56,7 +63,7 @@ impl StreamBuilder {
         self
     }
     pub fn add_reasoning(mut self, c: &str) -> Self {
-        self.chunks.push(Chunk::Resp(choice(
+        self.chunks.push(resp(choice(
             MessageDelta {
                 reasoning_content: c.into(),
                 ..Default::default()
@@ -75,7 +82,7 @@ impl StreamBuilder {
             },
             ..Default::default()
         };
-        self.chunks.push(Chunk::Resp(choice(
+        self.chunks.push(resp(choice(
             MessageDelta {
                 tool_calls: vec![tc],
                 ..Default::default()
@@ -94,7 +101,7 @@ impl StreamBuilder {
             },
             ..Default::default()
         };
-        self.chunks.push(Chunk::Resp(choice(
+        self.chunks.push(resp(choice(
             MessageDelta {
                 tool_calls: vec![tc],
                 ..Default::default()
@@ -116,7 +123,7 @@ impl StreamBuilder {
             output_tokens: 1,
             ..Default::default()
         });
-        self.chunks.push(Chunk::Resp(r));
+        self.chunks.push(resp(r));
         self
     }
     pub fn add_finish(mut self, reason: FinishReason, input: i64, output: i64) -> Self {
@@ -126,7 +133,7 @@ impl StreamBuilder {
             output_tokens: output,
             ..Default::default()
         });
-        self.chunks.push(Chunk::Resp(r));
+        self.chunks.push(resp(r));
         self
     }
     pub fn add_stop_with_usage(self, input: i64, output: i64) -> Self {
@@ -144,11 +151,11 @@ impl StreamBuilder {
             input_tokens: 1,
             ..Default::default()
         });
-        self.chunks.push(Chunk::Resp(r));
+        self.chunks.push(resp(r));
         self
     }
     pub fn add_content_with_finish(mut self, c: &str, reason: FinishReason) -> Self {
-        self.chunks.push(Chunk::Resp(choice(
+        self.chunks.push(resp(choice(
             MessageDelta {
                 content: c.into(),
                 ..Default::default()
@@ -158,7 +165,7 @@ impl StreamBuilder {
         self
     }
     pub fn add_raw(mut self, r: MessageStreamResponse) -> Self {
-        self.chunks.push(Chunk::Resp(r));
+        self.chunks.push(resp(r));
         self
     }
     pub fn add_error(mut self, msg: &str) -> Self {
@@ -176,7 +183,7 @@ impl StreamBuilder {
         futures::stream::iter(self.chunks)
             .then(|c| async move {
                 match c {
-                    Chunk::Resp(r) => Some(Ok(r)),
+                    Chunk::Resp(r) => Some(Ok(*r)),
                     Chunk::Err(e) => Some(Err(Error::Provider(e))),
                     Chunk::Stall(d) => {
                         tokio::time::sleep(d).await;

@@ -290,7 +290,7 @@ mod tests {
         let d = decide(
             SafetyPolicy::Balanced,
             &safe(),
-            &[team_ask.clone()],
+            std::slice::from_ref(&team_ask),
             "read_file",
             &args,
         );

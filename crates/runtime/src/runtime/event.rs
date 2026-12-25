@@ -276,9 +276,10 @@ pub enum Event {
         #[serde(flatten)]
         ctx: AgentContext,
         session_id: String,
-        /// Go `json:"-"`.
+        /// Go `json:"-"`. Boxed (and serde-skipped) so the enum stays small
+        /// without touching the wire format.
         #[serde(skip)]
-        message: Option<session::Message>,
+        message: Box<Option<session::Message>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         assistant_message_empty: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -849,7 +850,7 @@ impl Event {
             assistant_message_empty: assistant && msg.message.content.trim().is_empty(),
             has_tool_calls: assistant
                 && (!msg.message.tool_calls.is_empty() || msg.message.function_call.is_some()),
-            message: Some(msg.clone()),
+            message: Box::new(Some(msg.clone())),
         }
     }
 }

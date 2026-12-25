@@ -452,7 +452,8 @@ mod tests {
         let g = Generator::new(vec![p.clone()]).unwrap();
         let (t, changed) = g.refine(&Context::background(), "s", " Parser ", &msgs).await.unwrap();
         assert_eq!((t.as_str(), changed), ("Parser", false));
-        let prompt = &p.calls.lock().unwrap()[0][1].content;
+        // Clone: the MutexGuard must not live across the later .await points.
+        let prompt = p.calls.lock().unwrap()[0][1].content.clone();
         assert!(prompt.starts_with("Current title: Parser\n\nOriginal request:\nbuild a parser"));
         assert!(prompt.contains("Assistant: sure"));
 
