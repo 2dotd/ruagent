@@ -12,6 +12,7 @@ use ruagent_support::configsize;
 use super::*;
 
 #[derive(Default)]
+#[allow(clippy::type_complexity)]
 struct FakeStore {
     artifacts: Mutex<HashMap<String, (Vec<u8>, BTreeMap<String, String>)>>,
 }

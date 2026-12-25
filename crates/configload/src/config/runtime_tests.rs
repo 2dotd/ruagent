@@ -158,8 +158,7 @@ async fn test_env_provider_override() {
 
 #[tokio::test]
 async fn test_legacy_env_provider_override() {
-    let mut cfg = RuntimeConfig::default();
-    cfg.env_provider_for_tests = Some(map_env("TOKEN", "legacy"));
+    let cfg = RuntimeConfig { env_provider_for_tests: Some(map_env("TOKEN", "legacy")), ..Default::default() };
     assert_eq!(cfg.env_provider().get(&ctx(), "TOKEN").await.as_deref(), Some("legacy"));
 }
 
@@ -218,8 +217,7 @@ async fn test_clone_with_fresh_environment_new_default_file() {
     let dir = TempDir::new().unwrap();
     ruagent_support::paths::set_config_dir(dir.path());
     std::env::set_var("ACP_REFRESH_PRECEDENCE", "environment");
-    let mut r = RuntimeConfig::default();
-    r.models_dev_store_override = Some(store());
+    let mut r = RuntimeConfig { models_dev_store_override: Some(store()), ..Default::default() };
     let original = r.env_provider();
     std::fs::write(dir.path().join(".env"), "ACP_REFRESH_NEW_KEY=file\nACP_REFRESH_PRECEDENCE=file\n").unwrap();
     let fresh = r.clone_with_fresh_environment();
@@ -246,8 +244,7 @@ async fn test_clone_with_fresh_environment_new_default_file() {
 
 #[test]
 fn test_models_dev_store_is_cached_and_shared_by_clones() {
-    let mut r = RuntimeConfig::default();
-    r.env_provider_override = Some(map_env("A", "b"));
+    let r = RuntimeConfig { env_provider_override: Some(map_env("A", "b")), ..Default::default() };
     let a = r.models_dev_store().unwrap();
     assert!(Arc::ptr_eq(&a, &r.models_dev_store().unwrap()));
     assert!(Arc::ptr_eq(&a, &r.clone_config().models_dev_store().unwrap()));
