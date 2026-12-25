@@ -1,0 +1,5 @@
+//! Port of docker-agent `pkg/acp` (Agent Client Protocol server) and of the
+//! transport layer of `github.com/coder/acp-go-sdk` v0.13.5 (ACP schema
+//! v0.13.5, protocol version 1) it is built on. See docs/port/acp.md.
+
+pub mod sdk;

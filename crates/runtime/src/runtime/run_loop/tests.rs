@@ -884,3 +884,50 @@ async fn set_current_agent_validates() {
     assert_eq!(rt.current_agent_info(&ctx).name, "other");
     assert!(rt.set_current_agent(&ctx, "missing").is_err());
 }
+
+// Go TestRecordAssistantMessage_SealsProviderState (provider_state_test.go).
+// SealsAfterMedia stays pending: core has no media deltas.
+#[tokio::test]
+async fn record_assistant_message_seals_provider_state() {
+    use ruagent_core::chat::{
+        replayable_provider_state, visible_content_hash, Message, MessageDelta, MessageRole,
+        MessageStreamChoice, MessageStreamResponse, ProviderState, Usage,
+    };
+    let state = ProviderState {
+        provider: "anthropic".into(),
+        message_id: "msg_1".into(),
+        content: serde_json::json!([
+            {"type": "thinking", "thinking": "t", "signature": "s"},
+            {"type": "text", "text": "Hello"}
+        ]),
+        ..Default::default()
+    };
+    let stream = StreamBuilder::new()
+        .add_reasoning("t")
+        .add_content("Hello")
+        .add_raw(MessageStreamResponse {
+            choices: vec![MessageStreamChoice {
+                finish_reason: Some(FinishReason::Stop),
+                delta: MessageDelta { provider_state: Some(state), ..Default::default() },
+                ..Default::default()
+            }],
+            usage: Some(Usage { input_tokens: 1, output_tokens: 1, ..Default::default() }),
+            ..Default::default()
+        });
+    let p = FakeProvider::with_scripts("test/mock-model", vec![Script::Stream(stream)]);
+    let rt = runtime(Agent::builder("root", "").with_model(p).build());
+    let sess = Session::new().with_user_message("Hi").shared();
+    run(&rt, &sess).await;
+
+    let last = sess.read().unwrap().get_all_messages().pop().unwrap().message;
+    assert_eq!(last.role, MessageRole::Assistant);
+    let ps = last.provider_state.as_ref().expect("provider state attached");
+    assert_eq!(ps.content_hash, visible_content_hash(&last));
+    assert!(replayable_provider_state(&last, "anthropic").is_some());
+
+    // Persistence round trip keeps the state replayable; a later edit does not.
+    let mut restored: Message = serde_json::from_value(serde_json::to_value(&last).unwrap()).unwrap();
+    assert!(replayable_provider_state(&restored, "anthropic").is_some());
+    restored.content = "Hello, edited".into();
+    assert!(replayable_provider_state(&restored, "anthropic").is_none());
+}

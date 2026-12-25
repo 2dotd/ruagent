@@ -232,7 +232,7 @@ impl Evaluator for FixedEvaluator {
         *self.state.lock().unwrap() = Some(state);
         match self.err {
             Some(FixedErr::Plain(e)) => Err(anyhow::anyhow!("{e}")),
-            Some(FixedErr::Terminal(e)) => Err(TerminalError(e.into()).into()),
+            Some(FixedErr::Terminal(e)) => Err(TerminalError(anyhow::anyhow!(e)).into()),
             None => Ok(self.result.clone().expect("result")),
         }
     }

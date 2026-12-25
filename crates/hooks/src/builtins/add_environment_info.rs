@@ -5,7 +5,7 @@ use std::path::Path;
 use ruagent_core::context::Context;
 
 use super::BuiltinResult;
-use crate::interim;
+use ruagent_support::shellpath;
 use crate::types::{EventType, Input, Output};
 
 pub const ADD_ENVIRONMENT_INFO: &str = "add_environment_info";
@@ -44,12 +44,12 @@ pub(crate) fn display_arch() -> &'static str {
 /// Go `environmentInfo`: the `<env>` block.
 pub(crate) fn environment_info(working_dir: &str) -> String {
     let git = if is_git_repo(working_dir) { "Yes" } else { "No" };
-    let (shell, _) = interim::detect_shell();
+    let (shell, _) = shellpath::detect_shell();
     format!(
         "Here is useful information about the environment you are running in:\n\t<env>\n\tWorking directory: {working_dir}\n\tIs directory a git repo: {git}\n\tOperating System: {}\n\tCPU Architecture: {}\n\tShell: {} ({shell})\n\t</env>",
         display_os(),
         display_arch(),
-        interim::shell_base_name(&shell),
+        shellpath::shell_base_name(&shell),
     )
 }
 

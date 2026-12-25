@@ -9,7 +9,6 @@ pub mod evaluator;
 pub mod evaluator_handler;
 pub mod executor;
 pub mod handler;
-mod interim;
 pub mod model_handler;
 pub mod model_prompt;
 pub mod portcullis;

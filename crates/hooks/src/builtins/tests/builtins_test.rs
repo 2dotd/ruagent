@@ -84,9 +84,6 @@ async fn add_environment_info_no_cwd_is_noop() {
     // Go's nil-input call is not representable in Rust.
 }
 
-// The add_prompt_files tests run against `support::FsPromptFiles`, a
-// minimal stand-in for the unported `pkg/promptfiles`.
-
 #[tokio::test]
 async fn add_prompt_files_reads_from_cwd() {
     let dir = tempfile::tempdir().unwrap();
@@ -507,7 +504,7 @@ async fn limit_large_tool_results_mcp_read_file_keeps_tail() {
 #[test]
 fn register_snapshot_installs_builtin() {
     let r = Registry::new();
-    let ctrl = register_snapshot(&r, true, Arc::new(FakeManager::default())).unwrap();
+    let ctrl = register_snapshot_with(&r, true, Arc::new(FakeManager::default())).unwrap();
     assert!(ctrl.enabled());
     assert!(
         r.lookup_builtin(SNAPSHOT).is_some(),
@@ -518,7 +515,7 @@ fn register_snapshot_installs_builtin() {
 #[test]
 fn register_snapshot_disabled_still_exposes_controller() {
     let r = Registry::new();
-    let ctrl = register_snapshot(&r, false, Arc::new(FakeManager::default())).unwrap();
+    let ctrl = register_snapshot_with(&r, false, Arc::new(FakeManager::default())).unwrap();
     assert!(!ctrl.enabled());
     assert!(r.lookup_builtin(SNAPSHOT).is_some());
 }
@@ -526,7 +523,7 @@ fn register_snapshot_disabled_still_exposes_controller() {
 #[test]
 fn snapshot_controller_auto_inject_wires_four_events() {
     let r = Registry::new();
-    let ctrl = register_snapshot(&r, true, Arc::new(FakeManager::default())).unwrap();
+    let ctrl = register_snapshot_with(&r, true, Arc::new(FakeManager::default())).unwrap();
     let mut cfg = Config::default();
     ctrl.auto_inject(&mut cfg);
     assert_eq!(cfg.session_start.len(), 1);
@@ -542,7 +539,7 @@ fn snapshot_controller_auto_inject_wires_four_events() {
 #[test]
 fn snapshot_controller_auto_inject_disabled_is_noop() {
     let r = Registry::new();
-    let ctrl = register_snapshot(&r, false, Arc::new(FakeManager::default())).unwrap();
+    let ctrl = register_snapshot_with(&r, false, Arc::new(FakeManager::default())).unwrap();
     let mut cfg = Config::default();
     ctrl.auto_inject(&mut cfg);
     assert!(Config::is_empty(Some(&cfg)), "disabled controller must not inject any hooks");

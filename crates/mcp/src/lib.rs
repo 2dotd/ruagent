@@ -4,6 +4,8 @@
 pub mod cancellable_parent;
 pub mod client;
 pub mod content;
+pub mod creator;
+pub mod gateway;
 pub mod prompts;
 pub mod remote;
 pub mod session_client;

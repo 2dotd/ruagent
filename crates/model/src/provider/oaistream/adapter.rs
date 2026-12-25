@@ -122,6 +122,7 @@ impl StreamAdapter {
             model: chunk.model,
             choices: Vec::with_capacity(chunk.choices.len()),
             usage: None,
+            ..Default::default()
         };
 
         for choice in chunk.choices {

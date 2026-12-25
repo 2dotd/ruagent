@@ -19,12 +19,14 @@ Size: ~27k Go source lines, ~50k Go test lines (211 test files). Porting happens
 | `provider/openai` prompt cache (`prompt_cache.go`), tool search / deferred tools (`tool_search.go`, `injectDeferredToolLoads`, `filterToolSearchHistory`) | `provider::openai::{prompt_cache,tool_search,state}` | 2c | ported (wave 3) |
 | `provider/openai` WebSocket transport and pool (`ws_pool.go`, `ws_stream.go`, `buildWSHeaderFn`, `webSocketEnabled`) | `provider::openai::ws` (tokio-tungstenite) | 2c | ported (wave 3); dial failures fall back to SSE as in Go |
 | `provider/openai` ChatGPT auth (`chatgpt.go`, `applyChatGPTResponsesPolicy`) | — | 2c | pending; the `chatgpt` provider and `with_gateway` return typed "not supported yet" errors at construction |
-| `provider/anthropic` | `provider::anthropic` | 3 | not started (no code in tree) |
+| `provider/anthropic` (`client.go`, `beta_client.go`, `adapter.go`, `beta_adapter.go`, `beta_converter.go`, `thinking.go`, `thinking_binding.go`, `capabilities.go`, `cache_control.go`, `cache_diagnostics.go`, `response_content.go`, `fallbacks.go` request side, `speed.go`, `retry.go`, `wrap.go`) | `provider::anthropic::{client,adapter,convert,thinking,fallbacks,replay,wrap}` | 3 | ported (round 2). Pending: `strict_tools.go`, `conversation_updates.go`/`system_context.go` (needs `Message.turn_scoped`), `compaction.go`, fallback attribution in `beta_adapter.go` (needs `ServerFallback`/`UsageAttempts`/`StartUsage` in core), `federation/`, `vertex/`, `attachments.go` (needs `pkg/attachment`), `Rerank`, request debug logging |
 | `provider/gemini`, `vertexai`, `bedrock`, `dmr` | `provider::{gemini,vertexai,bedrock,dmr}` | 4â€“5 | not started |
-| `provider/providers` (`NewDefaultRegistry`, `DefaultFactories`) | `provider::providers` | 3 | ported for openai/openai_chatcompletions/openai_responses; other factories added as clients land |
+| `provider/providers` (`NewDefaultRegistry`, `DefaultFactories`) | `provider::providers` | 3 | ported for openai/openai_chatcompletions/openai_responses/anthropic; other factories added as clients land |
+| `pkg/chat/provider_message.go` (`VisibleContentHash`, `AttachProviderState`, `ReplayableProviderState`, `HasOwnRawContent`, `ActiveToolLoopStart`) | `provider::provider_state` | 3 | ported here (core is frozen for this agent); see Deviation 20 |
+| `providerutil/prefill.go` (`FinalAssistantPrefill`) | `provider::providerutil::final_assistant_prefill` | 3 | ported |
 | `provider/rulebased`, router in `factory.go`, `clone.go`, `context_window.go`, `instrument.go` | `provider::{rulebased,clone,context_window,instrument}` | 4 | not started |
 | `httpclient` (client builder, SSE filter, SSRF guard, desktop transport, egress, session ID) | `ruagent_platform::httpclient::{sse,session}` | 1 | SSE decoder + middleware chain (with `Context`) + SDK-equivalent retry ported; `ContextWithSessionID`/`SessionIDFromContext` added in wave 3; SSRF/egress/desktop deferred |
-| `modelinfo` (name predicates, attachment caps, support resolution) | `ruagent_platform::modelinfo` | 1 | predicates + `ModelCapabilities`/`resolve_caps`/support resolution ported; `is_claude` (nil-store name form) and `supports_deferred_tools` (OpenAI/ChatGPT branch) added in wave 3. Anthropic branch of `SupportsDeferredTools`, `UsesThinkingLevel`, `SupportedThinkingLevels` pending |
+| `modelinfo` (name predicates, attachment caps, support resolution) | `ruagent_platform::modelinfo` | 1 | predicates + `ModelCapabilities`/`resolve_caps`/support resolution ported; `is_claude` (nil-store name form) and `supports_deferred_tools` (OpenAI/ChatGPT branch) added in wave 3. Round 2: `claude.rs` adds `LookupClaude5`, `RejectsTokenThinking`, `RejectsSampling`, `SupportsAdaptiveThinking`, `SupportsFullThinkingDisplay`, the Anthropic branch of `SupportsDeferredTools`, `DefaultAnthropicContextLimit`. `UsesThinkingLevel`, `SupportedThinkingLevels` pending |
 | `modelsdev` (`ID`, `CanonicalProviderID`, `Store`) | `ruagent_platform::modelsdev` | 1 (subset) | `ID`, canonical IDs, in-memory `Store` stub |
 | `pkg/effort`, `pkg/modelerrors` (owned by ru-support) | `effort`, `modelerrors` re-export `ruagent_support` | â€” | switched |
 | `pkg/config/latest` model types (owned by ru-config) | `config` re-exports `ruagent_config::latest` + `ModelConfigExt` | â€” | switched |
@@ -78,6 +80,11 @@ Size: ~27k Go source lines, ~50k Go test lines (211 test files). Porting happens
 14. **`modelinfo::is_claude` uses names only**: the in-memory `modelsdev::Model` has no `family`, so the models.dev family lookup is skipped. This matches Go's call site in `withClaudeSchemaInstruction`, which passes a nil store.
 15. **Orphaned function-call placeholders** follow input order. Go iterates a map, so its order is random.
 16. **Construction errors for pending paths**: `with_gateway(…)` and the `chatgpt` provider return `provider: … is not supported yet` from `openai::Client::new` instead of building a half-working client.
+20. **`pkg/chat` provider-state helpers live in `provider::provider_state`**: core has `ProviderState` but not `VisibleContentHash`/`AttachProviderState`/`ReplayableProviderState`/`HasOwnRawContent`/`ActiveToolLoopStart`. The runtime must seal assistant messages with `provider_state::attach_provider_state` (same hash) or Anthropic replay falls back to the flattened fields. Proposed to the coordinator: move them to `ruagent_core::chat`.
+21. **One Anthropic converter and adapter for both APIs**: Go duplicates them because the SDK has separate standard/Beta types. The wire format is shared, so `convert_messages(…, beta)` and one `StreamAdapter` serve both; the only standard-vs-Beta differences kept are tool results without a preceding tool_use (dropped on standard), the legacy-file warning, and Beta-only replayable block types (`fallback`, `compaction`, `mcp_*`).
+22. **Anthropic request params are `serde_json::Value`** (no anthropic-sdk-go). The SDK `ToolInputSchemaParam` keeps only `type`, `properties`, `required`, `$defs`/`definitions`, so other top-level schema keys are dropped as in Go. `ToParam` on replayed blocks = raw block minus null-valued fields. Beta requests go to `/v1/messages?beta=true` with a comma-joined `anthropic-beta` header, as the SDK sends them.
+23. **Context-length retry happens at request time**: the SDK surfaces a 400 on the first `Recv`; ruagent (like the OpenAI port) returns HTTP errors from `create_chat_completion_stream`, so the single count-tokens + clamped retry runs there.
+24. **Anthropic pending features fail loudly or warn**: `cache_preserving_updates` and workload identity federation return `… is not supported yet` at construction; the models gateway too. `strict_tools` logs a warning and sends tools without `strict`. Document attachments are dropped with a warning. `ErrSchemaEnforcementFailed` is an `Error::Other` with Go's text (no sentinel in `ruagent_support::modelerrors` yet). `StartUsage`, `ServerFallback` deltas and `UsageAttempts` are not emitted (no core fields).
 
 ## 5. Deferred (tracked)
 
@@ -88,12 +95,12 @@ In the order of the ru-memory-model brief:
 4. Models gateway (`base/gateway.go`, `pkg/modelsgateway`) and ChatGPT subscription auth (`pkg/chatgpt`, `chatgpt.go`): pending; typed errors at construction.
 5. OpenCode session and Docker Desktop token: pending.
 
-Also pending: Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), embeddings and rerank on the OpenAI client, request/response debug logging with redaction (`attachment.RedactRequest`, `response_logging.go`), other providers (anthropic, gemini, vertexai, bedrock, dmr), instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), rule-based router and instrument wrapper (the factory returns a typed error for `routing:` today).
+Also pending: Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), embeddings and rerank on the OpenAI client, request/response debug logging with redaction (`attachment.RedactRequest`, `response_logging.go`), other providers (gemini, vertexai, bedrock, dmr), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), rule-based router and instrument wrapper (the factory returns a typed error for `routing:` today).
 
 ## 6. Test ledger
 
 Status: ported = same scenario + expectations; adapted = same intent, Rust-specific harness; new = edge case Go lacks; skipped = reason given.
-Counts (wave 3): `cargo test -p ruagent-model` ? 191 passed (oaistream 46, openai::schema 31, openai::client 33, openai::headers 4, openai::responses 27, providers 2, the rest from waves 1–2). clippy/fmt not run (not installed on this machine's toolchain).
+Counts (round 2): `cargo test -p ruagent-model` ? 346 passed (anthropic 101, provider_state 4, the rest from earlier waves); `cargo test -p ruagent-platform modelinfo` ? 22 passed. `cargo clippy`/`cargo fmt` are not installed on this machine's toolchain, so neither was run.
 
 ### oaistream/adapter_test.go ? `oaistream::adapter::tests`
 | Go | Rust | Status |
@@ -235,13 +242,44 @@ Counts (wave 3): `cargo test -p ruagent-model` ? 191 passed (oaistream 46, opena
 | modelinfo IsClaude (nil-store rows) | modelinfo::tests::is_claude_name_patterns | ported subset |
 | modelsdev/id_test.go | modelsdev::tests::* | ported |
 
-## 7. Handoff notes (wave 3 ? next session)
+### anthropic (round 2) ? `provider::anthropic::*::tests` (101) + `modelinfo::claude::tests` (7) + `provider_state::tests` (4)
+| Go | Rust | Status |
+|---|---|---|
+| modelinfo claude5_test.go TestLookupClaude5, TestClaude5Capabilities (effort rows pending with thinking levels); modelinfo_test.go TestRejectsTokenThinking, TestSupportsAdaptiveThinking(+SupersetOfRejects), TestSupportsFullThinkingDisplay, TestSupportsDeferredTools (anthropic rows) | `ruagent_platform::modelinfo::claude::tests::*` | ported |
+| capabilities_test.go TestRejectsSampling, TestClaude5Predicates | modelinfo::claude::tests::test_rejects_sampling, thinking::tests::test_claude5_predicates | ported |
+| thinking_test.go (all 9 tests, every row) | thinking::tests::* (same names) | ported; Go `assert.Same` pointer checks become value equality |
+| thinking_binding_test.go TestThinkingBindingBehavior, TestApplyThinkingBinding | thinking::tests::thinking_binding_rows | ported subset; TestThinkingTransformations/TestBetaStream_WarnsOnDroppedThinking (log-only) and TestCoercedTokenBudget_WarnsCeilingIsLost skipped (log capture) |
+| speed_test.go TestValidateSpeed, TestNewClient_RejectsInvalidSpeed, TestApplySpeed, TestServedTier, TestFastMode_Requests | thinking::tests::{validate_thinking_prefix_mismatch_and_speed, apply_speed_rows}, adapter::tests::test_served_tier, client::tests::{construction_validation_rows, explicit_interleaved_false_keeps_the_header_off} | ported; compaction/served-speed billing rows pending (compaction) |
+| adapter_test.go (3) | adapter::tests::{test_usage_from_message_records_reasoning_tokens, test_finish_reason} | ported (standard/Beta pairs share one adapter) |
+| stream_usage_test.go | adapter::tests::test_stream_usage_preserves_cumulative_counts | ported (all rows × tracked/raw-failure/disabled) |
+| parallel_toolcall_test.go (2) | adapter::tests::test_parallel_tool_call_ids_are_not_cross_wired | ported |
+| response_content_test.go (12) | adapter::tests::test_stream_adapter_*, replay::tests::test_replay_content_* | ported; "invalid json" row adapted away (state is a parsed `Value`) |
+| recovered_content_test.go (2) | replay::tests::test_recovered_content_*, convert::tests::edited_turn_in_active_tool_loop_cannot_drop_thinking | ported (scripted-server rows assert on the converted request) |
+| schema_enforcement_test.go TestSchemaEnforcementFailedIsAnError | adapter::tests::test_schema_enforcement_failed_is_an_error | ported; TestInterruptedStreamReportsStartUsage pending (no `StartUsage` in core) |
+| wrap_test.go TestWrapAnthropicError (all rows) | wrap::tests::{test_wrap_anthropic_error, in_band_errors_map_to_http_equivalents, status_code_rows} | ported ("non-anthropic error passes through" has no equivalent) |
+| retry_test.go | client::tests::context_length_error_* , wrap::tests::context_length_detection | adapted: retry runs at request time (Deviation 23); close/replace races cannot occur |
+| client_test.go (converter, system-block, count-tokens, large-integer rows) | convert::tests::*, client::tests::{test_count_anthropic_tokens, test_create_chat_completion_stream_error_on_empty_messages} | ported; NewClientFromFactory rows pending (vertex/federation factories) |
+| cache_control_test.go | convert::tests::test_cache_control_accessor_coverage | ported |
+| cache_diagnostics_test.go (5) | client::tests::test_cache_diagnostics_first_turn_null_then_previous_message_id, adapter::tests::cache_diagnostics_are_recorded_on_the_state | ported |
+| tool_deferrals_test.go (6) | convert::tests::test_supports_deferred_tools_compatibility, test_convert_tools_marks_only_deferred_tools, test_deferred_tools_*, test_request_stays_within_cache_breakpoint_limit | ported |
+| task_budget_test.go (5) | client::tests::test_task_budget_routes_to_beta_api_with_beta_header | ported (NoBudget/Zero/Attaches rows folded in) |
+| fallbacks_test.go (7) | fallbacks::tests::* | ported; env ANTHROPIC_BASE_URL row skipped (process-env mutation races parallel tests) |
+| token_key_test.go, auth_test.go, title_retry_test.go | client::tests::{test_new_client_token_key, auth_config_rows, test_generating_title_disables_retries_and_fallbacks} | ported; WIF rows assert the typed "not supported yet" error |
+| tool_result_attachments_test.go | convert::tests::test_parallel_tool_attachments_stay_in_native_results | ported subset (image rows); document rows pending (`pkg/attachment`) |
+| schema_order_test.go TestConvertTools_PreservesRootDefsNonStrict | convert::tests::test_convert_parameters_to_schema | ported; WriteFile rows skipped (filesystem toolset) |
+| strict_tools_test.go, conversation_updates_test.go, system_context_test.go, compaction_test.go, server_fallback_test.go, fallback_billing_test.go, sticky_attribution_test.go, features_integration_test.go, content_capture_test.go, request_logging_test.go, generated_media_placeholder_test.go, attachments_test.go, beta_client_test.go, beta_converter_test.go, opencode_test.go, wrap_transport_test.go, federation/, vertex/, anthropictest/ | — | pending (features listed in Deviation 24) |
+| — | client::tests::{streams_text_with_standard_headers, beta_path_headers_and_structured_output, sampling_and_top_k_follow_thinking, http_error_is_wrapped_with_request_id_and_retry_after, claude5_rejects_prefill, fallbacks_param_on_the_beta_path, registry_builds_the_anthropic_client}, adapter::tests::{in_band_error_event_maps_to_status, ping_is_skipped_and_unknown_delta_errors, fallback_marker_supersedes_tool_calls, cut_off_tool_input_is_recorded_as_empty_object}, providerutil::tests::test_final_assistant_prefill | new |
 
-State at hand-off: `provider::{oaistream, openai, providers}` ported; next is the coordinator's provider order (1) anthropic, (2) rulebased + base/catalog gaps, (3) gemini, (4) vertexai, (5) bedrock, (6) dmr. Each one is registered in `provider::providers::default_factories`.
+## 7. Handoff notes
+
+State (round 2): `provider::{oaistream, openai, anthropic, providers}` ported; `anthropic` is registered in `provider::providers::default_factories`. Next in the coordinator's order: (2) rulebased + base/catalog gaps, (3) gemini, (4) vertexai, (5) bedrock, (6) dmr.
 
 Reusable pieces for the next providers:
-- HTTP: `ruagent_platform::httpclient::{HttpClient, Middleware, Next, RetryPolicy}` (SDK retry policy, per-request middleware with `Context`), `httpclient::sse::EventStream` + `oaistream::decode_sse_json` (SSE ? JSON, in-band `error` handling), `httpclient::session_id_from_context`.
-- Errors: `oaistream::wrap_http_error(method, url, status, headers, body)` builds SDK-style text + `StatusError` ? `core::Error::Status`. Anthropic needs its own variant: the anthropic-sdk-go error text and in-band `{"type":"error","error":{"type":"overloaded_error"}}` mapping (`oaistream::wrap::status_code_for_stream_error` already covers the Anthropic error types).
-- Schemas: `openai::schema` holds the OpenAI-specific normalizer; Anthropic has its own `strict_tools.go`. Core `ruagent_core::schema::{schema_to_map, ordered_schema_properties, without_search_only}`.
-- Tests: `openai::client::tests::{server, sse, mc, client, drain, last_body}` show the wiremock harness pattern; `oaistream::adapter::tests::events(sse, trailing_err)` turns SSE text into an event stream without HTTP.
-- Go anthropic package: ~6k source lines, ~10k test lines (`client.go`, `beta_client.go`, `adapter.go`/`beta_adapter.go`, `beta_converter.go`, `thinking*.go`, `strict_tools.go`, `cache_control.go`, `conversation_updates.go`, `fallbacks.go`, `compaction.go`, `retry.go`, `wrap.go`, `anthropictest/` fake server). Port the non-beta client + adapter + thinking + cache_control + wrap first, then beta/strict tools/conversation updates.
+- HTTP: `ruagent_platform::httpclient::{HttpClient, Middleware, Next, RetryPolicy}`, `oaistream::events_from_response` (bytes ? SSE events). `anthropic::client::Client::{post, send}` show the non-OpenAI pattern: build a `reqwest::Request`, send through `HttpClient::send` with `RetryPolicy::none()` for titles, turn non-2xx into a provider error type.
+- Errors: `oaistream::wrap_http_error` (OpenAI SDK text) and `anthropic::wrap::{ApiError, wrap_anthropic_error}` (Anthropic SDK text, in-band type ? status). Both end in `ruagent_core::Error::Status`.
+- Anthropic-on-other-hosts (vertexai's Claude path, bedrock's Claude path): Go wires them through `NewClientFromFactory`; in Rust the seam is `anthropic::Client` with its `endpoint`/`api_key`/`http` fields. Add a constructor that takes a ready `HttpClient` + endpoint + auth middleware instead of copying the converter. `convert_messages`, `build_request`, `StreamAdapter` are API-agnostic.
+- Claude predicates: `ruagent_platform::modelinfo::{lookup_claude5, rejects_token_thinking, rejects_sampling, supports_adaptive_thinking, …}` and `anthropic::thinking::{uses_default_thinking, requires_thinking, checks_thinking_prefix}`; Bedrock Claude reuses them.
+- Provider state: `provider::provider_state` (hash/seal/replay helpers). Tell the runtime owner to seal with `attach_provider_state`.
+- Tests: `anthropic::adapter::tests::{sse_event, adapter, drain}` (SSE text ? aggregated message), `anthropic::client::tests` (wiremock harness with header/body/query assertions), `anthropic::thinking::tests::opts(json!)` (provider_opts from JSON).
+
+Proposals sent to the coordinator (core/support changes): move the provider-state helpers to `ruagent_core::chat`; add `MessageStreamResponse.start_usage`/`usage_attempts`, `MessageDelta.server_fallback`, `Message.turn_scoped`; add `ErrSchemaEnforcementFailed` to `ruagent_support::modelerrors`.

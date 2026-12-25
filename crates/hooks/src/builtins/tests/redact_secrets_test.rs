@@ -452,3 +452,107 @@ fn redact_secrets_clean_and_binary_documents() {
     };
     assert!(redact(&input).is_none());
 }
+
+fn request_context_with(transient: &str) -> Value {
+    serde_json::from_str(&format!(
+        r#"{{"v":1,"baseline":{{"system":[{{"type":"text","text":"You are helpful"}}],"tools":[{{"name":"shell","input_schema":{{"type":"object","maximum":9007199254740993}}}}]}},"update":{{"add_tools":["shell"],"transient":["{transient}"]}}}}"#
+    ))
+    .unwrap()
+}
+
+fn before_llm(messages: Vec<Message>) -> Input {
+    Input {
+        hook_event_name: EventType::BEFORE_LLM_CALL,
+        messages,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn redact_secrets_before_llm_call_scrubs_provider_request_context() {
+    use ruagent_core::chat::ProviderState;
+    let secret = fake_github_pat();
+    let raw_content = json!([{"type": "text", "text": "ok", "signature": secret}]);
+    let original = Message {
+        role: MessageRole::Assistant,
+        content: "ok".into(),
+        provider_state: Some(ProviderState {
+            provider: "anthropic".into(),
+            content: raw_content.clone(),
+            content_hash: "h".into(),
+            request_context: Some(request_context_with(&format!("the token is {secret}"))),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let input = before_llm(vec![original]);
+    let out = redact_secrets(&ctx(), &input, &[]).unwrap().expect("request-context hit must rewrite");
+    let rewritten = out.hook_specific_output.unwrap().updated_messages.unwrap();
+    assert_eq!(rewritten.len(), 1);
+    let state = rewritten[0].provider_state.as_ref().unwrap();
+    let rc = state.request_context.as_ref().unwrap();
+    let rc_s = rc.to_string();
+    assert!(!rc_s.contains(&secret));
+    assert!(rc_s.contains(MARKER));
+    assert_eq!(state.provider, "anthropic");
+    assert_eq!(state.content_hash, "h");
+    assert_eq!(state.content, raw_content, "signed raw content must be left untouched");
+    assert_eq!(rc["v"], 1);
+    assert_eq!(rc["baseline"]["system"][0]["text"], "You are helpful");
+    assert_eq!(rc["update"]["add_tools"], json!(["shell"]));
+    assert_eq!(rc["update"]["transient"], json!([format!("the token is {MARKER}")]));
+    assert!(rc_s.contains("9007199254740993"), "numbers must survive the rewrite exactly");
+    let stored = input.messages[0].provider_state.as_ref().unwrap();
+    assert!(stored.request_context.as_ref().unwrap().to_string().contains(&secret), "history must not be mutated");
+}
+
+#[test]
+fn redact_secrets_before_llm_call_scrubs_compaction_request_context() {
+    use ruagent_core::chat::{CompactionResult, SUMMARY_MESSAGE_PREFIX};
+    let secret = fake_github_pat();
+    let block = json!({"type": "compaction", "content": "opaque"});
+    let original = Message {
+        role: MessageRole::User,
+        content: format!("{SUMMARY_MESSAGE_PREFIX}summary"),
+        compaction: Some(CompactionResult {
+            summary: "summary".into(),
+            block: Some(block.clone()),
+            provider: "anthropic".into(),
+            request_context: Some(request_context_with(&secret)),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let input = before_llm(vec![original.clone()]);
+    let out = redact_secrets(&ctx(), &input, &[]).unwrap().unwrap();
+    let rewritten = out.hook_specific_output.unwrap().updated_messages.unwrap();
+    let c = rewritten[0].compaction.as_ref().unwrap();
+    let rc = c.request_context.as_ref().unwrap().to_string();
+    assert!(!rc.contains(&secret));
+    assert!(rc.contains(MARKER));
+    assert_eq!(c.block, Some(block));
+    assert_eq!(c.summary, "summary");
+    assert_eq!(rewritten[0].content, original.content);
+    let stored = input.messages[0].compaction.as_ref().unwrap();
+    assert!(stored.request_context.as_ref().unwrap().to_string().contains(&secret));
+}
+
+#[test]
+fn redact_secrets_before_llm_call_keeps_clean_request_context_bytes() {
+    use ruagent_core::chat::ProviderState;
+    // Go's "malformed" row needs invalid JSON bytes; a serde_json::Value is
+    // always valid JSON, so only "clean" and "empty" apply.
+    for (name, rc) in [("clean", Some(request_context_with("remember to be brief"))), ("empty", None)] {
+        let input = before_llm(vec![Message {
+            role: MessageRole::Assistant,
+            content: "ok".into(),
+            provider_state: Some(ProviderState {
+                provider: "anthropic".into(),
+                request_context: rc,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]);
+        assert!(redact_secrets(&ctx(), &input, &[]).unwrap().is_none(), "{name}");
+    }
+}

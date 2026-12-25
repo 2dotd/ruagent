@@ -13,7 +13,7 @@ use ruagent_support::concurrent::Map;
 use tokio::io::AsyncWriteExt;
 
 use crate::config::{Hook, HOOK_TYPE_BUILTIN, HOOK_TYPE_COMMAND};
-use crate::interim;
+use ruagent_support::{path as pathx, shellpath};
 use crate::types::{EventType, Input, Output};
 
 /// Go `Handler`: runs one hook invocation. The executor applies the hook's
@@ -138,7 +138,7 @@ impl Registry {
 /// Go `DefaultRegistry`. Runtime-owned builtins belong in a private registry.
 pub static DEFAULT_REGISTRY: LazyLock<Arc<Registry>> = LazyLock::new(|| Arc::new(Registry::new()));
 
-static SHELL: LazyLock<(String, Vec<String>)> = LazyLock::new(interim::detect_shell);
+static SHELL: LazyLock<(String, Vec<String>)> = LazyLock::new(shellpath::detect_shell);
 
 fn new_command_factory() -> HandlerFactory {
     Arc::new(|env: &HandlerEnv, hook: &Hook| {
@@ -158,7 +158,7 @@ fn new_command_factory() -> HandlerFactory {
 
 /// Go `hookWorkingDir`: absolute override wins, relative joins the base.
 pub(crate) fn hook_working_dir(base: &str, over: &str) -> String {
-    let over = interim::expand_working_dir("hook working_dir", over);
+    let over = pathx::expand_working_dir("hook working_dir", over);
     if Path::new(&over).is_absolute() {
         return over;
     }
@@ -185,7 +185,7 @@ pub(crate) fn hook_env(
         _ => std::env::vars().map(|(k, v)| format!("{k}={v}")).collect(),
     };
     for (key, value) in overrides {
-        let entry = format!("{key}={}", interim::expand_env_refs(value));
+        let entry = format!("{key}={}", pathx::expand_env_refs(value));
         match env
             .iter()
             .position(|e| e.split_once('=').is_some_and(|(k, _)| k == key))

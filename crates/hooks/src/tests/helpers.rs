@@ -212,7 +212,7 @@ pub fn print_stdin_json_field_cmd(field: &str) -> Option<String> {
     if cfg!(windows) {
         return Some(format!("([Console]::In.ReadToEnd() | ConvertFrom-Json).{field}"));
     }
-    crate::interim::look_path("jq")?;
+    ruagent_support::shellpath::look_path("jq")?;
     Some(format!("cat | jq -r '.{field}'"))
 }
 

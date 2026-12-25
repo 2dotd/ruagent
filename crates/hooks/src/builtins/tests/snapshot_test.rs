@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use ruagent_core::context::Context;
 
 use super::support::*;
-use crate::builtins::{register_snapshot, SnapshotController, SnapshotManager, SnapshotPatch, SnapshotRepo, SNAPSHOT};
+use crate::builtins::{register_snapshot_with, SnapshotController, SnapshotManager, SnapshotPatch, SnapshotRepo, SNAPSHOT};
 use crate::handler::{BuiltinFunc, Registry};
 use crate::types::{EventType, Input};
 
@@ -145,7 +145,7 @@ impl Fixture {
     fn new() -> Fixture {
         let manager = Arc::new(FakeManager::default());
         let r = Registry::new();
-        let ctrl = register_snapshot(&r, true, manager.clone()).unwrap();
+        let ctrl = register_snapshot_with(&r, true, manager.clone()).unwrap();
         let hook = r.lookup_builtin(SNAPSHOT).unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
@@ -253,4 +253,40 @@ async fn snapshot_builtin_reset_keep_beyond_history_is_noop() {
     let (_, restored) = fx.ctrl.reset(&ctx(), "s", &cwd, 99).await.unwrap();
     assert!(!restored);
     assert_eq!(fx.ctrl.list("s").len(), 1);
+}
+
+/// Go `TestSnapshotBuiltinUndoSurvivesStreamEnd` against the real shadow-git
+/// manager (skips without git).
+#[tokio::test]
+async fn snapshot_builtin_undo_with_real_shadow_git() {
+    let Some(dir) = super::support::init_git_repo() else { return };
+    let data = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "base.txt", "base");
+    super::support::run_git(dir.path(), &["add", "."]);
+    super::support::run_git(dir.path(), &["commit", "--quiet", "-m", "base"]);
+    let r = Registry::new();
+    let manager = crate::builtins::shadow_git_manager(&path_str(data.path()));
+    let ctrl = register_snapshot_with(&r, true, manager).unwrap();
+    let hook = r.lookup_builtin(SNAPSHOT).unwrap();
+    let cwd = path_str(dir.path());
+    let fire = |event: EventType, reason: &'static str| {
+        let input = Input {
+            session_id: "s".into(),
+            cwd: cwd.clone(),
+            hook_event_name: event,
+            reason: reason.into(),
+            ..Default::default()
+        };
+        (hook)(ctx(), input, Vec::new())
+    };
+    fire(EventType::TURN_START, "").await.unwrap();
+    write_file(dir.path(), "changed.txt", "changed");
+    fire(EventType::TURN_END, "continue").await.unwrap();
+    fire(EventType::SESSION_END, "stream_ended").await.unwrap();
+    let entries = std::fs::read_dir(data.path().join("snapshot")).unwrap().count();
+    assert_eq!(entries, 1, "shadow repo survives session_end");
+    let (files, restored) = ctrl.undo_last(&ctx(), "s", &cwd).await.unwrap();
+    assert!(restored);
+    assert_eq!(files, 1);
+    assert!(!dir.path().join("changed.txt").exists());
 }

@@ -1,29 +1,17 @@
-//! The subset of docker-agent `pkg/path` that `pkg/environment` needs
-//! (`ExpandHomeDir`, `ValidatePathInDirectory`).
+//! The subset of docker-agent `pkg/path` that `pkg/environment` needs.
+//! `ExpandHomeDir` is re-exported from `ruagent_support::path`.
+//! `ValidatePathInDirectory` stays local: it returns a `PathBuf` and joins a
+//! rooted, volume-less Windows path (`\x`) under the base like Go
+//! `filepath.Join`, where the support copy uses `Path::join`.
 
 use std::path::{Component, Path, PathBuf};
 
-use ruagent_support::paths::{clean, user_home_dir};
-
-fn is_home_dir_path(p: &str) -> bool {
-    p == "~" || p.starts_with("~/") || (cfg!(windows) && p.starts_with("~\\"))
-}
+pub use ruagent_support::path::expand_home_dir;
+use ruagent_support::paths::clean;
 
 fn has_parent_segment(p: &str) -> bool {
     p.split(|c| c == '/' || (cfg!(windows) && c == '\\'))
         .any(|s| s == "..")
-}
-
-/// Go `path.ExpandHomeDir`: `~` and `~/x` only; anything else is returned unchanged.
-pub fn expand_home_dir(p: &str) -> Result<String, String> {
-    if !is_home_dir_path(p) {
-        return Ok(p.to_string());
-    }
-    let home = user_home_dir().ok_or_else(|| "failed to get user home directory".to_string())?;
-    if p == "~" {
-        return Ok(clean(&home).to_string_lossy().into_owned());
-    }
-    Ok(clean(home.join(&p[2..])).to_string_lossy().into_owned())
 }
 
 /// Go `filepath.Abs`.
@@ -60,7 +48,13 @@ pub fn validate_path_in_directory(p: &str, allowed_dir: &str) -> Result<PathBuf,
     let target = if clean_path.is_absolute() {
         clean_path
     } else {
-        abs_allowed.join(clean_path)
+        // Go filepath.Join appends a rooted, volume-less Windows path
+        // (`\x`) to the base; Path::join would replace the base instead.
+        let rel: PathBuf = clean_path
+            .components()
+            .filter(|c| !matches!(c, Component::RootDir | Component::Prefix(_)))
+            .collect();
+        abs_allowed.join(rel)
     };
     let abs_target = abs(&target).map_err(|e| format!("invalid path: {e}"))?;
     // Equivalent to filepath.Rel containing no ".." for two cleaned absolute paths.
@@ -78,50 +72,61 @@ pub fn validate_path_in_directory(p: &str, allowed_dir: &str) -> Result<PathBuf,
 mod tests {
     use super::*;
 
+    /// A volume-qualified root, so absolute cases stay absolute on Windows
+    /// (Go TestValidatePathInDirectoryWithoutAllowedDir does the same).
+    fn root() -> PathBuf {
+        let tmp = std::env::temp_dir();
+        tmp.ancestors().last().unwrap().to_path_buf()
+    }
+
     #[test]
     fn validate_path() {
+        let a = root().join("a");
+        let a_s = a.to_string_lossy().into_owned();
+        assert_eq!(validate_path_in_directory("", &a_s).unwrap_err(), "empty path");
         assert_eq!(
-            validate_path_in_directory("", "/a").unwrap_err(),
-            "empty path"
-        );
-        assert_eq!(
-            validate_path_in_directory(".", "/a").unwrap_err(),
+            validate_path_in_directory(".", &a_s).unwrap_err(),
             "empty or invalid path"
         );
+        assert_eq!(validate_path_in_directory("x/y", &a_s).unwrap(), a.join("x").join("y"));
+        assert_eq!(validate_path_in_directory("x/../y", &a_s).unwrap(), a.join("y"));
         assert_eq!(
-            validate_path_in_directory("x/y", "/a").unwrap(),
-            PathBuf::from("/a/x/y")
-        );
-        assert_eq!(
-            validate_path_in_directory("x/../y", "/a").unwrap(),
-            PathBuf::from("/a/y")
-        );
-        assert_eq!(
-            validate_path_in_directory("../y", "/a").unwrap_err(),
+            validate_path_in_directory("../y", &a_s).unwrap_err(),
             "path outside allowed directory: ../y"
         );
+        let bc = root().join("b").join("c").to_string_lossy().into_owned();
         assert_eq!(
-            validate_path_in_directory("/b/c", "/a").unwrap_err(),
-            "path outside allowed directory: /b/c"
+            validate_path_in_directory(&bc, &a_s).unwrap_err(),
+            format!("path outside allowed directory: {bc}")
         );
+        let abc = root().join("abc").to_string_lossy().into_owned();
         assert!(
-            validate_path_in_directory("/abc", "/a").is_err(),
+            validate_path_in_directory(&abc, &a_s).is_err(),
             "prefix match must be component-wise"
         );
+        let sep = std::path::MAIN_SEPARATOR;
+        let trav = format!("{}x{sep}..{sep}y", root().display());
         assert_eq!(
-            validate_path_in_directory("/x/../y", "").unwrap_err(),
+            validate_path_in_directory(&trav, "").unwrap_err(),
             "path contains directory traversal sequences"
         );
-        assert_eq!(
-            validate_path_in_directory("/x/y", "").unwrap(),
-            PathBuf::from("/x/y")
-        );
+        let xy = root().join("x").join("y");
+        assert_eq!(validate_path_in_directory(&xy.to_string_lossy(), "").unwrap(), xy);
         assert_eq!(
             validate_path_in_directory("../y", "").unwrap_err(),
             "path contains directory traversal sequences"
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn validate_path_rooted_without_volume_joins_like_go() {
+        let a = root().join("a");
+        assert_eq!(
+            validate_path_in_directory(r"\x", &a.to_string_lossy()).unwrap(),
+            a.join("x")
+        );
+    }
     #[test]
     fn expand_home_passthrough() {
         assert_eq!(expand_home_dir("~user/x").unwrap(), "~user/x");

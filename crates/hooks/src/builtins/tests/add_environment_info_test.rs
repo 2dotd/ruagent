@@ -2,7 +2,7 @@
 //! the wasm build only and has no Rust counterpart.
 
 use crate::builtins::add_environment_info::{display_arch, display_os, environment_info};
-use crate::interim;
+use ruagent_support::shellpath as interim;
 
 #[test]
 fn environment_info_block() {

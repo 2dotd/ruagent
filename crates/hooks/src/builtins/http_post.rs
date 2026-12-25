@@ -1,14 +1,13 @@
 //! Port of `builtins/http_post.go`: POST `args[1]` to `args[0]`.
 
-use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::anyhow;
 use async_trait::async_trait;
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use ruagent_core::context::Context;
-use url::{Host, Url};
+use ruagent_platform::httpclient::ssrf;
+use url::Url;
 
 use crate::handler::{builtin_fn, BuiltinFunc};
 
@@ -46,80 +45,22 @@ impl HttpDoer for ReqwestDoer {
     }
 }
 
-/// Interim copy of the `httpclient.NewSafeClient` dial-time guard (not in
-/// `platform::httpclient` yet): only public addresses may be dialled.
-fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            !(v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                || o[0] == 0
-                || (o[0] == 100 && (o[1] & 0xc0) == 64))
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_public_ip(IpAddr::V4(v4));
-            }
-            let seg = v6.segments()[0];
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg & 0xfe00) == 0xfc00
-                || (seg & 0xffc0) == 0xfe80)
-        }
-    }
-}
-
-struct PublicOnlyResolver;
-
-impl Resolve for PublicOnlyResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        Box::pin(async move {
-            let host = name.as_str().to_string();
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            let public: Vec<SocketAddr> = addrs.iter().copied().filter(|a| is_public_ip(a.ip())).collect();
-            if public.is_empty() {
-                return Err(format!("dial blocked: {host} resolves to no public address").into());
-            }
-            Ok(Box::new(public.into_iter()) as Addrs)
-        })
-    }
-}
-
+/// SSRF-safe doer: hostnames resolve through the public-only resolver and
+/// IP literals are checked before sending.
 struct SafeDoer(reqwest::Client);
 
 #[async_trait]
 impl HttpDoer for SafeDoer {
     async fn post_json(&self, url: &Url, body: String) -> anyhow::Result<u16> {
-        // reqwest skips the resolver for IP literals.
-        let literal = match url.host() {
-            Some(Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
-            Some(Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
-            _ => None,
-        };
-        if let Some(ip) = literal.filter(|ip| !is_public_ip(*ip)) {
-            return Err(anyhow!("dial blocked: {ip} is a non-public address"));
-        }
+        ssrf::guard_url(url).map_err(|e| anyhow!(e))?;
         ReqwestDoer(self.0.clone()).post_json(url, body).await
     }
 }
 
-/// Go `defaultHTTPPostClient`: SSRF-safe, 30s timeout, 10 redirects.
+/// Go `defaultHTTPPostClient`: `httpclient.NewSafeClient(30s, false)`.
 pub(crate) fn default_http_post_client() -> Arc<dyn HttpDoer> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .dns_resolver(Arc::new(PublicOnlyResolver))
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()
-        .expect("static reqwest client config");
-    Arc::new(SafeDoer(client))
+    Arc::new(SafeDoer(ssrf::new_safe_client(Duration::from_secs(30), false)))
 }
-
 /// Go `url.URL.Redacted`.
 fn redacted(u: &Url) -> String {
     let mut u = u.clone();

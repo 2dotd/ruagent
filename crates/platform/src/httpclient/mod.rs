@@ -2,6 +2,8 @@
 //! request-middleware and retry behaviour the Go SDKs provide (`option.Middleware`,
 //! default `MaxRetries(2)`).
 
+pub mod session;
+pub mod ssrf;
 pub mod sse;
 
 use std::sync::Arc;
@@ -11,6 +13,7 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use ruagent_core::Context;
 
+pub use session::{context_with_session_id, session_id_from_context};
 pub use sse::{Decoder, Event, EventStream};
 
 pub type HttpResult = Result<reqwest::Response, HttpError>;

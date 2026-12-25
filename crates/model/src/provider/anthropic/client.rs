@@ -198,7 +198,7 @@ impl Client {
     }
 
     /// Go `supportsDeferredTools`.
-    fn supports_deferred_tools(&self) -> bool {
+    pub(crate) fn supports_deferred_tools(&self) -> bool {
         let c = &self.cfg.model_config;
         providerutil::get_provider_opt_bool(&c.provider_opts, "supports_deferred_tools")
             .unwrap_or_else(|| modelinfo::supports_deferred_tools(&c.provider, &c.model))

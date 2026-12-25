@@ -1,12 +1,13 @@
 //! Port of `builtins/snapshot.go`: per-session shadow-git checkpoints that
-//! back /undo, /snapshots and /reset. The shadow repository itself
-//! (`pkg/snapshot`) is not ported yet and is injected as [`SnapshotManager`].
+//! back /undo, /snapshots and /reset, over `platform_ext::snapshot`. The
+//! [`SnapshotManager`] trait lets tests swap the shadow repository.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use ruagent_core::context::Context;
+use ruagent_platform_ext::snapshot;
 
 use super::{AutoInjector, BuiltinResult};
 use crate::config::{builtin_hook, Config};
@@ -16,13 +17,9 @@ use crate::types::{EventType, Input};
 pub const SNAPSHOT: &str = "snapshot";
 
 /// Go `snapshot.Patch`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SnapshotPatch {
-    pub hash: String,
-    pub files: Vec<String>,
-}
+pub use ruagent_platform_ext::snapshot::Patch as SnapshotPatch;
 
-/// Seam for `snapshot.Repo`.
+/// The `snapshot.Repo` operations the builtin uses.
 #[async_trait]
 pub trait SnapshotRepo: Send + Sync {
     async fn track(&self, ctx: &Context) -> anyhow::Result<String>;
@@ -31,7 +28,8 @@ pub trait SnapshotRepo: Send + Sync {
     async fn cleanup(&self, ctx: &Context) -> anyhow::Result<()>;
 }
 
-/// Seam for `snapshot.Manager`. `Ok(None)` is Go's `ErrNotGitRepository`.
+/// The `snapshot.Manager` operation the builtin uses. `Ok(None)` is Go's
+/// `ErrNotGitRepository`.
 #[async_trait]
 pub trait SnapshotManager: Send + Sync {
     async fn open(&self, ctx: &Context, dir: &str) -> anyhow::Result<Option<Arc<dyn SnapshotRepo>>>;
@@ -238,9 +236,50 @@ impl SnapshotController for SnapshotBuiltin {
     }
 }
 
-/// Go `RegisterSnapshot`: installs the builtin and returns its controller.
-/// `enabled` only controls auto-injection; YAML entries always resolve.
-pub fn register_snapshot(
+struct ShadowGit(snapshot::Manager);
+struct ShadowRepo(snapshot::Repo);
+
+#[async_trait]
+impl SnapshotManager for ShadowGit {
+    async fn open(&self, ctx: &Context, dir: &str) -> anyhow::Result<Option<Arc<dyn SnapshotRepo>>> {
+        match self.0.open(ctx, dir).await {
+            Ok(r) => Ok(Some(Arc::new(ShadowRepo(r)))),
+            Err(snapshot::Error::NotGitRepository) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+#[async_trait]
+impl SnapshotRepo for ShadowRepo {
+    async fn track(&self, ctx: &Context) -> anyhow::Result<String> {
+        Ok(self.0.track(ctx).await?)
+    }
+    async fn patch(&self, ctx: &Context, hash: &str) -> anyhow::Result<SnapshotPatch> {
+        Ok(self.0.patch(ctx, hash).await?)
+    }
+    async fn revert(&self, ctx: &Context, patches: &[SnapshotPatch]) -> anyhow::Result<()> {
+        Ok(self.0.revert(ctx, patches).await?)
+    }
+    async fn cleanup(&self, ctx: &Context) -> anyhow::Result<()> {
+        Ok(self.0.cleanup(ctx).await?)
+    }
+}
+
+/// Go `RegisterSnapshot`: installs the builtin over the shadow-git manager
+/// in the data directory and returns its controller. `enabled` only
+/// controls auto-injection; YAML entries always resolve.
+pub fn register_snapshot(r: &Registry, enabled: bool) -> anyhow::Result<Arc<dyn SnapshotController>> {
+    register_snapshot_with(r, enabled, shadow_git_manager(""))
+}
+
+/// The shadow-git manager rooted at `data_dir` (`paths::get_data_dir()` when empty).
+pub fn shadow_git_manager(data_dir: &str) -> Arc<dyn SnapshotManager> {
+    Arc::new(ShadowGit(snapshot::Manager::new(data_dir)))
+}
+
+/// [`register_snapshot`] over a caller-supplied manager.
+pub fn register_snapshot_with(
     r: &Registry,
     enabled: bool,
     manager: Arc<dyn SnapshotManager>,

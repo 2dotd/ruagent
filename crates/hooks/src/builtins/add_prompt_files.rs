@@ -1,9 +1,7 @@
-//! Port of `builtins/add_prompt_files.go`. File discovery (`pkg/promptfiles`)
-//! is not ported yet, so it is injected through [`PromptFiles`].
-
-use std::sync::Arc;
+//! Port of `builtins/add_prompt_files.go` over `platform_ext::promptfiles`.
 
 use ruagent_core::context::Context;
+use ruagent_platform_ext::promptfiles;
 use sha2::{Digest, Sha256};
 
 use super::BuiltinResult;
@@ -11,45 +9,11 @@ use crate::config::{Config, Hook, HOOK_TYPE_BUILTIN};
 use crate::types::{EventType, HookSpecificOutput, Input, InstructionContext, Output};
 
 pub const ADD_PROMPT_FILES: &str = "add_prompt_files";
-/// Go `promptfiles.InstructionGroup`.
-pub const PROMPT_FILES_INSTRUCTION_GROUP: &str = "core/prompt-files";
-/// Go `skills.KitDirEnv`.
-pub(crate) const KIT_DIR_ENV: &str = "DOCKER_AGENT_KIT_DIR";
+pub use promptfiles::INSTRUCTION_GROUP as PROMPT_FILES_INSTRUCTION_GROUP;
 
 const STRICT_ARG: &str = "--strict";
 pub(crate) const DEPTH_ARG_PREFIX: &str = "--depth=";
 const INDEX_KEY: &str = "core/prompt-file-index";
-
-/// Seam for `pkg/promptfiles`.
-pub trait PromptFiles: Send + Sync {
-    /// Go `promptfiles.PathsWithError`: resolved files named `filename` in
-    /// the workdir hierarchy, kit dir and home dir.
-    fn paths_with_error(
-        &self,
-        work_dir: &str,
-        home_dir: &str,
-        kit_dir: &str,
-        filename: &str,
-    ) -> Result<Vec<String>, String>;
-
-    /// Go `promptfiles.Index`: a path-only listing of nested prompt files.
-    fn index(&self, work_dir: &str, filenames: &[String], max_depth: i64, loaded: &[String]) -> String;
-}
-
-struct Unconfigured;
-
-impl PromptFiles for Unconfigured {
-    fn paths_with_error(&self, _: &str, _: &str, _: &str, _: &str) -> Result<Vec<String>, String> {
-        Err("prompt file discovery is not configured".into())
-    }
-    fn index(&self, _: &str, _: &[String], _: i64, _: &[String]) -> String {
-        String::new()
-    }
-}
-
-pub(crate) fn unconfigured() -> Arc<dyn PromptFiles> {
-    Arc::new(Unconfigured)
-}
 
 /// Go `GuardPromptFiles`: with a prompt_file_guard configured, discovery
 /// failures must surface, so add_prompt_files entries gain `--strict`.
@@ -117,7 +81,7 @@ pub(crate) fn prompt_file_key(path: &str) -> String {
 
 /// Reads each named prompt file into independently diffable context; with
 /// `--depth=N` also lists nested copies by path.
-pub(crate) fn add_prompt_files(pf: &dyn PromptFiles, _: &Context, input: &Input, args: &[String]) -> BuiltinResult {
+pub(crate) fn add_prompt_files(ctx: &Context, input: &Input, args: &[String]) -> BuiltinResult {
     if input.cwd.is_empty() || args.is_empty() {
         return Ok(None);
     }
@@ -126,21 +90,19 @@ pub(crate) fn add_prompt_files(pf: &dyn PromptFiles, _: &Context, input: &Input,
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_default();
-    let kit = std::env::var(KIT_DIR_ENV).unwrap_or_default();
+    let kit = std::env::var(promptfiles::KIT_DIR_ENV).unwrap_or_default();
     let mut sources = Vec::new();
     let mut loaded = Vec::new();
     for name in &names {
-        let paths = match pf.paths_with_error(&input.cwd, &home, &kit, name) {
-            Ok(p) => p,
-            Err(e) if strict => {
+        // Like Go, partial matches survive a non-strict discovery error.
+        let (paths, err) = promptfiles::paths_with_error(&input.cwd, &home, &kit, name);
+        if let Some(e) = err {
+            if strict {
                 tracing::warn!(error = %e, "discovering prompt files");
                 return unavailable();
             }
-            Err(e) => {
-                tracing::debug!(error = %e, "discovering prompt files");
-                Vec::new()
-            }
-        };
+            tracing::debug!(error = %e, "discovering prompt files");
+        }
         for path in paths {
             let content = match std::fs::read_to_string(&path) {
                 Ok(c) => c,
@@ -163,7 +125,7 @@ pub(crate) fn add_prompt_files(pf: &dyn PromptFiles, _: &Context, input: &Input,
             loaded.push(path);
         }
     }
-    let note = pf.index(&input.cwd, &names, depth, &loaded);
+    let note = promptfiles::index(ctx, &input.cwd, &names, depth, &loaded);
     if !note.is_empty() {
         let cwd = &input.cwd;
         sources.push(InstructionContext {

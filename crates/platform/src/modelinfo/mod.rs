@@ -3,7 +3,9 @@
 //! resolution is deferred (see docs/port/model.md).
 
 mod caps;
+mod claude;
 pub use caps::*;
+pub use claude::*;
 
 use crate::catalog::{self, ApiFlavor};
 use crate::modelsdev::{Id, Store};
@@ -124,6 +126,16 @@ fn openai_supports_deferred_tools(provider: &str, model_id: &str) -> bool {
     }
 }
 
+/// Port of `SupportsDeferredTools`.
+pub fn supports_deferred_tools(provider: &str, model_id: &str) -> bool {
+    let provider = provider.trim().to_lowercase();
+    match provider.as_str() {
+        "openai" | "chatgpt" => openai_supports_deferred_tools(&provider, model_id),
+        "anthropic" => claude::anthropic_supports_deferred_tools(model_id),
+        _ => false,
+    }
+}
+
 pub fn supports_hosted_tool_search(provider: &str, model_id: &str) -> bool {
     let provider = provider.trim().to_lowercase();
     if provider != "openai" {
@@ -206,6 +218,12 @@ fn bedrock_claude_model_name(m: &str) -> Option<&str> {
 
 pub fn is_bedrock_claude_id(model_id: &str) -> bool {
     bedrock_claude_model_name(&normalize(model_id)).is_some()
+}
+
+/// Port of `IsClaude` with a nil store (the request hot-path form): the
+/// models.dev family lookup is skipped and only name patterns decide.
+pub fn is_claude(id: &Id) -> bool {
+    is_bedrock_claude_id(&id.model) || normalize(&id.model).starts_with("claude-")
 }
 
 /// Port of `ContextLimit`: catalogue context window, or `fallback` when unknown.
@@ -312,6 +330,27 @@ mod tests {
         assert!(supports_hosted_tool_search("openai", "gpt-6-astra"));
         assert!(!supports_hosted_tool_search("chatgpt", "gpt-5.6"));
         assert!(!supports_hosted_tool_search("openai", "gpt-5.3"));
+    }
+
+    #[test]
+    fn supports_deferred_tools_cases() {
+        assert!(supports_deferred_tools("openai", "gpt-5.4"));
+        assert!(supports_deferred_tools("chatgpt", "gpt-5.5"));
+        assert!(supports_deferred_tools("openai", "gpt-6"));
+        assert!(supports_deferred_tools("openai", "gpt-5.4-pro"));
+        assert!(!supports_deferred_tools("chatgpt", "gpt-5.4-pro"));
+        assert!(!supports_deferred_tools("openai", "gpt-4o"));
+        assert!(!supports_deferred_tools("mistral", "gpt-5.4"));
+    }
+
+    #[test]
+    fn is_claude_name_patterns() {
+        let id = |m: &str| crate::modelsdev::new_id("x", m);
+        assert!(is_claude(&id("claude-sonnet-4-5")));
+        assert!(is_claude(&id("anthropic/claude-opus-4.6")));
+        assert!(is_claude(&id("us.anthropic.claude-3-7-sonnet")));
+        assert!(!is_claude(&id("openai/claude-opus-4-7")));
+        assert!(!is_claude(&id("gpt-4o")));
     }
 
     #[test]

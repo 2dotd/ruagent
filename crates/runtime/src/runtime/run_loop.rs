@@ -596,7 +596,7 @@ impl LocalRuntime {
             .iter()
             .filter_map(|c| by_name.get(c.function.name.as_str()).map(|t| (*t).clone()))
             .collect();
-        let msg = ChatMessage {
+        let mut msg = ChatMessage {
             message_id: res.message_id.clone(),
             role: MessageRole::Assistant,
             content,
@@ -611,6 +611,8 @@ impl LocalRuntime {
             finish_reason: res.finish_reason.clone(),
             ..Default::default()
         };
+        // Sealed after name sanitization so the hash reflects what is persisted.
+        ruagent_core::chat::attach_provider_state(&mut msg, res.provider_state.clone());
         if cost.is_none() && res.usage.as_ref().is_some_and(|u| u.input_tokens > 0 || u.output_tokens > 0) {
             tracing::warn!(agent = a.name(), model = model_id, "Model is missing from the pricing catalogue; recording $0 cost despite token usage");
         }

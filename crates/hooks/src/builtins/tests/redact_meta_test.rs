@@ -20,9 +20,7 @@ fn redact_secrets_result_metadata() {
             "lines": [format!(" token={secret}"), "-old", "+new"],
         }],
     });
-    // Go also runs the before_llm_call leg with chat.Message.ToolResultMeta;
-    // the Rust chat::Message has no such field, so only this leg is ported.
-    let input = Input {
+        let input = Input {
         hook_event_name: EventType::TOOL_RESPONSE_TRANSFORM,
         tool_response: Some(json!("edited")),
         tool_result_meta: Some(meta.clone()),
@@ -46,3 +44,24 @@ fn redact_secrets_result_metadata() {
 // Go `TestRedactSecretsUnserializableResultMetadataFailsClosed` feeds a
 // `chan int`; a serde_json::Value is always serializable, so the case
 // cannot be constructed in Rust.
+
+#[test]
+fn redact_secrets_result_metadata_before_llm_call() {
+    let secret = fake_github_pat();
+    let meta = json!({"path": "config.txt", "hunks": [{"lines": [format!(" token={secret}")]}]});
+    let input = Input {
+        hook_event_name: EventType::BEFORE_LLM_CALL,
+        messages: vec![ruagent_core::chat::Message {
+            content: "edited".into(),
+            tool_result_meta: Some(meta),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let out = redact_secrets(&ctx(), &input, &[]).unwrap().unwrap();
+    let data = serde_json::to_string(&out).unwrap();
+    assert!(!data.contains(&secret));
+    assert!(data.contains(MARKER));
+    assert_eq!(out.hook_specific_output.unwrap().updated_messages.unwrap().len(), 1);
+    assert!(serde_json::to_string(&input).unwrap().contains(&secret));
+}

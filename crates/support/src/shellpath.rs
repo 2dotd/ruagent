@@ -28,10 +28,13 @@ pub fn windows_cmd_exe() -> String {
     "cmd.exe".into()
 }
 
-/// Go `exec.LookPath` for a bare program name.
+/// Go `exec.LookPath` for a bare program name. Relative hits (e.g. a `.`
+/// PATH entry) are skipped, as Go returns `ErrDot` for them (CWE-426).
 pub fn look_path(name: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths).map(|d| d.join(name)).find(|p| p.is_file())
+    std::env::split_paths(&paths)
+        .map(|d| d.join(name))
+        .find(|p| p.is_absolute() && p.is_file())
 }
 
 /// Go `DetectShell`: the shell and the args that precede a command.

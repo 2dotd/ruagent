@@ -8,6 +8,7 @@ license.workspace = true
 # are added as the loader is ported; only what compiles today is depended on.
 [dependencies]
 ruagent-core.workspace = true
+ruagent-runtime.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

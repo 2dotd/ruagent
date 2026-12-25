@@ -378,7 +378,8 @@ impl Client {
             if self.sends_effort() {
                 set_output_config(body, "effort", Value::String(effort.clone()));
             }
-            tracing::debug!(effort = %effort, display, "Anthropic API using adaptive thinking");
+            let shown = display;
+            tracing::debug!(effort = %effort, display = shown, "Anthropic API using adaptive thinking");
             return true;
         }
         let Some(tokens) = valid_thinking_tokens(budget.tokens, max_tokens) else {
@@ -389,7 +390,8 @@ impl Client {
             thinking["display"] = json!(d);
         }
         body.insert("thinking".into(), thinking);
-        tracing::debug!(budget_tokens = tokens, display = display.unwrap_or(""), "Anthropic API using thinking_budget");
+        let shown = display.unwrap_or("");
+        tracing::debug!(budget_tokens = tokens, display = shown, "Anthropic API using thinking_budget");
         true
     }
 
@@ -430,4 +432,4 @@ pub(crate) fn apply_speed(body: &mut Map<String, Value>, betas: &mut Vec<String>
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

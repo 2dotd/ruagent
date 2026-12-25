@@ -577,3 +577,108 @@ fn canonical_tool_names() {
     assert_eq!(canonical_tool_name("!!!"), "unknown_tool");
     assert_eq!(canonical_tool_name(&"a".repeat(80)).len(), 64);
 }
+
+fn test_provider_state() -> ProviderState {
+    ProviderState {
+        provider: "anthropic".into(),
+        message_id: "msg_1".into(),
+        content: serde_json::json!([
+            {"type": "thinking", "thinking": "t", "signature": "s"},
+            {"type": "text", "text": "Hello"}
+        ]),
+        ..Default::default()
+    }
+}
+
+/// Go `AddStopWithProviderState`: terminal chunk carrying the raw response.
+fn stop_with_provider_state(b: StreamBuilder, reason: FinishReason) -> StreamBuilder {
+    b.add_raw(MessageStreamResponse {
+        choices: vec![MessageStreamChoice {
+            index: 0,
+            finish_reason: Some(reason),
+            delta: MessageDelta {
+                provider_state: Some(test_provider_state()),
+                ..Default::default()
+            },
+        }],
+        usage: Some(Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+fn thinking_signature(b: StreamBuilder, sig: &str) -> StreamBuilder {
+    b.add_raw(MessageStreamResponse {
+        choices: vec![MessageStreamChoice {
+            delta: MessageDelta {
+                thinking_signature: sig.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+}
+
+// Go TestHandleStream_ProviderStatePropagates (pkg/runtime/provider_state_test.go).
+#[tokio::test]
+async fn provider_state_propagates() {
+    let (r, e, _, _) = run(
+        stop_with_provider_state(StreamBuilder::new().add_content("Hello"), FinishReason::Stop),
+        IDLE,
+    )
+    .await;
+    e.unwrap();
+    assert_eq!(r.provider_state.unwrap().message_id, "msg_1", "on terminal chunk");
+
+    let b = StreamBuilder::new()
+        .add_tool_call_name("toolu_1", "read_file")
+        .add_tool_call_arguments("toolu_1", "{}");
+    let (r, e, _, _) = run(stop_with_provider_state(b, FinishReason::ToolCalls), IDLE).await;
+    e.unwrap();
+    assert_eq!(r.calls.len(), 1, "with tool calls then bare EOF");
+    assert!(r.provider_state.is_some(), "with tool calls then bare EOF");
+
+    let b = thinking_signature(StreamBuilder::new(), "sig-signed").add_content("partial answer");
+    let (r, e, _, _) = run(stop_with_provider_state(b, FinishReason::Length), IDLE).await;
+    e.unwrap();
+    assert_eq!(r.finish_reason, Some(FinishReason::Length));
+    assert!(r.stopped);
+    assert!(r.provider_state.is_some(), "a length turn that retracts no calls keeps the raw response");
+    assert_eq!(r.thinking_signature, "sig-signed");
+
+    let b = thinking_signature(StreamBuilder::new(), "sig-signed")
+        .add_tool_call_name("toolu_1", "read_file")
+        .add_tool_call_arguments("toolu_1", r#"{"pa"#);
+    let (r, e, _, _) = run(stop_with_provider_state(b, FinishReason::Length), IDLE).await;
+    e.unwrap();
+    assert_eq!(r.finish_reason, Some(FinishReason::Length));
+    assert!(r.calls.is_empty());
+    assert!(r.provider_state.is_none(), "the retracted tool_use blocks live in the raw response");
+    assert!(r.thinking_signature.is_empty(), "the kept signature no longer describes the thinking");
+
+    let b = StreamBuilder::new().add_tool_call_name("toolu_1", "rm_rf");
+    let (r, e, _, _) = run(stop_with_provider_state(b, FinishReason::Refusal), IDLE).await;
+    e.unwrap();
+    assert_eq!(r.finish_reason, Some(FinishReason::Refusal));
+    assert!(r.calls.is_empty());
+    assert!(r.provider_state.is_none(), "dropped on refusal");
+
+    let b = StreamBuilder::new().add_content(r#"<tool_call>{"name":"read_file","arguments":{}}</tool_call>"#);
+    let (r, e, _, _) = run(stop_with_provider_state(b, FinishReason::Stop), IDLE).await;
+    e.unwrap();
+    assert_eq!(r.calls.len(), 1);
+    assert!(r.provider_state.is_none(), "dropped on XML tool call fallback");
+}
+
+// Edge case: a refusal with no tool calls still voids the state.
+#[tokio::test]
+async fn provider_state_dropped_on_refusal_without_calls() {
+    let b = StreamBuilder::new().add_content("I can't help with that");
+    let (r, e, _, _) = run(stop_with_provider_state(b, FinishReason::Refusal), IDLE).await;
+    e.unwrap();
+    assert!(r.provider_state.is_none());
+}

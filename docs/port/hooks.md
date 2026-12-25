@@ -36,8 +36,8 @@ gate is still open; the build has zero warnings with default features and with `
 | `model_handler.go`, `shape_guard_decision.go`, `shape_pre_tool_use_decision.go` | `model_handler` |
 | `model_prompt.go`, `model_prompt_off.go` | `model_prompt` (+ `template`) |
 | `evaluator_handler.go`, `evaluator_routing.go` | `evaluator_handler` |
-| `pkg/evaluator` (contract only) | `evaluator` (interim seam) |
-| `pkg/shellpath`, `pkg/path` (subset) | `interim` (private) |
+| `pkg/evaluator` (contract only) | `evaluator` (re-export of `platform::evaluator`) |
+| `pkg/shellpath` | `ruagent_support::shellpath` (interim copy deleted) |
 | `github.com/docker/portcullis` (subset) | `portcullis` |
 | `builtins/*.go` | `builtins::*`, one module per Go file (git helpers merged into `add_git`) |
 
@@ -61,15 +61,11 @@ gate is still open; the build has zero warnings with default features and with `
 6. **Handler error and result are exclusive**: `Handler::run` returns `anyhow::Result<HandlerResult>`; Go can return both. Command handlers only error on spawn failure, where Go's stdout/stderr are empty anyway.
 7. **Command env**: OpenTelemetry trace-context env injection (`genai.InjectTraceContextEnv`) is not done. Tracing spans carry event, count, agent, session, allowed, exit code, decision; Go's other span attributes and GenAI content capture are not ported (no otel in the workspace yet).
 8. **Interim seams** (to replace when the owning ports land; do not grow them):
-   - `interim`: `shellpath.DetectShell/ShellBaseName`, `path.ExpandWorkingDir/ExpandEnvRefs` → `support` (`pkg/shellpath`, `pkg/path` unported).
-   - `evaluator`: `pkg/evaluator` contract → `platform::evaluator`.
-   - `builtins::http_post`: SSRF-safe client (public-IP resolver + IP-literal check), same as configload's interim → `platform::httpclient::NewSafeClient`.
-   - `builtins::unload::unload_url`: `dmrmodels.UnloadURL` → `model::provider::dmr`.
-   - `builtins::add_prompt_files::PromptFiles`: `pkg/promptfiles` (owner ru-platform-b). **Until it is wired via `Options::with_prompt_files`, `add_prompt_files` loads nothing** (discovery reports "not configured").
-   - `builtins::snapshot::SnapshotManager`: `pkg/snapshot` shadow-git repo (owner ru-platform-b).
+   - Replaced (uncommitted, unverified build): `interim` deleted, hooks use `support::shellpath`; `evaluator` re-exports `platform::evaluator`; `http_post` uses `platform::httpclient::ssrf::{new_safe_client, guard_url}`; `add_prompt_files` calls `platform_ext::promptfiles` directly (`PromptFiles` trait and `Options::with_prompt_files` removed); `snapshot` defaults to `platform_ext::snapshot` via `shadow_git_manager` (the `SnapshotManager` trait stays as a test seam, `register_snapshot_with`).
+   - `builtins::unload::unload_url`: `dmrmodels.UnloadURL` → `model::provider::dmr` (still interim).
    - `builtins::keep_awake::Acquire`: the OS inhibitor (`rumpl/keepawake`) has no Rust port; the default acquire is a logged no-op.
 9. **portcullis**: partial rule set (GitHub tokens with CRC32 checksum, fine-grained PAT, GitLab, Hugging Face, Docker PAT/OAT, AWS key IDs, OpenAI, Anthropic, Slack, Google API keys, Stripe, npm, JWT, PEM private keys). Upstream has ~240 rules.
-10. **chat::Message** in core lacks `ToolResultMeta`, `ProviderState`, `Compaction`; `redact_secrets` cannot scrub those legs yet. `Message.role` is required when decoding `updated_messages` (Go defaults it).
+10. **chat::Message**: core now has `tool_result_meta`, `provider_state`, `compaction`, and `redact_secrets` scrubs them (`request_context` only; signed content/blocks are left alone). `Message.role` is required when decoding `updated_messages` (Go defaults it).
 11. **add_user_info**: username/hostname from env (`USERDOMAIN\USERNAME`/`COMPUTERNAME` on Windows, `USER`, `/etc/hostname` on unix); Go's "Full name" line is omitted.
 12. **Cancellation message**: a parent cancel is reported as `cancelled: context canceled`; Go reports `timed out` when the parent context had a deadline.
 
@@ -123,7 +119,7 @@ Status: P = ported, A = adapted, S = skipped. Rust paths are relative to `crates
 | tool_phases_test.go: 4 remaining tests | `tests::tool_phases_test::*` | P |
 | helpers_*_test.go, main_test.go | `tests::helpers` | P (helpers; no shell warm-up needed) |
 | — (new) | `tests::edge_cases_test::*` (13): command/builtin timeout, non-zero exit warn, on_error ignore/block, malformed and trailing JSON, strict plain text and unknown field, unicode stdout, builtin cancellation, unknown event, concurrent dispatches | new |
-| — (new) | `template::tests` (3), `interim::tests` (3), `portcullis::tests` (5) | new |
+| — (new) | `template::tests` (3), `portcullis::tests` (5) | new (`interim::tests` (3) deleted with `interim.rs`) |
 
 ### pkg/hooks/builtins
 
@@ -158,7 +154,18 @@ Status: P = ported, A = adapted, S = skipped. Rust paths are relative to `crates
 
 ## Follow-ups for other owners
 
-- core: add `ToolResultMeta`, `ProviderState`, `Compaction` to `chat::Message` and `#[serde(default)]` on `role` (then un-skip the redact legs).
-- ru-platform-b: `promptfiles` and `snapshot` ports; implement `builtins::PromptFiles` / `SnapshotManager` over them and wire them in the runtime.
-- support: `shellpath`, `path`; platform: `evaluator`, `httpclient` safe client; model: `dmrmodels::unload_url`. Then delete the interim copies here.
-- Toolchain: install clippy + rustfmt and run the gate.
+- core: `#[serde(default)]` on `Message.role`.
+- model: `dmrmodels::unload_url`, then delete `builtins::unload::unload_url`.
+- Runtime: call `register_snapshot` with the real data dir.
+
+## Remaining work
+
+State at stop: the round-1 and round-2 edits are in the working tree, uncommitted. **`ruagent-hooks` was not compiled after them.** Every `cargo-gate.ps1 check/test -p ruagent-hooks` attempt failed in a dependency first: `error[E0063]: missing fields 'start_usage' and 'usage_attempts' in initializer of 'MessageStreamResponse'` at `crates/model/src/provider/oaistream/adapter.rs:118`. That comes from the new core fields in `crates/core/src/chat.rs` (owner ru-memory-model). The hooks errors behind it are unknown.
+
+1. **Verify the hooks build** (done, unverified). Files: `builtins/{http_post,add_prompt_files,snapshot,redact_secrets,add_environment_info,mod}.rs`, `evaluator.rs`, `handler.rs`, `lib.rs`, deleted `interim.rs`, plus tests (`builtins/tests/{support,builtins_test,snapshot_test,redact_meta_test,redact_secrets_test}.rs`, `tests/{helpers,routing_test}.rs`). Next step: once model compiles, run `cargo-gate.ps1 test -p ruagent-hooks`, then clippy `-D warnings` and fmt. Expect fixes where tests still use the removed `Options::with_prompt_files`/`FsPromptFiles`, and in the counts of the `redact_secrets` legs that are no longer skipped. Then update the test ledger rows (AddPromptFiles, redact_meta, redact_secrets Scrubs* rows) to match.
+2. **`support::path` interim copies** (Go `pkg/path`, partial). `crates/support/src/path` exists with `is_within`, `expand_path`, `expand_working_dir`, `expand_env_refs`, `normalize_env_refs`, `expand_home_dir`. Duplicate copies remain in `crates/tools/src/support/{path,shellpath}.rs`, `crates/platform/src/environment/{expand,path_util}.rs` and `crates/cli/src/compat/path.rs`, which other owners hold. Next step: check `support::path` and `support::shellpath` tests against `pkg/path/*_test.go` and `pkg/shellpath/shellpath_test.go`, then ask the owners to switch over.
+3. **`platform-ext::skills`** (Go `pkg/skills`): not started.
+4. **`platform::attachment`** (Go `pkg/attachment`): not started. ru-memory-model's `DocumentConverter` seam is waiting for it.
+5. **`toolinstall` leftovers, `keepawake`, `evaluator/provider`**: not checked.
+6. **Interim seams still in hooks**: `builtins::unload::unload_url` (to be replaced by the model dmr port) and the `keep_awake` no-op acquire (no Rust inhibitor exists).
+7. **Toolchain gate**: clippy and fmt were not run this round.

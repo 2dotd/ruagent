@@ -2,12 +2,14 @@
 //! registry. Concrete providers are separate modules registered explicitly
 //! (Go `providers.NewDefaultRegistry`).
 
+pub mod anthropic;
 pub mod contracts;
 pub mod defaults;
 pub mod factory;
 pub mod oaistream;
 pub mod openai;
 pub mod options;
+pub mod provider_state;
 pub mod providers;
 pub mod providerutil;
 

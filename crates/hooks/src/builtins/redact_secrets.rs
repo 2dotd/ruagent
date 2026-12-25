@@ -162,9 +162,7 @@ pub fn redact_json(v: &Value) -> Option<Value> {
     redact_any(v)
 }
 
-/// Scrubs every text-bearing field that round-trips to a provider. The
-/// ruagent chat message has no ToolResultMeta / ProviderState / Compaction
-/// fields yet, so those Go legs have nothing to scrub here.
+/// Scrubs every text-bearing field that round-trips to a provider.
 fn redact_message(m: &Message) -> Message {
     let mut m = m.clone();
     m.content = portcullis::redact(&m.content);
@@ -190,6 +188,21 @@ fn redact_message(m: &Message) -> Message {
     }
     for tc in &mut m.tool_calls {
         tc.function.arguments = portcullis::redact(&tc.function.arguments);
+    }
+    if let Some(r) = m.tool_result_meta.as_ref().and_then(redact_json) {
+        m.tool_result_meta = Some(r);
+    }
+    // Anthropic replays recorded request texts verbatim from these logs.
+    // Content/Block are signed payloads guarded by visible-content checks.
+    if let Some(state) = &mut m.provider_state {
+        if let Some(r) = state.request_context.as_ref().and_then(redact_json) {
+            state.request_context = Some(r);
+        }
+    }
+    if let Some(c) = &mut m.compaction {
+        if let Some(r) = c.request_context.as_ref().and_then(redact_json) {
+            c.request_context = Some(r);
+        }
     }
     m
 }

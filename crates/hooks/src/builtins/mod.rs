@@ -38,7 +38,7 @@ pub use add_directory_listing::ADD_DIRECTORY_LISTING;
 pub use add_environment_info::ADD_ENVIRONMENT_INFO;
 pub use add_git::{ADD_GIT_DIFF, ADD_GIT_STATUS, ADD_RECENT_COMMITS};
 pub use add_prompt_files::{
-    guard_prompt_files, PromptFiles, ADD_PROMPT_FILES, PROMPT_FILES_INSTRUCTION_GROUP,
+    guard_prompt_files, ADD_PROMPT_FILES, PROMPT_FILES_INSTRUCTION_GROUP,
 };
 pub use add_user_info::ADD_USER_INFO;
 pub use bound_tool_messages::bound_tool_messages;
@@ -49,7 +49,7 @@ pub use max_iterations::MAX_ITERATIONS;
 pub use redact_secrets::{redact_json, REDACT_SECRETS};
 pub use safer_shell::{warn_if_safer_shell_configured, SAFER_SHELL};
 pub use snapshot::{
-    register_snapshot, SnapshotController, SnapshotInfo, SnapshotManager, SnapshotPatch,
+    register_snapshot, register_snapshot_with, shadow_git_manager, SnapshotController, SnapshotInfo, SnapshotManager, SnapshotPatch,
     SnapshotRepo, SNAPSHOT,
 };
 pub use transform_json::TRANSFORM_JSON;
@@ -75,19 +75,12 @@ where
 #[derive(Clone, Default)]
 pub struct Options {
     http_post_client: Option<Arc<dyn HttpDoer>>,
-    prompt_files: Option<Arc<dyn PromptFiles>>,
 }
 
 impl Options {
     /// Go `WithHTTPPostClient`: tests pass a client that may reach loopback.
     pub fn with_http_post_client(mut self, client: Arc<dyn HttpDoer>) -> Self {
         self.http_post_client = Some(client);
-        self
-    }
-
-    /// Prompt-file discovery used by add_prompt_files (`pkg/promptfiles`).
-    pub fn with_prompt_files(mut self, p: Arc<dyn PromptFiles>) -> Self {
-        self.prompt_files = Some(p);
         self
     }
 }
@@ -115,14 +108,11 @@ pub fn register(r: &Registry, opts: Options) -> anyhow::Result<()> {
     let http = opts
         .http_post_client
         .unwrap_or_else(http_post::default_http_post_client);
-    let prompt_files = opts
-        .prompt_files
-        .unwrap_or_else(add_prompt_files::unconfigured);
     r.register_builtin(ADD_CONTEXT, sync_builtin(add_context::add_context))?;
     r.register_builtin(TRANSFORM_JSON, sync_builtin(transform_json::transform_json))?;
     r.register_builtin(
         ADD_PROMPT_FILES,
-        sync_builtin_with(prompt_files, add_prompt_files::add_prompt_files),
+        sync_builtin(add_prompt_files::add_prompt_files),
     )?;
     r.register_builtin(ADD_GIT_STATUS, async_builtin(add_git::add_git_status))?;
     r.register_builtin(ADD_GIT_DIFF, async_builtin(add_git::add_git_diff))?;
@@ -136,16 +126,6 @@ pub fn register(r: &Registry, opts: Options) -> anyhow::Result<()> {
     r.register_builtin(HTTP_POST, http_post::new_http_post(http))?;
     r.register_builtin(UNLOAD, async_builtin(unload::unload))?;
     Ok(())
-}
-
-fn sync_builtin_with<T: ?Sized + Send + Sync + 'static>(
-    dep: Arc<T>,
-    f: fn(&T, &Context, &Input, &[String]) -> BuiltinResult,
-) -> crate::handler::BuiltinFunc {
-    builtin_fn(move |ctx, input, args| {
-        let dep = dep.clone();
-        async move { f(&dep, &ctx, &input, &args) }
-    })
 }
 
 /// Go `RegisterRuntime` (full build profile).

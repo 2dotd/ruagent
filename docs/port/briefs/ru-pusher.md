@@ -11,10 +11,9 @@ Repeat forever: run one round, then `Start-Sleep -Seconds 1200`, then the next r
 ## One round
 
 1. `git status --short`. Group changed and untracked paths by crate: `crates/<name>/**`, plus `docs/port/**` (docs) and anything else.
-2. For each crate with changes, run the gate with its own target dir:
-   - `$env:CARGO_TARGET_DIR="target/pusher"; cargo test -p ruagent-<crate>`
-   - `cargo clippy -p ruagent-<crate> --all-targets -- -D warnings`
-   - `cargo fmt -p ruagent-<crate> -- --check`
+2. For each crate with changes, run the gate with the gate script (never bare `cargo`; at most 2 cargo processes run machine-wide, and the script sets the job count):
+   - `powershell -NoProfile -File scripts/cargo-gate.ps1 test -p ruagent-<crate>`
+   Clippy and rustfmt are not installed on this machine, so the gate is the test run only. Say "clippy/fmt not run" in each commit body and in the log. Test one crate at a time. The script may wait for a free slot; do not kill it. If a doctest fails because of another agent's unfinished file, use `--lib`.
    Crate package names follow `ruagent-<dir>` (check each `Cargo.toml` if unsure; new crates may be named differently).
 3. A crate that passes all three gets its own commit. A crate that fails is skipped this round and recorded in the log with the first error line. Do not fix it and do not commit it. A failing crate is usually mid-edit by its owner and will pass in a later round.
 4. Before committing, scan the files to be committed for secrets (API keys, tokens, passwords, `.env` contents, `Bearer ` strings, long base64/JWT-looking strings). If anything matches, skip that crate, log the file and line number (never the value), and message the coordinator `hl-ba2a26bb`.

@@ -6,15 +6,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::factory::{adapt, Factory, Registry};
-use super::openai;
+use super::{anthropic, openai};
 
 /// Go `DefaultFactories`.
 pub fn default_factories() -> HashMap<String, Factory> {
     let openai_factory = adapt(openai::new_client);
-    ["openai", "openai_chatcompletions", "openai_responses"]
+    let mut m: HashMap<String, Factory> = ["openai", "openai_chatcompletions", "openai_responses"]
         .into_iter()
         .map(|k| (k.to_owned(), openai_factory.clone()))
-        .collect()
+        .collect();
+    m.insert("anthropic".into(), adapt(anthropic::new_client));
+    m
 }
 
 /// Go `NewDefaultRegistry`.

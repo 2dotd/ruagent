@@ -67,7 +67,7 @@ Sources (docker-agent, read-only): `pkg/rag/**` → `ruagent_rag::*`, `pkg/tools
 2. **treesitter**: Go uses `go/parser`; Rust uses `tree-sitter-go`. `function_declaration`/`method_declaration` map to `FuncDecl`, other top-level named nodes to `Decl`, all `comment` nodes to `File.Comments`. Parse failure = `root.has_error()`; invalid UTF-8 falls back to text chunking. All 18 Go tests pass with identical chunk boundaries; no drift observed.
 3. **`database.VectorSearchResultData.Embedding`** (deprecated, always nil) is dropped.
 4. **`Embedder.EmbedBatch`** returns `(Result<Vec<_>>, tokens)` so partial usage survives an error (Go returns both values).
-5. **Seams** (`seams.rs`), to swap when the owners publish: `RuntimeConfig` (configload), `ProviderSource` (+ `RegistrySource` over `model::provider::factory::Registry`), `ModelStore`/`Cost` (modelsdev pricing is not in `platform::modelsdev` yet), `expand` (engine-less `pkg/js` expander, `expand_off.go` semantics), `AUTO_EMBEDDING_MODELS` (configload `AutoEmbeddingModelConfigs`).
+5. **Seams** (`seams.rs`), to swap when the owners publish: `RuntimeConfig` (RAG subset; `RuntimeConfig::from_configload` converts the now-published `ruagent_configload::config::RuntimeConfig`, bridging its platform env provider to the model crate's env trait), `ProviderSource` (+ `RegistrySource` over `model::provider::factory::Registry`), `ModelStore`/`Cost` (modelsdev pricing is not in `platform::modelsdev` yet), `expand` (engine-less `pkg/js` expander, `expand_off.go` semantics), `AUTO_EMBEDDING_MODELS` (configload `AutoEmbeddingModelConfigs`).
 6. **Telemetry**: OTel spans become `tracing` spans; `telemetry.RecordTokenUsage` in the tool handler is skipped (no telemetry crate yet).
 7. **Session ID**: Go clears the HTTP session ID on the shared index context; ruagent has no session-ID context value yet, so this is a no-op (test pending).
 8. **Events receiver**: Go shares `<-chan Event`; Rust `mpsc::Receiver` has one owner, so it is taken at Start and restored at Stop/failed Start.
@@ -88,7 +88,13 @@ ruagent_rag::tools::creator(
 ```
 The returned toolset provides `dyn Startable`, `dyn Instructable`, `dyn Named`, `dyn rag::types::EventForwarder` and `dyn rag::types::EventSubscriber` through `ToolSet::provide`.
 
+Team loader usage: `creator(ctx, toolset, parent_dir, &Arc::new(RuntimeConfig::from_configload(&rc)), agent)`.
+
 ## 6. Test ledger
+
+Totals: 168 Rust tests in `ruagent-rag` (all pass) + 14 in `support::fsx`. Go: 140 test functions, of which 136 are ported/adapted and 4 are pending/skipped (TestMain/TestTempHomeIsolation, TestDisposeOneTeamKeepsSharedIndexForOtherTeam, TestSharedToolSet_BackgroundWorkCarriesNoSession).
+
+Tooling note: `cargo clippy` and `cargo fmt` are not installed on this machine (Chocolatey Rust without rustup components), so they were not run; `cargo build --tests` is warning-free.
 
 Status: ported = same scenario/expectations; adapted = same intent, Rust harness; new = extra edge case; pending/skipped = reason given.
 

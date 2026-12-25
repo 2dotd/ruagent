@@ -1,0 +1,35 @@
+[package]
+name = "ruagent-rag"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ruagent-core.workspace = true
+ruagent-config.workspace = true
+ruagent-model.workspace = true
+ruagent-support.workspace = true
+ruagent-tools.workspace = true
+ruagent-platform.workspace = true
+ruagent-configload.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+sha2 = "0.10"
+hex = "0.4"
+regex = "1"
+notify = "8"
+tree-sitter = "0.25"
+tree-sitter-go = "0.23"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+pretty_assertions.workspace = true
+tempfile.workspace = true
+serde_yaml.workspace = true
