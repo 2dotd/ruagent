@@ -9,7 +9,7 @@
 //! thinking levels, model catalog, `OnElicitationRequest`, …) are ledger
 //! PENDING #2 and absent here.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use ruagent_core::context::Context;
@@ -23,13 +23,23 @@ use tokio::sync::mpsc;
 
 pub(crate) struct MockRuntime {
     store: Arc<dyn Store>,
+    /// Go `elicitationRequestMockRuntime`'s `resumedIDs`/`resumedActions`:
+    /// records every `ResumeElicitation` call so tests can assert what App
+    /// forwards back to the runtime.
+    resumed: Mutex<Vec<(ElicitationAction, String)>>,
 }
 
 impl MockRuntime {
     pub fn new() -> Self {
         Self {
             store: Arc::new(InMemorySessionStore::new()),
+            resumed: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Go `elicitationRequestMockRuntime`'s recorded resumes.
+    pub(crate) fn resumed_calls(&self) -> Vec<(ElicitationAction, String)> {
+        self.resumed.lock().expect("resumed lock poisoned").clone()
     }
 }
 
@@ -73,10 +83,15 @@ impl Runtime for MockRuntime {
     fn resume_elicitation(
         &self,
         _ctx: &Context,
-        _action: ElicitationAction,
+        action: ElicitationAction,
         _content: serde_json::Map<String, serde_json::Value>,
-        _elicitation_id: Option<&str>,
+        elicitation_id: Option<&str>,
     ) -> Result<()> {
+        // Go `firstOrEmpty`: the variadic id collapses to "" when absent.
+        self.resumed
+            .lock()
+            .expect("resumed lock poisoned")
+            .push((action, elicitation_id.unwrap_or_default().to_string()));
         Ok(())
     }
     fn session_store(&self) -> Arc<dyn Store> {

@@ -208,6 +208,12 @@ impl BestEffortBuffer {
         self.len() == 0
     }
 
+    /// Test seam for the `fanout_test.go` ports: pending deliveries in FIFO
+    /// order (Go reads the subscriber channel directly).
+    pub fn snapshot(&self) -> Vec<Event> {
+        self.mu.lock().unwrap().iter().cloned().collect()
+    }
+
     /// Blocks until an event is available or one of `dones` fires; `None`
     /// means the subscriber should stop.
     pub fn recv(&self, dones: &[&CancellationToken]) -> Option<Event> {

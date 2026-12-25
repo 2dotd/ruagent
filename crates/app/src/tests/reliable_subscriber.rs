@@ -7,31 +7,14 @@
 //! `wait_until`) — ledger DEVIATIONS.
 
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use ruagent_core::context::Context;
 use ruagent_runtime::runtime::event::{AgentContext, Usage};
 use ruagent_runtime::runtime::Event;
-use ruagent_runtime::session::{Session, SharedSession};
-use tokio_util::sync::CancellationToken;
 
-use crate::app::{App, Opt};
-use crate::mock::MockRuntime;
-use crate::subscriber::{SubscribeOptions, SUBSCRIBER_BUFFER_SIZE, TICK};
-
-/// Bound for every real-time wait (Go's synctest is virtual; these are the
-/// largest latencies the tests can legitimately see: one 50ms throttle
-/// window plus thread scheduling).
-const WAIT: Duration = Duration::from_secs(30);
-
-fn test_session() -> SharedSession {
-    Arc::new(RwLock::new(Session::new()))
-}
-
-fn new_app(ctx: &Context) -> Arc<App> {
-    App::new(ctx, Arc::new(MockRuntime::new()), test_session(), Vec::<Opt>::new())
-}
+use crate::subscriber::{SubscribeOptions, SUBSCRIBER_BUFFER_SIZE};
+use crate::tests::support::{new_app, Gate, wait_until, WAIT};
 
 /// Go `runtime.SessionTitle(...)` — no constructor landed in the runtime
 /// crate yet, so tests build the variant directly.
@@ -66,58 +49,6 @@ fn mapped_title(event: &Event) -> Event {
         version: *version,
         source: source.clone(),
     }
-}
-
-/// Stands in for Go's `resume`/`release` channels: a Sync gate the handler
-/// blocks on until the test opens it. (`std::sync::mpsc::Receiver` is
-/// `!Sync`, so it cannot enter the handler closure; Go's `select` on channel
-/// close + ctx.Done becomes a flag + cancel-token poll.)
-struct Gate {
-    mu: Mutex<bool>,
-    cv: Condvar,
-}
-
-impl Gate {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            mu: Mutex::new(false),
-            cv: Condvar::new(),
-        })
-    }
-
-    /// Go `close(resume)` / `close(release)`: once open, every wait passes.
-    fn open(&self) {
-        *self.mu.lock().expect("gate mutex poisoned") = true;
-        self.cv.notify_all();
-    }
-
-    /// Blocks until opened or `cancel` fires (Go `select { case <-resume:
-    /// case <-ctx.Done(): return }`).
-    fn wait(&self, cancel: &CancellationToken) {
-        let mut opened = self.mu.lock().expect("gate mutex poisoned");
-        while !*opened {
-            if cancel.is_cancelled() {
-                return;
-            }
-            opened = self.cv
-                .wait_timeout(opened, TICK)
-                .expect("condvar wait poisoned")
-                .0;
-        }
-    }
-}
-
-/// Real-time stand-in for `synctest.Wait()` quiescence: polls `cond` until
-/// true or [`WAIT`] elapses.
-fn wait_until(cond: impl Fn() -> bool, what: &str) {
-    let deadline = Instant::now() + WAIT;
-    while Instant::now() < deadline {
-        if cond() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    panic!("timed out waiting for {what}");
 }
 
 /// Go `TestReliableSubscriberRetainsFinalResponseWhenStalled`: the reliable

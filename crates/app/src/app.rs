@@ -12,7 +12,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, Once, RwLock};
 use std::time::{Duration, Instant};
 
 use ruagent_core::context::Context;
@@ -63,6 +63,13 @@ impl<T> Channel<T> {
             capacity,
             closed: AtomicBool::new(false),
         }
+    }
+
+    /// Pending items. Test seam for the `fanout_test.go` /
+    /// `event_generation_test.go` ports: Go inspects `a.events` directly.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.mu.lock().expect("channel mutex poisoned").len()
     }
 
     /// Go `ch <- v` under `select { ...; case <-ctx.Done(); case
@@ -139,9 +146,12 @@ pub struct App {
     /// Go `operation atomic.Uint64`.
     operation: AtomicU64,
     runtime: Arc<dyn Runtime>,
-    session: SharedSession,
-    first_message: Option<String>,
-    first_message_attach: String,
+    /// Go `session` — swapped in place by `replace_session`; the App is
+    /// shared through `Arc`, so behind a lock.
+    session: RwLock<SharedSession>,
+    /// Go `firstMessage` + `firstMessageAttach`: `ReplaceSession` clears both
+    /// so a pending first message is not re-sent on re-init.
+    first_message: Mutex<(Option<String>, String)>,
     queued_messages: Vec<String>,
     /// Go `events chan tea.Msg` (cap 128), carrying [`bus::Stamped`].
     bus: Arc<Channel<bus::Stamped>>,
@@ -152,8 +162,9 @@ pub struct App {
     /// `context.WithCancel(ctx)` child is not cancelled by its parent, so
     /// cancelling the New ctx must not stop the bus (ledger DEVIATIONS).
     stop_token: CancellationToken,
-    /// Go `throttleDuration` (shortened by `fanout_test.go`).
-    pub(crate) throttle_duration: Duration,
+    /// Go `throttleDuration` in milliseconds — atomic so the
+    /// `fanout_test.go` port can shorten it through the shared `Arc<App>`.
+    pub(crate) throttle_duration_ms: AtomicU64,
     exit_after_first_response: bool,
     read_only: bool,
     /// Go `eventGeneration atomic.Uint64`.
@@ -196,8 +207,18 @@ impl Opt {
 
     fn apply(self, app: &mut App) {
         match self {
-            Opt::FirstMessage(msg) => app.first_message = Some(msg),
-            Opt::FirstMessageAttachment(path) => app.first_message_attach = path,
+            Opt::FirstMessage(msg) => {
+                app.first_message
+                    .lock()
+                    .expect("first message lock poisoned")
+                    .0 = Some(msg)
+            }
+            Opt::FirstMessageAttachment(path) => {
+                app.first_message
+                    .lock()
+                    .expect("first message lock poisoned")
+                    .1 = path
+            }
             Opt::ExitAfterFirstResponse => app.exit_after_first_response = true,
             Opt::QueuedMessages(msgs) => app.queued_messages = msgs,
             Opt::ReadOnly => app.read_only = true,
@@ -218,14 +239,13 @@ impl App {
         let mut app = App {
             operation: AtomicU64::new(0),
             runtime,
-            session,
-            first_message: None,
-            first_message_attach: String::new(),
+            session: RwLock::new(session),
+            first_message: Mutex::new((None, String::new())),
             queued_messages: Vec::new(),
             bus: Arc::new(Channel::new(EVENT_BUFFER_SIZE)),
             throttle_out: Arc::new(Channel::new(THROTTLE_BUFFER_SIZE)),
             stop_token: CancellationToken::new(),
-            throttle_duration: DEFAULT_THROTTLE_DURATION,
+            throttle_duration_ms: AtomicU64::new(DEFAULT_THROTTLE_DURATION.as_millis() as u64),
             exit_after_first_response: false,
             read_only: false,
             event_generation: Arc::new(AtomicU64::new(0)),
@@ -268,7 +288,7 @@ impl App {
             let weak = Arc::downgrade(&this);
             let startup_ctx = this.event_context(ctx);
             let emit_ctx = ctx.clone();
-            let sess = Arc::clone(&this.session);
+            let sess = Arc::clone(&this.session.read().expect("session lock poisoned"));
             let runtime = Arc::clone(&this.runtime);
             std::thread::Builder::new()
                 .name("app-startup-info".into())
@@ -441,7 +461,8 @@ impl App {
     /// event; best-effort subscribers drop on overflow. Turn boundaries
     /// evict the oldest pending best-effort delivery to preserve turn
     /// accounting even when that subscriber falls behind.
-    fn start_fanout(self: &Arc<Self>) {
+    /// `pub(crate)`: the `fanout_test.go` port drives the fan-out directly.
+    pub(crate) fn start_fanout(self: &Arc<Self>) {
         if self.fanout_started.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -496,22 +517,49 @@ impl App {
         stamped.operation == 0 || stamped.operation == self.operation.load(Ordering::SeqCst)
     }
 
+    /// Go `ReplaceSession`: replaces the current session (used when loading
+    /// a past session). Retires the old conversation's deliveries and clears
+    /// the pending first message so it is not re-sent on re-init.
+    ///
+    /// Go also cancels the in-flight run (`a.cancel`), applies stored model
+    /// overrides and re-emits startup info; those surfaces are not ported yet
+    /// (ledger PENDING), so those steps are skipped.
+    pub fn replace_session(&self, _ctx: &Context, session: SharedSession) {
+        self.retire_events();
+        *self
+            .session
+            .write()
+            .expect("session lock poisoned") = session;
+        *self
+            .first_message
+            .lock()
+            .expect("first message lock poisoned") = (None, String::new());
+    }
+
+    /// Test seam for the `fanout_test.go` / `event_generation_test.go`
+    /// ports: pending deliveries on the raw bus (Go inspects `a.events`).
+    #[cfg(test)]
+    pub(crate) fn bus_pending(&self) -> usize {
+        self.bus.len()
+    }
+
     /// Go `StartupInput`: lets the TUI capture a local command before tab
     /// restoration replaces the session.
     pub fn startup_input(&self) -> (Option<String>, String, Vec<String>) {
-        match &self.first_message {
+        let (input, attach) = self
+            .first_message
+            .lock()
+            .expect("first message lock poisoned")
+            .clone();
+        match input {
             None => (None, String::new(), Vec::new()),
-            Some(input) => (
-                Some(input.clone()),
-                self.first_message_attach.clone(),
-                self.queued_messages.clone(),
-            ),
+            Some(input) => (Some(input), attach, self.queued_messages.clone()),
         }
     }
 
     /// The App's session (Go `a.session`).
     pub fn session(&self) -> SharedSession {
-        Arc::clone(&self.session)
+        Arc::clone(&self.session.read().expect("session lock poisoned"))
     }
 
     /// Go `WithExitAfterFirstResponse` state.
@@ -526,7 +574,8 @@ impl App {
     }
 
     /// Go `eventContext`: stamps the current producer generation onto ctx.
-    fn event_context(&self, ctx: &Context) -> Context {
+    /// `pub(crate)`: the `event_generation_test.go` ports stamp through it.
+    pub(crate) fn event_context(&self, ctx: &Context) -> Context {
         ctx.with_value(bus::Generation(self.event_generation.load(Ordering::SeqCst)))
     }
 
@@ -605,7 +654,12 @@ fn throttle_events(app: &Arc<App>) {
                 buffer.push(stamped);
                 if eventmerge::mergeable(&buffer.last().expect("just pushed").event) {
                     if deadline.is_none() {
-                        deadline = Some(Instant::now() + app.throttle_duration);
+                        deadline = Some(
+                            Instant::now()
+                                + Duration::from_millis(
+                                    app.throttle_duration_ms.load(Ordering::SeqCst),
+                                ),
+                        );
                     }
                 } else {
                     running = flush(std::mem::take(&mut buffer), app);
