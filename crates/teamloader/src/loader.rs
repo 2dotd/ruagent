@@ -12,6 +12,7 @@
 //! | `LoadResult` (:208) | [`LoadResult`] |
 //! | `LoadWithConfig` front half (:271-379) | [`prepare_config`] + [`PreparedConfig`] |
 //! | `getToolsForAgent` (:960), `wrapToolset` (:1158), `withToon` (:1175) | [`get_tools_for_agent`], `wrap_toolset`, `apply_toon`, [`AppFilters`] |
+//! | `inlineSkills` (:1058), `overrideWithInlineSkills` (:1083), `forkSkillToolSets` (:1104), `filterSkillsByName` (:1189) | [`inline_skills`], [`override_with_inline_skills`], [`fork_skill_tool_sets`], [`filter_skills_by_name`] |
 //!
 //! The full `Load` / `LoadWithConfig` pipeline stays blocked on the sibling
 //! crates listed in `docs/port/teamloader.md`; these are the portable parts
@@ -22,7 +23,9 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use ruagent_config::latest::{AgentConfig, BudgetConfig, Config, ModelConfig, ProviderConfig, Toolset};
+use ruagent_config::latest::{
+    AgentConfig, BudgetConfig, Config, InlineSkill, ModelConfig, ProviderConfig, Toolset,
+};
 use ruagent_config::versions::VersionRegistrar;
 use ruagent_configload::config::requirements::{requires, Feature};
 use ruagent_configload::config::{
@@ -38,6 +41,8 @@ use ruagent_platform::modelsdev::Store;
 use ruagent_runtime::team::Team;
 use ruagent_tools::capabilities::{Mergeable, MergeSibling};
 use ruagent_tools::graph;
+use ruagent_tools::skills::Skill;
+use ruagent_tools::startable::{StartableOpts, StartableToolSet};
 
 use crate::expander::{Expander, EnvExpander};
 use crate::filter::{with_no_tools_filter, with_tools_exclude_filter, with_tools_filter};
@@ -796,6 +801,186 @@ fn apply_toon(
             "toolset toon needs LoadOptions::with_toon (e.g. toon.Wrap from pkg/tools/toon)"
         ),
     }
+}
+
+// ---- skills helpers (teamloader.go:1058, 1083, 1104, 1189) ----------------
+
+/// Port of Go `inlineSkills` (teamloader.go:1058): converts inline skill
+/// definitions from the agent config into [`Skill`] values. Inline skills
+/// have no filesystem footprint (`file_path`/`base_dir` stay empty and
+/// `local` stays false). Go returns nil for empty defs; Rust returns an
+/// empty vec.
+///
+/// Staged port: `pub(crate)` + `#[allow(dead_code)]` until the `Load` body
+/// calls it (teamloader.go:919).
+#[allow(dead_code)]
+pub(crate) fn inline_skills(defs: &[InlineSkill]) -> Vec<Skill> {
+    defs.iter()
+        .map(|d| Skill {
+            name: d.name.clone(),
+            description: d.description.clone(),
+            inline_content: d.instructions.clone(),
+            context: d.context.clone(),
+            model: d.model.clone(),
+            allowed_tools: d.allowed_tools.clone(),
+            toolsets: d.toolsets.clone(),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// Port of Go `overrideWithInlineSkills` (teamloader.go:1083): folds inline
+/// skills into the discovered ones, letting an inline definition win over a
+/// file- or URL-loaded skill of the same name: the agent config is explicit,
+/// while local skills are picked up from whatever happens to sit in the
+/// search paths. Appending blindly would leave the shadowed skill advertised
+/// to the model — the same name listed twice, with lookups resolving to the
+/// discovered one.
+///
+/// Staged port: `pub(crate)` + `#[allow(dead_code)]` until the `Load` body
+/// calls it (teamloader.go:919).
+#[allow(dead_code)]
+pub(crate) fn override_with_inline_skills(loaded: Vec<Skill>, inline: Vec<Skill>) -> Vec<Skill> {
+    if inline.is_empty() {
+        return loaded;
+    }
+
+    let inlined: BTreeSet<String> = inline.iter().map(|s| s.name.clone()).collect();
+
+    let mut merged: Vec<Skill> = Vec::with_capacity(loaded.len() + inline.len());
+    for s in loaded {
+        if inlined.contains(&s.name) {
+            tracing::warn!(
+                name = %s.name,
+                path = %s.file_path,
+                "Inline skill overrides a discovered skill with the same name"
+            );
+            continue;
+        }
+        merged.push(s);
+    }
+    merged.extend(inline);
+    merged
+}
+
+/// Port of Go `filterSkillsByName` (teamloader.go:1189): returns the subset
+/// of skills whose Name matches one of the include filters. When include is
+/// empty, skills is returned unchanged. Skills are not reordered; each
+/// matching skill keeps its original position. Any include entry that does
+/// not match any loaded skill is logged as a warning.
+///
+/// The loaded slice may contain multiple skills with the same name (e.g. one
+/// from the local filesystem and one from a remote source, which are keyed
+/// separately in skills.Load). The filter must not silently drop duplicates
+/// — both are included so downstream code (NewSkillsToolset) can apply its
+/// own precedence rules.
+///
+/// Staged port: `pub(crate)` + `#[allow(dead_code)]` until the `Load` body
+/// calls it (teamloader.go:916).
+#[allow(dead_code)]
+pub(crate) fn filter_skills_by_name(loaded: &[Skill], include: &[String]) -> Vec<Skill> {
+    if include.is_empty() {
+        return loaded.to_vec();
+    }
+    let wanted: BTreeSet<String> = include.iter().cloned().collect();
+    let mut matched: BTreeSet<String> = BTreeSet::new();
+    let mut filtered: Vec<Skill> = Vec::with_capacity(loaded.len());
+    for s in loaded {
+        if wanted.contains(&s.name) {
+            filtered.push(s.clone());
+            matched.insert(s.name.clone());
+        }
+    }
+    for name in include {
+        if !matched.contains(name) {
+            tracing::warn!(name = %name, "Skill filter does not match any loaded skill");
+        }
+    }
+    filtered
+}
+
+/// Port of Go `forkSkillToolSets` (teamloader.go:1104): builds, for each
+/// fork skill that declares toolsets, the list of toolsets to expose while
+/// the skill runs in its sub-session. Toolset names are resolved against the
+/// top-level `toolsets` section and instantiated through the same registry
+/// path agents use, so they get the standard name/filter/instruction
+/// wrappers. Each toolset is wrapped in a [`StartableToolSet`] so the
+/// runtime gets the same lazy, single-flight start and failure-dedup
+/// semantics as the agent's own toolsets. Non-fork skills and skills
+/// without declared toolsets are skipped. Creation failures are collected
+/// as warnings (parity with `get_tools_for_agent`) rather than aborting the
+/// load.
+///
+/// Staged port: `pub(crate)` + `#[allow(dead_code)]` until the `Load` body
+/// calls it (teamloader.go:921). Go returns a nil map when no skill
+/// declares toolsets; Rust returns an empty map. The argument count mirrors
+/// Go's signature exactly, hence the lint allow.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) async fn fork_skill_tool_sets(
+    ctx: &Context,
+    cfg: &Config,
+    agent: &AgentConfig,
+    loaded_skills: &[Skill],
+    parent_dir: &str,
+    run_config: &RuntimeConfig,
+    config_name: &str,
+    load_opts: &LoadOptions,
+    expander: &dyn Expander,
+) -> anyhow::Result<(BTreeMap<String, Vec<Arc<dyn ToolSet>>>, Vec<String>)> {
+    // Same defensive bail as `get_tools_for_agent` — Go's `Load` always
+    // sets the registry.
+    let Some(registry) = &load_opts.toolset_registry else {
+        anyhow::bail!("load options need a toolset registry (LoadOptions::with_toolset_registry)");
+    };
+    let mut result: BTreeMap<String, Vec<Arc<dyn ToolSet>>> = BTreeMap::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for skill in loaded_skills {
+        if !skill.is_fork() || skill.toolsets.is_empty() {
+            continue;
+        }
+        let mut built: Vec<Arc<dyn ToolSet>> = Vec::new();
+        for r#ref in &skill.toolsets {
+            let Some(toolset) = cfg.toolsets.get(r#ref) else {
+                // Validated in configload's `validate_skill_toolset_refs`;
+                // defensive only.
+                warnings.push(format!(
+                    "skill {} references unknown toolset {}",
+                    skill.name, r#ref
+                ));
+                continue;
+            };
+            let tool = match registry
+                .create_tool(ctx, toolset, parent_dir, run_config, config_name)
+                .await
+            {
+                Ok(tool) => tool,
+                Err(err) => {
+                    tracing::warn!(
+                        skill = %skill.name,
+                        toolset = %r#ref,
+                        error = %err,
+                        "Skill toolset configuration failed; skipping"
+                    );
+                    warnings.push(format!(
+                        "skill {} toolset {} failed: {err}",
+                        skill.name, r#ref
+                    ));
+                    continue;
+                }
+            };
+            let wrapped =
+                wrap_toolset(load_opts, ctx, tool, toolset, agent.read_only, expander).await?;
+            // Wrap for lazy, single-flight start + failure-dedup, matching
+            // agent.WithToolSets. skillSubSessionTools calls Start() on
+            // every run-loop iteration, so the toolset must tolerate
+            // repeated starts.
+            built.push(StartableToolSet::new(wrapped, StartableOpts::default()) as Arc<dyn ToolSet>);
+        }
+        if !built.is_empty() {
+            result.insert(skill.name.clone(), built);
+        }
+    }
+    Ok((result, warnings))
 }
 
 #[cfg(test)]
@@ -2334,5 +2519,317 @@ mod tests {
             *apps2.applied.lock().expect("poisoned"),
             Some((vec![], true))
         );
+    }
+
+    // ---- skills helpers (teamloader.go:1058/:1083/:1104/:1189) -------------
+    // Ported from skills_filter_test.go (13 tests). The `Load`-level skill
+    // wiring (skills toolsets in the agent prompt, remote skill fetch) stays
+    // D until the `Load` body lands.
+
+    fn skill(name: &str) -> Skill {
+        Skill {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Go `TestFilterSkillsByName_NoFilterReturnsAll`: Go distinguishes nil
+    /// from an empty include but both take the same `len == 0` path, so one
+    /// empty slice covers both.
+    #[test]
+    fn filter_skills_by_name_no_filter_returns_all() {
+        let loaded = vec![skill("git"), skill("docker"), skill("kubernetes")];
+        assert_eq!(filter_skills_by_name(&loaded, &[]), loaded);
+    }
+
+    /// Go `TestFilterSkillsByName_KeepsMatchingSkills`.
+    #[test]
+    fn filter_skills_by_name_keeps_matching_skills() {
+        let loaded = vec![skill("git"), skill("docker"), skill("kubernetes")];
+        let got = filter_skills_by_name(&loaded, &["git".to_string(), "kubernetes".to_string()]);
+        assert_eq!(got, vec![skill("git"), skill("kubernetes")]);
+    }
+
+    /// Go `TestFilterSkillsByName_PreservesOriginalOrder`: include-list order
+    /// should not reorder the filtered output.
+    #[test]
+    fn filter_skills_by_name_preserves_original_order() {
+        let loaded = vec![skill("a"), skill("b"), skill("c")];
+        let got = filter_skills_by_name(&loaded, &["c".to_string(), "a".to_string()]);
+        assert_eq!(got, vec![skill("a"), skill("c")]);
+    }
+
+    /// Go `TestFilterSkillsByName_IgnoresUnknownNames`.
+    #[test]
+    fn filter_skills_by_name_ignores_unknown_names() {
+        let loaded = vec![skill("git")];
+        let got =
+            filter_skills_by_name(&loaded, &["git".to_string(), "does-not-exist".to_string()]);
+        assert_eq!(got, vec![skill("git")]);
+    }
+
+    /// Go `TestFilterSkillsByName_EmptyLoaded`.
+    #[test]
+    fn filter_skills_by_name_empty_loaded() {
+        assert!(filter_skills_by_name(&[], &["git".to_string()]).is_empty());
+    }
+
+    /// Go `TestFilterSkillsByName_KeepsAllDuplicateNameMatches`: the loaded
+    /// slice may contain multiple skills with the same name (local + remote
+    /// are keyed separately in skills.Load); the filter must not silently
+    /// drop duplicates.
+    #[test]
+    fn filter_skills_by_name_keeps_all_duplicate_name_matches() {
+        let loaded = vec![
+            Skill {
+                name: "git".into(),
+                description: "local".into(),
+                ..Default::default()
+            },
+            Skill {
+                name: "git".into(),
+                description: "remote".into(),
+                ..Default::default()
+            },
+            skill("docker"),
+        ];
+        let got = filter_skills_by_name(&loaded, &["git".to_string()]);
+        assert_eq!(got, vec![loaded[0].clone(), loaded[1].clone()]);
+    }
+
+    /// Go `TestInlineSkills_Conversion`.
+    #[test]
+    fn inline_skills_conversion() {
+        let defs = vec![InlineSkill {
+            name: "triage".into(),
+            description: "Triage a bug.".into(),
+            instructions: "Do the triage.".into(),
+            context: "fork".into(),
+            model: "openai/gpt-4o-mini".into(),
+            allowed_tools: vec!["read_file".into()],
+            ..Default::default()
+        }];
+
+        let result = inline_skills(&defs);
+        assert_eq!(result.len(), 1);
+
+        let s = &result[0];
+        assert_eq!(s.name, "triage");
+        assert_eq!(s.description, "Triage a bug.");
+        assert_eq!(s.inline_content, "Do the triage.");
+        assert!(s.is_inline());
+        assert!(s.is_fork());
+        assert_eq!(s.model, "openai/gpt-4o-mini");
+        assert_eq!(s.allowed_tools, vec!["read_file".to_string()]);
+        // Inline skills have no filesystem footprint.
+        assert!(s.file_path.is_empty());
+        assert!(s.base_dir.is_empty());
+        assert!(!s.local);
+    }
+
+    /// Go `TestInlineSkills_Empty`: Go returns nil, Rust an empty vec.
+    #[test]
+    fn inline_skills_empty() {
+        assert!(inline_skills(&[]).is_empty());
+    }
+
+    /// Go `TestOverrideWithInlineSkills_NoInlineKeepsLoaded`.
+    #[test]
+    fn override_with_inline_skills_no_inline_keeps_loaded() {
+        let loaded = vec![skill("git"), skill("docker")];
+        assert_eq!(override_with_inline_skills(loaded.clone(), vec![]), loaded);
+    }
+
+    /// Go `TestOverrideWithInlineSkills_InlineWinsOverDiscovered`: a
+    /// discovered skill sharing a name with an inline one must be dropped,
+    /// not merely appended after it — otherwise the model sees the name
+    /// twice and lookups resolve to the discovered skill.
+    #[test]
+    fn override_with_inline_skills_inline_wins_over_discovered() {
+        let loaded = vec![
+            Skill {
+                name: "commit".into(),
+                description: "from disk".into(),
+                file_path: "/skills/commit/SKILL.md".into(),
+                local: true,
+                ..Default::default()
+            },
+            Skill {
+                name: "docker".into(),
+                description: "from disk".into(),
+                local: true,
+                ..Default::default()
+            },
+        ];
+        let inline = vec![Skill {
+            name: "commit".into(),
+            description: "from config".into(),
+            inline_content: "body".into(),
+            ..Default::default()
+        }];
+
+        let result = override_with_inline_skills(loaded, inline);
+
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].name, "docker");
+        assert_eq!(result[1].name, "commit");
+        assert_eq!(result[1].description, "from config");
+        assert!(result[1].is_inline());
+    }
+
+    /// Go `TestOverrideWithInlineSkills_DropsEveryShadowedDuplicate`: local
+    /// and remote skills are keyed separately in skills.Load, so the same
+    /// name can appear more than once; an inline definition must displace
+    /// all of them.
+    #[test]
+    fn override_with_inline_skills_drops_every_shadowed_duplicate() {
+        let loaded = vec![
+            Skill {
+                name: "git".into(),
+                description: "local".into(),
+                local: true,
+                ..Default::default()
+            },
+            Skill {
+                name: "git".into(),
+                description: "remote".into(),
+                ..Default::default()
+            },
+        ];
+        let inline = vec![Skill {
+            name: "git".into(),
+            description: "inline".into(),
+            inline_content: "body".into(),
+            ..Default::default()
+        }];
+
+        let result = override_with_inline_skills(loaded, inline);
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].description, "inline");
+    }
+
+    /// Go `TestOverrideWithInlineSkills_DisjointNamesAreConcatenated`.
+    #[test]
+    fn override_with_inline_skills_disjoint_names_are_concatenated() {
+        let loaded = vec![Skill {
+            name: "git".into(),
+            local: true,
+            ..Default::default()
+        }];
+        let inline = vec![Skill {
+            name: "changelog".into(),
+            inline_content: "body".into(),
+            ..Default::default()
+        }];
+
+        let result = override_with_inline_skills(loaded, inline);
+
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].name, "git");
+        assert_eq!(result[1].name, "changelog");
+    }
+
+    /// Go `TestOverrideWithInlineSkills_NoLoadedSkills`.
+    #[test]
+    fn override_with_inline_skills_no_loaded_skills() {
+        let inline = vec![Skill {
+            name: "changelog".into(),
+            inline_content: "body".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            override_with_inline_skills(vec![], inline.clone()),
+            inline
+        );
+    }
+
+    /// Adapted coverage for `forkSkillToolSets` (teamloader.go:1104) — no
+    /// direct Go teamloader test exists (it is only exercised through
+    /// `Load`): a fork skill's declared toolsets build the startable-wrapped
+    /// list, unknown refs and creation failures become warnings in
+    /// declaration order, and non-fork / toolset-less skills are skipped.
+    #[tokio::test]
+    async fn fork_skill_tool_sets_builds_wraps_and_warns() {
+        let ctx = Context::background();
+        let run_config = hermetic_run_config("");
+        let expander = EnvExpander::new(run_config.env_provider());
+
+        // `Config` has private fields, so build via Default and mutate.
+        let mut cfg = Config::default();
+        cfg.toolsets = BTreeMap::from([
+            (
+                "t1".to_string(),
+                Toolset {
+                    r#type: "plain".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "t2".to_string(),
+                Toolset {
+                    r#type: "does-not-exist".into(),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let skills = vec![
+            Skill {
+                name: "triage".into(),
+                context: "fork".into(),
+                toolsets: vec!["t1".into(), "t2".into(), "missing".into()],
+                ..Default::default()
+            },
+            // Non-fork skill declaring toolsets: skipped entirely.
+            Skill {
+                name: "inline-skill".into(),
+                toolsets: vec!["t1".into()],
+                ..Default::default()
+            },
+            // Fork skill without declared toolsets: skipped.
+            Skill {
+                name: "no-toolsets".into(),
+                context: "fork".into(),
+                ..Default::default()
+            },
+        ];
+        let load_opts = LoadOptions::new().with_toolset_registry(merge_test_registry());
+
+        let (result, warnings) = fork_skill_tool_sets(
+            &ctx,
+            &cfg,
+            &AgentConfig::default(),
+            &skills,
+            ".",
+            &run_config,
+            "cfg",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .expect("loads");
+
+        // Declaration order: the create failure (t2) before the unknown ref
+        // (missing).
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].contains("skill triage toolset t2 failed"),
+            "{}",
+            warnings[0]
+        );
+        assert!(
+            warnings[1].contains("skill triage references unknown toolset missing"),
+            "{}",
+            warnings[1]
+        );
+        assert_eq!(result.len(), 1);
+        let built = &result["triage"];
+        assert_eq!(built.len(), 1);
+        // Each built set is startable-wrapped around the raw toolset (Go:
+        // `tools.NewStartable`), so the runtime gets lazy single-flight
+        // start semantics.
+        let startable =
+            graph::as_::<StartableToolSet>(&built[0]).expect("built set is startable-wrapped");
+        assert_eq!(tool_names(startable.inner()).await, vec!["plain"]);
     }
 }

@@ -21,6 +21,7 @@ Owner: qw-a1 (herdr `qw-a1`).
 | `teamloader.go` (pure helpers: `compactionThresholdForAgent` :876, `configUsesCatalogRefs` :1216, `configNameFromSource` :1240; `loadOptions` seam :46-232, `LoadResult` :208, `inheritOptions` :1363; `expander.go` `WithExpander` :29) | `src/loader.rs` | ported (`LoadResult.team` pending pipeline) |
 | `teamloader.go` `LoadWithConfig` front half (:271-379: clone, working-dir, config load, encrypted-config adoption, provider/hook merge, evaluator/hook validation, models.dev store, model overrides, strict audit, skill gate, first-available snapshot) | `src/loader.rs` `prepare_config` / `PreparedConfig` | ported (staged: `pub(crate)` until `Load` calls it) |
 | `teamloader.go` `getToolsForAgent` (:960) + `wrapToolset` (:1158) + `withToon` (:1175) | `src/loader.rs` `get_tools_for_agent` / `wrap_toolset` / `apply_toon` + `AppFilters` trait | ported (staged: `pub(crate)` until `Load` calls it; transfertask/handoff appends omitted, see deviation 6) |
+| `teamloader.go` skills helpers (`inlineSkills` :1058, `overrideWithInlineSkills` :1083, `forkSkillToolSets` :1104, `filterSkillsByName` :1189) | `src/loader.rs` `inline_skills` / `override_with_inline_skills` / `fork_skill_tool_sets` / `filter_skills_by_name` | ported (staged: `pub(crate)` until `Load` calls them) |
 | `teamloader.go` (Load pipeline, :384+) | pending (`loader`) | blocked gaps listed below |
 | `toolsets/`, `defaults/` | `src/toolsets/` (catalog only) | catalog ported earlier; rest pending |
 
@@ -187,6 +188,11 @@ Rust tests live beside the code (`#[cfg(test)]` modules).
 | (extra) `withToon` (:1175) branches | `loader::tests::{get_tools_for_agent_toon_needs_wrap, get_tools_for_agent_applies_toon_wrap}` | A (missing-wrap error + wrap receives inner/spec; Go covers `toon.Wrap` itself in the toon package, not here) |
 | (extra) code-mode branch (:1050-1061) | `loader::tests::{get_tools_for_agent_code_mode_needs_wrap, get_tools_for_agent_code_mode_wraps}` | A (missing-wrap error; agent flag and `GlobalCodeMode` both collapse to the single wrapped set) |
 | (extra) `wrapToolset` app-filters step (:1159-1163) | `loader::tests::get_tools_for_agent_applies_app_filters` | A (test-local `AppFilterSet` fake is the only observable for the `dyn AppFilters` downcast until the MCP toolset lands; toolset- and agent-level readonly both asserted) |
+| `skills_filter_test.go` `filterSkillsByName` tests (6: NoFilterReturnsAll, KeepsMatchingSkills, PreservesOriginalOrder, IgnoresUnknownNames, EmptyLoaded, KeepsAllDuplicateNameMatches) | `loader::tests::filter_skills_by_name_*` (6) | P (Go's nil-vs-empty include distinction collapses to one empty slice — same `len == 0` path) |
+| `skills_filter_test.go` `inlineSkills` tests (2: Conversion, Empty) | `loader::tests::inline_skills_{conversion,empty}` | P (Go returns nil for empty defs, Rust an empty vec) |
+| `skills_filter_test.go` `overrideWithInlineSkills` tests (5: NoInlineKeepsLoaded, InlineWinsOverDiscovered, DropsEveryShadowedDuplicate, DisjointNamesAreConcatenated, NoLoadedSkills) | `loader::tests::override_with_inline_skills_*` (5) | P |
+| (adapted) `forkSkillToolSets` (:1104) | `loader::tests::fork_skill_tool_sets_builds_wraps_and_warns` | A (no direct Go teamloader test — only exercised through `Load`; adapted coverage: startable-wrapped built sets via `graph::as_::<StartableToolSet>`, warnings in declaration order, non-fork / toolset-less skills skipped) |
+| `teamloader_test.go` `TestExternalDepthContext` (:1225) + external-agent depth helpers (:1313-1400) | — | D (Go `context.WithValue` has no ruagent `Context` equivalent; `loadExternalAgent` needs the full `Load` + source resolver + OCI refs) |
 
 ## Validation
 
@@ -198,11 +204,12 @@ the coordinator/manager, Dec 2026.)
 
 ## Test count
 
-125 unit tests pass (119 from the phase-1 + cache + loader + registry modules,
+139 unit tests pass (133 from the phase-1 + cache + loader + registry modules,
 6 pre-existing servesafety/toolsets-catalog tests), 0 failed, 1 ignored
 doctest. Clippy clean for this crate (`--no-deps -- -D warnings`),
-re-verified 2026-12-26 after the `getToolsForAgent` slice (dep-crate churn
-from concurrent agents — `configload`, `core` mid-edit — did not affect this
-crate's gates).
+re-verified 2026-12-26 after the skills-helpers slice (`inlineSkills` /
+`overrideWithInlineSkills` / `filterSkillsByName` / `forkSkillToolSets`;
+`fork_skill_tool_sets` carries a documented `clippy::too_many_arguments`
+allow because its 9 parameters mirror Go's signature exactly).
 (Per-module: cache 14, diff 9, expander 2, filter 16, instructions 3,
-loader 58, model_override 5, readonly 4, registry 8.)
+loader 72, model_override 5, readonly 4, registry 8.)
