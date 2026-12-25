@@ -18,7 +18,7 @@ Owner: qw-a1 (herdr `qw-a1`).
 | `cache.go` | `src/cache.rs` | ported (`resolve_cache_path` + `build_agent_cache` against `platform::cache`) |
 | `skill_loading.go` | `src/skill_loading.rs` | ported (const) |
 | `strict.go` | pending | needs `loadOptions` + provider/toolset registries wired into `Load` |
-| `teamloader.go` (pure helpers: `compactionThresholdForAgent` :876, `configUsesCatalogRefs` :1216, `configNameFromSource` :1240) | `src/loader.rs` | ported |
+| `teamloader.go` (pure helpers: `compactionThresholdForAgent` :876, `configUsesCatalogRefs` :1216, `configNameFromSource` :1240; `loadOptions` seam :46-232, `LoadResult` :208, `inheritOptions` :1363; `expander.go` `WithExpander` :29) | `src/loader.rs` | ported (`LoadResult.team` pending pipeline) |
 | `teamloader.go` (Load pipeline) | pending (`loader`) | blocked gaps listed below |
 | `toolsets/`, `defaults/` | `src/toolsets/` (catalog only) | catalog ported earlier; rest pending |
 
@@ -40,11 +40,17 @@ Owner: qw-a1 (herdr `qw-a1`).
 
 ## Cross-crate gaps blocking the full `Load` port (message coordinator)
 
-- `configload`: `ResolveFirstAvailableModels`, `PreferLocalDMRModels`,
-  `ResolveModelAliases`, `ValidateContextWindows`, `ValidateContextWindowCaps`,
-  `AutoModelConfig` (auto model resolution).
-- `model`: `dmrmodels` package (`ListModels`, `ErrNotInstalled`) for
-  first-available resolution.
+- `configload`: model resolution — `ResolveFirstAvailableModels`,
+  `PreferLocalDMRModels`, `ResolveModelAliases`, `ValidateContextWindows`,
+  `ValidateContextWindowCaps`, `AutoModelConfig`. (Re-verified available
+  2026-12-25: `load` + `LoadOptions` (flavors/versions),
+  `apply_model_overrides`, `requires`/`Requirements::check`, `Feature`,
+  `merge_global_providers`, `merge_agent_hooks`, `RuntimeConfig::clone_config`,
+  `Source`/`DynSource`/`EncryptedConfigSource`, `models_dev_store`.)
+- ~~`model`: `dmrmodels`~~ DONE — ported at
+  `crates/model/src/provider/dmr/dmrmodels/` (docker/list/resolve/unload);
+  `provider::factory::Registry` (new/empty/has/types) and
+  `provider::options::Opt` are available and used by the seam.
 - `runtime` `AgentBuilder`: `with_add_prompt_files(_depth)`, `with_commands`,
   `with_evaluators`, `with_structured_output`, `with_stream_idle_timeout`,
   `with_cache`, `with_harness`, `with_title_model`, `with_compaction_model`,
@@ -124,6 +130,7 @@ Rust tests live beside the code (`#[cfg(test)]` modules).
 | `teamloader_test.go` Load-level threshold wiring | — | D (needs `Load`) |
 | `teamloader.go` `configNameFromSource` (:1240) — no Go test exists | `loader::tests::config_name_*` (11 tests; SHA-256 prefixes pinned, incl. `""`/`.`/`..` → `default`, dotfiles, trailing slash, collision + determinism) | A (extra edge cases) |
 | `teamloader.go` `configUsesCatalogRefs` (:1216) — no Go test exists | `loader::tests::catalog_refs_*` (6 tests: nil/empty/agent-ref/agent-no-ref/top-ref/top-no-ref) | A (extra edge cases) |
+| `teamloader.go` `loadOptions` + `With*` opts (no direct Go tests; exercised through `Load`) | `loader::tests::{load_options_default_is_go_zero_value, load_options_new_matches_go_load_defaults, load_options_default_expander_is_env_expander, with_working_dir_and_replacing_lists, with_provider_registry_none_keeps_default, with_strict_appends_features_across_calls, with_model_options_appends_across_calls, with_expander_replaces_factory, inherit_options_copies_shared_fields_only, load_result_constructs_with_empty_maps}` (10) | A (pins builder/inherit/default semantics; Load-level coverage stays D) |
 
 ## Validation
 
@@ -135,8 +142,8 @@ the coordinator/manager, Dec 2026.)
 
 ## Test count
 
-92 unit tests pass (86 from the phase-1 + cache + loader modules, 6
+102 unit tests pass (96 from the phase-1 + cache + loader modules, 6
 pre-existing servesafety/toolsets-catalog tests), 0 failed, 1 ignored
-doctest. Clippy clean for this crate. (Per-module: cache 14, diff 9, expander
-2, filter 16, instructions 3, loader 26, model_override 5, readonly 4,
-registry 7.)
+doctest. Clippy clean for this crate (`--no-deps -- -D warnings`).
+(Per-module: cache 14, diff 9, expander 2, filter 16, instructions 3,
+loader 36, model_override 5, readonly 4, registry 7.)

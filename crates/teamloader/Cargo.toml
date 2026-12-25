@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 ruagent-core.workspace = true
 ruagent-runtime.workspace = true
+ruagent-model.workspace = true
 ruagent-config.workspace = true
 ruagent-configload.workspace = true
 ruagent-tools.workspace = true

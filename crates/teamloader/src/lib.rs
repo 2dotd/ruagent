@@ -14,7 +14,7 @@
 //! | `registry.go` | [`registry`] |
 //! | `cache.go` (path resolution) | [`cache`] |
 //! | `skill_loading.go` | [`skill_loading`] |
-//! | `teamloader.go` (pure helpers) | [`loader`] |
+//! | `teamloader.go` (pure helpers + `loadOptions` seam) | [`loader`] |
 //! | `teamloader.go` (Load pipeline), `strict.go`, … | pending — see `docs/port/teamloader.md` |
 //!
 //! The loader pipeline (`Load`, `LoadWithConfig`, agent wiring, external
