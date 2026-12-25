@@ -1,7 +1,11 @@
 //! Port of docker-agent `pkg/model/provider/dmr` — local model runner (DMR).
 //! Being ported; see docs/port/model.md ledger.
 
+pub mod available;
 pub mod dmrmodels;
+pub mod list;
+pub mod schema;
+pub mod unload;
 
 #[cfg(test)]
 pub(crate) mod testutil {
