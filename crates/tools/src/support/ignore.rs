@@ -1,6 +1,12 @@
 //! Go `pkg/fsx/{agentsignore,vcs,fs}.go`: `.agentsignore` and `.gitignore`
 //! matching (via the `ignore` crate's gitignore engine, standing in for
 //! go-git's) plus the bounded `DirectoryTree` walk.
+//!
+//! `AgentsIgnoreMatcher` is re-exported from the canonical
+//! `ruagent_support::fsx` (full Go `agentsignore_test.go` parity there);
+//! `VcsMatcher`, `TreeNode` and `directory_tree` stay local: their API
+//! differs from the support copies (`&Path` + `Context` here vs `&str` +
+//! `CancellationToken` there, plus serde on `TreeNode`).
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -10,7 +16,7 @@ use ::ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ruagent_core::context::Context;
 use serde::{Deserialize, Serialize};
 
-use super::fsx::{find_agents_ignore, read_agents_ignore_globs, AGENTS_IGNORE_FILE};
+pub use ruagent_support::fsx::AgentsIgnoreMatcher;
 
 /// Absolute, `.`/`..`-free path without touching the filesystem.
 pub fn lexical_abs(p: &Path) -> PathBuf {
@@ -33,89 +39,9 @@ pub fn eval_symlinks(p: &Path) -> std::io::Result<PathBuf> {
     dunce::canonicalize(p)
 }
 
-/// Go `resolveExisting`: resolve symlinks on the longest existing prefix.
-pub fn resolve_existing(abs: &Path) -> PathBuf {
-    if let Ok(r) = eval_symlinks(abs) {
-        return r;
-    }
-    let mut dir = abs.to_path_buf();
-    let mut rest = PathBuf::new();
-    while let (Some(parent), Some(name)) = (dir.parent().map(Path::to_path_buf), dir.file_name().map(|n| n.to_os_string())) {
-        rest = Path::new(&name).join(&rest);
-        dir = parent;
-        if let Ok(r) = eval_symlinks(&dir) {
-            return r.join(rest);
-        }
-    }
-    abs.to_path_buf()
-}
-
 /// Relative path of `path` under `root`, `None` when outside.
 fn rel_under(root: &Path, path: &Path) -> Option<PathBuf> {
     path.strip_prefix(root).ok().map(Path::to_path_buf)
-}
-
-/// Go `AgentsIgnoreMatcher`.
-pub struct AgentsIgnoreMatcher {
-    root: PathBuf,
-    matcher: Gitignore,
-    patterns: Vec<String>,
-}
-
-impl AgentsIgnoreMatcher {
-    /// Go `NewAgentsIgnoreMatcher`: `Ok(None)` when no file or no patterns.
-    pub fn new(start_dir: &Path) -> std::io::Result<Option<Self>> {
-        let Some(path) = find_agents_ignore(start_dir) else {
-            return Ok(None);
-        };
-        let lines = read_agents_ignore_globs(&path)?;
-        if lines.is_empty() {
-            return Ok(None);
-        }
-        let root = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        let root = eval_symlinks(&root).unwrap_or(root);
-        Ok(Some(Self::from_lines(root, lines)))
-    }
-
-    pub fn from_lines(root: PathBuf, lines: Vec<String>) -> Self {
-        let mut b = GitignoreBuilder::new(&root);
-        for l in &lines {
-            let _ = b.add_line(None, l);
-        }
-        let matcher = b.build().unwrap_or_else(|_| Gitignore::empty());
-        Self {
-            root,
-            matcher,
-            patterns: lines,
-        }
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    /// Raw lines captured at construction.
-    pub fn patterns(&self) -> Vec<String> {
-        self.patterns.clone()
-    }
-
-    /// Go `Match`: the file itself always matches; paths outside the root never do.
-    pub fn matches(&self, path: &Path) -> bool {
-        let abs = resolve_existing(&lexical_abs(path));
-        let Some(rel) = rel_under(&self.root, &abs) else {
-            return false;
-        };
-        if rel.as_os_str().is_empty() {
-            return false;
-        }
-        if rel == Path::new(AGENTS_IGNORE_FILE) {
-            return true;
-        }
-        let is_dir = abs.is_dir();
-        self.matcher
-            .matched_path_or_any_parents(&rel, is_dir)
-            .is_ignore()
-    }
 }
 
 /// Go `VCSMatcher`: `.gitignore` rules of a git worktree.
@@ -151,7 +77,10 @@ impl VcsMatcher {
         let root = eval_symlinks(&lexical_abs(base)).ok()?;
         let mut layers = Vec::new();
         let mut info = GitignoreBuilder::new(&root);
-        if info.add(root.join(".git").join("info").join("exclude")).is_none() {
+        if info
+            .add(root.join(".git").join("info").join("exclude"))
+            .is_none()
+        {
             if let Ok(g) = info.build() {
                 layers.push((root.clone(), g));
             }
@@ -237,7 +166,11 @@ pub fn is_git_worktree(dir: &Path) -> bool {
         return false;
     }
     let p = Path::new(git_dir);
-    let p = if p.is_absolute() { p.to_path_buf() } else { dir.join(p) };
+    let p = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        dir.join(p)
+    };
     p.is_dir()
 }
 
@@ -318,6 +251,7 @@ fn tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::support::fsx::AGENTS_IGNORE_FILE;
 
     #[test]
     fn agents_ignore_matches_patterns_and_itself() {
@@ -342,7 +276,11 @@ mod tests {
         std::fs::write(d.path().join(".git").join("HEAD"), "ref: x").unwrap();
         std::fs::write(d.path().join(".gitignore"), "*.log\nbuild/\n").unwrap();
         std::fs::create_dir_all(d.path().join("sub")).unwrap();
-        std::fs::write(d.path().join("sub").join(".gitignore"), "local.txt\n!keep.log\n").unwrap();
+        std::fs::write(
+            d.path().join("sub").join(".gitignore"),
+            "local.txt\n!keep.log\n",
+        )
+        .unwrap();
         std::fs::create_dir(d.path().join("build")).unwrap();
         // Create every queried file first, as the Go tests do: ShouldIgnore
         // only resolves symlinks for existing paths, and macOS tempdirs sit
@@ -366,7 +304,11 @@ mod tests {
         std::fs::create_dir(d.path().join(".git")).unwrap();
         assert!(!is_git_worktree(d.path()));
         let e = tempfile::tempdir().unwrap();
-        std::fs::write(e.path().join(".git"), format!("gitdir: {}\n", d.path().display())).unwrap();
+        std::fs::write(
+            e.path().join(".git"),
+            format!("gitdir: {}\n", d.path().display()),
+        )
+        .unwrap();
         assert!(is_git_worktree(e.path()));
     }
 
@@ -377,10 +319,14 @@ mod tests {
             std::fs::write(d.path().join(f), "").unwrap();
         }
         let ctx = Context::background();
-        let t = directory_tree(&ctx, d.path(), &|_| true, &|p| p.ends_with("b"), 0).unwrap().unwrap();
+        let t = directory_tree(&ctx, d.path(), &|_| true, &|p| p.ends_with("b"), 0)
+            .unwrap()
+            .unwrap();
         let names: Vec<_> = t.children.unwrap().into_iter().map(|c| c.name).collect();
         assert_eq!(names, ["a", "c"]);
-        let t = directory_tree(&ctx, d.path(), &|_| true, &|_| false, 2).unwrap().unwrap();
+        let t = directory_tree(&ctx, d.path(), &|_| true, &|_| false, 2)
+            .unwrap()
+            .unwrap();
         assert_eq!(t.children.unwrap().len(), 1);
     }
 }

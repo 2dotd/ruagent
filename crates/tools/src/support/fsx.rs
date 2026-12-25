@@ -1,40 +1,17 @@
-//! Subset of Go `pkg/fsx/agentsignore.go`: locating and reading `.agentsignore`.
+//! Subset of Go `pkg/fsx/agentsignore.go`: locating and reading
+//! `.agentsignore`, re-exported from the canonical `ruagent_support::fsx`.
+//!
+//! The canonical `read_agents_ignore_globs` reads lines as bytes and
+//! lossy-trims them (Go `bufio.Reader.ReadString` semantics), so an
+//! invalid-UTF-8 or over-long line cannot fail the load; the former local
+//! copy used `read_to_string`, which errored on invalid UTF-8.
 
-use std::path::{Path, PathBuf};
-
-pub const AGENTS_IGNORE_FILE: &str = ".agentsignore";
-
-/// Go `FindAgentsIgnore`: nearest `.agentsignore` walking up from `start_dir`.
-pub fn find_agents_ignore(start_dir: &Path) -> Option<PathBuf> {
-    let mut dir = std::path::absolute(start_dir).ok()?;
-    loop {
-        let candidate = dir.join(AGENTS_IGNORE_FILE);
-        if candidate.metadata().is_ok_and(|m| !m.is_dir()) {
-            return Some(candidate);
-        }
-        if !dir.pop() {
-            return None;
-        }
-    }
-}
-
-/// Go `ReadAgentsIgnoreGlobs`: non-empty, non-comment trimmed lines; missing file → empty.
-pub fn read_agents_ignore_globs(path: &Path) -> std::io::Result<Vec<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(s) => Ok(s
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(String::from)
-            .collect()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e),
-    }
-}
+pub use ruagent_support::fsx::{find_agents_ignore, read_agents_ignore_globs, AGENTS_IGNORE_FILE};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn finds_in_parent() {

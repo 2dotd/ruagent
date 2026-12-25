@@ -138,7 +138,7 @@ scoped_permission_pattern, always_allow_label, shadowed_ask_patterns}`.
 | builtin think, todo, memory, userprompt, transfertask, handoff, calculator, datetime, random, environment, file, structuredoutput, sessioncontext | `tools::builtin::<pkg>` | W3 |
 | builtin filesystem, shell (+script_shell, askpass, processgroup), fetch, git, backgroundjobs, tasks, scheduler, webhook, openurl, openapi, api | `tools::builtin::<pkg>` | W4 |
 | builtin lsp, skills, plan, deferred | `tools::builtin::<pkg>` | W5 |
-| local `safety`/`fsx`/`ignore` subsets; `path` + `shellpath` re-exports | `tools::support` | `path`/`shellpath` ✅ re-exported from `ruagent_support` (DEDUPE); rest provisional |
+| `path`/`shellpath`/`fsx` + `AgentsIgnoreMatcher` re-exports; local `safety`/`ignore` subsets | `tools::support` | ✅ re-exported from `ruagent_support` (DEDUPE); `safety` + local `VcsMatcher`/`TreeNode`/`directory_tree` provisional (see Deviations 9) |
 
 ## Patterns and their Rust mapping
 
@@ -182,6 +182,15 @@ scoped_permission_pattern, always_allow_label, shadowed_ask_patterns}`.
    exercise special vars and the canonical behaviour is pinned by
    `support::path::tests`, so `tools::support::path` adopts the canonical
    re-export instead of keeping the local Go-faithful copy (DEDUPE 2026-12-26).
+9. **`tools::support::ignore` keeps a local subset**: `VcsMatcher`
+   (`&Path` API vs support's `&str`), `TreeNode` (serde derives) and
+   `directory_tree` (`Context`-driven vs support's `CancellationToken`) differ
+   in API from the canonical `ruagent_support::fsx` copies, so they stay local
+   until consumers migrate (DEDUPE 2026-12-26). `.agentsignore` handling
+   (`AgentsIgnoreMatcher`, `find_agents_ignore`, `read_agents_ignore_globs`) is
+   re-exported; the canonical `read_agents_ignore_globs` is *more* Go-faithful
+   (bytes + lossy trim, like Go `bufio.Reader.ReadString`) than the removed
+   `read_to_string` copy, so the re-export is a behaviour improvement.
 
 ## Test ledger
 
@@ -206,7 +215,8 @@ Status: ✅ ported · 🟡 adapted · ⏭ skipped (reason) · ⏳ pending wave.
 | `command_test.go` (5) | `permissions::tests::command_*` | ✅ |
 | `grant_test.go` (3) | `permissions::tests::{build_permission_pattern_rows, always_allow_label_rows, scoped_permission_pattern_rows}` | ✅ |
 | `ask_shadow_test.go` (3) | `permissions::tests::shadowed_ask_*` | ✅ |
-| `agentsignore_test.go` (7) | `permissions::tests::from_agents_ignore_*`, `permission_globs_for_rows` | ✅ |
+| `pkg/fsx/agentsignore_test.go` (11 funcs, 0 subcases) | canonical `support::fsx::tests` 1:1 (`agents_ignore_*` ×10 incl. extra `agents_ignore_matcher_root`, `read_agents_ignore_globs_*` ×2) | ✅ (DEDUPE: `AgentsIgnoreMatcher`/`find_agents_ignore`/`read_agents_ignore_globs`/`AGENTS_IGNORE_FILE` re-exported from `ruagent_support::fsx`) |
+| agentsignore consumers | `permissions::tests::from_agents_ignore_*`, `permission_globs_for_rows`, tools-side smokes `support::fsx::tests` (3) + `support::ignore::tests::agents_ignore_matches_patterns_and_itself` | ✅ |
 | `pkg/path/expand_test.go` (4: `TestExpandPath` 14 rows, `TestExpandEnvRefs` 7, `TestExpandEnvRefsLogsUnset`, `TestExpandWorkingDir`) | `support::path::tests::{expand_path_cases, expand_env_refs_cases, expand_working_dir_cases}` (+ extra `expand_env_handles_unicode_and_lone_dollar`) | 🟡 `TestExpandEnvRefsLogsUnset` ⏭ (asserts slog output; no tracing subscriber in tests) |
 | `pkg/path/home_test.go` (1: `TestExpandHomeDir`, 11 rows) | `support::path::tests::expand_home_dir_cases` (11 rows) | ✅ |
 | `pkg/path/path_test.go` (2: `TestValidatePathInDirectory` 9 rows, `TestValidatePathInDirectoryWithoutAllowedDir` 8) | `support::path::tests::{validate_path_in_directory_cases, validate_path_in_directory_without_allowed_dir}` + tools-side `support::path::tests::validate_rows` | ✅ |
