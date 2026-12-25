@@ -17,7 +17,7 @@ If something is unclear, read these documents and the Go code before asking anyo
 
 - Write only inside the paths listed in your brief and in `docs/port/<crate>.md`. Never edit `../docker-agent/`, other agents' paths, `crates/core`, or the root `Cargo.toml`.
 - **Do not run git commands that change state** (`commit`, `add`, `checkout`, `stash`, `reset`, `clean`, `rebase`). All 8 agents share one working tree. The coordinator commits per crate.
-- Build with your own target dir: `$env:CARGO_TARGET_DIR="target/<your-agent-name>"; cargo test -p <crate>`. Use `-p`, never `--workspace`, so another agent's half-written crate cannot break your build.
+- Build with the shared default target dir (never set `CARGO_TARGET_DIR`; each private target dir is a full multi-GB rebuild and fills the disk): `cargo test -p <crate>`. Agents in a `.wt/<agent>` worktree use the preconfigured shared `target-wt`. Use `-p`, never `--workspace`, so another agent's half-written crate cannot break your build.
 - If a crate you depend on lacks something you need, do not copy its logic. Define the smallest trait you need in your own crate, or message the owner or coordinator (see below), and keep working on something else.
 - Need a change in `crates/core` or the root `Cargo.toml`? Send the exact proposal to the coordinator.
 - No secrets in code, tests or docs. No network or real API keys in tests.
