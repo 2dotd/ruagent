@@ -23,14 +23,16 @@ will replace them; no real network or real TTY in tests.
 | `ui/render.go` | `ui/render.rs` | ported (3/3 + 1/1 mermaid tests) |
 | `ui/editor.go` | `ui/editor.rs` | ported (13/13 tests) |
 | `ui/commands.go` | `ui/commands.rs` | ported (3/3 tests) |
-| `ui/usage.go` | `ui/usage.rs` | pending — next batch |
-| `ui/settings.go` | `ui/settings.rs` | pending — next batch |
-| `ui/status.go` | `ui/status.rs` | pending — next batch |
-| `ui/terminal.go` | `ui/terminal.rs` | pending — next batch (crossterm, tests behind a trait) |
+| `ui/usage.go` | `ui/usage.rs` | ported (no Go test file; 4 edge tests) |
+| `ui/settings.go` | `ui/settings.rs` | ported (no Go test file; 1 edge test) |
+| `ui/status.go` | `ui/status.rs` | ported (6/6 tests) |
+| `ui/terminal.go` | `ui/terminal.rs` | ported (3/3 tests; pty test skipped, see ledger) |
 | `ui/mermaid_test.go` | `ui/render.rs` tests | ported (1/1) |
 | `ui/main_test.go` (`TestMain`) | — | deviation, see below |
-| `ui/boundary_test.go` | — | enforced structurally (Cargo deps) + source-scan test planned |
-| `leantui.go`, `update.go`, `events.go`, `program_status.go`, … (root controller) | — | pending — blocked on `ruagent-app` |
+| `ui/boundary_test.go` | `crates/leantui/tests/boundary.rs` | ported (1/1 tests) |
+| `commands.go` (root) | `src/commands.rs` | ported (micro-batch 6; no Go test file, 1 sanity test) |
+| `doc.go` (root + ui) | crate/module docs | covered by `lib.rs` docs |
+| root controller: `leantui.go`, `update.go`, `events.go`, … | — | pending — see the deferred inventory below |
 
 Shims (`src/shims/`, all `pub(crate)`, each naming its Go replacement):
 
@@ -45,8 +47,8 @@ Shims (`src/shims/`, all `pub(crate)`, each naming its Go replacement):
 
 - `ui` package rule (`ui/doc.go`): no runtime/driver imports. Enforced by
   `crates/leantui/Cargo.toml` (depends only on `ruagent-core`, `ruagent-tui`,
-  crates.io); the Go `boundary_test.go` source-scan equivalent is planned as
-  a test that greps this crate's sources for forbidden imports.
+  crates.io) plus the ported source-scan test `crates/leantui/tests/boundary.rs`
+  (Go's `boundary_test.go`).
 - Style helpers evaluate lazily through `ruagent_tui::styles::current()`
   (Go: package-level `styles.*` vars read inside each `St*()` call).
 - Test helpers live in-module (`#[cfg(test)] mod tests`); Rust names are
@@ -105,11 +107,33 @@ Shims (`src/shims/`, all `pub(crate)`, each naming its Go replacement):
 12. **Empty results are `Vec::new()`** (`ui/commands.rs`): Go asserts `Nil`
     for a no-match filter (`commands_test.go` line 21); the Rust port
     asserts `is_empty()` — same semantics.
+13. **No Go test files for `usage.go` / `settings.go` / root `commands.go`**:
+    the Rust ports add edge-path tests (4 for the tracker's root-adoption /
+    stack-precedence / fallback / reset-recover paths; 1 for the settings
+    panel's selection marker and truncation; 1 sanity test for
+    `builtin_commands()`). Go counts stay 0 — the gate compares per Go test.
+14. **`SettingsModel.selected` is `usize`** (`ui/settings.rs`): Go uses `int`
+    (`settings.go` line 6); negatives never occur after the first navigation.
+15. **Terminal is crossterm-based** (`ui/terminal.rs`, coordinator-approved
+    2026-12-25): raw mode is toggled on the process controlling terminal
+    (`crossterm::terminal::{enable,disable}_raw_mode`) rather than `term.MakeRaw`
+    on the given fd, and crossterm manages the saved termios state. The
+    `cancelreader` input side (`Terminal.Reader`) has no crossterm
+    equivalent yet and lands with the root-controller port (blocked on
+    `ruagent-app`); `lipgloss.EnableLegacyWindowsANSI` is Windows-only and
+    omitted. The size probe and writer are injectable so tests never touch a
+    real TTY (Go builds `&Terminal{…}` literals in-package). `Size` returns
+    `usize`.
 
 ## Verification against Go
 
-- 54 Rust tests vs 54 Go `func Test` across the seven ported test files
-  (ledger below); no Go test skipped.
+- Go `func Test` counts for the ported files: keys 14, renderer 13,
+  scrollback 7, render 3, mermaid 1, editor 13, commands 3, status 6,
+  terminal 3, boundary 1 = 64; minus the skipped PTY test (`terminal_unix`,
+  1) = 63 ported. Rust side: 69 unit tests (63 ported + 6 extra edge/sanity
+  tests — usage 4, settings 1, root commands 1 — whose Go files have no test
+  files) + 1 integration test (`tests/boundary.rs`). No Go test skipped
+  except the PTY one (status S).
 - Goldens hit exactly: renderer sequence constants (`seqSyncStart
   \x1b[?2026h`, `seqClearScreen \x1b[2J\x1b[H\x1b[3J`, …), diffLines indices,
   `RenderUserLines` width-24/12 layouts and MobyBlue vs StToolBox backgrounds,
@@ -211,40 +235,85 @@ gate step (2026-12-25): Go `func Test` count per file vs matching Rust tests.
 | TestFilterScopedCommandsStableRanking (capturing matchers via `Rc<RefCell<Vec>>`) | filter_scoped_commands_stable_ranking | P |
 | TestFilterScopedCommandsEmptyQueryPreservesOrder | filter_scoped_commands_empty_query_preserves_order | P |
 
+### `ui/status_test.go` (6 Go tests) → `ui/status.rs` (6 Rust)
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestFormatTokens (6 goldens) | format_tokens_goldens | P |
+| TestComposeLineRightAligns | compose_line_right_aligns | P |
+| TestComposeLineTruncatesLeft | compose_line_truncates_left | P |
+| TestRenderContext (8 subcases as one table loop) | render_context_cases | P |
+| TestContextStyleEscalatesTowardsTheThreshold | context_style_escalates_towards_the_threshold | P |
+| TestRenderStatusFitsWidth | render_status_fits_width | P |
+
+### `ui/terminal_test.go` (3 Go tests) → `ui/terminal.rs` (3 Rust)
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestNormalizeTerminalSize (6 subcases as one table loop) | normalize_terminal_size_cases | P |
+| TestTerminalSizeWithoutTTY (Go: `/dev/null` out; Rust: `(0,0)` size probe) | terminal_size_without_tty | P |
+| TestTerminalSetWindowTitle (nil-receiver guard → writer-less guard) | terminal_set_window_title | P |
+
+### `ui/terminal_unix_test.go` (1 Go test) — SKIPPED
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestTerminalSizeReadsCurrentDimensions (real PTY via `creack/pty`) | — | S — needs a real PTY; coordinator rule: no real TTY in tests. Revisit with the controller wave (pty crate or an injectable probe covering resize). |
+
+### Root `commands.go` (no Go test file) → `src/commands.rs` (1 Rust sanity test)
+
+| Go test | Rust | Status |
+|---|---|---|
+| — (no Go tests) | builtin_commands_goldens (12 commands, order, all Builtin, zero value/matcher) | P (extra, deviation 13 precedent) |
+
 ### Not test cases
 
 | Go | Rust | Status |
 |---|---|---|
 | `ui/main_test.go` `TestMain` (temp-HOME harness) | per-test isolation (deviation 7) | A |
-| `ui/boundary_test.go` (import scan) | Cargo-dependency structure + planned source-scan test | A (scan pending with next batch) |
+| `ui/boundary_test.go` (import scan) | `crates/leantui/tests/boundary.rs` (source-text scan; Go package paths + crate names) | P (1/1) |
 
-## Pending (deferred, with blockers)
+## Pending (deferred, with exact blockers)
 
-| Go item | Blocker | Notes |
+Imports verified against the Go sources on 2026-12-26. "ruagent-tui" paths
+are workspace crates; everything else names an unported Go package.
+
+### `ui/` (7 files + tests)
+
+| Go file | Exact blockers (unported Go packages) | Notes |
 |---|---|---|
-| Root controller: `leantui.go`, `update.go`, `events.go`, `program_status.go`, `keys.go` root wrappers + 13 app test files | `ruagent-app` not ported (Option A condition 2) | `program_status.go` overlaps `qw-g3`'s `crates/support::programstatus` — do not duplicate |
-| `ui/screen.go` (assembly) | needs the app controller | — |
-| `ui/tool.go` (tool Registry rendering; home of `splitRenderedLines`) | `pkg/tools` not ported | pure body already mirrored privately in `render.rs` |
-| `ui/transcript.go` (+ `transcript_test.go`) | `pkg/tools`, `pkg/tui/service`, `streamcontent`, `markdowntransform` | `RenderPendingUserLines` (`PendingUserMessage`) waits on this |
-| `ui/image.go` (kitty images, + `image_test.go`) | image protocol deps not ported | coordinator deferred (condition 2) |
-| `ui/autocomplete.go` (+ test) | completion package not ported | — |
-| `ui/elicitation.go` (+ test) | elicitform package not ported | — |
-| `ui/writefile.go`, `toolstate.go`, `tool_test.go`, `transform_test.go` | follow `tool.go`/`transcript.go` | — |
-| `ui/editor.go` (+ `editor_test.go`) | done — batch 3 (`ui/editor.rs`, 13 tests) | history shim used; test uses `tempfile::tempdir` |
-| `ui/commands.go` (+ `commands_test.go`) | done — batch 4 (`ui/commands.rs`, 3 tests) | — |
-| `ui/usage.go`, `settings.go`, `status.go` (+ tests) | none — next batch | status needs toolcommon+path shims (ready) |
-| `ui/terminal.go` (+ `terminal_test.go`, `terminal_unix_test.go`) | none — next batch | crossterm 0.28 approved; pty tests behind a trait, no real TTY |
-| `ui/doc.go` boundary source-scan test | none — planned with next batch | — |
+| `ui/tool.go` (+ `tool_test.go`, `transform_test.go`) | `pkg/tools`, `pkg/tui/components/tool` (+ `tool/defaults`, `toolcommon`), `pkg/tui/service`, `pkg/tui/types` | `tui/animation` and `tui/components/markdown` now exist as `ruagent-tui` modules; `splitRenderedLines` pure body already mirrored privately in `render.rs` |
+| `ui/toolstate.go` | `pkg/tools`, `pkg/tui/types` | — |
+| `ui/writefile.go` (+ `writefile_test.go`) | `pkg/tools/builtin/filesystem/types`, `pkg/tui/components/spinner`, `toolcommon`, `pkg/tui/service`, `pkg/tui/types` | `tui/animation` satisfied via `ruagent-tui` |
+| `ui/transcript.go` (+ `transcript_test.go`) | `pkg/markdowntransform`, `pkg/tools`, `pkg/tui/service`, `pkg/tui/streamcontent`, `pkg/tui/types` | `RenderPendingUserLines` (`PendingUserMessage`) waits on this; `tui/components/markdown` satisfied |
+| `ui/screen.go` | `pkg/tui/service` | `pkg/history` shim exists (`shims/history.rs`) |
+| `ui/autocomplete.go` (+ test) | `pkg/tui/components/completion` | — |
+| `ui/elicitation.go` (+ test) | `pkg/tools`, `pkg/tui/elicitform` | — |
+| `ui/image.go` (+ `image_test.go`) | `pkg/tui/image` (kitty protocol) | coordinator deferred (Option A condition 2) |
+
+### Root `pkg/leantui` (controller wave)
+
+| Go file | Exact blockers | Notes |
+|---|---|---|
+| `leantui.go`, `update.go` (44 tests), `events.go`, `view.go`, `side_query.go`, `usage.go`, `elicitation.go` | `m *model` controller state machine + `pkg/runtime` / `ruagent-app` (Option A condition 2) | all are methods on `*model` or drive the event loop |
+| `program_status.go` (+ 8 tests) | owned by `qw-g3` (`crates/support::programstatus`) | do NOT duplicate here |
+| `settings.go` (root wrapper, 262 lines + 15 tests) | `pkg/tui/messages`, `pkg/userconfig` + controller | the pure `ui/settings.rs` model is done |
+| `banner.go` (+ 4 tests) | `pkg/tui/banner` (not ported; no `ruagent-tui` equivalent) | the custom-lines fallback only needs `ui.StAccent` |
+| Root test files `animation_test`, `assistant_content_test`, `readkeys_test`, `resize_test`, `resize_unix_test`, `retract_test`, `serving_model_test`, `status_test` (7), `stream_test`, `title_test`, `tool_test`, `transform_test`, `image_test`, `elicitation_test`, `side_query_test`, `main_test` | follow their module above (controller wave; `resize_unix` is PTY-bound → same no-real-TTY rule) | — |
+| `commands.go` (root) | done — micro-batch 6 (`src/commands.rs`) | pure function; 1 sanity test added |
+| `doc.go` (root) | done — covered by `lib.rs` crate docs | — |
 
 ## Validation status
 
-- `cargo test -p ruagent-leantui`: 54 passed / 0 failed.
-- `cargo clippy -p ruagent-leantui --all-targets --no-deps -- -D warnings`: exit 0,
-  0 warnings for this crate (the 11 `ruagent-tui` warnings are pre-existing in
-  that crate and excluded by `--no-deps`).
-- `cargo check -p ruagent-leantui --all-targets`: clean.
+- `cargo test -p ruagent-leantui`: 68 passed / 0 failed (unit) + 1 passed
+  (integration `tests/boundary.rs`) at batch 5; micro-batch 6 adds 1 sanity
+  test (re-run pending — workspace manifests currently broken by a duplicate
+  `base64` key in `crates/model/Cargo.toml`, another agent's crate).
 - Pushed by coordinator: `f674431` (batch 1: manifest, lib.rs, shims,
   `ui/{keys,renderer,style,text,rowalign}` + Cargo.lock), `ac99d3a`
   (batch 2: `ui/render.rs` + scrollback tests + this ledger), `54b3e63`
-  (batch 3: `ui/editor.rs`).
-- Batch 4 (this ledger update + `ui/commands.rs`) ready to push.
+  (batch 3: `ui/editor.rs`), `c3eaed8` (batch 4: `ui/commands.rs`).
+- Batch 5 (`ui/{usage,settings,status,terminal}.rs` + `tests/boundary.rs`
+  + this ledger update): test + clippy gates green (68+1 passed, clippy
+  exit 0); micro-batch 6 (`src/commands.rs` + lib.rs) ready to push with it
+  or separately.
