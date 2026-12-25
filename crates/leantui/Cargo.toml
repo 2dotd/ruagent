@@ -1,0 +1,24 @@
+[package]
+name = "ruagent-leantui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ruagent-core.workspace = true
+# Not yet in [workspace.dependencies]; reference by path until the
+# coordinator adds it (crates/tui is owned by qw-c1).
+ruagent-tui = { path = "../tui" }
+anyhow.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+# Raw-mode TTY for ui/terminal.go (coordinator-approved 2026-12-25).
+crossterm = "0.28"
+# mattn/go-runewidth per-rune widths (ui/text.rs RuneWidth).
+unicode-width = "0.1"
+# OSC 52 clipboard encoding (shims/ansi.rs).
+base64 = "0.22"
