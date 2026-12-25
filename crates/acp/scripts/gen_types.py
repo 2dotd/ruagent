@@ -663,6 +663,13 @@ def emit_union(out, types, td, u, closure):
         out.append("    }")
         out.append("}")
         out.append("")
+    # Validate method: Go union bodies either count variants ("exactly one
+    # variant set" — structural in the Rust enum) or `return nil`; both
+    # translate cleanly, and the dispatch (agent_gen.go/client_gen.go) calls
+    # `p.Validate()` on every params type, unions included.
+    if "Validate" in td.methods:
+        body, start = td.methods["Validate"]
+        emit_validate(out, types, td, body, start)
     # Serialize
     out.append(f"impl serde::Serialize for {name} {{")
     out.append(f"    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {{")

@@ -4613,6 +4613,17 @@ impl Default for ContentBlock {
     }
 }
 
+impl ContentBlock {
+    /// Go `(*ContentBlock).Validate` (types_gen.go:1585).
+    ///
+    /// Dispatch maps a failure to `invalid_params`, matching the Go SDK.
+    pub fn validate(&self) -> Result<(), String> {
+        // Go validates that exactly one union variant is set;
+        // the Rust enum enforces that structurally.
+        Ok(())
+    }
+}
+
 impl serde::Serialize for ContentBlock {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -4954,6 +4965,17 @@ impl Default for PlanUpdateContent {
     }
 }
 
+impl PlanUpdateContent {
+    /// Go `(*PlanUpdateContent).Validate` (types_gen.go:3724).
+    ///
+    /// Dispatch maps a failure to `invalid_params`, matching the Go SDK.
+    pub fn validate(&self) -> Result<(), String> {
+        // Go validates that exactly one union variant is set;
+        // the Rust enum enforces that structurally.
+        Ok(())
+    }
+}
+
 impl serde::Serialize for PlanUpdateContent {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -5062,6 +5084,17 @@ impl Default for RequestPermissionOutcome {
     }
 }
 
+impl RequestPermissionOutcome {
+    /// Go `(*RequestPermissionOutcome).Validate` (types_gen.go:4247).
+    ///
+    /// Dispatch maps a failure to `invalid_params`, matching the Go SDK.
+    pub fn validate(&self) -> Result<(), String> {
+        // Go validates that exactly one union variant is set;
+        // the Rust enum enforces that structurally.
+        Ok(())
+    }
+}
+
 impl serde::Serialize for RequestPermissionOutcome {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -5149,6 +5182,17 @@ impl Default for SessionConfigOption {
     /// Go zero value ≈ first declared variant (see deviation note above the enum).
     fn default() -> Self {
         Self::Select(Default::default())
+    }
+}
+
+impl SessionConfigOption {
+    /// Go `(*SessionConfigOption).Validate` (types_gen.go:4658).
+    ///
+    /// Dispatch maps a failure to `invalid_params`, matching the Go SDK.
+    pub fn validate(&self) -> Result<(), String> {
+        // Go validates that exactly one union variant is set;
+        // the Rust enum enforces that structurally.
+        Ok(())
     }
 }
 
@@ -5316,6 +5360,17 @@ impl Default for SessionUpdate {
     /// Go zero value ≈ first declared variant (see deviation note above the enum).
     fn default() -> Self {
         Self::UserMessageChunk(Default::default())
+    }
+}
+
+impl SessionUpdate {
+    /// Go `(*SessionUpdate).Validate` (types_gen.go:5890).
+    ///
+    /// Dispatch maps a failure to `invalid_params`, matching the Go SDK.
+    pub fn validate(&self) -> Result<(), String> {
+        // Go validates that exactly one union variant is set;
+        // the Rust enum enforces that structurally.
+        Ok(())
     }
 }
 
@@ -5655,6 +5710,15 @@ impl Default for SetSessionConfigOptionRequest {
     }
 }
 
+impl SetSessionConfigOptionRequest {
+    /// Go `(*SetSessionConfigOptionRequest).Validate` (types_gen.go:6086).
+    ///
+    /// Dispatch maps a failure to `invalid_params`, matching the Go SDK.
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 impl serde::Serialize for SetSessionConfigOptionRequest {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -5731,6 +5795,17 @@ impl Default for ToolCallContent {
     /// Go zero value ≈ first declared variant (see deviation note above the enum).
     fn default() -> Self {
         Self::Content(Default::default())
+    }
+}
+
+impl ToolCallContent {
+    /// Go `(*ToolCallContent).Validate` (types_gen.go:6515).
+    ///
+    /// Dispatch maps a failure to `invalid_params`, matching the Go SDK.
+    pub fn validate(&self) -> Result<(), String> {
+        // Go validates that exactly one union variant is set;
+        // the Rust enum enforces that structurally.
+        Ok(())
     }
 }
 
@@ -5842,6 +5917,17 @@ impl Default for UnstableCreateElicitationRequest {
     }
 }
 
+impl UnstableCreateElicitationRequest {
+    /// Go `(*UnstableCreateElicitationRequest).Validate` (types_gen.go:6925).
+    ///
+    /// Dispatch maps a failure to `invalid_params`, matching the Go SDK.
+    pub fn validate(&self) -> Result<(), String> {
+        // Go validates that exactly one union variant is set;
+        // the Rust enum enforces that structurally.
+        Ok(())
+    }
+}
+
 impl serde::Serialize for UnstableCreateElicitationRequest {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -5929,6 +6015,17 @@ impl Default for UnstableCreateElicitationResponse {
     /// Go zero value ≈ first declared variant (see deviation note above the enum).
     fn default() -> Self {
         Self::Accept(Default::default())
+    }
+}
+
+impl UnstableCreateElicitationResponse {
+    /// Go `(*UnstableCreateElicitationResponse).Validate` (types_gen.go:7133).
+    ///
+    /// Dispatch maps a failure to `invalid_params`, matching the Go SDK.
+    pub fn validate(&self) -> Result<(), String> {
+        // Go validates that exactly one union variant is set;
+        // the Rust enum enforces that structurally.
+        Ok(())
     }
 }
 
@@ -6174,6 +6271,17 @@ impl Default for UnstableNesSuggestion {
     }
 }
 
+impl UnstableNesSuggestion {
+    /// Go `(*UnstableNesSuggestion).Validate` (types_gen.go:8687).
+    ///
+    /// Dispatch maps a failure to `invalid_params`, matching the Go SDK.
+    pub fn validate(&self) -> Result<(), String> {
+        // Go validates that exactly one union variant is set;
+        // the Rust enum enforces that structurally.
+        Ok(())
+    }
+}
+
 impl serde::Serialize for UnstableNesSuggestion {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -6321,6 +6429,17 @@ impl Default for UnstableSessionConfigOption {
     /// Go zero value ≈ first declared variant (see deviation note above the enum).
     fn default() -> Self {
         Self::Select(Default::default())
+    }
+}
+
+impl UnstableSessionConfigOption {
+    /// Go `(*UnstableSessionConfigOption).Validate` (types_gen.go:8997).
+    ///
+    /// Dispatch maps a failure to `invalid_params`, matching the Go SDK.
+    pub fn validate(&self) -> Result<(), String> {
+        // Go validates that exactly one union variant is set;
+        // the Rust enum enforces that structurally.
+        Ok(())
     }
 }
 
