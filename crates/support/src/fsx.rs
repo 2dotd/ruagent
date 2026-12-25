@@ -1,6 +1,7 @@
 //! Port of `pkg/fsx` `collect.go`, `fs.go` (`DirectoryTree`,
-//! `CollectFilesFromTree`) and `vcs.go`. `WalkFiles` and `agentsignore.go`
-//! still live as a subset in `ruagent-tools::support::fsx`.
+//! `CollectFilesFromTree`), `vcs.go` and `agentsignore.go` (the
+//! `.agentsignore` matcher). `WalkFiles` still lives as a subset in
+//! `ruagent-tools::support::fsx`.
 //!
 //! Go takes a `context.Context`; here a [`CancellationToken`] is passed and a
 //! cancelled token yields [`Error::Cancelled`]. Go's distinct
@@ -550,6 +551,140 @@ impl VcsMatcher {
     }
 }
 
+// ---------------------------------------------------------------------------
+// agentsignore.go — `.agentsignore` protection. Go uses go-git's gitignore
+// engine; here the `ignore` crate's gitignore engine stands in (same choice
+// as `ruagent-tools::support::ignore`).
+
+pub const AGENTS_IGNORE_FILE: &str = ".agentsignore";
+
+/// Go `FindAgentsIgnore`: nearest `.agentsignore` walking up from `start_dir`.
+pub fn find_agents_ignore(start_dir: &Path) -> Option<PathBuf> {
+    let mut dir = std::path::absolute(start_dir).ok()?;
+    loop {
+        let candidate = dir.join(AGENTS_IGNORE_FILE);
+        if candidate.metadata().is_ok_and(|m| !m.is_dir()) {
+            return Some(candidate);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+/// Go `ReadAgentsIgnoreGlobs` (via `readIgnoreLines`): non-empty, non-comment
+/// trimmed lines; a missing file reads empty. Lines are read as bytes so an
+/// over-long line cannot fail the load (Go reads with `bufio.Reader.ReadString`).
+pub fn read_agents_ignore_globs(path: &Path) -> std::io::Result<Vec<String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(bytes
+            .split(|b| *b == b'\n')
+            .map(|line| String::from_utf8_lossy(line).trim().to_string())
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Go `resolveExisting`: resolve symlinks on the longest existing prefix.
+fn resolve_existing(abs: &Path) -> PathBuf {
+    if let Ok(resolved) = std::fs::canonicalize(abs) {
+        return strip_verbatim(resolved);
+    }
+    let mut dir = abs.to_path_buf();
+    let mut rest = PathBuf::new();
+    while let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) {
+        rest = Path::new(name).join(&rest);
+        dir = parent.to_path_buf();
+        if let Ok(resolved) = std::fs::canonicalize(&dir) {
+            return strip_verbatim(resolved).join(rest);
+        }
+    }
+    abs.to_path_buf()
+}
+
+/// Absolute, `.`/`..`-free path without touching the filesystem (Go
+/// `filepath.Abs` + `Clean`).
+fn lexical_abs(p: &Path) -> PathBuf {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    clean(&abs)
+}
+
+/// Go `AgentsIgnoreMatcher`: `.agentsignore` patterns of one directory tree.
+pub struct AgentsIgnoreMatcher {
+    root: PathBuf,
+    matcher: Gitignore,
+    patterns: Vec<String>,
+}
+
+impl AgentsIgnoreMatcher {
+    /// Go `NewAgentsIgnoreMatcher`: `Ok(None)` when no file or no patterns.
+    pub fn new(start_dir: &Path) -> std::io::Result<Option<Self>> {
+        let Some(path) = find_agents_ignore(start_dir) else {
+            return Ok(None);
+        };
+        let lines = read_agents_ignore_globs(&path)?;
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let root = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        // Go: EvalSymlinks(root), keeping the lexical form on failure.
+        let root = resolve(&root);
+        Ok(Some(Self::from_lines(root, lines)))
+    }
+
+    /// Build a matcher from raw lines (embedder/test hook).
+    pub fn from_lines(root: PathBuf, lines: Vec<String>) -> Self {
+        let mut builder = GitignoreBuilder::new(&root);
+        for line in &lines {
+            let _ = builder.add_line(None, line);
+        }
+        let matcher = builder.build().unwrap_or_else(|_| Gitignore::empty());
+        Self {
+            root,
+            matcher,
+            patterns: lines,
+        }
+    }
+
+    /// Go `Root`.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Go `Patterns`: a copy of the raw lines captured at construction.
+    pub fn patterns(&self) -> Vec<String> {
+        self.patterns.clone()
+    }
+
+    /// Go `Match`: the ignore file itself always matches; paths outside the
+    /// root never do. A `None` matcher (no file or no patterns) never matches.
+    pub fn matches(&self, path: &Path) -> bool {
+        let abs = resolve_existing(&lexical_abs(path));
+        let Ok(rel) = abs.strip_prefix(&self.root) else {
+            return false;
+        };
+        if rel.as_os_str().is_empty() {
+            return false;
+        }
+        if rel == Path::new(AGENTS_IGNORE_FILE) {
+            return true;
+        }
+        let is_dir = abs.is_dir();
+        self.matcher
+            .matched_path_or_any_parents(rel, is_dir)
+            .is_ignore()
+    }
+}
+
+/// Go `NewAgentsIgnoreMatcher` as a free function (name parity with Go).
+pub fn new_agents_ignore_matcher(
+    start_dir: &Path,
+) -> std::io::Result<Option<AgentsIgnoreMatcher>> {
+    AgentsIgnoreMatcher::new(start_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,5 +951,186 @@ mod tests {
         assert!(m.should_ignore(&s(&repo.join("app.log"))));
         assert!(!m.should_ignore(&s(&sibling.join("app.log"))));
         assert!(!m.should_ignore(&s(&other.join("app.log"))));
+    }
+}
+
+#[cfg(test)]
+mod agentsignore_tests {
+    // Go `pkg/fsx/agentsignore_test.go`.
+
+    use super::*;
+    use std::fs;
+
+    fn write_agents_ignore(dir: &Path, body: &str) {
+        fs::write(dir.join(AGENTS_IGNORE_FILE), body).unwrap();
+    }
+
+    // TestAgentsIgnoreAbsentIsNilAndInert. Go's nil-receiver Match/Root are
+    // inert; in Rust a `None` matcher carries no methods (never matches).
+    #[test]
+    fn agents_ignore_absent_is_nil_and_inert() {
+        let d = tempfile::tempdir().unwrap();
+        let m = AgentsIgnoreMatcher::new(d.path()).unwrap();
+        assert!(m.is_none());
+    }
+
+    // TestAgentsIgnoreWorksWithoutGitRepo
+    #[test]
+    fn agents_ignore_works_without_git_repo() {
+        let d = tempfile::tempdir().unwrap();
+        write_agents_ignore(d.path(), "secrets.env\n");
+        let m = AgentsIgnoreMatcher::new(d.path()).unwrap();
+        assert!(m.is_some(), "a .agentsignore must work outside a git repository");
+        assert!(m.unwrap().matches(&d.path().join("secrets.env")));
+    }
+
+    // TestAgentsIgnoreGitignoreSyntax
+    #[test]
+    fn agents_ignore_gitignore_syntax() {
+        let d = tempfile::tempdir().unwrap();
+        write_agents_ignore(
+            d.path(),
+            "\n# comment, ignored\nsecrets.env\n*.key\nbuild/\ndocs/**/*.draft.md\n!keep.key\n",
+        );
+        fs::create_dir_all(d.path().join("build").join("out")).unwrap();
+        fs::create_dir_all(d.path().join("sub")).unwrap();
+        fs::create_dir_all(d.path().join("docs").join("a")).unwrap();
+
+        let m = AgentsIgnoreMatcher::new(d.path()).unwrap().unwrap();
+        let cases: [(&str, bool, &str); 9] = [
+            ("secrets.env", true, "exact name"),
+            ("sub/secrets.env", true, "bare name matches at any depth"),
+            ("id.key", true, "glob"),
+            ("keep.key", false, "negation re-includes"),
+            ("build", true, "directory itself"),
+            ("build/out", true, "inside an ignored directory"),
+            ("docs/a/spec.draft.md", true, "double-star glob"),
+            ("docs/a/spec.md", false, "not matched"),
+            ("README.md", false, "unrelated file"),
+        ];
+        for (path, want, why) in cases {
+            assert_eq!(m.matches(&d.path().join(path)), want, "{path} ({why})");
+        }
+    }
+
+    // TestAgentsIgnoreHidesItself
+    #[test]
+    fn agents_ignore_hides_itself() {
+        let d = tempfile::tempdir().unwrap();
+        write_agents_ignore(d.path(), "secrets.env\n");
+        let m = AgentsIgnoreMatcher::new(d.path()).unwrap().unwrap();
+        assert!(m.matches(&d.path().join(AGENTS_IGNORE_FILE)));
+    }
+
+    // TestAgentsIgnoreFoundFromSubdirectory
+    #[test]
+    fn agents_ignore_found_from_subdirectory() {
+        let root = tempfile::tempdir().unwrap();
+        let sub = root.path().join("a").join("b");
+        fs::create_dir_all(&sub).unwrap();
+        write_agents_ignore(root.path(), "secrets.env\n");
+
+        let m = AgentsIgnoreMatcher::new(&sub).unwrap();
+        assert!(m.is_some());
+        assert!(
+            m.unwrap().matches(&root.path().join("secrets.env")),
+            "patterns anchor to the file's directory, not the start directory"
+        );
+    }
+
+    // TestAgentsIgnoreDoesNotMatchOutsideItsTree
+    #[test]
+    fn agents_ignore_does_not_match_outside_its_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        write_agents_ignore(root.path(), "secrets.env\n");
+
+        let m = AgentsIgnoreMatcher::new(root.path()).unwrap().unwrap();
+        assert!(!m.matches(&other.path().join("secrets.env")));
+    }
+
+    // TestAgentsIgnoreResolvesSymlinks
+    #[test]
+    fn agents_ignore_resolves_symlinks() {
+        let d = tempfile::tempdir().unwrap();
+        write_agents_ignore(d.path(), "secrets.env\n");
+        fs::write(d.path().join("secrets.env"), "k=v").unwrap();
+
+        let link = d.path().join("alias.txt");
+        #[cfg(unix)]
+        let link_result = std::os::unix::fs::symlink(d.path().join("secrets.env"), &link);
+        #[cfg(not(unix))]
+        let link_result = std::io::Result::Ok(());
+        if link_result.is_err() {
+            eprintln!("symlinks unavailable, skipping");
+            return;
+        }
+
+        let m = AgentsIgnoreMatcher::new(d.path()).unwrap().unwrap();
+        assert!(m.matches(&link), "a symlink to an ignored file must stay ignored");
+    }
+
+    // TestAgentsIgnoreEmptyYieldsNoMatcher
+    #[test]
+    fn agents_ignore_empty_yields_no_matcher() {
+        let d = tempfile::tempdir().unwrap();
+        write_agents_ignore(d.path(), "# just a comment\n\n   \n");
+        let m = AgentsIgnoreMatcher::new(d.path()).unwrap();
+        assert!(m.is_none());
+    }
+
+    // TestReadAgentsIgnoreGlobs
+    #[test]
+    fn read_agents_ignore_globs_cases() {
+        let d = tempfile::tempdir().unwrap();
+        write_agents_ignore(d.path(), "# comment\n\nsecrets.env\n  *.key  \n!keep.key\n");
+
+        let globs = read_agents_ignore_globs(&d.path().join(AGENTS_IGNORE_FILE)).unwrap();
+        assert_eq!(
+            globs,
+            ["secrets.env", "*.key", "!keep.key"],
+            "comments and blanks are dropped, order and negation preserved"
+        );
+    }
+
+    // TestReadAgentsIgnoreGlobsLongLine. Go additionally asserts the compiled
+    // go-git pattern count; the `ignore` crate exposes no per-line patterns,
+    // so only the lines half is ported (matcher construction covers the rest).
+    #[test]
+    fn read_agents_ignore_globs_long_line() {
+        let d = tempfile::tempdir().unwrap();
+        let long = "x".repeat(100_000);
+        write_agents_ignore(d.path(), &format!("{long}\n# comment\n\n*.log\n"));
+
+        let globs = read_agents_ignore_globs(&d.path().join(AGENTS_IGNORE_FILE)).unwrap();
+        assert_eq!(
+            globs,
+            [long.as_str(), "*.log"],
+            "an over-long line must not fail the whole load"
+        );
+    }
+
+    // TestAgentsIgnoreMatcherPatternsReturnsClone
+    #[test]
+    fn agents_ignore_matcher_patterns_returns_clone() {
+        let d = tempfile::tempdir().unwrap();
+        write_agents_ignore(d.path(), "# comment\nsecrets.env\n!public.key\n");
+        let m = AgentsIgnoreMatcher::new(d.path()).unwrap().unwrap();
+
+        let mut got = m.patterns();
+        assert_eq!(got, ["secrets.env", "!public.key"]);
+        got[0] = "mutated".to_string();
+        assert_eq!(m.patterns(), ["secrets.env", "!public.key"], "patterns() returns a copy");
+    }
+
+    // TestAgentsIgnoreMatcherRoot (Go `Root`).
+    #[test]
+    fn agents_ignore_matcher_root() {
+        let d = tempfile::tempdir().unwrap();
+        write_agents_ignore(d.path(), "secrets.env\n");
+        let m = AgentsIgnoreMatcher::new(d.path()).unwrap().unwrap();
+        // Go EvalSymlinks the file's directory; macOS tempdirs live under the
+        // /var -> /private/var symlink, so compare against the resolved form.
+        assert_eq!(m.root(), resolve(d.path()));
     }
 }
