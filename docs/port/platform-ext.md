@@ -63,10 +63,10 @@ Port of `pkg/worktree` — throwaway git worktrees for agent isolation (`.worktr
 | Go | Rust | Status |
 |---|---|---|
 | `names-generator.go` | `worktree::namesgenerator` (xorshift64* PRNG, LEFT=108/RIGHT=236 word lists) | done (committed `694d5c9`) |
-| `worktree.go` (helpers: `parsePRRef`, `validateName`, `filepath.Base`, `repoRoot`, `repoCommonDir`, `absoluteCommonDir`, `commonDirKey`, `canonicalPath`, `gitOutput`) | `worktree::mod` (Error enum, Worktree/Status, `git_run`/`git_output`, the helpers above, `lock_identity` cfg unix/other) | slice 1 — gate pending |
-| `lock_identity_unix.go` / `lock_identity_other.go` | `worktree::mod::lock_identity` (cfg-gated) | slice 1 |
-| `include.go`, `include_unix.go`, `include_other.go` | `worktree::include` (warnings budgets 20/512/64, `is_local` port, `check_ignored_paths`/`check_destination_paths` bisection, `open_directory`, `parent_traverse`, `copy_included_file` w/ O_NONBLOCK, `copy_included_files`) | written, compile check pending |
-| `worktree.go` (Create/CreatePR/Status/Remove/fetchBase/isRemote/gh/lockAdds) | `worktree::mod` | slice 2 — not started |
+| `worktree.go` (helpers: `parsePRRef`, `validateName`, `filepath.Base`, `repoRoot`, `repoCommonDir`, `absoluteCommonDir`, `commonDirKey`, `canonicalPath`, `gitOutput`) | `worktree::mod` (Error enum, Worktree/Status, `git_run`/`git_output`, the helpers above, `lock_identity` cfg unix/other) | done (committed `e8392d9`, main `8c2fca1`) |
+| `lock_identity_unix.go` / `lock_identity_other.go` | `worktree::mod::lock_identity` (cfg-gated) | done (in `e8392d9`) |
+| `include.go`, `include_unix.go`, `include_other.go` | `worktree::include` (warnings budgets 20/512/64, `is_local` port, `check_ignored_paths`/`check_destination_paths` bisection, `open_directory`, `parent_traverse`, `copy_included_file` w/ O_NONBLOCK, `copy_included_files`) | done (committed `e8392d9`, main `8c2fca1`) |
+| `worktree.go` (Create/CreatePR/Status/Remove/fetchBase/isRemote/gh/lockAdds) | `worktree::mod` (`create`/`create_pr`, `Worktree::status`/`remove`, `fetch_base`/`is_remote`/`gh_exec`/`git_exec`/`command_exists`, `CreateOptions`, `lock_adds` via `Map<String, Arc<Semaphore>>`) | done — gate GREEN (222 tests, clippy 0 warnings); commit pending |
 
 Deviations (documented in code):
 - Go's `var gitOutput` test seam (global swap + `t.Cleanup`) → fixture-scoped `#[cfg(test)] probe_override` Mutex + Drop guard; only intercepts registered dirs (Rust tests run in parallel, Go tests swap globally).
@@ -77,6 +77,11 @@ Deviations (documented in code):
 - `copy_included_file`: cap-std `File` closes on drop without surfacing `Close()` errors (Go checks them).
 - `bootstrapRepo` (Go: sync.Once template + `os.CopyFS`) → per-test `git init` — same resulting repo, no leaked statics; tempdir canonicalized first (`EvalSymlinks` analogue).
 - `git_run` checks `ctx.is_cancelled()` **before** spawn — Go's `exec.CommandContext` refuses to start an already-cancelled command (pinned by `TestCreateCancelledDuringRepoProbe`).
+- Go `CreateOption` functional options → `CreateOptions` consuming builder: `with_base` trims (Go `strings.TrimSpace`), `with_root` ignores empty, options apply in call order; default root = `get_data_dir()`.
+- Go `exec.LookPath("gh")` → minimal PATH scan `command_exists` (no Cygwin/patheXT handling; same deviation as `toolinstall::resolver::look_path`). Non-unix: any existing file counts as executable (Go resolves PATHEXT instead).
+- Go `lockAdds` returns an unlock func → `lock_adds` returns `OwnedSemaphorePermit` (drop = release); map entries persist like Go's (no cleanup on cancel).
+- Error wrapping: Go's `fmt.Errorf("prefix: %w", err)` → `wrapped()` keeps `Error::Cancelled` as-is (type fidelity for `errors.Is`) and renders everything else into `Error::Git("prefix: <msg>")`.
+- Concurrency tests: Go goroutine+channel+`time.After` → `tokio::spawn` + oneshot + `tokio::time::timeout`, same timings (200ms blocked-check, 10s completion, 2s cancellation).
 
 ### Test ledger (Go → Rust, 1:1)
 
@@ -89,7 +94,8 @@ Go `pkg/worktree` census: 57 `func Test` (+ `TestMain` harness) — `worktree_te
 | `TestRepoCommonDirCanonicalAcrossSpellings` | `worktree::tests::test_repo_common_dir_canonical_across_spellings` | done |
 | `TestRepoCommonDirFallbackTiesAliases` | `worktree::tests::test_repo_common_dir_fallback_ties_aliases` | done |
 | namesgenerator (Go has NO tests) | `worktree::namesgenerator::tests::{get_random_name_shape, get_random_name_retry_appends_digit, lists_match_go_lengths}` | additions (3) |
-| remaining 53 Go tests | — | pending slices 2–4 |
+| 22 `worktree_test.go` tests: `TestCreateWorktree`, `TestCreateWithName`, `TestCreateWithBaseBranchesFromRef`, `TestCreateWithEmptyBaseUsesHead`, `TestCreateWithInvalidBase`, `TestCreateWithRemoteBaseFetches`, `TestCreateWithRemoteBaseUpdatesTrackingRefWithoutFetchConfig`, `TestCreateFromSubfolder`, `TestCreateOutsideGitRepo`, `TestCreateRejectsUnsafeNames` (8 subcases in one loop), `TestCreateRejectsDuplicateName`, `TestStatusClean`, `TestStatusDetectsUntracked`, `TestStatusDetectsModified`, `TestStatusDetectsNewCommits`, `TestRemove`, `TestRemoveDiscardsDirtyWork`, `TestCreatePRValidatesRefBeforeGit`, `TestCreateWaitsForInflightAdd`, `TestCreateLockSharedAcrossLinkedCheckouts`, `TestLockAddsCancelsWaiter`, `TestCreateCancelledDuringRepoProbe` | `worktree::tests::*` — 1:1 ports, snake_case mirrors of the Go names (+ `git_out`/`is_random_name_shape` helpers) | done — gate GREEN |
+| remaining 31 Go tests (`include_test.go`) | — | pending batch 4 |
 
 Validation: `cargo test -p ruagent-platform-ext` + `cargo clippy -p ruagent-platform-ext --all-targets --no-deps -- -D warnings` (crate-scoped only, per manager instruction).
 

@@ -704,7 +704,6 @@ fn context_canceled() -> io::Error {
 
 /// Go `copyIncludedFiles`: returns warnings rather than failing after Git
 /// has created the checkout.
-#[allow(dead_code)] // `create` (next slice) is the production caller.
 pub(crate) async fn copy_included_files(
     ctx: &Context,
     source: &Path,
