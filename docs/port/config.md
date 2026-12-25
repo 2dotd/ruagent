@@ -17,9 +17,10 @@ Owner: `qw-g4` (parity audit). Ports docker-agent `pkg/config` (versioned schema
 | `pkg/config/v0..v15` (frozen) | `legacy::*` |
 | `pkg/config/strict.go` (unknown-key rejection) | `strict` |
 | `pkg/hooks/events` (contracts) | `hook_events` |
-| `pkg/config/hcl` | (pending audit) |
-| `pkg/config/httprelay` | (pending audit) |
+| `pkg/config/hcl` | NOT ported (production blocker; 21 tests blocked — see Tests table) |
+| `pkg/config/httprelay` | NOT ported (production blocker; 4 tests blocked — see Tests table) |
 | examples/schema round-trips | `tests/examples_schema.rs` |
+| `pkg/config/legacy` (register.go, no Go tests) | `legacy::tests` (10 Rust-side pins; Go migration tests tracked in the configload area) |
 
 ## Patterns
 
@@ -132,5 +133,22 @@ Owner: `qw-g4` (parity audit). Ports docker-agent `pkg/config` (versioned schema
 | TestEffectiveCallTimeout | `latest::lifecycle::tests::effective_call_timeout` | ported (all 4 assertions) |
 | TestToolsetMaxOutputBytesValidation | `latest::validate::tests::toolset_max_output_bytes_validation` | ported (all 7 rows; adapted: Rust derived Toolset decoder does not validate — errors surface from `Toolset::validate`/`validate_decoded`/`Config::validate`) |
 | TestToolsetMaxOutputBytesRoundTrip | `latest::flex::tests::toolset_max_output_bytes_round_trip` | ported (3 rows × json/yaml) |
+| TestDocumentedEventContracts (`pkg/hooks/events/contracts_test.go`) | `hook_events::tests::documented_event_contract_table` | adapted (Go asserts docker-agent's docs table matches `All()`; ruagent has no user-facing hooks doc, so the rendered table is pinned against a golden string transcribed from contracts.go — same drift protection for name/order/Sequential/CanBlock/FailClosed/Context/Rewrite; pre-existing `lookup_known_and_unknown` pins count=32 + flags) |
+| TestParseExamples (`examples_test.go`) | `tests/examples_schema.rs::every_example_parses_against_latest` | partial (all checks over `examples/`: parse, agents non-empty, first-agent description, harness→model, instruction/instruction_file, models provider/model skipping first_available; modelsdev catalog-ref check not portable — config has no store; the Load-level version is tracked in the configload area; root `golang_developer.yaml` keeps the lighter original checks — its `extramax` is a Load-time model composition Go's collectExamples never sees) |
+| TestParseExamplesAfterMarshalling | `tests/examples_schema.rs::examples_round_trip_through_yaml` | ported (serde_yaml round-trip equality per example) |
+| TestExamplesAgainstLiveModelsDev | — | skipped (live network; Go skips unless `CHECK_MODELS_DEV_LIVE=1`) |
+| TestHCLExamplesMatchYAML | — | blocked (HCL not ported; `.hcl` examples are not copied to testdata) |
+| TestExampleProvidersCanonical | — | blocked (needs `modelsdev.CanonicalProviderID`; ruagent-config has no platform dependency — awaiting mgr-g decision) |
+| TestLoadOpenAPIMaxOutputBytes (`schema_test.go`) | `tests/examples_schema.rs::load_openapi_max_output_bytes` | ported (all 5 rows; Go `Load(..., WithVersions(legacy.Register))` → versioned-pipeline helper + `Config::validate`) |
+| TestJsonSchemaRejectsNonPositiveContextWindow | `tests/examples_schema.rs::context_window_non_positive_rejected_via_parse` | adapted (no JSON-schema layer in Rust; the same accept/reject bounds pinned via `latest::parse` validation; all 4 rows) |
+| TestJsonSchemaWorksForExamples | — | blocked (needs agent-schema.json + a JSON-schema validator; production work) |
+| TestJsonSchemaRejectsZeroAgents | — | blocked (schema-only guard; `latest::parse` accepts empty-agents documents — no Rust equivalent without the validator) |
+| TestJsonSchemaRejectsMalformedCapabilities | — | blocked (schema typing; boolean capability coercion partially covered by `latest::flex` capabilities round-trip tests) |
+| TestJsonSchemaAcceptsAudioVideoCapabilities | — | blocked (validator) |
+| TestJsonSchemaRejectsMalformedOutputCapabilities | — | blocked (validator) |
+| TestJsonSchemaAcceptsOutputCapabilities | — | blocked (validator) |
+| TestJsonSchemaOpenAPIMaxOutputBytes | — | blocked (validator; the Load-level counterpart TestLoadOpenAPIMaxOutputBytes is ported) |
+| TestSchemaMatchesGoTypes | — | blocked (Go reflection over struct tags vs schema file; no Rust reflection equivalent) |
+| TestHCLBlockRulesCoverSchemaMaps | — | blocked (HCL not ported) |
 
-Totals (in progress): 93 Go tests ported/adapted (`latest/validate_test.go` ×21, `latest/evaluators_test.go` ×9, `latest/hooks_test.go` ×6, `latest/hooks_flexible_test.go` ×4, `latest/budget_test.go` ×9, `latest/cost_test.go` ×3, `latest/rag_test.go` ×6, `latest/capabilities_test.go` ×6, `latest/output_capabilities_test.go` ×7, `latest/description_test.go` ×1, `latest/context_size_test.go` ×5, `latest/context_window_test.go` ×1, `latest/stream_idle_timeout_test.go` ×4, `latest/routing_test.go` ×3, `latest/redact_secrets_test.go` ×2, `latest/unload_test.go` ×1, `latest/auto_injected_identity_test.go` ×1, `latest/expand_env_test.go` ×1, `latest/lifecycle_test.go` ×1, `latest/openapi_output_test.go` ×2). Remaining: `pkg/config/hcl` (21), `pkg/config/httprelay` (4), `pkg/hooks/events` (1), legacy, examples-schema mapping.
+Totals (in progress): 98 Go tests ported/adapted (`latest/*` ×93 as listed above, `pkg/hooks/events` ×1, `examples_test.go` ×2, `schema_test.go` ×2). Blocked on production ports or awaiting mgr-g decisions: `pkg/config/hcl` (21 — HCL production not ported), `pkg/config/httprelay` (4 — production not ported), `examples_test.go` ×2 (HCL-match, canonical-providers), `schema_test.go` ×9 (agent-schema.json + JSON-schema validator), `examples_test.go` ×1 skipped (live models.dev, same as Go default). `pkg/config/legacy` has no Go tests; `legacy::tests` (10) pins the document-based port and the Go migration/versions tests are tracked in the configload area.

@@ -198,4 +198,74 @@ mod tests {
         assert!(lookup("nope").is_none());
         assert_eq!(all().count(), 32);
     }
+
+    // Adapted port of Go TestDocumentedEventContracts
+    // (pkg/hooks/events/contracts_test.go). Go renders the table below from
+    // `All()` and asserts docs/configuration/hooks/index.md contains it, so
+    // contract changes force a docs update. ruagent has no user-facing hooks
+    // doc to sync, so the same drift protection is pinned against a golden
+    // string transcribed from Go's contracts.go: any change to a contract
+    // name, order, or the Sequential/CanBlock/FailClosed/Context/Rewrite
+    // flags breaks this test.
+    #[test]
+    fn documented_event_contract_table() {
+        let mut table =
+            String::from("| Event | Execution | Can block | Failure default | Context | Rewrite |\n| --- | --- | --- | --- | --- | --- |\n");
+        for c in all() {
+            let execution = if c.sequential() { "sequential" } else { "parallel" };
+            let block = if c.can_block { "yes" } else { "no" };
+            let failure = if c.fail_closed { "block" } else { "warn" };
+            let context = if c.context { "yes" } else { "no" };
+            let rewrite = match c.rewrite {
+                Rewrite::None => "—",
+                Rewrite::ToolInput => "tool input",
+                Rewrite::Messages => "messages",
+                Rewrite::ToolResponse => "tool response",
+            };
+            table.push_str(&format!(
+                "| `{}` | {execution} | {block} | {failure} | {context} | {rewrite} |\n",
+                c.name
+            ));
+        }
+        assert_eq!(table, GO_CONTRACT_TABLE);
+    }
+
+    /// The event-contract table Go's docs/configuration/hooks/index.md must
+    /// contain (rendered from contracts.go, in `All()` order).
+    const GO_CONTRACT_TABLE: &str = "\
+| Event | Execution | Can block | Failure default | Context | Rewrite |
+| --- | --- | --- | --- | --- | --- |
+| `pre_tool_use` | sequential | yes | block | no | tool input |
+| `post_tool_use` | parallel | yes | warn | no | — |
+| `permission_request` | parallel | yes | warn | no | — |
+| `session_start` | parallel | no | warn | yes | — |
+| `user_prompt_submit` | parallel | yes | warn | yes | — |
+| `user_steering_messages_submit` | parallel | yes | warn | yes | — |
+| `user_followup_submit` | parallel | yes | warn | yes | — |
+| `turn_start` | parallel | no | warn | yes | — |
+| `turn_end` | parallel | no | warn | no | — |
+| `before_llm_call` | sequential | yes | warn | no | messages |
+| `after_llm_call` | parallel | no | warn | no | — |
+| `session_end` | parallel | no | warn | no | — |
+| `pre_compact` | parallel | yes | warn | yes | — |
+| `subagent_stop` | parallel | no | warn | no | — |
+| `on_user_input` | parallel | no | warn | no | — |
+| `stop` | parallel | no | warn | no | — |
+| `notification` | parallel | no | warn | no | — |
+| `on_error` | parallel | no | warn | no | — |
+| `on_max_iterations` | parallel | no | warn | no | — |
+| `on_agent_switch` | parallel | no | warn | no | — |
+| `on_session_resume` | parallel | no | warn | no | — |
+| `on_tool_approval_decision` | parallel | no | warn | no | — |
+| `before_compaction` | parallel | yes | warn | no | — |
+| `after_compaction` | parallel | no | warn | no | — |
+| `tool_response_transform` | sequential | no | warn | no | tool response |
+| `tool_input_transform` | sequential | yes | warn | no | tool input |
+| `tool_guard` | parallel | yes | block | no | — |
+| `worktree_create` | parallel | yes | warn | yes | — |
+| `before_agent_run` | parallel | yes | block | no | — |
+| `after_agent_complete` | parallel | yes | block | no | — |
+| `skill_content_guard` | parallel | yes | block | no | — |
+| `prompt_file_guard` | parallel | yes | block | no | — |
+";
 }
