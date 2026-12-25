@@ -10,6 +10,7 @@ ruagent-support.workspace = true
 ruagent-config.workspace = true
 ruagent-hooks.workspace = true
 ruagent-tools.workspace = true
+ruagent-platform.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true

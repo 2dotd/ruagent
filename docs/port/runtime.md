@@ -18,6 +18,7 @@ Deps: core, support, config, hooks, tools. Not yet wired: `crates/tools`, `crate
 | `pkg/modelerrors`, `pkg/backoff` | `modelerrors` → adapter over `ruagent_support` (+ core `Error::Status`, `wrap`, `overflow_kind_of`) | done |
 | `pkg/runtime/event.go`, `event_registry.go` | `runtime::event` | done, **frozen** |
 | `pkg/runtime/streaming.go`, `xml_tool_calls.go` | `runtime::streaming` | done |
+| `pkg/runtime/modelcatalog` | `runtime::modelcatalog` | wire types (`ModelChoice`, `SessionModelsResponse`) + pure helpers (`DecorateModelChoices`, `isEmbeddingModel`, `mapModelsDevProvider`, `deliverableInputModalities`) done; `Catalog`/`Config`/`Store`/`AvailableModels` + gateway/DMR discovery deferred (see Seams) |
 | `pkg/runtime/resume.go`, `toolexec.ResumeRequest` | `runtime::resume` | done |
 | `pkg/runtime/runtime.go` `Runtime` interface | `runtime::Runtime` trait | done, **frozen** |
 | `runtime.go` `LocalRuntime`, `NewLocalRuntime`, Opts; `startup_info.go`; `persistence.go`; `pause.go`; `pricing.ComputeMessageCost` | `runtime::local` (`LocalRuntime::builder(team)…build()`) | done (subset, see Deviations) |
@@ -76,6 +77,7 @@ Error texts: `ERR_UNSUPPORTED` "operation not supported by this runtime", "steer
 - `toolexec::PermissionChecker` + `SimpleChecker` (exact and trailing-`*` names only; argument patterns ask, fail-safe). Adapter over `ruagent_tools::permissions::Checker` pending.
 - `local::ModelStore` / `ModelDefinition` / `ModelCost` stand in for `modelsdev`.
 - Toolset lifecycle (`StartableToolSet`, statuses, restart) from `ruagent_tools` not wired yet: `restart_toolset` errors, `ToolsetInfo` counts listed tools.
+- `runtime::modelcatalog` defers Go's `Catalog` (AvailableModels, buildCatalogChoices, populateCatalogMetadata, applyCatalogMetadata, getAvailableProviders, applyConfiguredContextWindow) and `discovery_cache`/`dmr_models`/`gateway_models`: blocked on `modelsdev::Database`, `modelsdev::Model::{Family, Cost}` (ru-model/ru-platform owns modelsdev) and `config::DiscoveryAvailableProviders` (ru-config). The `Config`/`Store` traits and discovery caches land with those pieces; `DecorateModelChoices` (the part the server/TUI pickers consume today) is ported.
 
 ## Deviations
 
@@ -83,6 +85,8 @@ Error texts: `ERR_UNSUPPORTED` "operation not supported by this runtime", "steer
 - `fork_session(&Session, usize)`: Go's nil-parent error is unrepresentable (the reference is always a valid `&Session`); an empty-item clone error is likewise impossible (`Item::default` stands in for Go's error branch).
 - Title recall filtering (`chat.Message.Recall`) deferred with the field itself (core is out of the runtime port's edit scope).
 - Store not-found errors carry the id in the message; `session::store::is_not_found` classifies them (Go's `errors.Is(ErrNotFound)`).
+- `SessionModelsResponse.models`: Go emits `null` for a nil slice, the Rust port emits `[]` (empty `Vec`).
+- `deliverable_input_modalities` compares with `eq_ignore_ascii_case` instead of Go's Unicode `strings.EqualFold` (modalities are ASCII).
 - Agent parents are `Weak` (Arc graph).
 - Core has no Media, OpenAIResponse, ProviderState, ThoughtSignature, ServerFallback, UsageAttempts, RetryOf; streaming, fallback and recordAssistantMessage skip them.
 - Loop: no routing, harnesses, response cache, durable run records, budgets, structured output, MCP apps, plan/toolset subscriptions, reprobe, per-tool model override, telemetry/OTel.
@@ -94,7 +98,7 @@ Error texts: `ERR_UNSUPPORTED` "operation not supported by this runtime", "steer
 - Cancellation during a tool batch: like Go, the stream's reason stays the last turn's ("continue") because the loop exits at the next cancellation check.
 - **clippy/fmt**: `cargo clippy -p ruagent-runtime --all-targets` is clean for every file touched by the session-title wave; pre-existing warnings remain in `modelpicker.rs`, `runtime/event.rs`, `runtime/fallback.rs`, `toolexec/permissions.rs`, `testutil.rs` (and one pre-existing `MutexGuard`-across-await in `sessiontitle.rs` tests).
 
-## Test ledger (257 passing)
+## Test ledger (275 passing)
 
 Gate rule (coordinator): for every ported Go `_test.go`, count the `func Test`s
 (and table subcases) and list the matching Rust tests below; a module with
@@ -124,6 +128,10 @@ fewer tests than Go is not done.
 | toolapproval_test.go | toolapproval.rs | ported |
 | sessiontitle/generator_test.go | sessiontitle.rs | ported except clone-option and image-output cases |
 | modelpicker/search_test.go | modelpicker.rs | ported + unicode |
+| model_switcher_test.go: TestDecorateModelChoices (1 func, 8 subtests) | runtime/modelcatalog.rs: decorate_default_marked_current_when_no_override_is_set, decorate_override_matching_a_known_choice_marks_it_current, decorate_synthesizes_choice_for_inline_override_not_in_list, decorate_appends_custom_refs_from_session_history, decorate_does_not_duplicate_custom_ref_already_in_list, decorate_non_provider_override_does_not_synthesize_a_fabricated_choice, decorate_custom_ref_matching_the_active_override_is_marked_current, decorate_does_not_mutate_the_input_slice; + 4 edge cases (decorate_dedupes_repeated_custom_refs, decorate_rewrites_stale_is_current_flags, decorate_multi_slash_ref_cuts_at_first_slash, decorate_ref_matching_is_case_sensitive) | 1:1 (8/8 subtests) + edge |
+| catalog_test.go: TestIsEmbeddingModel (10 cases), TestMapModelsDevProvider (8 cases), TestCatalogMetadata_OmitsUnsupportedInputModalities | runtime/modelcatalog.rs: is_embedding_model_table, map_models_dev_provider_table, deliverable_input_modalities_filters_unsupported (infer drops video; google untouched; unknown provider zero-metadata; source never mutated) | 1:1; metadata-application part deferred (modelsdev::Model lacks Family/Cost) |
+| catalog_test.go: TestGetAvailableProviders ×4, TestBuildCatalogChoices ×5; dmr_models_test.go (12 funcs); gateway_models_test.go (15 funcs) | — | deferred: modelsdev lacks Database/Family/Cost (ru-model), config lacks DiscoveryAvailableProviders (ru-config); discovery caches ride along (see Seams) |
+| (wire format; Go tests it server-side) | runtime/modelcatalog.rs: model_choice_wire_format_matches_go_json_tags, model_choice_roundtrips_go_shaped_json, session_models_response_wire_format | extra: pins Go json tags (name/ref always, omitempty rest) for GET /api/sessions/:id/models |
 | plans/service_test.go, json_test.go | plans.rs (9): list/sort/metadata, get+create+errors, content cap, update preserve/conflict/force, set_status+delete, export (no-replace, force, dir, temp cleanup), concurrent single winner, publish_no_replace, JSON shapes | ported; symlink cases not ported (Windows dev box) |
 | tools/builtin/agent/*_test.go | - | deferred (see mapping) |
 | hooks wiring | runtime/hooks_executor.rs (3) | adapter mapping + no-hooks agent |

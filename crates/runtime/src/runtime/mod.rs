@@ -9,6 +9,7 @@ pub mod hooks_executor;
 pub mod local;
 pub mod loop_steps;
 pub mod message_queue;
+pub mod modelcatalog;
 pub mod resume;
 pub mod run_loop;
 pub mod session_compaction;
