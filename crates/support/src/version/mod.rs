@@ -12,3 +12,21 @@ pub const COMMIT: &str = match option_env!("RUAGENT_COMMIT") {
     Some(c) => c,
     None => "unknown",
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_defaults_or_injected_values_are_non_empty() {
+        assert_eq!(APP_NAME, "ruagent");
+        assert!(!VERSION.is_empty());
+        assert!(!COMMIT.is_empty());
+        if option_env!("RUAGENT_VERSION").is_none() {
+            assert_eq!(VERSION, "dev");
+        }
+        if option_env!("RUAGENT_COMMIT").is_none() {
+            assert_eq!(COMMIT, "unknown");
+        }
+    }
+}

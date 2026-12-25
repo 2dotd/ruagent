@@ -22,11 +22,9 @@ fn examples() -> Vec<PathBuf> {
     v
 }
 
+/// Go-equivalent entry point: strict decode (merge keys resolved) + validate.
 fn parse(path: &Path) -> Result<Config, String> {
-    let mut val: serde_yaml::Value =
-        serde_yaml::from_str(&fs::read_to_string(path).unwrap()).map_err(|e| e.to_string())?;
-    val.apply_merge().map_err(|e| e.to_string())?;
-    serde_yaml::from_value(val).map_err(|e| e.to_string())
+    ruagent_config::latest::parse(&fs::read(path).unwrap()).map_err(|e| e.to_string())
 }
 
 #[test]

@@ -54,7 +54,7 @@ def first_error(log, n=3):
 
 
 def main():
-    rows = list(csv.DictReader(open(f"{R}/matrix.tsv"), delimiter="\t"))
+    rows = sorted(csv.DictReader(open(f"{R}/matrix.tsv"), delimiter="\t"), key=lambda r: r["crate"])
     cov = coverage()
     ok = lambda rc: "✅" if rc == "0" else "❌"
     lines = [

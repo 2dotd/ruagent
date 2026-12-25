@@ -3055,6 +3055,7 @@ dependencies = [
  "fs4",
  "futures",
  "hex",
+ "libc",
  "opentelemetry",
  "pretty_assertions",
  "rand 0.8.8",

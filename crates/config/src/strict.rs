@@ -41,7 +41,12 @@ pub fn unknown_field_message(path: &str) -> String {
 }
 
 /// Decodes `value` into `T`, failing on the first unknown key unless lenient.
-pub fn from_value<T: DeserializeOwned>(value: serde_yaml::Value) -> Result<T, serde_yaml::Error> {
+/// Merge keys are resolved here too, so custom deserializers reached through a
+/// plain `serde_yaml::from_str` (no [`parse_document`]) still accept `<<`.
+pub fn from_value<T: DeserializeOwned>(
+    mut value: serde_yaml::Value,
+) -> Result<T, serde_yaml::Error> {
+    value.apply_merge()?;
     let mut unknown: Option<String> = None;
     let out: T = serde_ignored::deserialize(value, |path| {
         if unknown.is_none() {

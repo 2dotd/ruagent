@@ -22,6 +22,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 bytes = "1"
 # ru-platform-b (attachment, desktop, hubauth, telemetry, js, …)
 regex = "1"
+# ru-cli (userconfig)
+libc = "0.2"
 base64 = "0.22"
 sha2 = "0.10"
 hex = "0.4"

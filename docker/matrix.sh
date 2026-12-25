@@ -6,8 +6,13 @@ set -u
 cd /work
 mkdir -p reports/matrix
 OUT=reports/matrix.tsv
-printf 'crate\tfmt_rc\tclippy_rc\ttest_rc\n' > "$OUT"
 CRATES="${CRATE:-$(for d in crates/*/; do sed -n 's/^name *= *"\(.*\)"/\1/p' "$d/Cargo.toml" | head -1; done)}"
+# Partial run (CRATE=…): keep the other crates' previous rows; their rows are re-appended below.
+PREV=$(mktemp)
+[ -n "${CRATE:-}" ] && [ -f "$OUT" ] && tail -n +2 "$OUT" > "$PREV"
+printf 'crate\tfmt_rc\tclippy_rc\ttest_rc\n' > "$OUT"
+for c in $CRATES; do grep -v "^$c	" "$PREV" > "$PREV.n"; mv "$PREV.n" "$PREV"; done
+cat "$PREV" >> "$OUT"
 for c in $CRATES; do
   L=reports/matrix/$c
   cargo fmt -p "$c" -- --check > "$L.fmt.log" 2>&1; f=$?

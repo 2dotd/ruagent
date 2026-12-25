@@ -78,3 +78,16 @@ fn examples_round_trip_through_yaml() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Callers that bypass `latest::parse` and use serde_yaml directly must still
+/// get merge keys resolved inside agents (ru-qa-unit itest).
+#[test]
+fn merge_keys_resolved_via_plain_serde_yaml() {
+    let data = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/examples/yaml-anchors.yaml"),
+    )
+    .unwrap();
+    let cfg: ruagent_config::latest::Config = serde_yaml::from_str(&data).unwrap();
+    assert!(cfg.agents.lookup("documenter").is_some());
+}

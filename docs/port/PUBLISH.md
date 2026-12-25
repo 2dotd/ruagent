@@ -21,6 +21,13 @@ Order: support → core → config → platform → fake → model → platform-
 | Crate | Commit | Tests |
 |---|---|---|
 | core (+ workspace, docs) | `da2ba70` | 28 |
+| core contracts update | `ffaa0ca` | 54 |
+| support | `2a73b4c` | 102 |
+| chore(workspace): serde_json preserve_order, PORTING | `5274345` | — |
+| config | `29cc56d` | 17 (workspace clean-clone: 173) |
+
+Commits `d4c51c3`..`1ae52fe` were pushed outside ru-git. They contain `crates/runtime/target/**` (568 MB), and that cleanup belongs to `hl-34f89615`.
+**Status: HOLD** (2026-12-25) until RESUME. New rule: reject any staged `target/` path and check the staged size before committing.
 
 ## Dry-run gate (2026-12-24)
 
