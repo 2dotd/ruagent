@@ -19,6 +19,7 @@ pub mod paths;
 pub mod programresume;
 pub mod programstatus;
 pub mod reference;
+pub mod runregistry;
 pub mod safety;
 pub mod shellpath;
 pub mod sqliteutil;
