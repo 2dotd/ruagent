@@ -7,7 +7,7 @@ Validation gate: `cargo test -p ruagent-app` + `cargo clippy -p ruagent-app --al
 
 | Go source | Rust module | Status |
 |---|---|---|
-| `app.go` (App, New, opts, Start, send/subscribe/fanout/throttle, Run/Retry/RunWithMessage, forwardRunStreamEvents, NewSession/ReplaceSession, reEmitStartupInfo/pumpToEvents, RunBangCommand, Steer/FollowUp queueing, TogglePause, ResumeElicitation, permissions, attached files, compact, title flow, transcript/export hooks) | `src/app.rs` | **minimal slice written** (mgr-a directive 2026-12-26): `App` struct, `new`/`start`/`send_event`/`subscribe_with`/`subscribe_reliable`, `Channel` bus (cap 128), throttle (50ms)+`merge_events`+fan-out threads, `retire_events`, `begin_operation`/`is_current_operation`, `startup_input`, `Opt` enum (FirstMessage/FirstMessageAttachment/ExitAfterFirstResponse/QueuedMessages/ReadOnly). Run/session-lifecycle methods are the next slices |
+| `app.go` (App, New, opts, Start, send/subscribe/fanout/throttle, Run/Retry/RunWithMessage, forwardRunStreamEvents, NewSession/ReplaceSession, reEmitStartupInfo/pumpToEvents, RunBangCommand, Steer/FollowUp queueing, TogglePause, ResumeElicitation, permissions, attached files, compact, title flow, transcript/export hooks) | `src/app.rs` | **minimal slice written** (mgr-a directive 2026-12-26): `App` struct, `new`/`start`/`send_event`/`subscribe_with`/`subscribe_reliable`, `Channel` bus (cap 128), throttle (50ms)+`merge_events`+fan-out threads, `retire_events`, `begin_operation`/`is_current_operation`, `startup_input`, `Opt` enum (FirstMessage/FirstMessageAttachment/ExitAfterFirstResponse/QueuedMessages/ReadOnly). **`replace_session` landed** (retire + session swap via `RwLock` + first-message clear via `Mutex`; `apply_session_model_overrides`/`re_emit_startup_info` PENDING). Run/session-lifecycle methods (Run/Retry/RunWithMessage/queues/title/bang/permissions/compact) are the next slices |
 | `app_test.go` (`mockRuntime`) | `src/mock.rs` | ported (frozen-trait surface only; skills/MCP/thinking/model-catalog/elicitation methods absent — PENDING #2) |
 | `app.go` (`WithStreamGuard` opt, `acquireStreamGuard`) | `src/stream_guard.rs` | ported (lock/unlock redesign — see DEVIATIONS) |
 | `event_generation.go` (RetireEvents, IsEventGeneration, eventContext, ensureEventContext, stampEvent, generationOf, cancelRetiredElicitation) | `src/app.rs` + `src/bus.rs` | ported (bus half in `bus.rs`; App half in `app.rs`: `retire_events`, `is_event_generation`, `event_context`/`generation_of`, `cancel_retired_elicitation`; CancelElicitations/RetireBackgroundEvents steps skipped — trait lacks them, PENDING #2) |
@@ -126,6 +126,15 @@ method + impls), `fork_session`/`branch_session` + `generate_fork_title`/
     `SessionTitle` (`mapped:<title>`) since Rust mappers must return `Option<Event>`.
     `runtime.SessionTitle(...)` has no constructor in the runtime crate yet — tests build the
     variant directly.
+- **Slice test seams (2026-12-26)**: `throttle_duration` became `throttle_duration_ms`
+  (`AtomicU64`) so `fanout_test.go`'s port can shorten it through the shared `Arc<App>`;
+  `event_context`/`start_fanout` are `pub(crate)`; `Channel::len` + `App::bus_pending`
+  (`#[cfg(test)]`) and `BestEffortBuffer::snapshot` mirror Go's direct inspection of
+  `a.events` / subscriber channels. Shared helpers (`Gate`/`wait_until`/`new_app`/
+  `test_session`/`WAIT`) live in `src/tests/support.rs`. `ReplaceSession` swaps the
+  session behind an `RwLock` and clears `first_message` behind a `Mutex` (the App is
+  shared through `Arc`); the Go `a.cancel` run-cancel, model-override and startup
+  re-emit steps are skipped (PENDING).
 
 ## Test map (Go `_test.go` → Rust)
 
@@ -135,10 +144,10 @@ Status reflects the tree as of 2026-12-25: module-internal unit tests exist inli
 | Go test file | Rust location | Status |
 |---|---|---|
 | `subscriber_test.go` | inline in `src/subscriber.rs` | ported inline — `TestEventQueueWakeupAndDrain` → `queue_wakeup_and_drain` (1/1); EventQueue/BestEffortBuffer unit cases also inline |
-| `operation_test.go` | `src/tests/operation.rs` | NOT YET WRITTEN (bus envelope unit cases exist inline in `bus.rs`) |
+| `operation_test.go` | `src/tests/operation.rs` | **ported (1 test)** — `TestOperationIdentity`; the `operationEvent` tag rides the `bus::Stamped` envelope (PENDING #1), bus unit cases inline in `bus.rs` |
 | `merge_events_test.go` | inline in `src/eventmerge.rs` | ported inline (4 tests) |
-| `fanout_test.go` | `src/tests/fanout.rs` | NOT YET WRITTEN (needs `app.rs`) |
-| `event_generation_test.go` | `src/tests/event_generation.rs` | NOT YET WRITTEN; 3 cases will need trait methods (PENDING #2) |
+| `fanout_test.go` | `src/tests/fanout.rs` | **ported (2 tests)** — turn-boundary evicts pending delta + droppable dropped on overflow; `BestEffortBuffer::snapshot` seam, `throttle_duration_ms` shortened through `Arc<App>` |
+| `event_generation_test.go` | `src/tests/event_generation.rs` | **4/7 ported** — replacement discards old throttled content + late stop; retire discards raw + throttled; routing retains origin across a retirement race; retired elicitation cancelled not delivered. 3 cases (detached callbacks keep origin, canceled detached accounting, retire cancels elicitations) need trait hooks (PENDING #2) |
 | `reliable_subscriber_test.go` | `src/tests/reliable_subscriber.rs` | **ported (4 tests + cancel-owner subtests)** — `New`/`Start`/`SubscribeReliable`/`sendEvent` + `MockRuntime`; synctest replaced by `Gate`/`wait_until`/per-event witness sync (DEVIATIONS) |
 | `event_lifecycle_test.go` | `src/tests/event_lifecycle.rs` | NOT YET WRITTEN (needs `app.rs`) |
 | `app_test.go` | `src/tests/app.rs` | NOT YET WRITTEN (needs `app.rs` + mock runtime); stream-guard/release-handle cases exist inline in `stream_guard.rs` |
@@ -157,8 +166,8 @@ Go's `synctest` has no Rust equivalent; tests use real async with bounded waits
 
 ## Test counts
 
-Gate green 2026-12-25 (`cargo test --offline -p ruagent-app` + `cargo clippy --offline
--p ruagent-app --all-targets`, zero warnings):
+Gate green 2026-12-26 (`cargo test --offline -p ruagent-app` + `cargo clippy --offline
+-p ruagent-app --all-targets --no-deps -- -D warnings`, zero warnings):
 
 | Module | Tests |
 |---|---|
@@ -169,7 +178,11 @@ Gate green 2026-12-25 (`cargo test --offline -p ruagent-app` + `cargo clippy --o
 | `undo.rs` | 3 |
 | `side_query.rs` | 1 |
 | `transcript.rs` | 8 (all of `transcript_test.go`, golden-file asserted) |
-| **total** | **27 passed, 0 failed** |
+| `tests/reliable_subscriber.rs` | 5 (4 `reliable_subscriber_test.go` ports + cancel-owner subtest) |
+| `tests/operation.rs` | 1 (`TestOperationIdentity`) |
+| `tests/event_generation.rs` | 4 (of 7; 3 blocked on PENDING #2) |
+| `tests/fanout.rs` | 2 (all of `fanout_test.go`) |
+| **total** | **39 passed, 0 failed** |
 
 ## Coordinator messages
 
@@ -190,3 +203,10 @@ Gate green 2026-12-25 (`cargo test --offline -p ruagent-app` + `cargo clippy --o
   Not a git op; `Cargo.lock` change is for mgr-a to commit. Also observed transient reds
   from other agents' in-flight edits (`crates/model` base64, `crates/tools` E0716,
   `crates/support` libc) — all cleared within minutes on retry.
+- 2026-12-26: READY sent for the `operation`/`fanout`/`event_generation` slice +
+  `ReplaceSession` — 39-test green gate, clippy clean; mgr-a committed `c29ecf4`.
+  Ledger counts/rows updated here (mgr-a noted the ledger had no diff at her commit
+  time — this edit lands the 27→39 counts + the three test-map rows + the new
+  DEVIATIONS bullet). event_generation tests 4/5/6 stay PENDING #2 (frozen Runtime
+  trait hooks: `OnBackgroundEventWithContext`/`OnElicitationRequestWithContext`/
+  `CancelElicitations`).
