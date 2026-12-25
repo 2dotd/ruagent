@@ -9,7 +9,8 @@ Frozen inputs: `ruagent_runtime::runtime::{Event, Runtime}` (docs/port/runtime.m
 | Go | Rust | Status |
 |---|---|---|
 | `pkg/api/types.go` | `api` | ported (wire types + 12 round-trip tests) |
-| `pkg/server` `server.go` (routes, handlers, auth/security middleware) | `server::{routes, handlers, security}` | in progress (security: url/mime/csrf ports underway) |
+| `pkg/server` `server.go` (routes, handlers, auth/security middleware) | `server::{routes, handlers, security}` | in progress (security: url/mime/csrf/middleware + tests ported; routes/handlers todo) |
+| `pkg/httpsec` | `ruagent_support::httpsec` (qw-c3) | NOT owned here — coordinator decision: `LoopbackHost`/`ValidateListenerAuth`/`BearerAuth`/`ParseOrigins` come from `ruagent_support`; the routes/listen modules wire them through a seam |
 | `pkg/server` `session_manager.go`, `session_release.go` | `server::session_manager` | todo (blocked on runtime APIs — seam traits planned) |
 | `pkg/server` `idempotency.go` | `server::idempotency` | ported (3 Go tests 1:1 + 4 edge cases = 7) |
 | `pkg/server` `eventlog.go` (per-session sequenced event log + replay) | `server::eventlog` | ported (12 tests) |
@@ -64,11 +65,15 @@ Under `/api` (auth token + security middleware; `requireJSON` on bodies):
 
 - `source_loader`: Go stores the `error` value; `configload::Error` is not `Clone`, so the rendered text is kept and re-rendered via `Error::Message` (round-trips exactly for message errors).
 - `source_loader`: Go `TestTeamloaderAdoptsEncryptedConfigThroughSourceLoader` is pending the teamloader `LoadWithConfig` seam (ru-teamloader has not landed it); the decorator-side capability passthrough is covered by `loader_forwards_encrypted_config` + `encrypted_config_follows_refresh` + `encrypted_config_absent`.
+- `security/url`: faithful `net/url` port. Non-UTF-8 host bytes are representable internally but `parse_host` (String wrapper) fails closed; `parse_host_bytes` keeps the raw bytes for the byte-exact Origin==Host comparison (Go semantics). netip error texts are approximations; zoned IPv6 literals (`fe80::1%eth0`) are rejected (Go accepts zones in `ParseIP`, but docker-agent never feeds them and `httpsec.LoopbackHost` rejects zones via its own checks).
+- `security/mime`: full `ParseMediaType`/`FormatMediaType` port, every output cross-verified empirically against go1.26.1. Boundary deviation: Go operates on bytes, so non-UTF-8 parameters pass through lossily; the Rust port takes `&str` (UTF-8 by construction) and is lossy only at that boundary. `ContentLength = -1` (Go test's "unknown length" case) is not reproduced — `requireJSON` never reads the body, so the decision is identical.
+- `security` middleware: non-UTF-8 `Host` header reads as absent (fail-closed); Go's transport rejects such Host headers earlier with 400 (`httpguts.ValidHostHeader`), so reachable-request decisions are unchanged. `localhost` comparison is ASCII-insensitive (Go `strings.EqualFold` is Unicode-aware; non-ASCII "localhost" variants are not a realistic Host-header vector). echo's `DefaultHTTPErrorHandler` shape is reproduced: `{"message": msg}` JSON, and HEAD → status with no body (echo Issue #608).
+- axum layer order: the LAST `.layer()` is the outermost service (runs first). Pinned by `cross_origin_routes_force_post_check` (attacker origin + valid bearer must be 403, not 401 — CSRF before bearer, matching Go's middleware order).
 
 ## 6. Test ledger
 
 `pkg/api` has no Go tests; `api::tests` (12) are new round-trip/omitempty tests built from the Go tags.
-Ported so far (all verified with `cargo test --offline -p ruagent-server`, 42 passing total):
+Ported so far (all verified with `cargo test --offline -p ruagent-server`, 78 passing total):
 
 | Module | Rust tests | Go source |
 |---|---|---|
@@ -76,5 +81,12 @@ Ported so far (all verified with `cargo test --offline -p ruagent-server`, 42 pa
 | `eventlog` | 12 | `eventlog_test.go` (11 Go tests → 12 Rust) |
 | `idempotency` | 7 | `idempotency_test.go` (3) + 4 edge cases |
 | `source_loader` | 11 | `source_loader_test.go` (11 of 12; 1 pending teamloader seam) |
+| `security::url` | 11 | `net/url` (no Go tests ported; matrix built from `url_test.go` cases + empirical go1.26.1 cross-checks) |
+| `security::mime` | 11 | `mime` (no Go tests ported; every case cross-verified against real go1.26.1 output) |
+| `security::csrf` | 7 | `net/http/csrf.go` Check logic + `security_test.go` browser-mutation matrix at Check level |
+| `security` (middleware) | 7 | `security_test.go` (TestServerBrowserMutations 10, TestServerCrossOriginRoutes 11, TestServerJSONContentType 11, TestServerBearerAuthentication 4+ — driven through stub axum routers) |
+
+`pkg/httpsec` test matrices (TestLoopbackHost 21, TestValidateListenerAuth 8, TestBearerAuth 5,
+TestParseOrigins 14 = 48 Go cases) belong to qw-c3's `ruagent_support::httpsec` port, not here.
 
 Go packages still to ledger: server (262), runtime/remote (55), chatserver (75), mcp (25), runtime/wire (6).
