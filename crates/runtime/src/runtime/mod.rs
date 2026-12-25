@@ -12,6 +12,7 @@ pub mod loop_steps;
 pub mod mcp;
 pub mod message_queue;
 pub mod modelcatalog;
+pub mod payload;
 pub mod resume;
 pub mod run_loop;
 pub mod session_compaction;
