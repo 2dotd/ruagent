@@ -261,6 +261,7 @@ pub fn bool_ptr(v: bool) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::latest::{Agents, Duration};
     use serde_json::json;
 
     #[test]
@@ -274,5 +275,136 @@ mod tests {
         assert_eq!(context_size_from_provider_opts(&m(json!(u64::MAX))), 0);
         assert_eq!(context_size_from_provider_opts(&m(json!(true))), 0);
         assert_eq!(context_size_from_provider_opts(&BTreeMap::new()), 0);
+    }
+
+    // ------------------------------------------------------------------
+    // Budget validation (Go pkg/config/latest/budget_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestBudgetConfigValidate (all 6 rows).
+    #[test]
+    fn budget_config_validate() {
+        let cases: Vec<(Option<BudgetConfig>, &str)> = vec![
+            (None, ""),
+            (Some(BudgetConfig::default()), ""),
+            (
+                Some(BudgetConfig {
+                    max_cost: 0.5,
+                    max_tokens: 100000,
+                    max_time: Duration(GoDuration::from_secs(10 * 60)),
+                }),
+                "",
+            ),
+            (Some(BudgetConfig { max_cost: -1.0, ..Default::default() }), "max_cost must not be negative"),
+            (Some(BudgetConfig { max_tokens: -5, ..Default::default() }), "max_tokens must not be negative"),
+            (
+                Some(BudgetConfig {
+                    max_time: Duration(GoDuration::from_secs(-1)),
+                    ..Default::default()
+                }),
+                "max_time must not be negative",
+            ),
+        ];
+        for (i, (budget, want)) in cases.iter().enumerate() {
+            let err = BudgetConfig::validate(budget.as_ref()).err();
+            if want.is_empty() {
+                assert!(err.is_none(), "case {i}: unexpected {err:?}");
+            } else {
+                let e = err.unwrap_or_else(|| panic!("case {i}: expected error"));
+                assert!(e.contains(want), "case {i}: {e:?} lacks {want:?}");
+            }
+        }
+    }
+
+    /// Port of Go TestConfigValidateRejectsNegativeBudget.
+    #[test]
+    fn config_validate_rejects_negative_budget() {
+        let cfg = Config {
+            agents: Agents(vec![AgentConfig {
+                name: "root".into(),
+                model: "openai/gpt-4o".into(),
+                description: "d".into(),
+                instruction: "i".into(),
+                ..Default::default()
+            }]),
+            budget: Some(BudgetConfig { max_cost: -0.5, ..Default::default() }),
+            ..Default::default()
+        };
+        let err = cfg.validate().expect_err("expected error").to_string();
+        assert!(err.contains("budget:"), "{err:?}");
+        assert!(err.contains("max_cost must not be negative"), "{err:?}");
+    }
+
+    /// Port of Go TestNamedBudgetValidationNamesTheBudget.
+    #[test]
+    fn named_budget_validation_names_the_budget() {
+        let cfg = Config {
+            agents: Agents(vec![AgentConfig {
+                name: "root".into(),
+                model: "openai/gpt-4o".into(),
+                description: "d".into(),
+                instruction: "i".into(),
+                ..Default::default()
+            }]),
+            budgets: BTreeMap::from([(
+                "tight".to_string(),
+                BudgetConfig { max_cost: -1.0, ..Default::default() },
+            )]),
+            ..Default::default()
+        };
+        let err = cfg.validate().expect_err("expected error").to_string();
+        assert!(err.contains("budgets.tight:"), "{err:?}");
+        assert!(err.contains("max_cost must not be negative"), "{err:?}");
+    }
+
+    // ------------------------------------------------------------------
+    // Cost validation (Go pkg/config/latest/cost_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestCostConfigValidate (all 7 rows).
+    #[test]
+    fn cost_config_validate() {
+        let cases: Vec<(Option<CostConfig>, &str)> = vec![
+            (None, ""),
+            (Some(CostConfig::default()), ""),
+            (
+                Some(CostConfig { input: 2.5, output: 10.0, cache_read: 0.25, cache_write: 3.125 }),
+                "",
+            ),
+            (Some(CostConfig { input: -1.0, ..Default::default() }), "cost.input must not be negative, got -1"),
+            (Some(CostConfig { output: -0.5, ..Default::default() }), "cost.output must not be negative, got -0.5"),
+            (Some(CostConfig { cache_read: -2.0, ..Default::default() }), "cost.cache_read must not be negative, got -2"),
+            (Some(CostConfig { cache_write: -0.1, ..Default::default() }), "cost.cache_write must not be negative, got -0.1"),
+        ];
+        for (i, (cost, want)) in cases.iter().enumerate() {
+            let err = CostConfig::validate(cost.as_ref()).err();
+            if want.is_empty() {
+                assert!(err.is_none(), "case {i}: unexpected {err:?}");
+            } else {
+                let e = err.unwrap_or_else(|| panic!("case {i}: expected error"));
+                assert!(e.contains(want), "case {i}: {e:?} lacks {want:?}");
+            }
+        }
+    }
+
+    /// Port of Go TestConfigValidateRejectsNegativeCost.
+    #[test]
+    fn config_validate_rejects_negative_cost() {
+        let cfg = Config {
+            models: BTreeMap::from([("main".to_string(), ModelConfig {
+                provider: "openai".into(),
+                model: "gpt-4o".into(),
+                cost: Some(CostConfig { input: -1.0, ..Default::default() }),
+                ..Default::default()
+            })]),
+            agents: Agents(vec![AgentConfig {
+                name: "root".into(),
+                model: "main".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let err = cfg.validate().expect_err("expected error").to_string();
+        assert!(err.contains("models.main: cost.input must not be negative"), "{err:?}");
     }
 }
