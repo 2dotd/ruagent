@@ -53,6 +53,17 @@ If rejected, **stop and report to the coordinator**. In the shared tree never ru
 
 Ask the member to pause edits, then `git -C .wt/<agent> rebase --autostash main`, then let it resume.
 
+## 3b. Status reports: verify on disk
+
+Don't relay a member's claim ("porting X", "drafting Y") without checking. Each status round, for every member:
+
+```sh
+git -C <member tree> status -s --untracked-files=all -- <its paths>
+find <its paths> -newermt '-30 minutes' -type f | head    # any file touched in the last 30 min?
+```
+
+No file touched in 30 min, or nothing written since the task started: the member is **stalled**. Look at its pane and restart it on the smallest slice (one leaf file + its Go tests → READY → push). If its session is broken, tell the coordinator.
+
 ## 4. Task fully done → clean up
 
 When a member's whole task is merged and pushed:
