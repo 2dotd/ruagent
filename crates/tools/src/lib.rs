@@ -18,6 +18,7 @@ pub mod named;
 pub mod permissions;
 pub mod result_meta;
 pub mod schema;
+pub mod skills;
 pub mod start_coordinator;
 pub mod start_errors;
 pub mod startable;
