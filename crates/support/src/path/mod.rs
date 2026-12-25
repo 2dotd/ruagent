@@ -229,7 +229,7 @@ pub fn is_within(p: &str, dir: &str) -> bool {
 }
 
 fn has_parent_segment(p: &str) -> bool {
-    p.split(|c| c == '/' || c == std::path::MAIN_SEPARATOR).any(|seg| seg == "..")
+    p.split(['/', std::path::MAIN_SEPARATOR]).any(|seg| seg == "..")
 }
 
 /// Go `ValidatePathInDirectory`: the cleaned path, made absolute under

@@ -436,10 +436,7 @@ fn parse_flowchart(doc: &mut Document, statements: &[String]) {
         add_subgraph_node(doc, &subgraph_stack, &from.id);
 
         let mut parsed_edge = false;
-        loop {
-            let Some(label) = cursor.read_flowchart_connector() else {
-                break;
-            };
+        while let Some(label) = cursor.read_flowchart_connector() {
             let Some(to) = cursor.read_node() else {
                 break;
             };

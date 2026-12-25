@@ -108,7 +108,8 @@ fn expand_path_cases() {
     let data_dir = j(&[&d, "testdata"]);
     let (_a, a) = tmp();
     let absolute = j(&[&a, "absolute", "path", "memory.db"]);
-    let cases: Vec<(&str, String, Vec<(&str, &str)>, String)> = vec![
+    type Case<'a> = (&'a str, String, Vec<(&'a str, &'a str)>, String);
+    let cases: Vec<Case> = vec![
         ("empty path", "".into(), vec![], "".into()),
         ("tilde only", "~".into(), vec![], home.clone()),
         ("tilde with subpath", "~/data/memory.db".into(), vec![], j(&[&home, "data", "memory.db"])),
@@ -173,7 +174,8 @@ fn expand_path_cases() {
 #[test]
 fn expand_env_refs_cases() {
     let _g = lock();
-    let cases: Vec<(&str, &str, Vec<(&str, &str)>, &str)> = vec![
+    type Case<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>, &'a str);
+    let cases: Vec<Case> = vec![
         ("empty string", "", vec![], ""),
         ("strict js env ref", "Bearer ${env.RU_PATH_TOKEN}", vec![("RU_PATH_TOKEN", "secret")], "Bearer secret"),
         (
