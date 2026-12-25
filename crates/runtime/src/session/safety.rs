@@ -155,8 +155,14 @@ impl Session {
         self.get_safety_policy() == SafetyPolicy::Autonomous
     }
 
-    /// Go `WithSafetyPolicy`.
+    /// Go `WithSafetyPolicy`. Empty (Legacy) means "no explicit choice"
+    /// and is a no-op, so the option composes with `WithToolsApproved`
+    /// regardless of order (--yolo callers pass ToolsApproved=true and an
+    /// empty policy).
     pub fn with_safety_policy(mut self, p: SafetyPolicy) -> Self {
+        if p.is_legacy() {
+            return self;
+        }
         self.safety_policy = p;
         self.tools_approved = p == SafetyPolicy::Autonomous;
         self
@@ -180,51 +186,206 @@ impl Session {
 mod tests {
     use super::*;
 
+    // Go TestSafetyPolicy_IsValid: current values, legacy aliases and empty
+    // stay accepted on input; "yolo" and case variants are not.
     #[test]
-    fn normalize_legacy_aliases_and_unknown() {
-        for (s, want) in [
+    fn safety_policy_is_valid() {
+        let cases = [
+            ("", true),
+            ("strict", true),
+            ("balanced", true),
+            ("restricted", true),
+            ("autonomous", true),
+            // Legacy aliases stay accepted on input.
+            ("unsafe", true),
+            ("safer", true),
+            ("safe-auto", true),
+            ("yolo", false),
+            ("Safer", false), // case-sensitive on purpose
+        ];
+        for (input, want) in cases {
+            assert_eq!(SafetyPolicy::is_valid(input), want, "SafetyPolicy({input:?}).is_valid()");
+        }
+    }
+
+    // Go TestSafetyPolicy_Normalize: legacy aliases map onto the current
+    // vocabulary; unrecognised values collapse to strict — an invalid input
+    // must never widen approval.
+    #[test]
+    fn safety_policy_normalize() {
+        let cases = [
             ("", SafetyPolicy::Legacy),
+            ("strict", SafetyPolicy::Strict),
+            ("balanced", SafetyPolicy::Balanced),
+            ("restricted", SafetyPolicy::Restricted),
+            ("autonomous", SafetyPolicy::Autonomous),
             ("unsafe", SafetyPolicy::Autonomous),
             ("safer", SafetyPolicy::Balanced),
             ("safe-auto", SafetyPolicy::Balanced),
-            ("restricted", SafetyPolicy::Restricted),
             ("bogus", SafetyPolicy::Strict),
-        ] {
-            assert_eq!(SafetyPolicy::parse(s), want, "{s}");
+        ];
+        for (input, want) in cases {
+            assert_eq!(SafetyPolicy::parse(input), want, "SafetyPolicy({input:?}).normalize()");
         }
-        assert!(SafetyPolicy::is_valid("safer"));
-        assert!(!SafetyPolicy::is_valid("bogus"));
     }
 
-    // Go TestWithSafetyPolicy_SyncsToolsApproved / TestWithToolsApproved_BackfillsSafetyPolicy.
+    // Go TestMinSafetyPolicy: the more restrictive mode wins; legacy ("")
+    // wins outright; Go normalizes raw inputs inside the function, so the
+    // Rust table parses at the call site (the enum cannot hold an
+    // un-normalized string).
     #[test]
-    fn tools_approved_and_policy_stay_in_sync() {
+    fn min_safety_policy() {
+        let cases: [(&str, &str, &str, SafetyPolicy); 20] = [
+            ("strict and strict", "strict", "strict", SafetyPolicy::Strict),
+            ("strict and balanced", "strict", "balanced", SafetyPolicy::Strict),
+            ("strict and restricted", "strict", "restricted", SafetyPolicy::Strict),
+            ("strict and autonomous", "strict", "autonomous", SafetyPolicy::Strict),
+            ("balanced and strict", "balanced", "strict", SafetyPolicy::Strict),
+            ("balanced and balanced", "balanced", "balanced", SafetyPolicy::Balanced),
+            ("balanced and restricted", "balanced", "restricted", SafetyPolicy::Balanced),
+            ("balanced and autonomous", "balanced", "autonomous", SafetyPolicy::Balanced),
+            ("restricted and strict", "restricted", "strict", SafetyPolicy::Strict),
+            ("restricted and balanced", "restricted", "balanced", SafetyPolicy::Balanced),
+            ("restricted and restricted", "restricted", "restricted", SafetyPolicy::Restricted),
+            ("restricted and autonomous", "restricted", "autonomous", SafetyPolicy::Restricted),
+            ("autonomous and strict", "autonomous", "strict", SafetyPolicy::Strict),
+            ("autonomous and balanced", "autonomous", "balanced", SafetyPolicy::Balanced),
+            ("autonomous and restricted", "autonomous", "restricted", SafetyPolicy::Restricted),
+            ("autonomous and autonomous", "autonomous", "autonomous", SafetyPolicy::Autonomous),
+            ("legacy alias", "unsafe", "restricted", SafetyPolicy::Restricted),
+            ("unknown policy", "unknown", "autonomous", SafetyPolicy::Strict),
+            ("unset left", "", "restricted", SafetyPolicy::Legacy),
+            ("unset right", "restricted", "", SafetyPolicy::Legacy),
+        ];
+        for (name, a, b, want) in cases {
+            assert_eq!(
+                super::min_safety_policy(SafetyPolicy::parse(a), SafetyPolicy::parse(b)),
+                want,
+                "{name}"
+            );
+        }
+    }
+
+    // Go TestWithSafetyPolicy_SyncsToolsApproved: WithSafetyPolicy keeps
+    // ToolsApproved in sync both ways so legacy readers of the flag always
+    // agree with the mode.
+    #[test]
+    fn with_safety_policy_syncs_tools_approved() {
         let s = Session::new().with_safety_policy(SafetyPolicy::Autonomous);
+        assert_eq!(s.safety_policy, SafetyPolicy::Autonomous);
         assert!(s.tools_approved);
+
+        let s = Session::new().with_safety_policy(SafetyPolicy::Balanced);
+        assert_eq!(s.safety_policy, SafetyPolicy::Balanced);
+        assert!(!s.tools_approved);
+
         let s = Session::new().with_safety_policy(SafetyPolicy::Restricted);
+        assert_eq!(s.safety_policy, SafetyPolicy::Restricted);
         assert!(!s.tools_approved, "restricted must not grant blanket approval");
 
-        let mut s = Session::new();
-        s.set_tools_approved(true);
+        // Legacy alias normalizes at the boundary.
+        let s = Session::new().with_safety_policy(SafetyPolicy::parse("unsafe"));
+        assert_eq!(s.safety_policy, SafetyPolicy::Autonomous);
+        assert!(s.tools_approved);
+    }
+
+    // Go TestWithToolsApproved_BackfillsSafetyPolicy: WithToolsApproved(true)
+    // must backfill SafetyPolicy=autonomous so hooks reading the policy see
+    // the correct value for legacy --yolo callers that haven't migrated.
+    #[test]
+    fn with_tools_approved_backfills_safety_policy() {
+        let s = Session::new().with_tools_approved(true);
+        assert!(s.tools_approved);
         assert_eq!(s.safety_policy, SafetyPolicy::Autonomous);
 
+        let s = Session::new().with_tools_approved(false);
+        assert!(!s.tools_approved);
+        assert!(s.safety_policy.is_legacy());
+    }
+
+    // Go TestGetSafetyPolicy: the single source of truth — it normalizes
+    // legacy values and upgrades a bare ToolsApproved flag to Autonomous.
+    // (Rust's enum field cannot hold an un-normalized string, so the
+    // "legacy persisted session" raw write stores the parsed value;
+    // normalization itself is covered by safety_policy_normalize and
+    // serde_uses_go_strings.)
+    #[test]
+    fn get_safety_policy() {
+        let s = Session::new();
+        assert!(s.get_safety_policy().is_legacy());
+
+        // Simulate a legacy persisted session: raw field writes.
         let mut s = Session::new();
         s.tools_approved = true;
         assert_eq!(s.get_safety_policy(), SafetyPolicy::Autonomous);
         assert!(s.is_tools_approved());
 
-        s.set_safety_policy(SafetyPolicy::Balanced);
-        assert!(!s.tools_approved, "downgrade revokes the blanket approval");
+        let mut s = Session::new();
+        s.safety_policy = SafetyPolicy::parse("safe-auto");
+        assert_eq!(s.get_safety_policy(), SafetyPolicy::Balanced);
         assert!(!s.is_tools_approved());
     }
 
+    // Go TestSetSafetyPolicy_MidSession: SetSafetyPolicy syncs ToolsApproved
+    // both ways so a mode downgrade genuinely revokes the blanket approval.
+    // Used by the dispatcher's approve-balanced / approve-autonomous resume
+    // handlers and the safety-policy API endpoint.
     #[test]
-    fn min_policy_and_permission_grant() {
-        use SafetyPolicy::*;
-        assert_eq!(min_safety_policy(Autonomous, Balanced), Balanced);
-        assert_eq!(min_safety_policy(Strict, Restricted), Strict);
-        assert_eq!(min_safety_policy(Legacy, Strict), Legacy);
+    fn set_safety_policy_mid_session() {
+        let mut s = Session::new();
+        assert!(s.safety_policy.is_legacy());
+        assert!(!s.tools_approved);
 
+        s.set_safety_policy(SafetyPolicy::Balanced);
+        assert_eq!(s.safety_policy, SafetyPolicy::Balanced);
+        assert!(!s.tools_approved, "balanced must not backfill ToolsApproved");
+
+        s.set_safety_policy(SafetyPolicy::Autonomous);
+        assert_eq!(s.safety_policy, SafetyPolicy::Autonomous);
+        assert!(s.tools_approved, "autonomous must backfill ToolsApproved for legacy readers");
+
+        s.set_safety_policy(SafetyPolicy::Strict);
+        assert_eq!(s.safety_policy, SafetyPolicy::Strict);
+        assert!(!s.tools_approved, "downgrading from autonomous must revoke the blanket approval");
+        assert!(!s.is_tools_approved());
+    }
+
+    // Go TestSetSafetyPolicy_EmptyResetsToLegacyDefault: setting the empty
+    // policy is a full reset to the legacy default — the blanket approval
+    // must be revoked in the same step, or a concurrent GetSafetyPolicy
+    // could still observe autonomous.
+    #[test]
+    fn set_safety_policy_empty_resets_to_legacy_default() {
+        let mut s = Session::new().with_safety_policy(SafetyPolicy::Autonomous);
+        assert!(s.tools_approved);
+
+        s.set_safety_policy(SafetyPolicy::Legacy);
+        assert!(s.safety_policy.is_legacy());
+        assert!(!s.tools_approved, "reset must revoke the blanket approval");
+        assert!(s.get_safety_policy().is_legacy());
+        assert!(!s.is_tools_approved());
+    }
+
+    // Go TestWithSafetyPolicy_EmptyIsNoOp: the option form treats empty as
+    // "no explicit choice" so it composes with WithToolsApproved regardless
+    // of order (--yolo callers pass ToolsApproved=true and an empty policy).
+    #[test]
+    fn with_safety_policy_empty_is_no_op() {
+        let s = Session::new()
+            .with_tools_approved(true)
+            .with_safety_policy(SafetyPolicy::Legacy);
+        assert_eq!(
+            s.safety_policy,
+            SafetyPolicy::Autonomous,
+            "the --yolo backfill must survive an empty WithSafetyPolicy"
+        );
+        assert!(s.tools_approved);
+    }
+
+    // Extra (no direct Go unit test; AppendPermissionAllow is exercised via
+    // the dispatcher in Go): the "always allow this tool" grant dedupes.
+    #[test]
+    fn append_permission_allow_dedupes() {
         let mut s = Session::new();
         s.append_permission_allow("shell");
         s.append_permission_allow("shell");

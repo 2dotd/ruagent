@@ -94,14 +94,18 @@ Error texts: `ERR_UNSUPPORTED` "operation not supported by this runtime", "steer
 - Cancellation during a tool batch: like Go, the stream's reason stays the last turn's ("continue") because the loop exits at the next cancellation check.
 - **clippy/fmt**: `cargo clippy -p ruagent-runtime --all-targets` is clean for every file touched by the session-title wave; pre-existing warnings remain in `modelpicker.rs`, `runtime/event.rs`, `runtime/fallback.rs`, `toolexec/permissions.rs`, `testutil.rs` (and one pre-existing `MutexGuard`-across-await in `sessiontitle.rs` tests).
 
-## Test ledger (250 passing)
+## Test ledger (257 passing)
+
+Gate rule (coordinator): for every ported Go `_test.go`, count the `func Test`s
+(and table subcases) and list the matching Rust tests below; a module with
+fewer tests than Go is not done.
 
 | Go test file | Rust | Status |
 |---|---|---|
 | compaction_test.go | compaction/tests.rs (24) | ported (document-text case skipped) |
 | session_test.go, truncate_test.go, add_message_tool_result_cap_test.go | session/tests.rs | ported (attached-files test made OS-aware); + model-state primitives (snapshot independence, override delete/history, ReplaceModelState) |
 | title_test.go, branch_test.go | session/title.rs (8), session/branch.rs (8) | ported; recall-skip case deferred (no `Recall` field in core) |
-| session safety_policy_test.go | session/safety.rs | ported (incl. all 6 ToggleYolo cases) |
+| session safety_policy_test.go (15 `func Test`s) | session/safety.rs (17 = 15 1:1 + 2 extra) | 1:1: `safety_policy_is_valid`, `safety_policy_normalize`, `min_safety_policy` (20 table cases), `with_safety_policy_syncs_tools_approved`, `with_tools_approved_backfills_safety_policy`, `get_safety_policy`, `set_safety_policy_mid_session`, `set_safety_policy_empty_resets_to_legacy_default`, `with_safety_policy_empty_is_no_op`, `toggle_yolo_restores_prior_mode`, `toggle_yolo_restores_restricted`, `toggle_yolo_legacy_round_trip`, `toggle_yolo_legacy_tools_approved_session`, `toggle_yolo_explicit_set_clears_memory`, `toggle_yolo_involution`; extra: `serde_uses_go_strings`, `append_permission_allow_dedupes`. Fixed `with_safety_policy` to no-op on Legacy/empty, matching Go `WithSafetyPolicy("")` (was overwriting the --yolo backfill). |
 | store_test.go, store_memory_test.go (core cases) | session/store.rs | partial: + title ownership/refinement suite (both stores), migration-034 legacy freeze (+ freeze-once gate), origin roundtrip/`get_session_by_origin`, agent-model-overrides trio |
 | team tests | team.rs | ported |
 | streaming_test.go, xml_tool_calls_test.go | runtime/streaming/tests.rs | ported, media cases skipped |
