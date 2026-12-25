@@ -385,7 +385,22 @@ def is_defaultable(types, closure, name, stack=None):
     if td.kind == "alias":
         return True
     if td.kind == "union":
-        return False
+        if name in stack:
+            return False
+        u = td.union
+        if u["scalar"]:
+            return True  # Null / i64 / String defaults are always available
+        variants = u.get("variants") or []
+        if not variants:
+            return False
+        _, first_vtype = variants[0]
+        u = unwrap_type(first_vtype)
+        if u is None:
+            return True  # primitive first variant
+        stack.add(name)
+        ok = is_defaultable(types, closure, u, stack)
+        stack.discard(name)
+        return ok
     if td.kind == "struct":
         stack.add(name)
         for f in td.fields:
@@ -592,7 +607,7 @@ def emit_alias(out, td, constants):
     out.append("")
 
 
-def emit_union(out, types, td, u):
+def emit_union(out, types, td, u, closure):
     name = td.name
     variants = u["variants"]
     out.append(f"/// Go `{name}` union (acp-go-sdk {SDK_VERSION} types_gen.go).")
@@ -626,6 +641,28 @@ def emit_union(out, types, td, u):
             out.append(f"    {vname}({vtype}),")
     out.append("}")
     out.append("")
+    # Go's zero-value union is "no variant set" (marshals as an error); Rust
+    # enums cannot represent that state, so `Default` picks the FIRST variant
+    # in Go's declaration order. Reachable only when a peer omits `result`
+    # (Go `SendRequest` returns the zero value T there); documented in
+    # docs/port/acp.md deviations. Skipped when the first variant type is not
+    # itself Default-able (cycle guard mirrors is_defaultable).
+    if is_defaultable(types, closure, name):
+        first_vname, first_vtype = variants[0]
+        out.append(f"impl Default for {name} {{")
+        out.append("    /// Go zero value ≈ first declared variant (see deviation note above the enum).")
+        out.append("    fn default() -> Self {")
+        if u["scalar"]:
+            if first_vname == "Null":
+                out.append("        Self::Null")
+            else:
+                scalar_t = scalar_variant_rust(types, td, first_vname)
+                out.append(f"        Self::{first_vname}({scalar_t}::default())")
+        else:
+            out.append(f"        Self::{first_vname}(Default::default())")
+        out.append("    }")
+        out.append("}")
+        out.append("")
     # Serialize
     out.append(f"impl serde::Serialize for {name} {{")
     out.append(f"    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {{")
@@ -920,7 +957,7 @@ def main():
     for name in sorted(closure):
         td = types[name]
         if td.kind == "union":
-            emit_union(out, types, td, td.union)
+            emit_union(out, types, td, td.union, closure)
 
     # Interfaces: not emitted (hand-written traits in agent.rs/client.rs), but
     # report which seeds were interfaces for the build log.

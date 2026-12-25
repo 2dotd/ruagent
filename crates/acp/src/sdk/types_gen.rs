@@ -666,6 +666,9 @@ impl AsRef<str> for UnstableLlmProtocol {
     }
 }
 
+/// Go `type UnstableMcpConnectionId string` (acp-go-sdk v0.13.5 types_gen.go).
+pub type UnstableMcpConnectionId = String;
+
 /// Go `type UnstableMcpServerAcpId string` (acp-go-sdk v0.13.5 types_gen.go).
 pub type UnstableMcpServerAcpId = String;
 
@@ -1017,7 +1020,7 @@ impl AuthenticateResponse {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `AvailableCommand` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct AvailableCommand {
@@ -1194,7 +1197,7 @@ pub struct ContentBlockImage {
     pub uri: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `ContentBlockResource` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct ContentBlockResource {
@@ -1444,7 +1447,7 @@ impl InitializeRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `InitializeResponse` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct InitializeResponse {
@@ -1570,7 +1573,7 @@ impl ListSessionsResponse {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `LoadSessionRequest` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct LoadSessionRequest {
@@ -1602,7 +1605,7 @@ impl LoadSessionRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `LoadSessionResponse` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct LoadSessionResponse {
@@ -2013,7 +2016,7 @@ pub struct NesUserActionsCapabilities {
     pub max_count: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `NewSessionRequest` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct NewSessionRequest {
@@ -2044,7 +2047,7 @@ impl NewSessionRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `NewSessionResponse` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct NewSessionResponse {
@@ -2175,7 +2178,7 @@ pub struct PromptCapabilities {
     pub image: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `PromptRequest` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct PromptRequest {
@@ -2364,7 +2367,7 @@ pub struct RequestPermissionOutcomeSelected {
     pub outcome: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `RequestPermissionRequest` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct RequestPermissionRequest {
@@ -2391,7 +2394,7 @@ impl RequestPermissionRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `RequestPermissionResponse` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct RequestPermissionResponse {
@@ -2413,7 +2416,7 @@ impl RequestPermissionResponse {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `ResumeSessionRequest` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct ResumeSessionRequest {
@@ -2443,7 +2446,7 @@ impl ResumeSessionRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `ResumeSessionResponse` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct ResumeSessionResponse {
@@ -2480,7 +2483,7 @@ pub struct SessionAdditionalDirectoriesCapabilities {
     pub meta: Option<HashMap<String, Value>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `SessionAvailableCommandsUpdate` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct SessionAvailableCommandsUpdate {
@@ -2550,7 +2553,7 @@ pub struct SessionConfigOptionBoolean {
     pub r#type: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `SessionConfigOptionSelect` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct SessionConfigOptionSelect {
@@ -2571,7 +2574,7 @@ pub struct SessionConfigOptionSelect {
     pub r#type: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `SessionConfigOptionUpdate` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct SessionConfigOptionUpdate {
@@ -2716,7 +2719,7 @@ pub struct SessionModeState {
     pub current_mode_id: SessionModeId,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `SessionNotification` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct SessionNotification {
@@ -2739,7 +2742,7 @@ impl SessionNotification {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `SessionPlanUpdate` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct SessionPlanUpdate {
@@ -2782,7 +2785,7 @@ pub struct SessionSessionInfoUpdate {
     pub updated_at: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `SessionToolCallUpdate` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct SessionToolCallUpdate {
@@ -2810,7 +2813,7 @@ pub struct SessionToolCallUpdate {
     pub tool_call_id: ToolCallId,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `SessionUpdateAgentMessageChunk` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct SessionUpdateAgentMessageChunk {
@@ -2826,7 +2829,7 @@ pub struct SessionUpdateAgentMessageChunk {
     pub session_update: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `SessionUpdateAgentThoughtChunk` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct SessionUpdateAgentThoughtChunk {
@@ -2870,7 +2873,7 @@ pub struct SessionUpdatePlanRemoved {
     pub session_update: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `SessionUpdateToolCall` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct SessionUpdateToolCall {
@@ -2897,7 +2900,7 @@ pub struct SessionUpdateToolCall {
     pub tool_call_id: ToolCallId,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `SessionUpdateUserMessageChunk` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct SessionUpdateUserMessageChunk {
@@ -2946,7 +2949,7 @@ pub struct SetSessionConfigOptionBoolean {
     pub value: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `SetSessionConfigOptionResponse` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct SetSessionConfigOptionResponse {
@@ -3116,7 +3119,7 @@ pub struct TextResourceContents {
     pub uri: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `ToolCallContentContent` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct ToolCallContentContent {
@@ -3176,7 +3179,7 @@ pub struct ToolCallLocation {
     pub path: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `ToolCallUpdate` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct ToolCallUpdate {
@@ -3282,6 +3285,113 @@ impl UnstableCloseNesResponse {
     pub fn validate(&self) -> Result<(), String> {
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+/// Go `UnstableCompleteElicitationNotification` (acp-go-sdk v0.13.5 types_gen.go).
+pub struct UnstableCompleteElicitationNotification {
+    #[serde(
+        rename = "_meta",
+        default,
+        skip_serializing_if = "skip_if_none_or_empty_map"
+    )]
+    pub meta: Option<HashMap<String, Value>>,
+    pub elicitation_id: UnstableElicitationId,
+}
+
+impl UnstableCompleteElicitationNotification {
+    /// Go `(*UnstableCompleteElicitationNotification).Validate` (types_gen.go:6719).
+    ///
+    /// Dispatch maps a failure to `invalid_params`, matching the Go SDK.
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+/// Go `UnstableConnectMcpRequest` (acp-go-sdk v0.13.5 types_gen.go).
+pub struct UnstableConnectMcpRequest {
+    #[serde(
+        rename = "_meta",
+        default,
+        skip_serializing_if = "skip_if_none_or_empty_map"
+    )]
+    pub meta: Option<HashMap<String, Value>>,
+    pub acp_id: UnstableMcpServerAcpId,
+}
+
+impl UnstableConnectMcpRequest {
+    /// Go `(*UnstableConnectMcpRequest).Validate` (types_gen.go:6739).
+    ///
+    /// Dispatch maps a failure to `invalid_params`, matching the Go SDK.
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+/// Go `UnstableConnectMcpResponse` (acp-go-sdk v0.13.5 types_gen.go).
+pub struct UnstableConnectMcpResponse {
+    #[serde(
+        rename = "_meta",
+        default,
+        skip_serializing_if = "skip_if_none_or_empty_map"
+    )]
+    pub meta: Option<HashMap<String, Value>>,
+    pub connection_id: UnstableMcpConnectionId,
+}
+
+impl UnstableConnectMcpResponse {
+    /// Go `(*UnstableConnectMcpResponse).Validate` (types_gen.go:6759).
+    ///
+    /// Dispatch maps a failure to `invalid_params`, matching the Go SDK.
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+/// Go `UnstableCreateElicitationAccept` (acp-go-sdk v0.13.5 types_gen.go).
+pub struct UnstableCreateElicitationAccept {
+    #[serde(
+        rename = "_meta",
+        default,
+        skip_serializing_if = "skip_if_none_or_empty_map"
+    )]
+    pub meta: Option<HashMap<String, Value>>,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "skip_if_none_or_empty_map")]
+    pub content: Option<HashMap<String, Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+/// Go `UnstableCreateElicitationCancel` (acp-go-sdk v0.13.5 types_gen.go).
+pub struct UnstableCreateElicitationCancel {
+    #[serde(
+        rename = "_meta",
+        default,
+        skip_serializing_if = "skip_if_none_or_empty_map"
+    )]
+    pub meta: Option<HashMap<String, Value>>,
+    pub action: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+/// Go `UnstableCreateElicitationDecline` (acp-go-sdk v0.13.5 types_gen.go).
+pub struct UnstableCreateElicitationDecline {
+    #[serde(
+        rename = "_meta",
+        default,
+        skip_serializing_if = "skip_if_none_or_empty_map"
+    )]
+    pub meta: Option<HashMap<String, Value>>,
+    pub action: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -3553,6 +3663,49 @@ impl UnstableDisableProviderResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+/// Go `UnstableDisconnectMcpRequest` (acp-go-sdk v0.13.5 types_gen.go).
+pub struct UnstableDisconnectMcpRequest {
+    #[serde(
+        rename = "_meta",
+        default,
+        skip_serializing_if = "skip_if_none_or_empty_map"
+    )]
+    pub meta: Option<HashMap<String, Value>>,
+    pub connection_id: UnstableMcpConnectionId,
+}
+
+impl UnstableDisconnectMcpRequest {
+    /// Go `(*UnstableDisconnectMcpRequest).Validate` (types_gen.go:7377).
+    ///
+    /// Dispatch maps a failure to `invalid_params`, matching the Go SDK.
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+/// Go `UnstableDisconnectMcpResponse` (acp-go-sdk v0.13.5 types_gen.go).
+pub struct UnstableDisconnectMcpResponse {
+    #[serde(
+        rename = "_meta",
+        default,
+        skip_serializing_if = "skip_if_none_or_empty_map"
+    )]
+    pub meta: Option<HashMap<String, Value>>,
+}
+
+impl UnstableDisconnectMcpResponse {
+    /// Go `(*UnstableDisconnectMcpResponse).Validate` (types_gen.go:7395).
+    ///
+    /// Dispatch maps a failure to `invalid_params`, matching the Go SDK.
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 /// Go `UnstableElicitationSchema` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct UnstableElicitationSchema {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3566,7 +3719,7 @@ pub struct UnstableElicitationSchema {
     pub r#type: UnstableElicitationSchemaType,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `UnstableForkSessionRequest` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct UnstableForkSessionRequest {
@@ -3596,7 +3749,7 @@ impl UnstableForkSessionRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `UnstableForkSessionResponse` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct UnstableForkSessionResponse {
@@ -3957,7 +4110,7 @@ pub struct UnstableSessionConfigOptionBoolean {
     pub r#type: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `UnstableSessionConfigOptionSelect` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct UnstableSessionConfigOptionSelect {
@@ -4113,7 +4266,7 @@ impl UnstableSuggestNesRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 /// Go `UnstableSuggestNesResponse` (acp-go-sdk v0.13.5 types_gen.go).
 pub struct UnstableSuggestNesResponse {
@@ -4298,6 +4451,13 @@ pub enum AuthMethod {
     Agent(AuthMethodAgent),
 }
 
+impl Default for AuthMethod {
+    /// Go zero value ≈ first declared variant (see deviation note above the enum).
+    fn default() -> Self {
+        Self::EnvVar(Default::default())
+    }
+}
+
 impl serde::Serialize for AuthMethod {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -4390,6 +4550,13 @@ pub enum AvailableCommandInput {
     Unstructured(UnstructuredCommandInput),
 }
 
+impl Default for AvailableCommandInput {
+    /// Go zero value ≈ first declared variant (see deviation note above the enum).
+    fn default() -> Self {
+        Self::Unstructured(Default::default())
+    }
+}
+
 impl serde::Serialize for AvailableCommandInput {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -4437,6 +4604,13 @@ pub enum ContentBlock {
     Audio(ContentBlockAudio),
     ResourceLink(ContentBlockResourceLink),
     Resource(ContentBlockResource),
+}
+
+impl Default for ContentBlock {
+    /// Go zero value ≈ first declared variant (see deviation note above the enum).
+    fn default() -> Self {
+        Self::Text(Default::default())
+    }
 }
 
 impl serde::Serialize for ContentBlock {
@@ -4579,6 +4753,13 @@ pub enum EmbeddedResourceResource {
     BlobResourceContents(BlobResourceContents),
 }
 
+impl Default for EmbeddedResourceResource {
+    /// Go zero value ≈ first declared variant (see deviation note above the enum).
+    fn default() -> Self {
+        Self::TextResourceContents(Default::default())
+    }
+}
+
 impl serde::Serialize for EmbeddedResourceResource {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -4634,6 +4815,13 @@ pub enum McpServer {
     Sse(McpServerSseInline),
     Acp(McpServerAcpInline),
     Stdio(McpServerStdio),
+}
+
+impl Default for McpServer {
+    /// Go zero value ≈ first declared variant (see deviation note above the enum).
+    fn default() -> Self {
+        Self::Http(Default::default())
+    }
 }
 
 impl serde::Serialize for McpServer {
@@ -4759,6 +4947,13 @@ pub enum PlanUpdateContent {
     Markdown(PlanUpdateContentMarkdown),
 }
 
+impl Default for PlanUpdateContent {
+    /// Go zero value ≈ first declared variant (see deviation note above the enum).
+    fn default() -> Self {
+        Self::Items(Default::default())
+    }
+}
+
 impl serde::Serialize for PlanUpdateContent {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -4860,6 +5055,13 @@ pub enum RequestPermissionOutcome {
     Selected(RequestPermissionOutcomeSelected),
 }
 
+impl Default for RequestPermissionOutcome {
+    /// Go zero value ≈ first declared variant (see deviation note above the enum).
+    fn default() -> Self {
+        Self::Cancelled(Default::default())
+    }
+}
+
 impl serde::Serialize for RequestPermissionOutcome {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -4943,6 +5145,13 @@ pub enum SessionConfigOption {
     Boolean(SessionConfigOptionBoolean),
 }
 
+impl Default for SessionConfigOption {
+    /// Go zero value ≈ first declared variant (see deviation note above the enum).
+    fn default() -> Self {
+        Self::Select(Default::default())
+    }
+}
+
 impl serde::Serialize for SessionConfigOption {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -5023,6 +5232,13 @@ pub enum SessionConfigSelectOptions {
     Grouped(SessionConfigSelectOptionsGrouped),
 }
 
+impl Default for SessionConfigSelectOptions {
+    /// Go zero value ≈ first declared variant (see deviation note above the enum).
+    fn default() -> Self {
+        Self::Ungrouped(Default::default())
+    }
+}
+
 impl serde::Serialize for SessionConfigSelectOptions {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -5094,6 +5310,13 @@ pub enum SessionUpdate {
     ConfigOptionUpdate(SessionConfigOptionUpdate),
     SessionInfoUpdate(SessionSessionInfoUpdate),
     UsageUpdate(SessionUsageUpdate),
+}
+
+impl Default for SessionUpdate {
+    /// Go zero value ≈ first declared variant (see deviation note above the enum).
+    fn default() -> Self {
+        Self::UserMessageChunk(Default::default())
+    }
 }
 
 impl serde::Serialize for SessionUpdate {
@@ -5425,6 +5648,13 @@ pub enum SetSessionConfigOptionRequest {
     ValueId(SetSessionConfigOptionValueId),
 }
 
+impl Default for SetSessionConfigOptionRequest {
+    /// Go zero value ≈ first declared variant (see deviation note above the enum).
+    fn default() -> Self {
+        Self::Boolean(Default::default())
+    }
+}
+
 impl serde::Serialize for SetSessionConfigOptionRequest {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -5495,6 +5725,13 @@ pub enum ToolCallContent {
     Content(ToolCallContentContent),
     Diff(ToolCallContentDiff),
     Terminal(ToolCallContentTerminal),
+}
+
+impl Default for ToolCallContent {
+    /// Go zero value ≈ first declared variant (see deviation note above the enum).
+    fn default() -> Self {
+        Self::Content(Default::default())
+    }
 }
 
 impl serde::Serialize for ToolCallContent {
@@ -5598,6 +5835,13 @@ pub enum UnstableCreateElicitationRequest {
     Url(UnstableCreateElicitationUrl),
 }
 
+impl Default for UnstableCreateElicitationRequest {
+    /// Go zero value ≈ first declared variant (see deviation note above the enum).
+    fn default() -> Self {
+        Self::Form(Default::default())
+    }
+}
+
 impl serde::Serialize for UnstableCreateElicitationRequest {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -5668,6 +5912,116 @@ impl UnstableCreateElicitationRequest {
     }
 }
 
+/// Go `UnstableCreateElicitationResponse` union (acp-go-sdk v0.13.5 types_gen.go).
+///
+/// Wire shape: discriminated by `action`; decode tries the
+/// discriminator first, then falls back to required-field presence,
+/// mirroring the generated Go `UnmarshalJSON`.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum UnstableCreateElicitationResponse {
+    Accept(UnstableCreateElicitationAccept),
+    Decline(UnstableCreateElicitationDecline),
+    Cancel(UnstableCreateElicitationCancel),
+}
+
+impl Default for UnstableCreateElicitationResponse {
+    /// Go zero value ≈ first declared variant (see deviation note above the enum).
+    fn default() -> Self {
+        Self::Accept(Default::default())
+    }
+}
+
+impl serde::Serialize for UnstableCreateElicitationResponse {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Accept(v) => {
+                let mut val = serde_json::to_value(v).map_err(serde::ser::Error::custom)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("action".into(), Value::String("accept".into()));
+                }
+                val.serialize(s)
+            }
+            Self::Decline(v) => {
+                let mut val = serde_json::to_value(v).map_err(serde::ser::Error::custom)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("action".into(), Value::String("decline".into()));
+                }
+                val.serialize(s)
+            }
+            Self::Cancel(v) => {
+                let mut val = serde_json::to_value(v).map_err(serde::ser::Error::custom)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("action".into(), Value::String("cancel".into()));
+                }
+                val.serialize(s)
+            }
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for UnstableCreateElicitationResponse {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        Self::from_value(v).map_err(serde::de::Error::custom)
+    }
+}
+
+impl UnstableCreateElicitationResponse {
+    /// Mirror of the generated Go `UnmarshalJSON` dispatch.
+    pub fn from_value(v: Value) -> Result<Self, String> {
+        let m = match &v {
+            Value::Object(m) => m,
+            _ => return Err("no matching variant for union".into()),
+        };
+        if let Some(dv) = m.get("action") {
+            if let Some(disc) = dv.as_str() {
+                if disc == "accept" {
+                    let parsed: UnstableCreateElicitationAccept = serde_json::from_value(v.clone())
+                        .map_err(|_| "invalid variant payload".to_string())?;
+                    return Ok(Self::Accept(parsed));
+                }
+                if disc == "decline" {
+                    let parsed: UnstableCreateElicitationDecline =
+                        serde_json::from_value(v.clone())
+                            .map_err(|_| "invalid variant payload".to_string())?;
+                    return Ok(Self::Decline(parsed));
+                }
+                if disc == "cancel" {
+                    let parsed: UnstableCreateElicitationCancel = serde_json::from_value(v.clone())
+                        .map_err(|_| "invalid variant payload".to_string())?;
+                    return Ok(Self::Cancel(parsed));
+                }
+            }
+        }
+        if m.contains_key("action") {
+            let parsed: UnstableCreateElicitationAccept = serde_json::from_value(v.clone())
+                .map_err(|_| "invalid variant payload".to_string())?;
+            return Ok(Self::Accept(parsed));
+        }
+        if m.contains_key("action") {
+            let parsed: UnstableCreateElicitationDecline = serde_json::from_value(v.clone())
+                .map_err(|_| "invalid variant payload".to_string())?;
+            return Ok(Self::Decline(parsed));
+        }
+        if m.contains_key("action") {
+            let parsed: UnstableCreateElicitationCancel = serde_json::from_value(v.clone())
+                .map_err(|_| "invalid variant payload".to_string())?;
+            return Ok(Self::Cancel(parsed));
+        }
+        if let Ok(parsed) = serde_json::from_value::<UnstableCreateElicitationAccept>(v.clone()) {
+            return Ok(Self::Accept(parsed));
+        }
+        if let Ok(parsed) = serde_json::from_value::<UnstableCreateElicitationDecline>(v.clone()) {
+            return Ok(Self::Decline(parsed));
+        }
+        if let Ok(parsed) = serde_json::from_value::<UnstableCreateElicitationCancel>(v.clone()) {
+            return Ok(Self::Cancel(parsed));
+        }
+        Err("no matching variant for union".into())
+    }
+}
+
 /// Go `UnstableMcpServer` union (acp-go-sdk v0.13.5 types_gen.go).
 ///
 /// Wire shape: discriminated by `type`; decode tries the
@@ -5680,6 +6034,13 @@ pub enum UnstableMcpServer {
     Sse(UnstableMcpServerSse),
     Acp(UnstableMcpServerAcpInline),
     Stdio(McpServerStdio),
+}
+
+impl Default for UnstableMcpServer {
+    /// Go zero value ≈ first declared variant (see deviation note above the enum).
+    fn default() -> Self {
+        Self::Http(Default::default())
+    }
 }
 
 impl serde::Serialize for UnstableMcpServer {
@@ -5804,6 +6165,13 @@ pub enum UnstableNesSuggestion {
     Jump(UnstableNesSuggestionJump),
     Rename(UnstableNesSuggestionRename),
     SearchAndReplace(UnstableNesSuggestionSearchAndReplace),
+}
+
+impl Default for UnstableNesSuggestion {
+    /// Go zero value ≈ first declared variant (see deviation note above the enum).
+    fn default() -> Self {
+        Self::Edit(Default::default())
+    }
 }
 
 impl serde::Serialize for UnstableNesSuggestion {
@@ -5947,6 +6315,13 @@ impl UnstableNesSuggestion {
 pub enum UnstableSessionConfigOption {
     Select(UnstableSessionConfigOptionSelect),
     Boolean(UnstableSessionConfigOptionBoolean),
+}
+
+impl Default for UnstableSessionConfigOption {
+    /// Go zero value ≈ first declared variant (see deviation note above the enum).
+    fn default() -> Self {
+        Self::Select(Default::default())
+    }
 }
 
 impl serde::Serialize for UnstableSessionConfigOption {

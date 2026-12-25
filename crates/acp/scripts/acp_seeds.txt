@@ -1,9 +1,9 @@
-# Go type names seeded for the types_gen.rs closure.
-# Source: every `acp.X` symbol referenced by docker-agent pkg/acp
-# (../docker-agent/pkg/acp/*.go, incl. tests), minus helper constructors and
-# error functions (hand-ported in helpers.rs / errors.rs).
-# Regenerate with:
 #   grep -rhoE '\bacp\.[A-Z][A-Za-z0-9_]*' ../docker-agent/pkg/acp/*.go | sort -u
+# (../docker-agent/pkg/acp/*.go, incl. tests), minus helper constructors and
+# Go type names seeded for the types_gen.rs closure.
+# Regenerate with:
+# Source: every `acp.X` symbol referenced by docker-agent pkg/acp
+# error functions (hand-ported in helpers.rs / errors.rs).
 Agent
 AgentAuthCapabilities
 AgentCapabilities
@@ -136,11 +136,20 @@ ToolKindRead
 ToolKindSearch
 ToolKindSwitchMode
 ToolKindThink
+UnstableCompleteElicitationNotification
+UnstableConnectMcpRequest
+UnstableConnectMcpResponse
+UnstableCreateElicitationAccept
+UnstableCreateElicitationCancel
+UnstableCreateElicitationDecline
 UnstableCreateElicitationForm
 UnstableCreateElicitationRequest
+UnstableCreateElicitationResponse
 UnstableCreateElicitationUrl
 UnstableDeleteSessionRequest
 UnstableDeleteSessionResponse
+UnstableDisconnectMcpRequest
+UnstableDisconnectMcpResponse
 UnstableElicitationId
 UnstableElicitationSchema
 UnstructuredCommandInput
