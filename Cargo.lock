@@ -2824,6 +2824,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruagent-a2a"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "futures",
+ "pretty_assertions",
+ "regex",
+ "ruagent-configload",
+ "ruagent-core",
+ "ruagent-platform",
+ "ruagent-runtime",
+ "ruagent-support",
+ "ruagent-teamloader",
+ "ruagent-tools",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+ "tower-http",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "ruagent-acp"
 version = "0.1.0"
 dependencies = [
@@ -3074,6 +3106,7 @@ dependencies = [
  "ruagent-tui",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -4336,7 +4369,9 @@ dependencies = [
  "futures-util",
  "http",
  "http-body",
+ "http-body-util",
  "pin-project-lite",
+ "tokio",
  "tower",
  "tower-layer",
  "tower-service",
