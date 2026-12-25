@@ -251,11 +251,11 @@ pub struct Session {
     /// pre-existing payloads stay compatible).
     #[serde(default, skip_serializing_if = "TitleSource::is_unset")]
     pub title_source: TitleSource,
-    /// Go `titleVersion`.
-    #[serde(default)]
+    /// Go `titleVersion` (unexported in Go, never serialized to Session JSON).
+    #[serde(skip)]
     pub title_version: i64,
-    /// Go `titleAutoAttempts`.
-    #[serde(default)]
+    /// Go `titleAutoAttempts` (unexported in Go, never serialized to Session JSON).
+    #[serde(skip)]
     pub title_auto_attempts: i32,
     /// Go `titleRefined`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

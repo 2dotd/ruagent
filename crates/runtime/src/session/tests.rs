@@ -1216,12 +1216,16 @@ fn last_message_content_cases() {
 #[test]
 fn session_json_roundtrip_uses_go_keys() {
     let mut s = Session::new().with_user_message("hi").with_title("t");
+    s.title_version = 3;
+    s.title_auto_attempts = 2;
     s.messages.push(Item::summary("sum", 1));
     let v = serde_json::to_value(&s).unwrap();
     assert_eq!(v["SendUserMessage"], true);
     assert_eq!(v["messages"][1]["summary"], "sum");
     assert_eq!(v["messages"][1]["first_kept_entry"], 1);
     assert!(v.get("agent_name").is_none());
+    assert!(v.get("title_version").is_none());
+    assert!(v.get("title_auto_attempts").is_none());
     let back: Session = serde_json::from_value(v).unwrap();
     assert_eq!(back.messages, s.messages);
     assert_eq!(back.title, "t");
