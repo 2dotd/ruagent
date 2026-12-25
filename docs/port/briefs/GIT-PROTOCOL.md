@@ -11,6 +11,7 @@ Push nothing until all of these pass for the crate (inside the member's worktree
 - `cargo test -p <crate>`: all green, doctests included
 - `cargo clippy -p <crate> --all-targets --no-deps -- -D warnings`: passes for the whole crate (`--no-deps` so another team's warnings in a dependency don't block you), not just the files you touched (fix old warnings in the crate in a separate `fix(<crate>): clippy` commit first)
 - diff read; every Go `_test.go` case ported 1:1, plus edge cases
+- test count check: for each ported Go file, count `func Test` (and table subcases) in its `_test.go` and list the matching Rust tests in the READY and in `docs/port/<crate>.md`; a module with fewer tests than Go is not done
 - no secrets; never stage `opencode.json`, `.env`, `.mcp.json`, `target*/`, `.wt/`
 
 ## 1. Commit only exact paths
