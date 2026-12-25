@@ -67,9 +67,9 @@ pub fn replayable_provider_state<'a>(m: &'a Message, provider: &str) -> Option<&
 
 /// Go `Message.HasOwnRawContent`: at least one raw block from `provider`.
 pub fn has_own_raw_content(m: &Message, provider: &str) -> bool {
-    m.provider_state
-        .as_ref()
-        .is_some_and(|s| s.provider == provider && s.content.as_array().is_some_and(|a| !a.is_empty()))
+    m.provider_state.as_ref().is_some_and(|s| {
+        s.provider == provider && s.content.as_array().is_some_and(|a| !a.is_empty())
+    })
 }
 
 /// Go `ActiveToolLoopStart`: the index after the last user message.
@@ -102,7 +102,10 @@ mod tests {
         assert!(has_own_raw_content(&m, "anthropic"));
         m.content = "edited".into();
         assert!(replayable_provider_state(&m, "anthropic").is_none());
-        assert!(has_own_raw_content(&m, "anthropic"), "raw content survives edits");
+        assert!(
+            has_own_raw_content(&m, "anthropic"),
+            "raw content survives edits"
+        );
     }
 
     #[test]
@@ -113,7 +116,10 @@ mod tests {
             content: json!([]),
             ..Default::default()
         });
-        assert!(replayable_provider_state(&m, "anthropic").is_none(), "no hash");
+        assert!(
+            replayable_provider_state(&m, "anthropic").is_none(),
+            "no hash"
+        );
         assert!(!has_own_raw_content(&m, "anthropic"), "empty content");
         attach_provider_state(
             &mut m,

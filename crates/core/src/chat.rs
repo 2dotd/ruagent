@@ -10,6 +10,28 @@ pub use provider_message::{
     visible_content_hash,
 };
 
+// Ports of docker-agent pkg/chat helpers (attach.go, image.go,
+// image_metadata.go, base64_bounded.go, data_uri.go, chat.go:318-516).
+mod attach;
+mod base64_bounded;
+mod data_uri;
+mod image;
+mod image_metadata;
+mod mime;
+
+pub use attach::{process_attachment_with_metadata, AttachError};
+pub use base64_bounded::{decode_base64_bounded, Base64BoundedError};
+pub use data_uri::DataUriError;
+pub use image::{resize_image, validate_image_dimensions, ImageConfig, ResizeImageError};
+pub use image_metadata::{
+    detect_mime_type_by_content, format_dimension_note, ImageResizeResult, MAX_IMAGE_BYTES,
+    MAX_IMAGE_DIMENSION,
+};
+pub use mime::{
+    detect_mime_type, is_image_file, is_image_mime_type, is_supported_mime_type, is_text_file,
+    read_file_for_inline, ReadFileForInlineError,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum MessageRole {
@@ -71,6 +93,10 @@ pub struct MessagePart {
 
 /// Go `chat.MaxInlineBinarySize`.
 pub const MAX_INLINE_BINARY_SIZE: usize = 20 * 1024 * 1024;
+
+/// Go `chat.MaxInlineFileSize` (chat.go:19): max size of a text file that can
+/// be inlined into a message.
+pub const MAX_INLINE_FILE_SIZE: usize = 5 * 1024 * 1024;
 
 /// Go `chat.ArtifactRootKind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -527,7 +553,10 @@ mod tests {
     fn new_stream_fields_follow_go_json_tags() {
         let empty = serde_json::to_value(MessageStreamResponse::default()).unwrap();
         assert!(empty.get("usage_attempts").is_none() && empty.get("start_usage").is_none());
-        assert!(serde_json::to_value(Message::default()).unwrap().get("turn_scoped").is_none());
+        assert!(serde_json::to_value(Message::default())
+            .unwrap()
+            .get("turn_scoped")
+            .is_none());
 
         let resp = MessageStreamResponse {
             usage_attempts: vec![UsageAttempt {
@@ -564,7 +593,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(serde_json::to_value(&m).unwrap()["turn_scoped"], true);
-        assert_eq!(serde_json::from_value::<MessageStreamResponse>(v).unwrap(), resp);
+        assert_eq!(
+            serde_json::from_value::<MessageStreamResponse>(v).unwrap(),
+            resp
+        );
     }
 
     #[test]
