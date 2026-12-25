@@ -54,6 +54,21 @@ impl fmt::Display for Error {
     }
 }
 
+/// Go shares one error value across every singleflight waiter
+/// (resolver.rs), so `Error` must be cloneable. Deviation: `io::Error` is
+/// not `Clone`; cloning an `Io` error degrades to its message text.
+impl Clone for Error {
+    fn clone(&self) -> Self {
+        match self {
+            Error::ExtractTooLarge => Error::ExtractTooLarge,
+            Error::PathTraversal(d) => Error::PathTraversal(d.clone()),
+            Error::Msg(m) => Error::Msg(m.clone()),
+            Error::Io(e) => Error::Msg(e.to_string()),
+            Error::Context(m, inner) => Error::Context(m.clone(), inner.clone()),
+        }
+    }
+}
+
 impl std::error::Error for Error {}
 
 impl From<std::io::Error> for Error {

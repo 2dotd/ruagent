@@ -82,6 +82,8 @@ impl Hasher {
             Hasher::Sha512(h) => hex::encode(h.finalize()),
         }
     }
+    /// Only exercised by the hasher tests; no production caller yet.
+    #[allow(dead_code)]
     pub(crate) fn size(&self) -> usize {
         match self {
             Hasher::Sha256(_) => 32,
