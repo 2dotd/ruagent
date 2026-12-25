@@ -93,7 +93,7 @@ In the order of the ru-memory-model brief:
 1. Responses API: **done** over SSE, including `response_state.go`.
 2. Prompt-cache breakpoints, hosted tool search and deferred tools: **done**.
 3. WebSocket transport and pool: **done** (`provider::openai::ws`).
-4. Models gateway (`base/gateway.go`, `pkg/modelsgateway`): in progress (qw-b4) — `normalize` and the gateway client wrapper (`base/gateway.go`) are **ported**; `discovery` is being ported now; `pkg/modelsgateway/relay` (a `net/http` handler) is **deferred**: it belongs in crates/serve or crates/server once an HTTP server framework and a consumer exist. ChatGPT subscription auth (`pkg/chatgpt`, `chatgpt.go`): pending; typed errors at construction.
+4. Models gateway (`base/gateway.go`, `pkg/modelsgateway`): **ported** (qw-b4) — `normalize`, the gateway client wrapper (`base/gateway.go`), and `discovery` (`ListModels`); `pkg/modelsgateway/relay` (a `net/http` handler) is **deferred**: it belongs in crates/serve or crates/server once an HTTP server framework and a consumer exist. ChatGPT subscription auth (`pkg/chatgpt`, `chatgpt.go`): pending; typed errors at construction.
 5. OpenCode session and Docker Desktop token: pending.
 
 Also pending: Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), embeddings and rerank on the OpenAI client, request/response debug logging with redaction (`attachment.RedactRequest`, `response_logging.go`), other providers (gemini, vertexai, bedrock, dmr), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), factory wiring for the rule-based router (module itself ported; the factory returns a typed error for `routing:` today) and instrument wrapper.
@@ -314,6 +314,28 @@ gateway_test.go (8 test fns, 16 `t.Run` subcases, 6 table rows) → `modelsgatew
 | TestNewGatewayClientRejectsRelativeURL | gateway::tests::test_new_gateway_client_rejects_relative_url | ported |
 | — | gateway::tests::test_new_gateway_client_invalid_path_suffix, gateway::tests::test_path_unescape | new (PathUnescape validation edge; no `url`/`percent-encoding` dep, hand-rolled decoder) |
 
+discovery_test.go (10 test fns, no subcases) → `modelsgateway::discovery::tests`:
+
+| Go | Rust | Status |
+|---|---|---|
+| TestListModels | discovery::tests::test_list_models | ported (ids filtered of empty IDs, path `/v1/models`, `Bearer test-token` on loopback — loopback counts as trusted, so the token is attached) |
+| TestListModels_GatewayPathAndQuery | discovery::tests::test_list_models_gateway_path_and_query | ported (`/gateway/` → `/gateway/v1/models`, raw query forwarded) |
+| TestListModels_EmptyList | discovery::tests::test_list_models_empty_list | ported |
+| TestListModels_Unsupported | discovery::tests::test_list_models_unsupported | ported (404 in the error) |
+| TestListModels_InvalidJSON | discovery::tests::test_list_models_invalid_json | ported ("decoding gateway models response") |
+| TestListModels_MissingDockerToken | discovery::tests::test_list_models_missing_docker_token | ported; Go's hostRewriteTransport → `HostRewrite` middleware (`set_scheme`/`set_host`/`set_port`); mock must receive zero requests |
+| TestListModels_UnreachableGateway | discovery::tests::test_list_models_unreachable_gateway | ported |
+| TestListModels_InvalidURL | discovery::tests::test_list_models_invalid_url | ported |
+| TestListModels_GenericGatewayNeedsNoDockerToken | discovery::tests::test_list_models_generic_gateway_needs_no_docker_token | ported (https→http rewrite + no Authorization header) |
+| TestListModels_CallerContextDeadlineWins | discovery::tests::test_list_models_caller_deadline_wins | ported (caller ctx cancelled at 50ms via `CancellationToken`; mock delays 2s) |
+
+Deviations (discovery):
+- Go `ListModels` takes a non-nil `environment.Provider`; Rust takes `Option<Arc<dyn Provider>>` (`None` = no env, same as the gateway wrapper).
+- The internal 5s bound is `tokio::time::timeout` around `send`; caller-ctx cancellation surfaces as `Error::Cancelled` (Go wraps deadline errors as `querying gateway models: …`).
+- Body read errors wrap as "decoding gateway models response" like Go's `json.Decode` on `resp.Body` (not as transport errors).
+- `serde_json::from_str` rejects trailing data; Go's `json.Decoder.Decode` ignores it (untested edge).
+- Default-port URLs drop the explicit port (url-crate normalization), inherited from the gateway wrapper.
+
 Deviations (gateway wrapper):
 - Go `desktop.InvalidateToken(rejected)` before re-auth is not ported (`pkg/desktop` absent); the cached token is left to expire.
 - Go panics on a nil env with a trusted gateway; Rust takes `Option<Arc<dyn Provider>>` and treats `None` as "no token" (safer, unreachable in practice).
@@ -327,7 +349,7 @@ Deviations (gateway wrapper):
 
 State (round 2): `provider::{oaistream, openai, anthropic, providers}` ported; `anthropic` is registered in `provider::providers::default_factories`. Next in the coordinator's order: (2) rulebased + base/catalog gaps, (3) gemini, (4) vertexai, (5) bedrock, (6) dmr.
 
-State (round 3, qw-b4): `provider::rulebased` ported (matcher + client, 23 tests; `cargo test -p ruagent-model` = 365 passed, clippy clean). Factory routing wiring still unowned. `provider::modelsgateway`: `normalize` (aa4c80b) + `gateway` (base/gateway.go wrapper, 10 tests) ported; `discovery` in progress; `pkg/modelsgateway/relay` deferred (see section 5).
+State (round 3, qw-b4): `provider::rulebased` ported (matcher + client, 23 tests; `cargo test -p ruagent-model` = 365 passed, clippy clean). Factory routing wiring still unowned. `provider::modelsgateway` complete: `normalize` (aa4c80b), `gateway` (b5ece06 / 17b56c5, 10 tests), `discovery` (10 tests) — 24 modelsgateway tests; `pkg/modelsgateway/relay` deferred (see section 5).
 
 Reusable pieces for the next providers:
 - HTTP: `ruagent_platform::httpclient::{HttpClient, Middleware, Next, RetryPolicy}`, `oaistream::events_from_response` (bytes ? SSE events). `anthropic::client::Client::{post, send}` show the non-OpenAI pattern: build a `reqwest::Request`, send through `HttpClient::send` with `RetryPolicy::none()` for titles, turn non-2xx into a provider error type.

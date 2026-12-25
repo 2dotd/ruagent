@@ -5,5 +5,6 @@
 //! Go `pkg/modelsgateway/relay` (a `net/http` handler) is deferred to
 //! crates/serve or crates/server — see docs/port/model.md.
 
+pub mod discovery;
 pub mod gateway;
 pub mod normalize;
