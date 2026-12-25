@@ -725,7 +725,10 @@ fn counting() -> (Arc<StubBackend>, mpsc::Sender<Event>) {
     (Arc::new(b), tx)
 }
 
-fn pair(reg: &Arc<SharedRegistry>, ka: SharedKey, kb: SharedKey) -> (Arc<SharedToolSet>, Arc<SharedToolSet>, Arc<StubBackend>, Arc<StubBackend>, mpsc::Sender<Event>) {
+/// `pair`'s 5-tuple, factored out for readability (clippy: complex type).
+type Pair = (Arc<SharedToolSet>, Arc<SharedToolSet>, Arc<StubBackend>, Arc<StubBackend>, mpsc::Sender<Event>);
+
+fn pair(reg: &Arc<SharedRegistry>, ka: SharedKey, kb: SharedKey) -> Pair {
     let (a, atx) = counting();
     let (b, _) = counting();
     (
@@ -891,7 +894,10 @@ fn shared_key_for_cases() {
     assert_ne!(k1, shared_key_for("knowledge", &rag_cfg, &d2.path().to_string_lossy(), &rc(env.clone())).unwrap());
     #[cfg(unix)]
     {
-        let link = tempfile::tempdir().unwrap().path().join("link");
+        // Keep the parent TempDir alive: a bare `tempdir().unwrap().path()`
+        // drops (and deletes) the directory at the end of the statement.
+        let link_dir = tempfile::tempdir().unwrap();
+        let link = link_dir.path().join("link");
         std::os::unix::fs::symlink(dir.path(), &link).unwrap();
         assert_eq!(k1, shared_key_for("knowledge", &rag_cfg, &link.to_string_lossy(), &rc(env.clone())).unwrap());
     }
@@ -902,14 +908,16 @@ fn shared_key_for_cases() {
 async fn shared_tools_does_not_wait_for_indexing() {
     let release = Arc::new(Notify::new());
     let r = release.clone();
-    let mut b = StubBackend::default();
-    b.initialize = Some(Box::new(move |_| {
-        let r = r.clone();
-        Box::pin(async move {
-            r.notified().await;
-            Ok(())
-        })
-    }));
+    let b = StubBackend {
+        initialize: Some(Box::new(move |_| {
+            let r = r.clone();
+            Box::pin(async move {
+                r.notified().await;
+                Ok(())
+            })
+        })),
+        ..Default::default()
+    };
     let b = Arc::new(b);
     let s = SharedToolSet::new(SharedRegistry::new(), SharedKey::named("same"), RagToolSet::new(Some(b.clone()), "knowledge"));
     let s2 = s.clone();

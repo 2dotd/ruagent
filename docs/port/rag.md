@@ -94,7 +94,10 @@ Team loader usage: `creator(ctx, toolset, parent_dir, &Arc::new(RuntimeConfig::f
 
 Totals: 168 Rust tests in `ruagent-rag` (all pass) + 14 in `support::fsx`. Go: 140 test functions, of which 136 are ported/adapted and 4 are pending/skipped (TestMain/TestTempHomeIsolation, TestDisposeOneTeamKeepsSharedIndexForOtherTeam, TestSharedToolSet_BackgroundWorkCarriesNoSession).
 
-Tooling note: `cargo clippy` and `cargo fmt` are not installed on this machine (Chocolatey Rust without rustup components), so they were not run; `cargo build --tests` is warning-free.
+Tooling note: originally ported without `cargo clippy`/`cargo fmt` (not installed
+on the original machine); as of 2026-12-26 `cargo clippy -p ruagent-rag
+--all-targets --no-deps -- -D warnings` is clean (3 production + 3 test-file
+lints fixed, see git history) and `cargo test -p ruagent-rag` is 168/168.
 
 Status: ported = same scenario/expectations; adapted = same intent, Rust harness; new = extra edge case; pending/skipped = reason given.
 
@@ -125,21 +128,21 @@ Status: ported = same scenario/expectations; adapted = same intent, Rust harness
 
 ### rag/treesitter (18)
 | TestTreeSitterPreProcessor_MetadataCaptured | treesitter::tests::metadata_captured | ported |
-| _IncludesGodocComments | includes_godoc_comments | ported |
-| _FunctionWithoutComment | function_without_comment | ported |
-| _MethodWithComment | method_with_comment | ported |
-| _MultilineComment | multiline_comment | ported |
-| _BlankLinesBetweenCommentAndFunction | blank_lines_between_comment_and_function | ported |
-| _AdjacentComment | adjacent_comment | ported |
-| _MixedCommentsAndFunctions | mixed_comments_and_functions | ported |
-| _ChunkSizeRespected | chunk_size_respected | ported |
-| _LargeFunctionExceedsChunkSize | large_function_exceeds_chunk_size | ported |
-| _UnsupportedExtension | unsupported_extension | ported |
-| _EmptyFile | empty_file | ported |
-| _BlockCommentStyle | block_comment_style | ported |
-| _FunctionsGroupedInChunk | functions_grouped_in_chunk | ported |
-| _LineDirectiveUsesPhysicalLines | line_directive_uses_physical_lines | ported |
-| _CRLFBlockComment | crlf_block_comment | ported |
+| TestTreeSitterPreProcessor_IncludesGodocComments | treesitter::tests::includes_godoc_comments | ported |
+| TestTreeSitterPreProcessor_FunctionWithoutComment | treesitter::tests::function_without_comment | ported |
+| TestTreeSitterPreProcessor_MethodWithComment | treesitter::tests::method_with_comment | ported |
+| TestTreeSitterPreProcessor_MultilineComment | treesitter::tests::multiline_comment | ported |
+| TestTreeSitterPreProcessor_BlankLinesBetweenCommentAndFunction | treesitter::tests::blank_lines_between_comment_and_function | ported |
+| TestTreeSitterPreProcessor_AdjacentComment | treesitter::tests::adjacent_comment | ported |
+| TestTreeSitterPreProcessor_MixedCommentsAndFunctions | treesitter::tests::mixed_comments_and_functions | ported |
+| TestTreeSitterPreProcessor_ChunkSizeRespected | treesitter::tests::chunk_size_respected | ported |
+| TestTreeSitterPreProcessor_LargeFunctionExceedsChunkSize | treesitter::tests::large_function_exceeds_chunk_size | ported |
+| TestTreeSitterPreProcessor_UnsupportedExtension | treesitter::tests::unsupported_extension | ported |
+| TestTreeSitterPreProcessor_EmptyFile | treesitter::tests::empty_file | ported |
+| TestTreeSitterPreProcessor_BlockCommentStyle | treesitter::tests::block_comment_style | ported |
+| TestTreeSitterPreProcessor_FunctionsGroupedInChunk | treesitter::tests::functions_grouped_in_chunk | ported |
+| TestTreeSitterPreProcessor_LineDirectiveUsesPhysicalLines | treesitter::tests::line_directive_uses_physical_lines | ported |
+| TestTreeSitterPreProcessor_CRLFBlockComment | treesitter::tests::crlf_block_comment | ported |
 | TestScanPackageNameLongLine | scan_package_name_long_line | ported |
 | TestScanPackageNameAcrossBufferBoundary (2 subtests) | scan_package_name_across_buffer_boundary | ported |
 | — | parse_error_falls_back_to_text, truncation_uses_ellipsis | new |
@@ -168,7 +171,7 @@ Status: ported = same scenario/expectations; adapted = same intent, Rust harness
 | TestInitializeAbortsOnNonRetryableModelError | vector_store::tests::initialize_aborts_on_non_retryable_model_error | ported |
 | TestInitializeContinuesOnTransientModelError | …::initialize_continues_on_transient_model_error | ported |
 | TestInitializeSurfacesSustainedTransientModelError (5 rows) | …::initialize_surfaces_sustained_transient_model_error | ported |
-| …_ConcurrentFailures | …::initialize_surfaces_sustained_transient_concurrent | ported |
+| TestInitializeSurfacesSustainedTransientModelError_ConcurrentFailures | …::initialize_surfaces_sustained_transient_concurrent | ported |
 | TestCheckAndReindexAbortsOnNonRetryableModelError | …::check_and_reindex_aborts_on_non_retryable | ported |
 | TestBuildEmbeddingInputsAbortsOnNonRetryableModelError | …::build_embedding_inputs_aborts_on_non_retryable | ported |
 | TestBuildEmbeddingInputsFallsBackOnTransientError | …::build_embedding_inputs_falls_back_on_transient | ported |
@@ -178,7 +181,7 @@ Status: ported = same scenario/expectations; adapted = same intent, Rust harness
 | TestIndexFile_FileBecomesEmptyCleansUpPreviousVersion | …::index_file_file_becomes_empty_cleans_up | ported |
 | TestReplaceFileDocuments_WritesFileAndChunks (4 backends) | …::replace_file_documents_writes_file_and_chunks | ported |
 | TestReplaceFileDocuments_ReplacesFewerChunksLeavesNoStaleData | …::replace_file_documents_replaces_fewer_chunks | ported |
-| TestReplaceFileDocuments_RollsBackOnBadChunk… | …::replace_file_documents_rolls_back_on_bad_chunk | ported |
+| TestReplaceFileDocuments_RollsBackOnBadChunkLeavingPreviousVersionIntact | …::replace_file_documents_rolls_back_on_bad_chunk | ported |
 | TestDeleteDocumentsByPath_CascadesChunksToZero | …::delete_documents_by_path_cascades_chunks | ported |
 | TestReplaceFileDocuments_EmbeddingInputRoundTripsOnlyForSemantic | …::embedding_input_round_trips_only_for_semantic | ported |
 | TestReplaceFileDocuments_RejectsEmptyDocs | …::replace_file_documents_rejects_empty_docs | ported |
