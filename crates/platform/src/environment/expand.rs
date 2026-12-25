@@ -1,11 +1,23 @@
 //! Port of `pkg/environment/expand.go` plus Go's `os.Expand` and
 //! `path.NormalizeEnvRefs` (the JS-template `${env.VAR}` alias).
+//!
+//! `os_expand`/`shell_name` stay local: faithful ports of Go
+//! `os.Expand`/`getShellName` with a caller-supplied mapping — the async
+//! `Provider` resolves every name first, then expands — which neither
+//! `ruagent_support::path::expand_env` (process env only) nor
+//! `ruagent_support::shellpath` offers. `normalize_env_refs` re-exports
+//! the canonical `ruagent_support::path` version: the same regex as Go
+//! `pkg/path/expand.go` (`jsEnvRef`). The removed hand-rolled parser
+//! matched on every test row; the canonical `\s` is Unicode-aware where
+//! Go's is ASCII `[\t\n\f\r ]` (exotic-whitespace refs only).
 
 use std::collections::BTreeMap;
 
 use ruagent_core::Context;
 
 use super::Provider;
+
+pub use ruagent_support::path::normalize_env_refs;
 
 /// Go `fmt.Errorf("environment variable %q not set", name)`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -68,48 +80,6 @@ fn shell_name(s: &str) -> (&str, usize) {
         .position(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
         .unwrap_or(b.len());
     (&s[..end], end)
-}
-
-/// Go `path.NormalizeEnvRefs`: rewrites `${ env.NAME }` to `${NAME}`.
-pub fn normalize_env_refs(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(pos) = rest.find("${") {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + 2..];
-        match parse_js_env_ref(after) {
-            Some((name, consumed)) => {
-                out.push_str("${");
-                out.push_str(name);
-                out.push('}');
-                rest = &after[consumed..];
-            }
-            None => {
-                out.push_str("${");
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Matches `\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}` at the start of `s`.
-fn parse_js_env_ref(s: &str) -> Option<(&str, usize)> {
-    let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c');
-    let t = s.trim_start_matches(is_space);
-    let t = t.strip_prefix("env.")?;
-    let first = t.chars().next()?;
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return None;
-    }
-    let end = t
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(t.len());
-    let name = &t[..end];
-    let tail = t[end..].trim_start_matches(is_space);
-    let tail = tail.strip_prefix('}')?;
-    Some((name, s.len() - tail.len()))
 }
 
 /// Go `Expand`: substitutes `${env.X}` / `${X}` / `$X`; an unset variable is an error.

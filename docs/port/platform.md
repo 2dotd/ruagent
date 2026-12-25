@@ -18,6 +18,7 @@ module.
 | `pkg/hubauth` | pending | |
 | `pkg/telemetry` | pending | |
 | `pkg/desktop` | pending | |
+| `pkg/environment/expand.go` (+ `pkg/path` subset: `NormalizeEnvRefs`, `ExpandHomeDir`, `ValidatePathInDirectory`) | `environment::{expand, path_util}` | done; `normalize_env_refs`/`expand_home_dir` re-exported from `ruagent_support::path` (DEDUPE 2026-12-26) |
 
 ## Tests
 
@@ -26,6 +27,8 @@ module.
 | `useragent` | 7 | Go `TestSetIdentity` + desktop-seam/override/replace edges; global provider state under `crate::test_lock` |
 | `cache` | 24 | All 16 Go `cache_test.go` tests 1:1 (subtests of `storeMakesSiblingEntriesVisible` split into two) + 5 edge tests (empty file, JSON null/bad shapes, deleted file, trim-before-lower, sibling-key preservation); threads for the concurrency tests; no global state touched, so no `test_lock` needed |
 | `upstream` | 18 | All 11 Go `headers_test.go` test funcs 1:1 (redirect-behavior matrix driven by a local `drive_redirects` helper — reqwest follows redirects internally so per-hop header forwarding is tested by resolving on redirect and comparing what the mock saw) + 7 edge tests (bracket-notation rewrite, expander edge cases, origin normalization incl. IPv4-mapped IPv6 + default ports, downgrade guard, invalid header skip, custom resolver per-request invocation); wiremock for HTTP; no global state, no `test_lock` |
+| `environment::expand` | 8 | Go `refs_test.go` `TestRefs` (1 func / 7 subcases) → `refs_cases` (same 7 rows); Go `env_files_test.go` `TestExpandAll`, `TestExpandAll_Error`, `TestExpandAll_EmptyValue`, `TestExpand_JSEnvRefAlias` (4 funcs) → `expand_all_os_env`, `expand_all_error`, `expand_all_empty_value`, `expand_js_env_ref_alias`; extra: `os_expand_edge_cases` (stdlib `os.Expand`/`getShellName` rows: lone `$`, `${}`, unterminated `${`, special vars `$1 $@ ${*}`, UTF-8), `normalize_refs`, `to_values_sorted` (Go has no `ToValues` test) |
+| `environment::path_util` | 3 | `validate_path` covers the Go `pkg/path/path_test.go` rows through the local `PathBuf`-returning copy (full 1:1 parity lives in `ruagent_support::path::tests`, audited in `tools.md`); `validate_path_rooted_without_volume_joins_like_go` (Windows-only, Go `filepath.Join` semantics for rooted volume-less paths); `expand_home_passthrough` smoke for the re-export |
 | `attachment` | 20 | All 13 Go test funcs 1:1 with every table subcase kept — `decide_test.go` (2): TestDecide (8 cases) → `decide`, TestDecideExplicitTextIgnoresBinaryMIMECapabilities (4 MIMEs) → `decide_explicit_text_ignores_binary_mime_capabilities`; `envelope_test.go` (8): → `txt_envelope_body_cannot_close_the_envelope`, `txt_envelope_no_delimiter_survives_in_the_body` (14 variants), `txt_envelope_nested_delimiters_leave_no_residue`, `txt_envelope_unrelated_markup_is_preserved` (6 fragments), `txt_envelope_prefix_extending_tag_is_defused`, `txt_envelope_shape`, `txt_envelope_distinct_documents_get_distinct_tags`, `txt_envelope_empty_body`; `redact_test.go` (3): TestRedactPayloads (6 cases + invalid) → `redact_payloads`, TestRedactRequest → `redact_request`, TestRedactPayloadsRegistered (8 cases) → `redact_payloads_registered`. Plus 7 edge tests: `slugify_cases`, `defuse_delimiters_scope_and_stability`, `redact_envelope_cases`, `redact_string_data_uri_cases`, `mentions_and_redacts_arguments`, `redact_payloads_decodes_first_value_only`, `with_plain_text_marks_context_only`. JSON assertions compare parsed `Value`s (testify `JSONEq` semantics); the two tests that MUTATE the global redaction registry hold `crate::test_lock` |
 
 ## Deviations
@@ -70,6 +73,19 @@ module.
   `try_clone` requires a replayable body (Go shares the body stream);
   the downgrade-guard log message uses `{:?}` of the URL instead of
   Go's `Redacted()`.
+- `environment::expand` / `environment::path_util` (DEDUPE 2026-12-26):
+  `normalize_env_refs` and `expand_home_dir` re-export the canonical
+  `ruagent_support::path` (the canonical regex is byte-identical to Go
+  `pkg/path/expand.go` `jsEnvRef`; the removed hand-rolled parser matched
+  on every test row and only differed on exotic whitespace — the regex
+  crate's `\s` is Unicode-aware, Go's `\s` is ASCII `[\t\n\f\r ]`).
+  `os_expand`/`shell_name` stay local: faithful `os.Expand`/`getShellName`
+  ports taking a caller-supplied mapping (the async `Provider` resolves
+  names first), which no support module offers. `validate_path_in_directory`
+  stays local: returns `Result<PathBuf, String>` (Go returns a string;
+  `env_files.rs` needs the typed path) and joins rooted, volume-less Windows
+  paths (`\x`) under the base like Go `filepath.Join`, where the support copy
+  uses `Path::join` and returns `Result<String, String>`.
 - `attachment`: Go `Decide(doc chat.Document, …)` takes the document by
   value → Rust `&Document`; the drop reason is `""` on positive decisions,
   like Go. Go's private `plainTextKey{}` + bool → a private unit struct

@@ -1,8 +1,9 @@
 //! The subset of docker-agent `pkg/path` that `pkg/environment` needs.
 //! `ExpandHomeDir` is re-exported from `ruagent_support::path`.
-//! `ValidatePathInDirectory` stays local: it returns a `PathBuf` and joins a
-//! rooted, volume-less Windows path (`\x`) under the base like Go
-//! `filepath.Join`, where the support copy uses `Path::join`.
+//! `ValidatePathInDirectory` stays local: it returns a `PathBuf` (which
+//! `env_files.rs` needs) and joins a rooted, volume-less Windows path
+//! (`\x`) under the base like Go `filepath.Join`, where the support copy
+//! uses `Path::join` and returns `Result<String, String>`.
 
 use std::path::{Component, Path, PathBuf};
 
