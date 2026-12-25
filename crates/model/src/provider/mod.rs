@@ -12,6 +12,7 @@ pub mod options;
 pub mod provider_state;
 pub mod providers;
 pub mod providerutil;
+pub mod rulebased;
 
 /// `pkg/model/provider/catalog`, hosted in `ruagent-platform` (modelinfo imports it).
 pub use ruagent_platform::catalog;
