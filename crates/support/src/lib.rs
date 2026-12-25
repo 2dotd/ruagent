@@ -12,6 +12,8 @@ pub mod mermaid;
 pub mod modelerrors;
 pub mod path;
 pub mod paths;
+pub mod programresume;
+pub mod programstatus;
 pub mod reference;
 pub mod safety;
 pub mod shellpath;
