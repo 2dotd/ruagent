@@ -336,8 +336,7 @@ pub(crate) fn valid_userinfo(userinfo: &str) -> bool {
 
 /// Port of Go's `URL.Hostname` (via `splitHostPort`): strip a valid trailing
 /// port, then IPv6 brackets. Consumed by the host module's LoopbackHost
-/// predicate (next slice); the allow keeps the lint quiet until then.
-#[allow(dead_code)]
+/// predicate.
 pub(crate) fn hostname_of(host: &str) -> &str {
     let mut host = host;
     if let Some(colon) = host.rfind(':') {
