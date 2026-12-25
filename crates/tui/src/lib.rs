@@ -4,6 +4,7 @@
 //! `mattn/go-runewidth` and `charm.land/lipgloss/v2` that the ported
 //! packages need; they are not general-purpose replacements.
 
+pub mod animation;
 pub mod ansi;
 pub mod bubbles;
 pub mod chroma;
