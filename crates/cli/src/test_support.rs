@@ -2,10 +2,10 @@
 //! `paths` overrides). Go marks such tests "not parallel"; here they take a
 //! global lock instead.
 
-use std::sync::MutexGuard;
-
 /// Shared with the userconfig tests so the `paths` overrides never race.
-pub fn lock() -> MutexGuard<'static, ()> {
+/// The lock is the crate-wide tokio mutex in `crate::test_lock` (see lib.rs);
+/// plain `#[test]`s use the blocking entry point via userconfig's shim.
+pub fn lock() -> tokio::sync::MutexGuard<'static, ()> {
     crate::userconfig::test_lock::lock()
 }
 
