@@ -290,8 +290,10 @@ impl DiskCache {
 }
 
 /// Go `httpGet`: GET via the SSRF-safe client. The returned response body
-/// must be consumed (bounded) by the caller.
-async fn http_get(
+/// must be consumed (bounded) by the caller. Go keeps it package-private;
+/// `pub(crate)` here so remote.rs/github.rs share the one port (they call
+/// the same package-level `httpGet`).
+pub(crate) async fn http_get(
     ctx: &Context,
     client: &reqwest::Client,
     url: &str,
@@ -311,8 +313,9 @@ async fn http_get(
 
 /// Go `io.ReadAll(io.LimitReader(body, max+1))`: caps memory at max+1 bytes
 /// (one byte past the limit is enough to detect overflow); read errors
-/// propagate like Go's ReadAll errors.
-async fn read_limited(
+/// propagate like Go's ReadAll errors. `pub(crate)` like [`http_get`]: the
+/// remote index fetch (remote.go) shares this reader.
+pub(crate) async fn read_limited(
     resp: &mut reqwest::Response,
     max: usize,
 ) -> Result<Vec<u8>, reqwest::Error> {

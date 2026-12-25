@@ -12,7 +12,7 @@
 //! | [`local`] | `pkg/skills/local.go` |
 //! | [`expand`] | `pkg/skills/expand.go` |
 //! | [`cache`] | `pkg/skills/cache.go` |
-//! | `remote` (pending) | `pkg/skills/remote.go` |
+//! | [`remote`] | `pkg/skills/remote.go` |
 //! | `github` (pending) | `pkg/skills/github.go` + `github_archive.go` |
 //! | `mcp` (pending) | `pkg/skills/mcp.go` |
 //! | [`http`] | Go's `skillsHTTPClient` package var (cache.go) + the no-redirect copy in github.go |
@@ -31,6 +31,7 @@ pub mod expand;
 pub mod frontmatter;
 pub mod http;
 pub mod local;
+pub mod remote;
 
 use std::collections::BTreeMap;
 

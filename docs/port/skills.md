@@ -22,7 +22,7 @@ Status: **in progress** — slice-by-slice; see "Slice log" at the bottom.
 | `local.go` | `skills/local.rs` (✅ wired + real-tree green) |
 | `expand.go` | `skills/expand.rs` (✅ wired + real-tree green) |
 | `cache.go` | `skills/cache.rs` (✅ wired + real-tree green) |
-| `remote.go` | `skills/remote.rs` (pending) |
+| `remote.go` | `skills/remote.rs` (✅ wired + real-tree green) |
 | `github.go` + `github_archive.go` | `skills/github.rs` (pending) |
 | `mcp.go` | `skills/mcp.rs` (pending) |
 | `skillsHTTPClient` package var (`cache.go:31-43`) + no-redirect GitHub copy (`github.go:238-240`) | `skills/http.rs` (✅ wired + real-tree green) |
@@ -105,9 +105,13 @@ for deterministic iteration; `Files`/`AllowedTools`/`Toolsets` are `Vec<String>`
 19. **Cancellation during a body *read***: Go's request context also interrupts an in-progress
     `io.ReadAll`; the port races cancellation only around connect/send (`http_get`). A hostile
     stream stays bounded by the 30s client timeout + the 1 MB `read_limited` cap.
-20. **wiremock 0.6 matchers are single closures** (no `.and` combinator like 0.5-era docs);
-    the oversized-response test matches method+path inside one closure per mock, mount order
-    decides precedence.
+20. **wiremock 0.6.5 matcher composition (corrected)**: `MockBuilder::and` DOES exist
+    (mock.rs), alongside `matchers::{method, path, path_regex, …}` and a blanket `Match` impl for
+    `Fn(&Request) -> bool` closures. The original slice-4 note claimed `.and` was missing — that
+    was wrong (slice 5's scratch compile confirms `Mock::given(method("GET")).and(path("/…"))`
+    builds fine). cache.rs's oversized test keeps its single-closure form (equivalent, already
+    gated); remote.rs tests use the `method(…).path(…)` form. At equal priority, mount order
+    decides precedence; unmatched requests get wiremock's documented default 404.
 
 ## Test mapping (Go func ↔ Rust test)
 
@@ -186,11 +190,31 @@ All 12 Go `func Test`s in `cache_test.go` ported 1:1 (Go `t.Context()` → `Cont
 `cache_isolation_test.go` (2 tests) → deviation 7 (paths-override adaptation), lands with the
 Load family (needs the `paths::cache_dir` resolution the Load family wires).
 
-### remote.go — slice 5 ⏳
+### remote.go — slice 5 ✅ (wired + real-tree green)
 
-Go tests (remote_test.go, 8): `TestLoadRemoteSkills`, `TestLoadWithRemoteSources`,
-`TestLoadWithMixedSources`, `TestLoadWithEmptySources`, `TestRemoteIndex_JSONParsing`,
-`TestIsValidFilePath`, `TestIsValidSkillName`, `TestLoadRemoteSkills_RejectsSkillNameTraversal`.
+5 of the 8 Go `func Test`s in `remote_test.go` ported 1:1; the 3 `TestLoadWith*` funcs call the
+`Load` family and land with it (they need `Load` in `mod.rs`, which needs cache+remote+github
+wired — see slice log):
+
+| Go | Rust |
+|---|---|
+| `TestLoadRemoteSkills` (10 subtests) | ✅ `remote::tests::test_load_remote_skills` (10 labeled blocks, same order) |
+| `TestLoadWithRemoteSources` | ⏳ lands with the Load family |
+| `TestLoadWithMixedSources` | ⏳ lands with the Load family |
+| `TestLoadWithEmptySources` | ⏳ lands with the Load family |
+| `TestRemoteIndex_JSONParsing` | ✅ `test_remote_index_json_parsing` |
+| `TestIsValidFilePath` (12 subcases) | ✅ `test_is_valid_file_path` (12 cases) |
+| `TestIsValidSkillName` (14 subcases) | ✅ `test_is_valid_skill_name` (14 cases) |
+| `TestLoadRemoteSkills_RejectsSkillNameTraversal` | ✅ `test_load_remote_skills_rejects_skill_name_traversal` (+ edge assert beyond Go: no `evil` inside the cache base, not just its parent — `cacheBase/<hash>/../evil` normalizes to `cacheBase/evil`, which the parent-only check would miss) |
+
+Port notes:
+- Go's per-path `httptest` handler → one wiremock mock per path (`method(…).and(path(…))`,
+  deviation 20 corrected form); the "server returns 404" subtest mounts nothing and relies on
+  wiremock's documented default 404 (== Go's `http.NotFoundHandler`).
+- Go's `fetchCount` handler counter → `MockServer::received_requests()` (wiremock records each
+  request before generating the response, so counts are race-free once a load returns).
+- Edge assert beyond Go: "skips invalid file paths" now checks request count == 2 (Go leaves it
+  as a comment); the traversal test also checks inside the cache base.
 
 ### github.go + github_archive.go — slice 6 ⏳
 
@@ -266,6 +290,19 @@ No dedicated Go test file (`mcp.go` is covered indirectly); port `FormatMCPSkill
   pub mod http;` (mgr-c cleared). Real tree: `cargo check --all-targets` clean;
   `cargo test -p ruagent-tools` **461/461** (449 + 12 cache; 50 `skills::` fns);
   `cargo clippy --all-targets --no-deps -D warnings` clean.
+- **Slice 5 (remote.rs — ✅ wired + real-tree green)**: `pkg/skills/remote.go` port
+  (`RemoteIndex`/`RemoteSkillEntry` with `#[serde(default)]` = Go zero-value semantics,
+  `load_remote_skills` degrading every failure mode to "no skills" + warn, `prefetch_files`
+  with cache-hit skip, `is_valid_file_path`, `skill_name_re` behind a `OnceLock`) + 5 Rust test
+  fns (mapping above; 3 `TestLoadWith*` deferred to the Load family). `cache.rs`'s
+  `http_get`/`read_limited` became `pub(crate)` (Go keeps them package-level; remote.go/github.rs
+  share the one port). Deviation 20 corrected (`.and` exists). Scratch-verified first (51/51;
+  one scratch-found clippy fix: `manual_range_contains` on the ASCII-range check in
+  `is_valid_file_path`), then wired `pub mod remote;` + doc-table row (mgr-c cleared slice 5).
+  Real tree: `cargo check -p ruagent-tools --all-targets` clean;
+  `TMPDIR=<realpath> cargo test -p ruagent-tools`: **466/466** (461 + 5 remote; 55 `skills::`
+  test fns), doctests clean; `cargo clippy -p ruagent-tools --all-targets --no-deps --
+  -D warnings` clean.
 - **Pre-existing, unrelated**: `support::ignore::tests::vcs_matcher_reads_nested_gitignores`
   fails when `TMPDIR` is the `/var/folders/...` symlink (the matcher canonicalizes the root;
   the test passes unresolved paths). Passes with `TMPDIR` set to the realpath. Not caused by
