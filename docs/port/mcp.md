@@ -25,7 +25,9 @@ client features; server feature only for in-process test servers).
 | `creator.go`, `CreateToolSet` | `mcp::creator` (`ensureCommand`/toolinstall and the experimental toggles are not wired) | **done** |
 | `gateway.go` (`docker:` refs) | `mcp::gateway`; catalog lookup goes through the `ServerSpecResolver` seam until `platform-ext::gateway` is wired | **done** (seam) |
 | `builtin/mcpcatalog` | `mcp::tools::builtin::mcpcatalog` | after toolset |
-| `oauth*.go`, `oauthflow/`, `pending_oauth.go`, `tokenstore*.go`, `keyringstore/` | `mcp::oauth`, `mcp::oauthflow`, `mcp::keyringstore` | deferred (wave 1b) |
+| `tokenstore.go` | `mcp::tokenstore` | **done** (wave-1b-1; `keyringstore/` deferred — factory seam only, ownership flagged to coordinator) |
+| `oauthflow/types.go` (`OAuthToken`) | `mcp::oauthflow` | **done** (wave-1b-1; rest of oauthflow wave-1b-4) |
+| `oauth*.go`, `pending_oauth.go`, rest of `oauthflow/`, `keyringstore/` | `mcp::oauth`, `mcp::keyringstore` | deferred (wave-1b-2..4) |
 | `events*.go`, `tasks*.go`, `skills*.go`, `apps.go`, `sse_body.go` (experimental extensions) | — | deferred (off by default in Go) |
 | `session_remote.go`, `NewSessionToolsetCommand` (session-owned connections) | — | deferred |
 | legacy `sse` transport | — | deferred: rmcp 3 has no legacy SSE client |
@@ -144,7 +146,8 @@ Legend: ✅ ported · 🔁 adapted · ⏳ pending (scope in progress) · ⏸ def
 | session_client_test.go, elicitation_cancellation_test.go | `session_client::tests::*` | ⏳ |
 | remote_test.go (33) | see per-test table below | ✅/🔁 16 Go accounted (15 Rust tests incl. `creator::tests::remote_toolset_from_config`) · ⏸ 17 (OAuth/backoff/enrich/unix/upstream) |
 | gateway_test.go (10) | see per-test table below | ✅/🔁 all 10 accounted |
-| oauth_test.go, oauth_login_test.go, protected_resource_metadata_test.go, pending_oauth_test.go, tokenstore_*_test.go, keyringstore, oauthflow | — | ⏸ OAuth |
+| tokenstore_factory_test.go (4), tokenstore_context_test.go (3) | see per-test table below | ✅ all 7 accounted (wave-1b-1) |
+| oauth_test.go, oauth_login_test.go, protected_resource_metadata_test.go, pending_oauth_test.go, keyringstore, rest of oauthflow | — | ⏸ OAuth wave-1b-2..4 |
 | events*_test.go, tasks_test.go, skills_test.go, sse_body_test.go, standalone_sse_test.go | — | ⏸ experimental extensions |
 | session_remote_test.go, session_stdio_test.go | — | ⏸ session-owned connections |
 
@@ -170,7 +173,7 @@ Legend: ✅ ported · 🔁 adapted · ⏳ pending (scope in progress) · ⏸ def
 | TestBackoffGate_* (3) | — | ⏸ backoff-gate module |
 | TestEnrichConnectError_* (6) | — | ⏸ `enrichConnectError` |
 | TestInitialize_NonInteractiveCtx…, TestInitialize_OAuthDefers…, TestOAuthHTTPClientWithHeaders_* (5) | — | ⏸ OAuth wave-1b |
-| TestNewRemoteToolsetFromConfig | `creator::tests::remote_toolset_from_config` | 🔁 OAuth tokenStore/oauthConfig identity asserts ⏸ wave-1b; URL-once expansion, call_timeout=60s, standalone_sse, allow_private_ips, header rotation initial→rotated all asserted |
+| TestNewRemoteToolsetFromConfig | `creator::tests::remote_toolset_from_config` | ✅/🔁 tokenStore identity (ctx-injected store, `Arc::ptr_eq`) + URL-once expansion, call_timeout=60s, standalone_sse, allow_private_ips, header rotation initial→rotated all asserted; oauthConfig identity ⏸ wave-1b-3 |
 | TestRemoteClientUnixSocket | — | ⏸ unix:// module |
 | TestRemoteClient_ExpandsMixedEnvAndUpstream…, TestRemoteClient_ResolvesUpstreamHeader… (2) | — | ⏸ wave-4 upstream placeholders |
 
@@ -192,6 +195,25 @@ Rust-only additions: `private_ip_classification`, `env_placeholders_expand_and_k
 | TestNewGatewayToolset_ConfigErrorLeavesNoFiles | — | 🔁 config is a typed `serde_json::Value`; the marshal-failure path cannot occur, the "leaves no files" invariant is covered by the row above |
 
 Rust-only addition: `parse_names` (temp-name parsing table).
+
+#### tokenstore_factory_test.go (4) + tokenstore_context_test.go (3) → 7 Rust (wave-1b-1)
+
+| Go test | Rust test (`tokenstore::tests`) | Status |
+|---|---|---|
+| TestDefaultTokenStore_ReturnsSameInstance | `default_token_store_returns_same_instance` | ✅ (`Arc::ptr_eq`; Go compares interface values) |
+| TestSetDefaultTokenStoreFactory_UsesFactory | `set_default_token_store_factory_uses_factory` | ✅ |
+| TestSetDefaultTokenStoreFactory_NilFallsBackToInMemory | `set_default_token_store_factory_nil_falls_back_to_in_memory` | 🔁 Go type-asserts `*InMemoryTokenStore`; Rust uses `as_any().downcast_ref` (deviation: trait escape hatch mirroring `McpClient::as_any`) |
+| TestSetDefaultTokenStoreFactory_PanicsAfterStoreCreated | `set_default_token_store_factory_panics_after_store_created` | 🔁 Go `recover()` ↔ `catch_unwind` |
+| TestWithOAuthTokenStore_IsolatesSessionsForSameResource | `with_oauth_token_store_isolates_sessions_for_same_resource` | 🔁 Go also asserts `transportA.tokenStore` identity via `createHTTPClient()`; oauthTransport lands wave-1b-3. Store isolation + "override must not build the process-wide store" asserted |
+| TestWithOAuthTokenStore_SharedOverrideIsSharedWithinTeam | `with_oauth_token_store_shared_override_is_shared_within_team` | ✅ |
+| TestWithOAuthTokenStore_DefaultUnchanged | `with_oauth_token_store_default_unchanged` | 🔁 Go resolves the default store eagerly at construction; Rust resolves lazily on first `token_store()` access (deviation) — identity asserts identical, incl. nil-override + exported-constructor rows |
+
+Rust-only addition: `oauthflow::tests::is_expired_matches_go_semantics` (zero-expiry + 30s-margin
+`IsExpired` semantics; Go exercises these via the flows in wave-1b-3).
+
+Serialization: Go package tests run serially; Rust runs in parallel → shared static test mutex +
+`reset_default_store` guard (port of Go `resetDefaultStore` incl. `t.Cleanup` restore semantics).
+Lazy default resolution keeps every other test in the crate off the process-wide store.
 
 ### New edge-case tests (Rust only, planned)
 

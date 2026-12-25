@@ -180,7 +180,7 @@ fn kind_and_working_dir() {
     let stdio = Toolset::new_command("", "python", vec![], vec![], "/srv", None);
     assert_eq!(stdio.kind(), "MCP");
     assert_eq!(stdio.working_dir(), "/srv");
-    let remote = Toolset::new_remote("", "https://example.com/mcp", "streamable", BTreeMap::new(), false, None, None);
+    let remote = Toolset::new_remote("", "https://example.com/mcp", "streamable", BTreeMap::new(), false, None, None, None);
     assert_eq!(remote.kind(), "Remote MCP");
     assert_eq!(remote.working_dir(), "");
     assert_eq!(remote.log_id(), "example.com");
@@ -197,6 +197,7 @@ async fn remote_toolset_log_id_never_exposes_credentials() {
         "streamable",
         BTreeMap::from([("Authorization".to_string(), format!("Bearer {secret}"))]),
         false,
+        None,
         None,
         None,
     );
@@ -448,7 +449,7 @@ fn constructors_set_call_timeout_from_policy() {
     let p = |s| Some(Policy { call_timeout: Duration::from_secs(s), ..Default::default() });
     assert_eq!(Toolset::new_command("t", "gopls", vec![], vec![], "", p(42)).call_timeout(), Duration::from_secs(42));
     assert_eq!(
-        Toolset::new_remote("t", "https://example.com", "streamable", BTreeMap::new(), false, None, p(7)).call_timeout(),
+        Toolset::new_remote("t", "https://example.com", "streamable", BTreeMap::new(), false, None, None, p(7)).call_timeout(),
         Duration::from_secs(7)
     );
     assert_eq!(Toolset::new_command("t", "gopls", vec![], vec![], "", None).call_timeout(), Duration::ZERO);

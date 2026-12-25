@@ -17,6 +17,7 @@ use ruagent_tools::workingdir;
 use crate::gateway::{parse_server_ref, GatewayToolset, ServerSpecResolver};
 use crate::remote::expand_env_placeholders;
 use crate::toolset::{merge_child_env, Toolset};
+use crate::tokenstore::oauth_token_store_from_context;
 
 /// What `CreateToolSet` reads from Go's `config.RuntimeConfig`.
 pub struct CreateOpts {
@@ -63,6 +64,8 @@ pub async fn create_tool_set(
                 Default::default(),
                 allow_private_ips,
                 None,
+                // Go mcp.go:89 — the ref-remote path reads the context store.
+                oauth_token_store_from_context(ctx),
                 policy,
             );
             return Ok(ts);
@@ -111,6 +114,8 @@ pub async fn remote_tool_set_from_config(ctx: &Context, toolset: &latest::Toolse
         toolset.remote.headers.clone(),
         toolset.allow_private_ips == Some(true),
         Some(env),
+        // Go mcp.go:166 — the config-remote path reads the context store.
+        oauth_token_store_from_context(ctx),
         Some(policy_from_config(&toolset.name, toolset.lifecycle.as_ref())),
     );
     ts.set_standalone_sse(toolset.remote.standalone_sse);
@@ -129,6 +134,7 @@ mod tests {
 
     use crate::gateway::{RemoteSpec, ServerSpec};
     use crate::remote::RemoteMcpClient;
+    use crate::tokenstore::{new_in_memory_token_store, with_oauth_token_store, OAuthTokenStore};
 
     fn opts(wd: &str, gateway: Option<Arc<dyn ServerSpecResolver>>) -> CreateOpts {
         CreateOpts {
@@ -271,13 +277,19 @@ mod tests {
             ..Default::default()
         };
 
+        // Go injects the token store through the context (remote_test.go:848).
+        let store: Arc<dyn OAuthTokenStore> = new_in_memory_token_store();
+        let ctx = with_oauth_token_store(&ctx, Some(store.clone()));
+
         let ts = remote_tool_set_from_config(&ctx, &cfg, env).await;
         assert!(!ts.is_started());
         assert_eq!(ts.call_timeout(), Duration::from_secs(60), "call_timeout must come from the lifecycle config");
 
         let client = ts.client().as_any().downcast_ref::<RemoteMcpClient>().unwrap();
-        // 🔁 Go asserts tokenStore/oauthConfig identity here; the OAuth
-        // wiring lands in wave-1b, so only the config acceptance is checked.
+        // Go asserts tokenStore + oauthConfig identity here; the ctx-store
+        // seam closes the tokenStore half now, oauthConfig lands with the
+        // oauthTransport (wave-1b-3).
+        assert!(Arc::ptr_eq(&client.token_store(), &store), "the context token store must be the client's store");
         assert!(client.standalone_sse(), "standalone_sse must be forwarded to the client");
         assert!(client.allow_private_ips(), "allow_private_ips must be forwarded to the client");
 

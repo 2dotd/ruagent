@@ -33,6 +33,7 @@ use crate::content::process_mcp_content;
 use crate::prompts::PromptInfo;
 use crate::remote::{header_names, sanitize_remote_address, RemoteMcpClient};
 use crate::stdio::StdioMcpClient;
+use crate::tokenstore::OAuthTokenStore;
 
 /// Go `sessionMissingRetryTimeout`: max wait for the supervisor to restart
 /// the server after a connection error during a call.
@@ -86,8 +87,13 @@ impl Toolset {
         Self::with_client(name, command, &desc, client, policy)
     }
 
-    /// Go `NewRemoteToolset` / `NewRemoteToolsetWithAllowPrivateIPs`. OAuth is
-    /// not wired yet (see docs/port/mcp.md).
+    /// Go `NewRemoteToolset` / `NewRemoteToolsetWithAllowPrivateIPs`.
+    /// `token_store` is Go `newRemoteToolset`'s `tokenStore` parameter (the
+    /// per-context OAuth token store); `None` selects the process-wide
+    /// default, which the client resolves lazily. The OAuth transport itself
+    /// lands in wave-1b-3. Go's signature is wider still (9 params incl.
+    /// `oauthConfig`); the argument count is faithful, not an accident.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_remote(
         name: &str,
         url: &str,
@@ -95,6 +101,7 @@ impl Toolset {
         headers: BTreeMap<String, String>,
         allow_private_ips: bool,
         env: Option<Arc<dyn Provider>>,
+        token_store: Option<Arc<dyn OAuthTokenStore>>,
         policy: Option<Policy>,
     ) -> Arc<Self> {
         tracing::debug!(
@@ -111,6 +118,7 @@ impl Toolset {
             headers,
             allow_private_ips,
             env,
+            token_store,
         ));
         Self::with_client(
             name,

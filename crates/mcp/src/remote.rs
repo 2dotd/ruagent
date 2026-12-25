@@ -27,6 +27,7 @@ use sse_stream::Sse;
 
 use crate::client::{McpClient, NotificationHandler};
 use crate::session_client::SessionClient;
+use crate::tokenstore::{new_keyring_token_store, OAuthTokenStore};
 
 /// Go `sanitizeRemoteAddress`: host[:port] only, never credentials.
 pub fn sanitize_remote_address(raw: &str) -> String {
@@ -75,6 +76,7 @@ pub struct RemoteMcpClient {
     pub(crate) transport_type: String,
     headers: BTreeMap<String, String>,
     env: Option<Arc<dyn Provider>>,
+    token_store: Option<Arc<dyn OAuthTokenStore>>,
     allow_private_ips: bool,
     opts: RwLock<RemoteOpts>,
 }
@@ -93,6 +95,7 @@ impl RemoteMcpClient {
         headers: BTreeMap<String, String>,
         allow_private_ips: bool,
         env: Option<Arc<dyn Provider>>,
+        token_store: Option<Arc<dyn OAuthTokenStore>>,
     ) -> Self {
         tracing::debug!(
             server = %sanitize_remote_address(url),
@@ -107,6 +110,7 @@ impl RemoteMcpClient {
             transport_type: transport_type.to_string(),
             headers,
             env,
+            token_store,
             allow_private_ips,
             opts: RwLock::default(),
         }
@@ -136,6 +140,15 @@ impl RemoteMcpClient {
 
     pub fn unmanaged_oauth_redirect_uri(&self) -> String {
         self.opts.read().unwrap().unmanaged_redirect_uri.clone()
+    }
+
+    /// The store this client keeps its OAuth tokens in. Go resolves the nil
+    /// override eagerly at toolset construction (`newRemoteToolset`,
+    /// mcp.go:342); Rust resolves the process-wide default lazily here so
+    /// connections that never touch OAuth do not build it (deviation,
+    /// docs/port/mcp.md). Instance identity is identical either way.
+    pub fn token_store(&self) -> Arc<dyn OAuthTokenStore> {
+        self.token_store.clone().unwrap_or_else(new_keyring_token_store)
     }
 
     /// Go `createHTTPClient`: the cookie jar keeps sticky-session cookies set
@@ -565,7 +578,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_private_ips_by_default() {
-        let c = RemoteMcpClient::new("http://127.0.0.1:1/mcp", "streamable", BTreeMap::new(), false, None);
+        let c = RemoteMcpClient::new("http://127.0.0.1:1/mcp", "streamable", BTreeMap::new(), false, None, None);
         let e = c.initialize(&Context::background()).await.unwrap_err();
         assert!(e.to_string().contains("private address"), "{e}");
     }
@@ -573,7 +586,7 @@ mod tests {
     #[tokio::test]
     async fn unsupported_transports_error() {
         for t in ["sse", "websocket"] {
-            let c = RemoteMcpClient::new("https://example.com/mcp", t, BTreeMap::new(), false, None);
+            let c = RemoteMcpClient::new("https://example.com/mcp", t, BTreeMap::new(), false, None, None);
             let e = c.initialize(&Context::background()).await.unwrap_err();
             assert!(e.to_string().contains("unsupported transport type"), "{e}");
         }
@@ -592,7 +605,7 @@ mod tests {
         let mut headers = BTreeMap::new();
         headers.insert("X-Custom-Auth".to_string(), "custom-auth-value".to_string());
         headers.insert("Authorization".to_string(), "Bearer ${env.TOKEN}".to_string());
-        let c = RemoteMcpClient::new(&server.uri(), "streamable", headers, true, Some(Arc::new(Env)));
+        let c = RemoteMcpClient::new(&server.uri(), "streamable", headers, true, Some(Arc::new(Env)), None);
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             c.initialize(&Context::background()),
@@ -695,7 +708,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
             .mount(&server)
             .await;
-        let c = RemoteMcpClient::new(&server.uri(), "streamable", headers, true, None);
+        let c = RemoteMcpClient::new(&server.uri(), "streamable", headers, true, None, None);
         // The handshake itself is expected to fail against "{}"; what matters
         // is that the initialize request was actually sent.
         let _ = tokio::time::timeout(
@@ -729,7 +742,7 @@ mod tests {
                 .unwrap()
         }));
         let url = spawn_router(app).await;
-        let c = RemoteMcpClient::new(&url, "streamable", BTreeMap::new(), true, None);
+        let c = RemoteMcpClient::new(&url, "streamable", BTreeMap::new(), true, None, None);
         let e = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             c.initialize(&Context::background()),
@@ -780,7 +793,7 @@ mod tests {
         });
         let url = spawn_router(app).await;
 
-        let c = RemoteMcpClient::new(&url, "streamable", BTreeMap::new(), true, None);
+        let c = RemoteMcpClient::new(&url, "streamable", BTreeMap::new(), true, None, None);
         let http = c.create_http_client().unwrap();
         http.get(&url).send().await.unwrap();
         http.get(&url).send().await.unwrap();
@@ -807,7 +820,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(204))
             .mount(&server)
             .await;
-        let c = RemoteMcpClient::new(&server.uri(), "streamable", BTreeMap::new(), true, None);
+        let c = RemoteMcpClient::new(&server.uri(), "streamable", BTreeMap::new(), true, None, None);
         let e = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             c.initialize(&Context::background()),
@@ -830,6 +843,7 @@ mod tests {
             "streamable",
             BTreeMap::new(),
             true,
+            None,
             None,
             None,
         );
@@ -916,7 +930,7 @@ mod tests {
             release: Arc::new(tokio::sync::Notify::new()),
         };
         let url = spawn_router(axum::Router::new().fallback_service(mcp_service(srv.clone()))).await;
-        let c = Arc::new(RemoteMcpClient::new(&url, "streamable", BTreeMap::new(), true, None));
+        let c = Arc::new(RemoteMcpClient::new(&url, "streamable", BTreeMap::new(), true, None, None));
         let ctx = Context::background();
         c.initialize(&ctx).await.expect("initialize");
         // Unblock cleanup even if cancellation delivery is what failed.
@@ -1075,7 +1089,7 @@ mod tests {
                 .with_state(srv.clone()),
         )
         .await;
-        let c = RemoteMcpClient::new(&url, "streamable", BTreeMap::new(), true, None);
+        let c = RemoteMcpClient::new(&url, "streamable", BTreeMap::new(), true, None, None);
         let ctx = Context::background();
         c.initialize(&ctx).await.expect("initialize");
 
@@ -1199,7 +1213,7 @@ mod tests {
         let env_provider: Arc<dyn Provider> = env.clone();
         let mut headers = BTreeMap::new();
         headers.insert("X-Env-Token".to_string(), "${env.TOKEN}".to_string());
-        let c = RemoteMcpClient::new(&url, "streamable", headers, true, Some(env_provider));
+        let c = RemoteMcpClient::new(&url, "streamable", headers, true, Some(env_provider), None);
         let ctx = Context::background();
         c.initialize(&ctx).await.expect("initialize");
 
@@ -1313,6 +1327,7 @@ mod tests {
             "streamable",
             BTreeMap::new(),
             true,
+            None,
             None,
         ));
         let policy = crate::toolset::remote_policy(Policy {
