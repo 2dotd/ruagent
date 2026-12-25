@@ -18,7 +18,8 @@ Owner: qw-a1 (herdr `qw-a1`).
 | `cache.go` | `src/cache.rs` | ported (`resolve_cache_path` + `build_agent_cache` against `platform::cache`) |
 | `skill_loading.go` | `src/skill_loading.rs` | ported (const) |
 | `strict.go` | pending | needs `loadOptions` + provider/toolset registries wired into `Load` |
-| `teamloader.go` | pending (`loader`) | Load pipeline; blocked gaps listed below |
+| `teamloader.go` (pure helpers: `compactionThresholdForAgent` :876, `configUsesCatalogRefs` :1216, `configNameFromSource` :1240) | `src/loader.rs` | ported |
+| `teamloader.go` (Load pipeline) | pending (`loader`) | blocked gaps listed below |
 | `toolsets/`, `defaults/` | `src/toolsets/` (catalog only) | catalog ported earlier; rest pending |
 
 ## Deviations from Go (documented)
@@ -119,6 +120,10 @@ Rust tests live beside the code (`#[cfg(test)]` modules).
 | `TestBuildAgentCache_absolutePath` | `cache::tests::build_agent_cache_absolute_path` | P |
 | (extra) `resolveCachePath` cases | `cache::tests::resolve_cache_path_*` (9 tests: empty/absolute/relative/dot-segments/parent-clean/traversal/deep-traversal/parent-itself/sibling-prefix) | A (Go only tests traversal via buildAgentCache; full path-resolution semantics covered directly) |
 | `skill_loading.go` (no Go test) | — | n/a (const only; a tautological `assert!` was removed as it trips `clippy::assertions_on_constants` and tests nothing) |
+| `teamloader_test.go` `TestCompactionThresholdResolution` (7 subtests, :698) | `loader::tests::compaction_*` — 7 ported subtests + 2 extra (`compaction_first_matching_model_wins`, `compaction_unknown_model_skipped`) | A (Go drives it through `Load`; the Rust tests drive `compaction_threshold_for_agent` directly since `Load` is blocked) |
+| `teamloader_test.go` Load-level threshold wiring | — | D (needs `Load`) |
+| `teamloader.go` `configNameFromSource` (:1240) — no Go test exists | `loader::tests::config_name_*` (11 tests; SHA-256 prefixes pinned, incl. `""`/`.`/`..` → `default`, dotfiles, trailing slash, collision + determinism) | A (extra edge cases) |
+| `teamloader.go` `configUsesCatalogRefs` (:1216) — no Go test exists | `loader::tests::catalog_refs_*` (6 tests: nil/empty/agent-ref/agent-no-ref/top-ref/top-no-ref) | A (extra edge cases) |
 
 ## Validation
 
@@ -130,7 +135,8 @@ the coordinator/manager, Dec 2026.)
 
 ## Test count
 
-66 unit tests pass (60 from the phase-1 + cache modules, 6 pre-existing
-servesafety/toolsets-catalog tests), 0 failed, 1 ignored doctest. Clippy
-clean for this crate. (Per-module: cache 14, diff 9, expander 2, filter 16,
-instructions 3, model_override 5, readonly 4, registry 7.)
+92 unit tests pass (86 from the phase-1 + cache + loader modules, 6
+pre-existing servesafety/toolsets-catalog tests), 0 failed, 1 ignored
+doctest. Clippy clean for this crate. (Per-module: cache 14, diff 9, expander
+2, filter 16, instructions 3, loader 26, model_override 5, readonly 4,
+registry 7.)

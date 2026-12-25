@@ -14,7 +14,8 @@
 //! | `registry.go` | [`registry`] |
 //! | `cache.go` (path resolution) | [`cache`] |
 //! | `skill_loading.go` | [`skill_loading`] |
-//! | `teamloader.go`, `strict.go`, … | pending — see `docs/port/teamloader.md` |
+//! | `teamloader.go` (pure helpers) | [`loader`] |
+//! | `teamloader.go` (Load pipeline), `strict.go`, … | pending — see `docs/port/teamloader.md` |
 //!
 //! The loader pipeline (`Load`, `LoadWithConfig`, agent wiring, external
 //! agents, evaluators, …) lands once the sibling-crate gaps listed in the
@@ -26,6 +27,7 @@ pub mod diff;
 pub mod expander;
 pub mod filter;
 pub mod instructions;
+pub mod loader;
 pub mod model_override;
 pub mod readonly;
 pub mod registry;
