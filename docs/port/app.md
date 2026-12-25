@@ -7,10 +7,11 @@ Validation gate: `cargo test -p ruagent-app` + `cargo clippy -p ruagent-app --al
 
 | Go source | Rust module | Status |
 |---|---|---|
-| `app.go` (App, New, opts, Start, send/subscribe/fanout/throttle, Run/Retry/RunWithMessage, forwardRunStreamEvents, NewSession/ReplaceSession, reEmitStartupInfo/pumpToEvents, RunBangCommand, Steer/FollowUp queueing, TogglePause, ResumeElicitation, permissions, attached files, compact, title flow, transcript/export hooks) | `src/app.rs` | **not yet written** — next task |
+| `app.go` (App, New, opts, Start, send/subscribe/fanout/throttle, Run/Retry/RunWithMessage, forwardRunStreamEvents, NewSession/ReplaceSession, reEmitStartupInfo/pumpToEvents, RunBangCommand, Steer/FollowUp queueing, TogglePause, ResumeElicitation, permissions, attached files, compact, title flow, transcript/export hooks) | `src/app.rs` | **minimal slice written** (mgr-a directive 2026-12-26): `App` struct, `new`/`start`/`send_event`/`subscribe_with`/`subscribe_reliable`, `Channel` bus (cap 128), throttle (50ms)+`merge_events`+fan-out threads, `retire_events`, `begin_operation`/`is_current_operation`, `startup_input`, `Opt` enum (FirstMessage/FirstMessageAttachment/ExitAfterFirstResponse/QueuedMessages/ReadOnly). Run/session-lifecycle methods are the next slices |
+| `app_test.go` (`mockRuntime`) | `src/mock.rs` | ported (frozen-trait surface only; skills/MCP/thinking/model-catalog/elicitation methods absent — PENDING #2) |
 | `app.go` (`WithStreamGuard` opt, `acquireStreamGuard`) | `src/stream_guard.rs` | ported (lock/unlock redesign — see DEVIATIONS) |
-| `event_generation.go` (RetireEvents, IsEventGeneration, eventContext, ensureEventContext, stampEvent, generationOf, cancelRetiredElicitation) | `src/app.rs` + `src/bus.rs` | bus half ported; App half pending `app.rs` (capability gaps below) |
-| `operation.go` (BeginOperation, operationContext, IsCurrentOperation, operationEvent) | `src/app.rs` + `src/bus.rs` | bus half ported (envelope design — see DEVIATIONS); App half pending `app.rs` |
+| `event_generation.go` (RetireEvents, IsEventGeneration, eventContext, ensureEventContext, stampEvent, generationOf, cancelRetiredElicitation) | `src/app.rs` + `src/bus.rs` | ported (bus half in `bus.rs`; App half in `app.rs`: `retire_events`, `is_event_generation`, `event_context`/`generation_of`, `cancel_retired_elicitation`; CancelElicitations/RetireBackgroundEvents steps skipped — trait lacks them, PENDING #2) |
+| `operation.go` (BeginOperation, operationContext, IsCurrentOperation, operationEvent) | `src/app.rs` + `src/bus.rs` | ported (bus half in `bus.rs`; App half in `app.rs`: `begin_operation`, `is_current_operation`; `operation_context` staged for the run slice) |
 | `subscriber.go` (eventSubscriber, SubscribeOption family, queuedEvent, eventQueue) | `src/subscriber.rs` | ported |
 | `side_query.go` (PrepareSideQuery) | `src/side_query.rs` | ported (self-contained): always returns the Go "not available" error (`Runtime` lacks `prepare_side_query`, PENDING #2); `impl App` surface lands with `app.rs` |
 | `undo.go` (SnapshotsEnabled, UndoLastSnapshot, ListSnapshots, ResetSnapshot, snapshotCwd, snapshotResult) | `src/undo.rs` | ported (self-contained): result type + `snapshot_result` adapter; `impl App` surface lands with `app.rs` |
@@ -107,6 +108,24 @@ method + impls), `fork_session`/`branch_session` + `generate_fork_title`/
   `app::is_unsupported(&err)` compares the rendered message to `ERR_UNSUPPORTED`.
 - **Title re-emit reads `session.title` field directly** (Go `TitleSnapshot()`; superseded
   by `session.title_snapshot()` now that Item 1 landed — use it in `app.rs`).
+- **Minimal-slice bus (`app.rs`, 2026-12-26)**:
+  - `New`'s `_ctx` is accepted but unused: Go derives `eventsCtx` via `context.WithCancel(ctx)`,
+    whose child is NOT cancelled by its parent — so the Rust `stop_token` is an independent
+    `CancellationToken`, cancelled only by `start`'s owner-watcher (Go `context.AfterFunc`) or
+    a future `Close`. The owner watcher is a `TICK`-polling std thread (no `AfterFunc` in std).
+  - The startup-info pump runs in a std thread that builds a current-thread tokio runtime, so
+    `Start` stays synchronous like Go (Go: two goroutines; Rust: spawn + `block_on`).
+  - Best-effort delivery drains buffered items before honouring a stop (Go `range`-over-closed-
+    channel semantics); `select`-racing variants in Go may drop them instead — same end state
+    after quiescence.
+  - **Tests**: Go's `resume`/`release` channels become a `Gate` (Mutex+Condvar flag) because
+    `std::sync::mpsc::Receiver` is `!Sync` and cannot enter the handler closure; `synctest.Wait()`
+    becomes `wait_until` polling / per-event witness `recv_timeout` (real time, 30s bounds).
+    `TestReliableSubscriberMapsBeforeBuffering` records the real producer generation (0) instead
+    of Go's test-local `generation` counter variable; the mapped value is a rewritten
+    `SessionTitle` (`mapped:<title>`) since Rust mappers must return `Option<Event>`.
+    `runtime.SessionTitle(...)` has no constructor in the runtime crate yet — tests build the
+    variant directly.
 
 ## Test map (Go `_test.go` → Rust)
 
@@ -120,7 +139,7 @@ Status reflects the tree as of 2026-12-25: module-internal unit tests exist inli
 | `merge_events_test.go` | inline in `src/eventmerge.rs` | ported inline (4 tests) |
 | `fanout_test.go` | `src/tests/fanout.rs` | NOT YET WRITTEN (needs `app.rs`) |
 | `event_generation_test.go` | `src/tests/event_generation.rs` | NOT YET WRITTEN; 3 cases will need trait methods (PENDING #2) |
-| `reliable_subscriber_test.go` | `src/tests/reliable_subscriber.rs` | NOT YET WRITTEN — all 4 tests are App integration tests (`New`/`Start`/`SubscribeReliable`/`sendEvent` + mockRuntime); blocked on `app.rs`, reported to `mgr-a` |
+| `reliable_subscriber_test.go` | `src/tests/reliable_subscriber.rs` | **ported (4 tests + cancel-owner subtests)** — `New`/`Start`/`SubscribeReliable`/`sendEvent` + `MockRuntime`; synctest replaced by `Gate`/`wait_until`/per-event witness sync (DEVIATIONS) |
 | `event_lifecycle_test.go` | `src/tests/event_lifecycle.rs` | NOT YET WRITTEN (needs `app.rs`) |
 | `app_test.go` | `src/tests/app.rs` | NOT YET WRITTEN (needs `app.rs` + mock runtime); stream-guard/release-handle cases exist inline in `stream_guard.rs` |
 | `session_lifecycle_test.go` | `src/tests/session_lifecycle.rs` | NOT YET WRITTEN; title cases now unblocked (ledger PENDING #3) |
@@ -163,3 +182,11 @@ Gate green 2026-12-25 (`cargo test --offline -p ruagent-app` + `cargo clippy --o
   `app.rs` (will land in `src/tests/reliable_subscriber.rs`).
 - `cargo fetch` run once (network): `crates/mcp` added `reqwest` `cookies` feature
   (`cookie` crate) without an offline cache entry; lockfile updated. Not a git op.
+- 2026-12-26: second `cargo fetch` (network) — `crates/a2a` added `reqwest`
+  `system-proxy`, pulling `hyper-util 0.1.22` → `system-configuration ^0.8`; the local
+  sparse-index cache was stale (max 0.7.0), so resolution failed workspace-wide. Purged
+  the stale index cache entry for `system-configuration`, re-fetched: lockfile now adds
+  `system-configuration 0.8.0`, `system-configuration-sys 0.6.0`, `windows-registry`.
+  Not a git op; `Cargo.lock` change is for mgr-a to commit. Also observed transient reds
+  from other agents' in-flight edits (`crates/model` base64, `crates/tools` E0716,
+  `crates/support` libc) — all cleared within minutes on retry.

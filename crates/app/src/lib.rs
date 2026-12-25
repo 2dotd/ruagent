@@ -14,6 +14,8 @@ pub mod transcript;
 pub mod undo;
 
 // Added last (files-first discipline): app + test scaffolding.
-// pub mod app;
-// #[cfg(test)] mod mock;
-// #[cfg(test)] mod tests;
+pub mod app;
+#[cfg(test)]
+mod mock;
+#[cfg(test)]
+mod tests;
