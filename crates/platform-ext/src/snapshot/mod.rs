@@ -422,7 +422,7 @@ impl Repo {
                 let p = self
                     .git(
                         ctx,
-                        self.cmd(QUOTE_ARGS, &["diff", "--no-ext-diff", "--no-renames", from, to, "--"], &[row.file.clone()]),
+                        self.cmd(QUOTE_ARGS, &["diff", "--no-ext-diff", "--no-renames", from, to, "--"], std::slice::from_ref(&row.file)),
                         None,
                     )
                     .await?;
