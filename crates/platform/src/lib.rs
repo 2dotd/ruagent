@@ -6,7 +6,7 @@
 //! `catalog` ports `pkg/model/provider/catalog`: Go's `modelinfo` imports it,
 //! so it must sit at or below this crate to keep the DAG acyclic.
 
-// pub mod attachment;
+pub mod attachment;
 pub mod cache;
 pub mod catalog;
 
