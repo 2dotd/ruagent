@@ -49,7 +49,7 @@ pub mod modelsdev;
 // pub mod telemetry;
 // pub mod upstream;
 pub mod userconfig;
-// pub mod useragent;
+pub mod useragent;
 
 #[cfg(test)]
 mod tests {
