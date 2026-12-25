@@ -9,7 +9,7 @@ Repo root: `/Users/votiendat/WorkSpace/research_agent/ruagent` (shared tree, bra
 Push nothing until all of these pass for the crate (inside the member's worktree if it has one):
 
 - `cargo test -p <crate>`: all green, doctests included
-- `cargo clippy -p <crate> --all-targets`: no findings in that crate
+- `cargo clippy -p <crate> --all-targets -- -D warnings`: passes for the whole crate, not just the files you touched (fix old warnings in the crate in a separate `fix(<crate>): clippy` commit first)
 - diff read; every Go `_test.go` case ported 1:1, plus edge cases
 - no secrets; never stage `opencode.json`, `.env`, `.mcp.json`, `target*/`, `.wt/`
 
