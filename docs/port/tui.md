@@ -10,6 +10,11 @@ Second round (this change): `tui::tea` (bubbletea v2 subset — `Cmd`/`Msg`/
 headless `Program`) and `tui::bubbles::{key,help}` (docker-agent's only two
 bubbles imports), with full test suites ported 1:1 from the Go tests.
 
+Third round (in progress): the `ui/` sub-packages `leantui` needs, in
+priority order — `types`/`streamcontent` (done), `toolcommon` + `tool` +
+`defaults`, `completion`/`elicitform`, `animation`/`spinner`, `ansi`
+helpers, `messages`/`banner`/`service`/`image`.
+
 Dependencies: `ruagent-support` only (plus crates.io: `regex`,
 `unicode-width` 0.1.14, `unicode-segmentation`, `serde_yaml`, `tokio`,
 `tokio-util`, `notify`, `syntect`). `ratatui`/`crossterm`/`pulldown-cmark`
@@ -32,6 +37,9 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `alecthomas/chroma/v2` styles | `tui::chroma` (`TokenType` hierarchy, `StyleEntry`, `parse_style_entry`, `Style::get` inheritance) |
 | `charm.land/bubbletea/v2` (subset) | `tui::tea` (`key.rs` = ultraviolet `Key`/`KeyMod`/`keyTypeString`, `mod.rs` = `Cmd`/`Msg`/`Model`/`View`/messages/`batch`/`sequence`/`tick`/`raw`/`ProgressBar`, `program.rs` = headless `Program`) |
 | `charm.land/bubbles/v2/{key,help}` (subset) | `tui::bubbles` (`key.rs` = `Binding`/`Help`/`Matches`, `help.rs` = `KeyMap` trait) |
+| `pkg/tui/types` | `tui::types` (`Message`/`MessageType`/`ToolStatus`/`AssistantMedia` + constructors; `tools.*` from `ruagent-core`) |
+| `pkg/tui/streamcontent` | `tui::streamcontent` (`Identity`/`Tracker`/`Streams`) |
+| `pkg/tui/image` (partial) | `tui::image` (only the `Inline` data type for now; loading/rendering land with the image wave) |
 
 ## Patterns and mapping
 
@@ -114,6 +122,17 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     arrive with the components that need them.
 17. **`tea.Every` not ported**: docker-agent never calls it; its
     wall-clock-boundary sync has no tokio equivalent yet.
+18. **`tui::types` field/type names**: Go `Message.Type` → `kind` (keyword;
+    matches the `ToolCall.kind` precedent for `type` fields);
+    `*time.Time` → `Option<SystemTime>`; `*int` → `Option<usize>`; Go
+    `*Message` constructors return owned `Message`.
+19. **`AppendToolOutput` tail**: Go slices raw bytes and can split a rune;
+    the Rust tail start rounds forward to the next `char` boundary (always
+    valid UTF-8, same size bound). The unreachable `tailSize <= 0` guard is
+    omitted (`MAX_LIVE_TOOL_OUTPUT_SIZE` > label length by construction).
+20. **`tui::image` is a stub for now**: only `Inline` (needed by
+    `types::Message`); `FromToolResult`, probing, rendering and the writer
+    land with the image wave.
 
 ## Verification against Go
 
@@ -311,6 +330,15 @@ usage from `pkg/tui/help.go` and `pkg/tui/core/core.go`.
 | — | matches_single_binding, matches_multiple_bindings, matches_skips_disabled_and_unbound, matches_empty_keys, matches_keystroke_strings, set_keys_and_help_replace, help_defaults | new |
 | bubbles help/help_test.go TestFullHelp | — | S (targets `help.Model`, Deviation 16) |
 
+### types / streamcontent / image stub (`src/types/tests.rs`, `src/streamcontent.rs`, `src/image.rs`; 18 tests)
+
+| Go test | Rust | Status |
+|---|---|---|
+| types TestSetToolStatusRecordsExecutionTimes | types::tests::set_tool_status_records_execution_times | P |
+| types TestSetToolStatusWithoutExecutionHasNoDuration | types::tests::set_tool_status_without_execution_has_no_duration | P |
+| streamcontent TestStreamsCompleteOnlyWhenTheLastStreamStops | streamcontent::tests::streams_complete_only_when_the_last_stream_stops | P |
+| — | types::tests::* (9 more: tab expansion, constructors, tool_call_message stamps, output cap incl. UTF-8 boundary rounding, AssistantMedia/Message defaults, action labels, monotonic stamps), streamcontent::tests::* (4 more: independent sessions, legacy identity assignment/stability, Finish), image::tests::inline_fields_and_default | new |
+
 ## Deferred (next round / later waves)
 
 `animation`, `components/spinner`, `scrollbar`, `scrollview`, `statusbar`,
@@ -322,11 +350,12 @@ decoding (keypad/mouse escape sequences → `Key` codes), `tea.Every`,
 
 ## Validation status
 
-- `cargo test -p ruagent-tui`: 333 passed (tea 36, bubbles 12; rest as
-  before). `cargo test -p ruagent-support --lib mermaid`: 15 passed.
-  (`styles::tests::theme_watcher::file_replacement` is timing-flaky under
-  parallel load; passes in isolation.)
+- `cargo test -p ruagent-tui`: 351 passed (tea 36, bubbles 12, types 12,
+  streamcontent 5, image 1; rest as before).
+  `cargo test -p ruagent-support --lib mermaid`: 15 passed.
+  (`styles::tests::theme_watcher::*` are timing-flaky under parallel load;
+  pre-existing, pass in isolation.)
 - `cargo clippy -p ruagent-tui --all-targets`: no warnings in `tea`/`bubbles`
-  (remaining crate warnings are pre-existing, in `ansi`, `components`,
-  `lipgloss`, `styles`).
+  /`types`/`streamcontent`/`image` (remaining crate warnings are
+  pre-existing, in `ansi`, `components`, `lipgloss`, `styles`).
 - Build is warning-free.

@@ -10,10 +10,13 @@ pub mod chroma;
 pub mod components;
 pub mod core;
 pub mod glamour;
+pub mod image;
 pub mod internal;
 pub mod lipgloss;
+pub mod streamcontent;
 pub mod styles;
 pub mod tea;
+pub mod types;
 // `tuitest` (pkg/tui/tuitest) is not wired: it needs the unported `clipboard` module.
 pub mod userconfig;
 
