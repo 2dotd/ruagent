@@ -3,6 +3,7 @@
 //! (Go `providers.NewDefaultRegistry`).
 
 pub mod anthropic;
+pub mod bedrock;
 pub mod contracts;
 pub mod defaults;
 pub mod dmr;

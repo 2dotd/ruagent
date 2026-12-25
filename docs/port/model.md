@@ -20,7 +20,8 @@ Size: ~27k Go source lines, ~50k Go test lines (211 test files). Porting happens
 | `provider/openai` WebSocket transport and pool (`ws_pool.go`, `ws_stream.go`, `buildWSHeaderFn`, `webSocketEnabled`) | `provider::openai::ws` (tokio-tungstenite) | 2c | ported (wave 3); dial failures fall back to SSE as in Go |
 | `provider/openai` ChatGPT auth (`chatgpt.go`, `applyChatGPTResponsesPolicy`) | — | 2c | pending; the `chatgpt` provider and `with_gateway` return typed "not supported yet" errors at construction |
 | `provider/anthropic` (`client.go`, `beta_client.go`, `adapter.go`, `beta_adapter.go`, `beta_converter.go`, `thinking.go`, `thinking_binding.go`, `capabilities.go`, `cache_control.go`, `cache_diagnostics.go`, `response_content.go`, `fallbacks.go` request side, `speed.go`, `retry.go`, `wrap.go`) | `provider::anthropic::{client,adapter,convert,thinking,fallbacks,replay,wrap}` | 3 | ported (round 2). Pending: `strict_tools.go`, `conversation_updates.go`/`system_context.go` (needs `Message.turn_scoped`), `compaction.go`, fallback attribution in `beta_adapter.go` (needs `ServerFallback`/`UsageAttempts`/`StartUsage` in core), `federation/`, `vertex/`, `attachments.go` (needs `pkg/attachment`), `Rerank`, request debug logging |
-| `provider/gemini`, `vertexai`, `bedrock`, `dmr` | `provider::{gemini,vertexai,bedrock,dmr}` | 4–5 | not started |
+| `provider/gemini`, `vertexai`, `dmr` | `provider::{gemini,vertexai,dmr}` | 4–5 | not started |
+| `provider/bedrock` (`types.go`, `convert.go`, `native_blocks.go`, `eventstream.go`, `attachments.go`) | `provider::bedrock::{types,convert,native_blocks,eventstream,attachments}` | 5 | increment 1 ported (qw-b3): foundation modules + Go test ports; bearer-token-only auth (AWS credential chain unavailable). Pending in the same worktree: `awsconfig.go`, `wrap.go`, `adapter.go`, `client.go`, `providers.rs` factory wiring |
 | `provider/providers` (`NewDefaultRegistry`, `DefaultFactories`) | `provider::providers` | 3 | ported for openai/openai_chatcompletions/openai_responses/anthropic; other factories added as clients land |
 | `pkg/chat/provider_message.go` (`VisibleContentHash`, `AttachProviderState`, `ReplayableProviderState`, `HasOwnRawContent`, `ActiveToolLoopStart`) | `provider::provider_state` | 3 | ported here (core is frozen for this agent); see Deviation 20 |
 | `providerutil/prefill.go` (`FinalAssistantPrefill`) | `provider::providerutil::final_assistant_prefill` | 3 | ported |
@@ -96,7 +97,7 @@ In the order of the ru-memory-model brief:
 4. Models gateway (`base/gateway.go`, `pkg/modelsgateway`): **ported** (qw-b4) — `normalize`, the gateway client wrapper (`base/gateway.go`), and `discovery` (`ListModels`); `pkg/modelsgateway/relay` (a `net/http` handler) is **deferred**: it belongs in crates/serve or crates/server once an HTTP server framework and a consumer exist. ChatGPT subscription auth (`pkg/chatgpt`, `chatgpt.go`): pending; typed errors at construction.
 5. OpenCode session and Docker Desktop token: pending.
 
-Also pending: Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), embeddings and rerank on the OpenAI client, request/response debug logging with redaction (`attachment.RedactRequest`, `response_logging.go`), other providers (gemini, vertexai, bedrock, dmr), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), factory wiring for the rule-based router (module itself ported; the factory returns a typed error for `routing:` today) and instrument wrapper.
+Also pending: Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), embeddings and rerank on the OpenAI client, request/response debug logging with redaction (`attachment.RedactRequest`, `response_logging.go`), other providers (gemini, vertexai, dmr; bedrock foundation ported in qw-b3, client/adapter/wrap/awsconfig pending), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), factory wiring for the rule-based router (module itself ported; the factory returns a typed error for `routing:` today) and instrument wrapper.
 
 ## 6. Test ledger
 
@@ -344,6 +345,69 @@ Deviations (gateway wrapper):
 - `X-Cagent-Lang/OS/Arch/Runtime/Runtime-Version` (Go `WithProxiedBaseURL`) not ported — httpclient-layer concern, pending gap.
 - Default-port URLs (`https://host:443`) drop the explicit port (url-crate normalization); identical on the wire.
 - Path suffix is validated (PathUnescape) before joining; Go validates after. Same error text.
+
+### bedrock increment 1 (qw-b3) ? `provider::bedrock::{convert,native_blocks,eventstream,attachments}::tests` (34)
+
+Foundation modules ported: `types`, `convert`, `native_blocks`, `eventstream`,
+`attachments`. `awsconfig.go`, `wrap.go`, `adapter.go`, `client.go` and the
+factory wiring land in increment 2 (same worktree, `wt/qw-b3`).
+
+convert_test.go (1 fn) → `convert::tests` (2):
+
+| Go | Rust | Status |
+|---|---|---|
+| TestToolSchemaPreservesDeclarationOrder | convert::tests::tool_schema_preserves_declaration_order | ported (Go reflection schemas `MustSchemaFor` → hand-written schemas in declaration order; anthropic/convert/tests.rs precedent) |
+| — | convert::tests::tool_schema_applies_and_strips_order_side_key | new (side-key apply/strip has no Go test) |
+
+native_blocks_test.go (8 fns, 11 subtests) → `native_blocks::tests` (15):
+
+| Go | Rust | Status |
+|---|---|---|
+| TestConvertAssistantContent_ReplaysNativeBlocks | native_blocks::tests::convert_assistant_content_replays_native_blocks | ported |
+| TestConvertAssistantContent_RedactedBytesSurvive | native_blocks::tests::convert_assistant_content_redacted_bytes_survive | ported |
+| TestConvertAssistantContent_RecoversWhenTextEdited | native_blocks::tests::convert_assistant_content_recovers_when_text_edited | ported |
+| TestConvertAssistantContent_SkipsUnsignedReasoning | native_blocks::tests::convert_assistant_content_skips_unsigned_reasoning | ported |
+| TestBlockRecorder_AccumulatesDeltasWithoutPerDeltaCopies | native_blocks::tests::block_recorder_accumulates_deltas | adapted (Go's `testing.AllocsPerRun` budget dropped — no Rust allocation counter; behavioral accumulation ported 1:1) |
+| TestUnreplayableNativeBlocks (4 subtests) | native_blocks::tests::unreplayable_native_blocks_{edited_turn_omits_thinking, edited_turn_in_loop_replays_when_thinking, earlier_edited_turn_is_not_refused, thinking_off_is_not_refused} | ported (1 subtest → 1 test) |
+| TestIntactReasoningSurvivesRuntimeTransforms (2 map cases) | native_blocks::tests::intact_reasoning_survives_runtime_transforms | ported (both cases asserted in one test) |
+| TestRecordedReasoningRecovery (5 subtests) | native_blocks::tests::recorded_reasoning_{split_signature_is_recovered, interleaved_keeps_its_order, redacted_only_is_refused_when_unrecoverable, cleared_signature_with_intact_reasoning_is_recovered, newer_state_version_is_refused_in_loop} | ported |
+
+eventstream.rs — Go has no `eventstream_test.go` (Go decodes via the AWS
+SDK); 7 **new** tests in `eventstream::tests`: crc32 known vectors,
+encode/decode round trip, incomplete-frame wait, corrupt-checksum rejection,
+multi-message ordering, error-header extraction, async streaming.
+
+attachments_test.go (7 fns, incl. the 8-row sanitize table) →
+`attachments::tests` (10):
+
+| Go | Rust | Status |
+|---|---|---|
+| TestConvertDocumentBedrock_StrategyB64_Image | attachments::tests::convert_document_image_b64 | ported (Go fixtures photo.jpg + minJPEG) |
+| TestConvertDocumentBedrock_StrategyB64_PDF | attachments::tests::convert_document_pdf_b64 | ported (spec.pdf + minPDF) |
+| TestConvertDocumentBedrock_StrategyB64_ImageDropped | attachments::tests::convert_document_image_dropped_without_vision | ported |
+| TestConvertDocumentBedrock_StrategyTXT | attachments::tests::convert_document_strategy_txt | ported (envelope via `ruagent_platform::attachment::txt_envelope`; asserts "notes-md", "text-markdown", "## Notes") |
+| TestConvertDocumentBedrock_StrategyTXT_Envelope | attachments::tests::convert_document_strategy_txt_envelope | ported (asserts `<document` prefix) |
+| TestConvertDocumentBedrock_Drop_NoContent | attachments::tests::convert_document_drop_no_content | ported |
+| TestSanitizeDocumentName (8 rows) | attachments::tests::sanitize_document_name_table | ported |
+| — | attachments::tests::sanitize_document_name_edge_cases | new (edge cases beyond the Go table, traced against Go `path.Ext` semantics) |
+| — | attachments::tests::convert_document_defensive_binary_drop | new (defensive guard: B64 with a non-renderable MIME stays dropped) |
+| — | attachments::tests::convert_user_content_routes_document_parts | new (document-part routing through `convert_messages`) |
+
+The Go `pkg/attachment` tests (decide_test.go `TestDecide` 8-row table +
+`TestDecideExplicitTextIgnoresBinaryMIMECapabilities`, envelope_test.go) are
+owned by `ruagent_platform::attachment` (qw-d3) and ported there; bedrock
+consumes that module directly and keeps no duplicate. `types.rs` has no
+dedicated Go test file (pure type definitions) — no gap.
+
+Deviations (bedrock):
+- Auth is bearer-token-only: the AWS credential chain (profile, role_arn,
+  STS assume-role) is unavailable in this build; a missing token errors with
+  a fixed message naming `token_key`/`AWS_BEARER_TOKEN_BEDROCK`. Matches the
+  JS-side bearer-only expectation (`awsconfig_js_test.go`); the SigV4
+  signing tests are moot.
+- `detectCachingSupport` is not reproducible: `modelsdev::Model` has no
+  Cost field to inspect.
+- Rust `Decoder::next` renamed `next_message` (clippy `Iterator::next` lint).
 
 ## 7. Handoff notes
 
