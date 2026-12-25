@@ -56,6 +56,43 @@ Deviations (documented in code):
 
 Tests: 120 in `toolinstall` (archive 23, registry 22, installer 18, resolver 19, paths 10, versionoverride 11, checksum 5, hosts 5, gotemplate 3, expr 2, mastersemver 2). Go `_test.go` cases mirrored 1:1; `publish` is covered by `installer::tests::ensure_symlink` and the E2E install tests (Go has no dedicated publish test either). Whole crate: `cargo test -p ruagent-platform-ext` → 193 passed; `cargo clippy -p ruagent-platform-ext --all-targets` clean except one pre-existing warning in `snapshot` (not toolinstall).
 
+## worktree (in progress)
+
+Port of `pkg/worktree` — throwaway git worktrees for agent isolation (`.worktreeinclude` copying, add serialization, PR checkouts). No new Cargo deps.
+
+| Go | Rust | Status |
+|---|---|---|
+| `names-generator.go` | `worktree::namesgenerator` (xorshift64* PRNG, LEFT=108/RIGHT=236 word lists) | done (committed `694d5c9`) |
+| `worktree.go` (helpers: `parsePRRef`, `validateName`, `filepath.Base`, `repoRoot`, `repoCommonDir`, `absoluteCommonDir`, `commonDirKey`, `canonicalPath`, `gitOutput`) | `worktree::mod` (Error enum, Worktree/Status, `git_run`/`git_output`, the helpers above, `lock_identity` cfg unix/other) | slice 1 — gate pending |
+| `lock_identity_unix.go` / `lock_identity_other.go` | `worktree::mod::lock_identity` (cfg-gated) | slice 1 |
+| `include.go`, `include_unix.go`, `include_other.go` | `worktree::include` (warnings budgets 20/512/64, `is_local` port, `check_ignored_paths`/`check_destination_paths` bisection, `open_directory`, `parent_traverse`, `copy_included_file` w/ O_NONBLOCK, `copy_included_files`) | written, compile check pending |
+| `worktree.go` (Create/CreatePR/Status/Remove/fetchBase/isRemote/gh/lockAdds) | `worktree::mod` | slice 2 — not started |
+
+Deviations (documented in code):
+- Go's `var gitOutput` test seam (global swap + `t.Cleanup`) → fixture-scoped `#[cfg(test)] probe_override` Mutex + Drop guard; only intercepts registered dirs (Rust tests run in parallel, Go tests swap globally).
+- `nonblockFlag` (Go: `unix.OpenFile` wrapper) → `cap_std::fs::OpenOptions::_cap_fs_ext_nonblock(true)` — the same `#[doc(hidden)]` wrapper cap-fs-ext calls; no new dep.
+- Go `gitOutput` prints signal *names* (`signal: killed`); Rust prints signal numbers (`signal: 9`) — `ExitStatusExt::signal()` gives the number, not the name.
+- Windows `perm_bits`/`std_perm_bits` approximate Go's `FileMode.Perm()` (read-only bit → 0o444/0o666); `same_file` on non-unix assumes same file (no identity hook).
+- `is_local` windows: Go consults `RtlIsDosDeviceName_U` for reserved-name+extension ("CON.txt"); the port treats those as non-reserved (matches Windows 11+ semantics).
+- `copy_included_file`: cap-std `File` closes on drop without surfacing `Close()` errors (Go checks them).
+- `bootstrapRepo` (Go: sync.Once template + `os.CopyFS`) → per-test `git init` — same resulting repo, no leaked statics; tempdir canonicalized first (`EvalSymlinks` analogue).
+- `git_run` checks `ctx.is_cancelled()` **before** spawn — Go's `exec.CommandContext` refuses to start an already-cancelled command (pinned by `TestCreateCancelledDuringRepoProbe`).
+
+### Test ledger (Go → Rust, 1:1)
+
+Go `pkg/worktree` census: 57 `func Test` (+ `TestMain` harness) — `worktree_test.go` 24, `include_test.go` 31, `absolute_common_dir_test.go` 1, `fallback_key_test.go` 1. Table subtests: `TestParsePRRef` 12, `TestCreateRejectsUnsafeNames` 8, plus `t.Run` at include_test.go:168/209/447/613/657.
+
+| Go test | Rust test | Status |
+|---|---|---|
+| `TestParsePRRef` (12 subcases) | `worktree::tests::test_parse_pr_ref` (loops all 12) | done |
+| `TestAbsoluteCommonDirRejectsOlderGitEcho` | `worktree::tests::test_absolute_common_dir_rejects_older_git_echo` | done |
+| `TestRepoCommonDirCanonicalAcrossSpellings` | `worktree::tests::test_repo_common_dir_canonical_across_spellings` | done |
+| `TestRepoCommonDirFallbackTiesAliases` | `worktree::tests::test_repo_common_dir_fallback_ties_aliases` | done |
+| namesgenerator (Go has NO tests) | `worktree::namesgenerator::tests::{get_random_name_shape, get_random_name_retry_appends_digit, lists_match_go_lengths}` | additions (3) |
+| remaining 53 Go tests | — | pending slices 2–4 |
+
+Validation: `cargo test -p ruagent-platform-ext` + `cargo clippy -p ruagent-platform-ext --all-targets --no-deps -- -D warnings` (crate-scoped only, per manager instruction).
+
 ## Hand-off: `protect` (pending)
 
 Not started in Rust. When resumed:
