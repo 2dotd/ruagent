@@ -12,7 +12,7 @@ module.
 |---|---|---|
 | `pkg/useragent` (`useragent.go`) | `useragent` | done |
 | `pkg/cache` (`cache.go`, `lock_unix.go`, `lock_windows.go`) | `cache` | done |
-| `pkg/upstream` | pending | |
+| `pkg/upstream` (`headers.go`) | `upstream` | done |
 | `pkg/attachment` | pending | |
 | `pkg/promptattach` | pending | |
 | `pkg/hubauth` | pending | |
@@ -25,6 +25,7 @@ module.
 |---|---|---|
 | `useragent` | 7 | Go `TestSetIdentity` + desktop-seam/override/replace edges; global provider state under `crate::test_lock` |
 | `cache` | 24 | All 16 Go `cache_test.go` tests 1:1 (subtests of `storeMakesSiblingEntriesVisible` split into two) + 5 edge tests (empty file, JSON null/bad shapes, deleted file, trim-before-lower, sibling-key preservation); threads for the concurrency tests; no global state touched, so no `test_lock` needed |
+| `upstream` | 18 | All 11 Go `headers_test.go` test funcs 1:1 (redirect-behavior matrix driven by a local `drive_redirects` helper — reqwest follows redirects internally so per-hop header forwarding is tested by resolving on redirect and comparing what the mock saw) + 7 edge tests (bracket-notation rewrite, expander edge cases, origin normalization incl. IPv4-mapped IPv6 + default ports, downgrade guard, invalid header skip, custom resolver per-request invocation); wiremock for HTTP; no global state, no `test_lock` |
 
 ## Deviations
 
@@ -49,5 +50,24 @@ module.
   semantics, via `Option<HashMap>`). API stays synchronous like Go
   (blocking `std::fs` + blocking flock). `New` returning `(nil, nil)` when
   disabled → `Result<Option<Cache>>`.
+- `upstream`: Go delegates `${headers.NAME}` expansion to `pkg/js`
+  (`ExpandMapFunc` via goja); the Rust workspace has no goja and
+  `pkg/attachment`/`pkg/promptattach` never import `pkg/js`, so the
+  engine-less expansion (`expand_off.go` + `braces.go` under the
+  no-js build tag) is inlined privately here. If a future `js` module
+  lands, this should move there. No `http.Handler` type exists in the
+  workspace, so the server-entry seam is
+  `with_request_headers(ctx, &HeaderMap) -> Context`; the public API
+  returns `Option<HeaderMap>` and the carrier is a `UpstreamHeaders`
+  newtype (TypeId-keyed `Context` avoids collisions with other
+  `HeaderMap` values). Redirect handling: reqwest follows redirects
+  internally, so `HeaderTransport::round_trip(ctx, req, redirect_from)`
+  takes the previous hop URL (Go reads `req.Response.Request.URL`, set
+  by net/http client.go:667). Deviations: Go's nil-vs-empty map collapse
+  is unified in `resolve_headers`; invalid header names/values are
+  skipped with `tracing::debug!` (Go's `Header.Set` fails on the wire);
+  `try_clone` requires a replayable body (Go shares the body stream);
+  the downgrade-guard log message uses `{:?}` of the URL instead of
+  Go's `Redacted()`.
 
 Validation: `cargo test -p ruagent-platform` (never --workspace).
