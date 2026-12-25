@@ -10,6 +10,7 @@ pub mod fsx;
 pub mod fuzzy;
 pub mod gitbranch;
 pub mod gitroot;
+pub mod httpsec;
 pub mod lrucache;
 pub mod memoize;
 pub mod mermaid;
