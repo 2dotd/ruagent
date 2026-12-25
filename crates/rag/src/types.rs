@@ -28,7 +28,7 @@ impl Usage {
 
 /// Go `EventTye` (string enum; the watcher also emits ad-hoc values such as
 /// `"indexing_completed"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct EventType(pub &'static str);
 
 impl EventType {
@@ -40,12 +40,6 @@ impl EventType {
 
     pub fn as_str(&self) -> &'static str {
         self.0
-    }
-}
-
-impl Default for EventType {
-    fn default() -> Self {
-        EventType("")
     }
 }
 

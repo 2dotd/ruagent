@@ -355,7 +355,7 @@ async fn watch_files_runs_strategies_together_and_joins() {
                 watch: Box::new(move |ctx, paths, chunking| {
                     let (stx, release, finished, n) = (stx.clone(), release.clone(), finished.clone(), n.clone());
                     Box::pin(async move {
-                        assert_eq!(paths, [n.clone()]);
+                        assert_eq!(paths, std::slice::from_ref(&n));
                         assert_eq!(chunking.size, 42);
                         stx.send(n).await.unwrap();
                         ctx.cancelled().await;

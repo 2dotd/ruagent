@@ -409,7 +409,7 @@ trait NoneOrNe {
 
 impl NoneOrNe for Option<&String> {
     fn is_none_or_ne(&self, v: &str) -> bool {
-        self.map_or(true, |s| s != v)
+        self.is_none_or(|s| s != v)
     }
 }
 

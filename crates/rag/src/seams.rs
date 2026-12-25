@@ -107,7 +107,7 @@ impl Cost {
             if !t.tier_type.is_empty() && t.tier_type != "context" {
                 continue;
             }
-            if prompt_tokens > t.size && best.map_or(true, |b| t.size > b.size) {
+            if prompt_tokens > t.size && best.is_none_or(|b| t.size > b.size) {
                 best = Some(t);
             }
         }
