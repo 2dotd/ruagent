@@ -95,6 +95,40 @@ async fn test_check_required_env_vars_bypass_models_gateway() {
     assert_eq!(got, ["ANTHROPIC_API_KEY"]);
 }
 
+/// Go `TestCheckRequiredEnvVars_BypassModelsGatewayRouting` (config_test.go):
+/// a bypass flag on a router propagates to its routed children.
+/// Go `TestGatherEnvVarsForModels_CompactionModel` (compaction_test.go):
+/// compaction models (agent-, model- and provider-level) add their env vars.
+#[tokio::test]
+async fn test_gather_env_vars_for_models_compaction_model() {
+    // inline agent-level compaction model
+    let c = cfg("models:\n  primary:\n    provider: anthropic\n    model: claude-sonnet-5-5\nagents:\n  root:\n    model: primary\n    compaction_model: openai/gpt-4o-mini\n");
+    assert_eq!(gather_env_vars_for_models(&ctx(), &c, &no_env()).await, ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"], "inline agent-level");
+
+    // named model-level compaction model
+    let c = cfg("models:\n  primary:\n    provider: anthropic\n    model: claude-sonnet-5-5\n    compaction_model: fast\n  fast:\n    provider: openai\n    model: gpt-4o-mini\nagents:\n  root:\n    model: primary\n");
+    assert_eq!(gather_env_vars_for_models(&ctx(), &c, &no_env()).await, ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"], "named model-level");
+
+    // provider-level compaction model default
+    let c = cfg("providers:\n  corp:\n    provider: anthropic\n    compaction_model: openai/gpt-4o-mini\nmodels:\n  primary:\n    provider: corp\n    model: claude-sonnet-5-5\nagents:\n  root:\n    model: primary\n");
+    assert_eq!(gather_env_vars_for_models(&ctx(), &c, &no_env()).await, ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"], "provider-level default");
+}
+
+#[tokio::test]
+async fn test_check_required_env_vars_bypass_models_gateway_routing() {
+    // The router bypasses, so both the fallback (anthropic) and the routed
+    // target (openai) dial directly and need their own credentials.
+    let c = cfg("models:\n  router:\n    provider: anthropic\n    model: claude-sonnet-5-5\n    bypass_models_gateway: true\n    routing:\n      - model: openai/gpt-5\n        examples: [code]\nagents:\n  root:\n    model: router\n");
+    let got = missing(check_required_env_vars(&ctx(), &c, "https://models.docker.com", &jwt(), &[]).await);
+    assert_eq!(got, ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]);
+
+    // The router and its fallback go through the gateway; only the routed
+    // bypass child needs direct credentials.
+    let c = cfg("models:\n  router:\n    provider: anthropic\n    model: claude-sonnet-5-5\n    routing:\n      - model: direct\n        examples: [code]\n  direct:\n    provider: openai\n    model: gpt-5\n    bypass_models_gateway: true\nagents:\n  root:\n    model: router\n");
+    let got = missing(check_required_env_vars(&ctx(), &c, "https://models.docker.com", &jwt(), &[]).await);
+    assert_eq!(got, ["OPENAI_API_KEY"]);
+}
+
 #[tokio::test]
 async fn test_check_required_env_vars_custom_base_url_implies_bypass() {
     let gw = "https://models.docker.com";
@@ -154,7 +188,7 @@ async fn test_gather_env_vars_for_models_wif_auth() {
         ),
         (
             "provider-level WIF is inherited by models that don't override",
-            format!("providers:\n  claude:\n    provider: anthropic\n{}          file: /var/run/secrets/anthropic/token\nmodels:\n  claude:\n    provider: claude\n    model: claude-x\nagents:\n  a:\n    model: claude\n", WIF.replace("\n    ", "\n    ")),
+            format!("providers:\n  claude:\n    provider: anthropic\n{WIF}          file: /var/run/secrets/anthropic/token\nmodels:\n  claude:\n    provider: claude\n    model: claude-x\nagents:\n  a:\n    model: claude\n"),
             vec![],
             vec!["ANTHROPIC_API_KEY"],
         ),
@@ -233,6 +267,7 @@ async fn test_gather_env_vars_for_tools_expands_toolset_env_like_runtime() {
 }
 
 #[tokio::test]
+#[allow(clippy::type_complexity)]
 async fn test_google_vertex_flag() {
     let cases: Vec<(&str, Vec<(&str, &str)>, Option<&str>, bool)> = vec![
         ("unset", vec![], None, false),

@@ -3,9 +3,12 @@
 
 use tempfile::TempDir;
 
+use ruagent_core::Context;
+
 use super::*;
 use crate::config::effective::{effective_compaction_model_ref, effective_title_model_ref};
 use crate::config::runtime::Config as RunConfig;
+use crate::config::{load, new_bytes_source, LoadOptions};
 
 fn s(v: &[&str]) -> Vec<String> {
     v.iter().map(|x| x.to_string()).collect()
@@ -191,6 +194,25 @@ fn lenient(dir: &Path) -> Option<HooksConfig> {
     load_hook_drop_ins_from_dir(dir, false).unwrap()
 }
 
+/// Go `TestLoadHookDropIns_UsesConfigDir` (hooks_dropin_test.go): drop-ins are
+/// read from `<config dir>/hooks.d`. Takes the GLOBAL lock because it
+/// overrides the process-global config dir (Go marks the test non-parallel).
+#[tokio::test]
+async fn test_load_hook_drop_ins_uses_config_dir() {
+    let _g = crate::testutil::GLOBAL.lock().await;
+    let dir = TempDir::new().unwrap();
+    ruagent_support::paths::set_config_dir(dir.path());
+    let hooks_dir = dir.path().join("hooks.d");
+    std::fs::create_dir_all(&hooks_dir).unwrap();
+    write(&hooks_dir, "a.yaml", "stop:\n  - type: command\n    command: echo hi\n");
+
+    let hooks = load_hook_drop_ins();
+    ruagent_support::paths::set_config_dir("");
+    let hooks = hooks.unwrap();
+    assert_eq!(hooks.stop.0.len(), 1);
+    assert_eq!(hooks.stop.0[0].command, "echo hi");
+}
+
 #[test]
 fn test_load_hook_drop_ins_missing_dir() {
     let d = TempDir::new().unwrap();
@@ -318,4 +340,61 @@ fn test_effective_title_model_ref() {
         let a = latest::AgentConfig { model: model.into(), ..Default::default() };
         assert_eq!(effective_title_model_ref(&cfg, &a), want, "{name}");
     }
+}
+
+/// Go `routingYAML` fixture (routing_test.go): evaluator-based routing on
+/// root plus quick/specialist targets.
+const ROUTING_YAML: &str = r#"
+evaluators:
+  task_route:
+    provider: typesafe
+    model: jev-latest
+    type: choice
+    instructions: Classify the request in input.
+    choices:
+      simple: Direct.
+      complex: Hard.
+agents:
+  root:
+    model: openai/gpt-5-mini
+    instruction: route
+    routing:
+      allowed_agents: [quick, specialist]
+      default_agent: quick
+    hooks:
+      before_agent_run:
+        - type: evaluator
+          evaluator: task_route
+          routing_policy:
+            routes: {simple: quick, complex: specialist}
+            min_probability: 0.9
+  quick:
+    model: openai/gpt-5-mini
+    instruction: quick
+  specialist:
+    model: openai/gpt-5
+    instruction: specialist
+"#;
+
+/// Go `TestInheritedControlHooksAreNotSilentlyDropped` (routing_test.go):
+/// hooks merged in from a global/inherited config must surface as routing
+/// validation errors, never be silently dropped.
+#[tokio::test]
+async fn test_inherited_control_hooks_are_not_silently_dropped() {
+    let src = new_bytes_source("routing.yaml", ROUTING_YAML.as_bytes().to_vec());
+    let mut c = load(&Context::background(), &*src, LoadOptions::new()).await.unwrap();
+
+    // A global selector joins the agent's own selector: two distinct selectors conflict.
+    let inherited = HooksConfig { before_agent_run: HookDefinitions(vec![def("./global.sh")]), ..Default::default() };
+    merge_agent_hooks(&mut c, Some(&inherited));
+    let err = c.validate_evaluators().unwrap_err();
+    assert!(err.contains("at most one selector"), "{err}");
+
+    // An inherited selector on an agent without routing is reported, never ignored.
+    let mut plain = latest::Config::default();
+    plain.agents.0.push(latest::AgentConfig { name: "root".into(), model: "openai/gpt-5-mini".into(), ..Default::default() });
+    let inherited = HooksConfig { after_agent_complete: HookDefinitions(vec![def("./global.sh")]), ..Default::default() };
+    merge_agent_hooks(&mut plain, Some(&inherited));
+    let err = plain.validate_evaluators().unwrap_err();
+    assert!(err.contains("require routing.allowed_agents"), "{err}");
 }

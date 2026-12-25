@@ -12,6 +12,11 @@ Owner: ru-configload.
 | `config/config.go` `Load`, `versions.go` | `config::load` (`load`, `LoadOptions::{with_flavors, with_versions}`) |
 | `config/config.go` validation, `MergeGlobalProviders`, `ValidateProviderConfig` | `config::validate` |
 | `toolsets.go`, `toolset_defaults.go`, `mcps.go`, `rags.go`, `commands.go`, `skills.go` | `config::{toolsets, mcps, rags, commands, skills}` |
+| `config/gather.go` + `config.go` `CheckRequiredEnvVars` | `config::gather` |
+| `config/hooks.go`, `hooks_dropin.go` | `config::hooks` |
+| `config/requirements.go` | `config::requirements` |
+| `config/runtime.go` | `config::runtime` (`Config`, `RuntimeConfig`) |
+| `config/compaction.go`, `title.go` effective model refs | `config::effective` |
 | `overrides.go` | `config::overrides` (`apply_model_overrides`, `apply_model_override_policy`) |
 | `flavors.go` | `config::flavors` |
 | `references.go` | `config::references` |
@@ -86,14 +91,25 @@ Without a backend, OCI reads fail with "OCI content store is not available in th
 
 ## Not ported yet (pkg/config root)
 
-`auto.go`, `gather.go` (`CheckRequiredEnvVars`, `GatherEnvVarsFor*`), `first_available.go`, `discovery.go`,
-`runtime.go` (`RuntimeConfig`), `hooks.go`, `hooks_dropin.go`, `model_alias.go`, `context_window*.go`,
-`requirements.go`, `compaction.go`, `title.go`. Their tests are listed as deferred below.
+Production not ported: `auto.go`, `first_available.go`, `discovery.go`, `model_alias.go`,
+`context_window.go`, `context_window_cap.go`, and the `ResolveFirstAvailableModels_*` halves of
+`compaction.go`/`title.go` (the effective-ref tables ARE ported, to `config::effective`).
+`gather.go`, `hooks.go`, `hooks_dropin.go`, `requirements.go` and `runtime.go` ARE ported.
+
+Deferred tests below fall in two groups: (1) `latest.*` schema-type tests whose production lives in
+`crates/config` (`types_test`, `lifecycle_test`, `hooks_yaml_test` except the merge test,
+`evaluators_test`, `task_budget_test`, `datetime_test`) or need a JSON-schema validator plus
+`agent-schema.json` (`schema_test`, deferred per mgr-g) — attribution pending with mgr-g;
+(2) single-file tests with no production code in this crate's scope (`auth_test`,
+`catalog_fallback_test`, `cloudgpu_test`, `discovery_test`, `doc_yaml_test`, `inference_test`,
+`lunaroute_test`, `model_alias_test`, `model_config_clone_test`, `nodecode_test`, `random_test`,
+`redact_secrets_upgrade_test`, `scrokroad_test`, `stream_idle_timeout_schema_test`,
+`trustedrouter_test`, HCL halves of `routing_test`).
 
 ## Test ledger
 
 Status: P = ported, A = adapted (see note), D = deferred (code not ported). Rust tests live beside the code
-(`src/config/*_tests.rs`, `src/oci_tests.rs`, module `tests`). Counts: configload 313 pass, config legacy 10
+(`src/config/*_tests.rs`, `src/oci_tests.rs`, module `tests`). Counts: configload 368 pass, config legacy 10
 pass, support configsize/reference/memoize 17 pass, 0 ignored.
 
 | Go file | Go tests | Rust | Status |
@@ -101,11 +117,19 @@ pass, support configsize/reference/memoize 17 pass, 0 ignored.
 | `config/sources_test.go` | all 33 (URLSource read/cache/ETag/304/self-heal/encrypted config/auth/SSRF/redirects, IsURLReference, isGitHubURL, IsTrustedDockerURL, isLocalhostHTTPHost, urlWithSendEncrypted) | `config::source::tests` (39) | P; `RejectsHTTPRedirect` A (asserts the https→IP-literal fetch fails); size-limit "unknown length" row uses a raw chunked TCP server |
 | `config/versions_test.go` | 8 | `config::load::tests` | P; `MigrationError` A (text match instead of `errors.Is`) |
 | `config/removed_field_hint_test.go` | 7 | `config::load::tests` | A (stub parser map, generated key tables) |
-| `config/config_bom_test.go` | `TestLoad_UTF8BOM`, `TestLoad_BOMOnlyAtStartIsStripped` | `config::load::tests` | P; `TestReadHookDropIn_UTF8BOM` D (hooks_dropin) |
+| `config/config_bom_test.go` | `TestLoad_UTF8BOM`, `TestLoad_BOMOnlyAtStartIsStripped` | `config::load::tests`, `config::hooks::tests` | P; `TestReadHookDropIn_UTF8BOM` → `test_read_hook_drop_in_utf8_bom` |
 | `config/instruction_file_test.go` | 15 | `config::load::tests` | P; marshal tests A (serde `to_value`); symlink test skips without symlink privilege like Go |
 | `config/flavors_test.go` | 24 | `config::flavors::tests` | P; `AppendPromotesScalarBase` A (crates/config error text lacks the field name) |
 | `config/config_test.go` | AutoRegister*, Alloy*, Migrate_* (11), ApplyModelOverrides*, ValidateConfig_*, Providers_Validation, MergeGlobalProviders, Load*Hint* | `config::validate::tests`, `config::overrides::tests` | P; `MergeGlobalProviders` A (nil map = empty BTreeMap) |
-| `config/config_test.go` | CheckRequiredEnvVars* (6) | — | D (gather.go) |
+| `config/config_test.go` | CheckRequiredEnvVars* (6) | `config::gather::tests` (6) | P; `BypassModelsGatewayRouting` 2 subtests (bypass router propagates / non-bypass router + bypass child) |
+| `config/gather_auth_test.go`, `gather_alias_env_test.go`, `gather_mcp_env_test.go`, `gather_vertex_test.go` | 2 + 2 + 1 + 1 | `config::gather::tests` | P; `TestGoogleVertexFlag` `AvailableProviders` half D (auto.go) |
+| `config/hooks_test.go` | 13 | `config::hooks::tests` | P; `SkipsEmptyCommands` A (merged into `test_hooks_from_cli_empty_and_blank`); `DoesNotMutateOriginals` A (merged into `test_merge_hooks_both_non_nil`); `MergesEveryHookField` A (reflection → EVENTS const); `RuntimeConfig_CLIHooks` + `Clone_CopiesHooks` A (merged into `test_runtime_config_cli_hooks_and_clone`) |
+| `config/hooks_dropin_test.go`, `hooks_dropin_strict_test.go` | 8 + 1 | `config::hooks::tests` | P; `UsesConfigDir` takes the `testutil::GLOBAL` lock (Go marks it non-parallel) |
+| `config/routing_test.go` | 5 | `config::hooks::tests`, `config::requirements::tests` | `MergeHooksKeepsControlEvents` A (merged into `test_merge_hooks_merges_every_hook_field`); `InheritedControlHooksAreNotSilentlyDropped` P; `RoutingRequirements` P; YAML+HCL and HCL-block-form D (pkg/config/hcl not ported) |
+| `config/requirements_test.go` | 3 | `config::requirements::tests` | P |
+| `config/runtime_test.go`, `runtime_clone_test.go`, `runtime_env_override_test.go` | 3 + 5 + 5 | `config::runtime::tests` (13) | P; env-file tests take the `testutil::GLOBAL` lock |
+| `config/compaction_test.go` | 4 | — | `TestEffectiveCompactionModelRef` P (`config::hooks::tests`), `TestGatherEnvVarsForModels_CompactionModel` P (`config::gather::tests`); `ResolveFirstAvailableModels_*` ×2 D (first_available.go) |
+| `config/title_test.go` | 6 | — | `TestEffectiveTitleModelRef` P (`config::hooks::tests`); `ResolveFirstAvailableModels_*` ×5 D (first_available.go) |
 | `config/validation_test.go` | 12 | `config::validate::tests` | P (+ latest-version variants) |
 | `config/overrides_test.go` | 6 | `config::overrides::tests` | P; `assert.Same` → `Arc::ptr_eq` |
 | `config/references_test.go` | 6 | `config::references::tests` | P |
@@ -120,12 +144,17 @@ pass, support configsize/reference/memoize 17 pass, 0 ignored.
 | `oci/package_test.go` | 10 | `oci::tests` | A (fake store/protector; legacy-version fixtures use v16; HCL test D; protect envelope assertions D (protect)) |
 | `memoize/memoize_test.go` | 11 | `ruagent_support::memoize::tests` | P (paused tokio time replaces synctest) |
 | `reference/reference_test.go` | 1 + fuzz | `ruagent_support::reference::tests` | P (fuzz → invariant test over seeds) |
-| `auth_test`, `auto_test`, `catalog_fallback_test`, `cloudgpu_test`, `compaction_test`, `context_window*_test`, `datetime_test`, `discovery_test`, `doc_yaml_test`, `evaluators_test`, `examples_test`, `first_available_test`, `gather_*_test`, `hooks*_test`, `inference_test`, `lifecycle_test`, `lunaroute_test`, `model_alias_test`, `model_config_clone_test`, `nodecode_test`, `random_test`, `redact_secrets_upgrade_test`, `requirements_test`, `routing_test`, `runtime*_test`, `schema_test`, `scrokroad_test`, `stream_idle_timeout_schema_test`, `task_budget_test`, `title_test`, `trustedrouter_test`, `types_test` | — | — | D (code not ported, or latest-schema tests that belong to crates/config) |
+| `auth_test`, `auto_test`, `catalog_fallback_test`, `cloudgpu_test`, `context_window_cap_test`, `context_window_test`, `datetime_test`, `discovery_test`, `doc_yaml_test`, `evaluators_test`, `first_available_test`, `inference_test`, `lifecycle_test`, `lunaroute_test`, `model_alias_test`, `model_config_clone_test`, `nodecode_test`, `random_test`, `redact_secrets_upgrade_test`, `schema_test`, `scrokroad_test`, `stream_idle_timeout_schema_test`, `task_budget_test`, `trustedrouter_test`, `types_test` | — | — | D — production not ported in this crate, or `latest.*` schema tests belonging to crates/config (attribution pending with mgr-g) |
+| `config/hooks_yaml_test.go` | 8 | — | `TestMergeHooksIncludesEveryEvent` A (covered by `test_merge_hooks_merges_every_hook_field`); 7 schema round-trips D (HooksConfig/HookDefinition live in crates/config — attribution pending) |
+| `config/examples_test.go` | 5 | — | P in crates/config (`tests/examples_schema.rs`, see `docs/port/config.md`) |
 
 Extra Rust edge-case tests (not in Go) cover malformed/empty YAML, unicode, cancellation of URL reads,
-force re-pull on store corruption, missing OCI backend, and IDN/whitespace names.
+force re-pull on store corruption, missing OCI backend, IDN/whitespace names, `test_parse_go_bool`
+(strconv.ParseBool semantics), `test_merge_agent_hooks` and the strict drop-in loader.
 
 ## Tooling note
 
-`rustfmt` and `cargo clippy` are not installed on the build machine (Chocolatey Rust, no rustup), so fmt and
-clippy have not been run on this crate.
+`cargo test -p ruagent-configload` and `cargo clippy -p ruagent-configload --all-targets --no-deps --
+-D warnings` are the crate gate and run clean (368 tests, 0 warnings). Six pre-existing test lints
+(`no_effect_replace` in the WIF table, two `type_complexity`, three `field_reassign_with_default` in
+runtime/ocisource tests) were fixed alongside the routing/compaction test ports.

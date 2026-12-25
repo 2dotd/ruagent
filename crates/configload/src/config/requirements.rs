@@ -367,4 +367,54 @@ agents:
         let r = requires(&cfg("models:\n  pick:\n    first_available:\n      - openai/gpt-4o\n      - anthropic/claude-sonnet-5-5\nagents:\n  root:\n    model: pick\n    instruction: hi\n").await);
         assert!(r.providers.is_empty());
     }
+
+    /// Go `routingYAML` fixture (routing_test.go).
+    const ROUTING_YAML: &str = r#"
+evaluators:
+  task_route:
+    provider: typesafe
+    model: jev-latest
+    type: choice
+    instructions: Classify the request in input.
+    choices:
+      simple: Direct.
+      complex: Hard.
+agents:
+  root:
+    model: openai/gpt-5-mini
+    instruction: route
+    routing:
+      allowed_agents: [quick, specialist]
+      default_agent: quick
+    hooks:
+      before_agent_run:
+        - type: evaluator
+          evaluator: task_route
+          routing_policy:
+            routes: {simple: quick, complex: specialist}
+            min_probability: 0.9
+  quick:
+    model: openai/gpt-5-mini
+    instruction: quick
+  specialist:
+    model: openai/gpt-5
+    instruction: specialist
+"#;
+
+    /// Go `TestRoutingRequirements` (routing_test.go): routing configs record
+    /// the agent_routing feature and only that feature is unmet when hooks
+    /// and evaluators are enabled.
+    #[tokio::test]
+    async fn test_routing_requirements() {
+        let c = cfg(ROUTING_YAML).await;
+        let reqs = requires(&c);
+        assert_eq!(reqs.features[&Feature::AgentRouting], sv(&["agents.root.routing"]));
+        assert!(reqs.features.contains_key(&Feature::Hooks));
+        assert!(reqs.features.contains_key(&Feature::Evaluators));
+
+        let u = reqs.check(|_| true, |_| true, &[Feature::Hooks, Feature::Evaluators]).unwrap_err();
+        assert_eq!(u.features.len(), 1);
+        assert_eq!(u.features[0].name, "agent_routing");
+        assert_eq!(u.features[0].locations, sv(&["agents.root.routing"]));
+    }
 }
