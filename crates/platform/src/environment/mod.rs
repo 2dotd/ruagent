@@ -78,18 +78,17 @@ pub type DynProvider = Arc<dyn Provider>;
 
 #[cfg(test)]
 pub(crate) mod testutil {
-    use tokio::sync::{Mutex, MutexGuard};
-
-    static LOCK: Mutex<()> = Mutex::const_new(());
+    use tokio::sync::MutexGuard;
 
     /// Serializes tests that mutate process-global state (env vars, the
-    /// support::paths config-dir override).
+    /// support::paths config-dir override). Delegates to the crate-wide
+    /// lock so environment and userconfig tests cannot interleave.
     pub async fn global_lock() -> MutexGuard<'static, ()> {
-        LOCK.lock().await
+        crate::test_lock::lock().await
     }
 
     pub fn global_lock_blocking() -> MutexGuard<'static, ()> {
-        LOCK.blocking_lock()
+        crate::test_lock::lock_blocking()
     }
 
     pub fn set_env(k: &str, v: &str) {

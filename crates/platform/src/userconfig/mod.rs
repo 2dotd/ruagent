@@ -666,11 +666,17 @@ fn atomic_write(p: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
 
 #[cfg(test)]
 pub(crate) mod test_lock {
-    //! Serializes tests that touch process-global `paths` overrides.
-    use std::sync::{Mutex, MutexGuard};
-    pub static LOCK: Mutex<()> = Mutex::new(());
-    pub fn lock() -> MutexGuard<'static, ()> {
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    //! Delegates to the crate-wide test lock (`crate::test_lock`) so
+    //! userconfig tests serialize with environment tests that mutate the
+    //! same process-global `paths` overrides. userconfig tests are plain
+    //! `#[test]`s, so they use the blocking entry point.
+    pub fn lock() -> tokio::sync::MutexGuard<'static, ()> {
+        crate::test_lock::lock_blocking()
+    }
+
+    /// `None` while the crate-wide lock is held by another test.
+    pub fn try_lock() -> Option<tokio::sync::MutexGuard<'static, ()>> {
+        crate::test_lock::try_lock()
     }
 }
 
