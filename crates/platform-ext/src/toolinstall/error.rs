@@ -62,6 +62,12 @@ impl From<std::io::Error> for Error {
     }
 }
 
+impl From<zip::result::ZipError> for Error {
+    fn from(e: zip::result::ZipError) -> Self {
+        Error::msg(e.to_string())
+    }
+}
+
 pub(crate) trait ResultExt<T> {
     fn ctx(self, msg: impl FnOnce() -> String) -> Result<T>;
 }
