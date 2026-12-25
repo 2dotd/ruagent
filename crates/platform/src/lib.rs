@@ -7,7 +7,7 @@
 //! so it must sit at or below this crate to keep the DAG acyclic.
 
 // pub mod attachment;
-// pub mod cache;
+pub mod cache;
 pub mod catalog;
 
 /// Crate-wide lock serializing tests that mutate process-global state
