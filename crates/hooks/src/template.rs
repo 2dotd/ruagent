@@ -205,6 +205,10 @@ fn lex(src: &str, name: &str) -> Result<Vec<Tok>, String> {
     Ok(toks)
 }
 
+/// Parsed node run plus the terminator (`{{end}}`/`{{else}}` keyword and line)
+/// that stopped it.
+type NodesResult = Result<(Vec<Node>, Option<(String, usize)>), String>;
+
 struct Parser<'a> {
     name: &'a str,
     funcs: &'a Funcs,
@@ -219,7 +223,7 @@ impl Parser<'_> {
     fn nodes(
         &self,
         toks: &mut std::iter::Peekable<std::vec::IntoIter<Tok>>,
-    ) -> Result<(Vec<Node>, Option<(String, usize)>), String> {
+    ) -> NodesResult {
         let mut out = Vec::new();
         while let Some(tok) = toks.next() {
             match tok {

@@ -195,7 +195,17 @@ async fn evaluator_factory_resolves_agent_scope_at_run() {
 #[tokio::test]
 async fn evaluator_handler_policy() {
     // (name, result, threshold, fallback, decision, choice, probability, matched)
-    let cases: Vec<(&str, EvaluatorResult, f64, &str, Decision, &str, &str, bool)> = vec![
+    type PolicyCase = (
+        &'static str,
+        EvaluatorResult,
+        f64,
+        &'static str,
+        Decision,
+        &'static str,
+        &'static str,
+        bool,
+    );
+    let cases: Vec<PolicyCase> = vec![
         ("boolean true at threshold", boolean(Some(0.8)), 0.0, "", Decision::ALLOW, "true", "0.8", true),
         (
             "boolean false complements probability",

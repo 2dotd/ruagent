@@ -64,7 +64,16 @@ async fn control_event_protocol() {
         ..Default::default()
     };
     for event in [EventType::BEFORE_AGENT_RUN, EventType::AFTER_AGENT_COMPLETE] {
-        let cases: Vec<(&str, Option<Output>, Option<&'static str>, bool, Option<Transition>, bool)> = vec![
+        // (name, output, builtin error, allowed, transition, failed)
+        type ControlCase = (
+            &'static str,
+            Option<Output>,
+            Option<&'static str>,
+            bool,
+            Option<Transition>,
+            bool,
+        );
+        let cases: Vec<ControlCase> = vec![
             ("empty result is a no-op", None, None, true, None, false),
             ("valid route", Some(route_output("reviewer")), None, true, Some(route("reviewer")), false),
             ("unknown action", Some(transition("retry", "x")), None, false, None, true),
@@ -309,7 +318,14 @@ fn meta<'a>(hso: &'a HookSpecificOutput, key: &str) -> &'a str {
 async fn routing_evaluator_decision() {
     let (nan, inf) = (f64::NAN, f64::INFINITY);
     let ok = |r: EvaluatorResult| (Some(r), None);
-    let cases: Vec<(&str, (Option<EvaluatorResult>, Option<FixedErr>), &str, &str)> = vec![
+    // (name, evaluator outcome, expected agent, expected fallback reason)
+    type DecisionCase = (
+        &'static str,
+        (Option<EvaluatorResult>, Option<FixedErr>),
+        &'static str,
+        &'static str,
+    );
+    let cases: Vec<DecisionCase> = vec![
         ("above threshold", ok(choice("a", &[("a", 0.9), ("b", 0.05), ("c", 0.05)])), "agent_a", ""),
         ("exactly at threshold", ok(choice("b", &[("a", 0.25), ("b", 0.5), ("c", 0.25)])), "agent_b", ""),
         (

@@ -97,7 +97,8 @@ fn hook_identity_includes_every_field() {
         schema: _,
         auto_injected: _,
     } = &base;
-    let changes: Vec<(&str, fn(&mut Hook))> = vec![
+    type Change = fn(&mut Hook);
+    let changes: Vec<(&str, Change)> = vec![
         ("Evaluator", |h| h.evaluator = "other".into()),
         ("EvaluatorPolicy", |h| {
             h.evaluator_policy = Some(EvaluatorPolicy {

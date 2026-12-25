@@ -1,8 +1,9 @@
-//! Port of `snapshot_test.go`. `pkg/snapshot` (the shadow git repository)
-//! is not ported, so the scenarios run against [`FakeManager`]: an
-//! in-memory content snapshotter over the real temp worktree with the same
-//! Track/Patch/Revert/Cleanup contract (Revert restores each file to its
-//! first-listed patch's state, deleting files that did not exist then).
+//! Port of `snapshot_test.go`. The three Go scenarios run against
+//! [`FakeManager`]: an in-memory content snapshotter over the real temp
+//! worktree with the same Track/Patch/Revert/Cleanup contract (Revert
+//! restores each file to its first-listed patch's state, deleting files
+//! that did not exist then). The last test repeats the undo scenario
+//! against the real `platform_ext` shadow-git manager (skips without git).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};

@@ -476,7 +476,7 @@ pub(crate) fn aggregate(results: &[HookRun], event: &EventType) -> HookResult {
             } else {
                 r.hook.on_error.as_str()
             };
-            let msg = hook_failure_message(&contract.name, &format!("hook {name:?}: {err}"));
+            let msg = hook_failure_message(contract.name, &format!("hook {name:?}: {err}"));
             if contract.fail_closed || (contract.can_block && policy == ERROR_POLICY_BLOCK) {
                 tracing::warn!(hook = name, error = %err, "Hook failed; blocking event");
                 fin.allowed = false;

@@ -114,7 +114,8 @@ async fn unload_filters_per_element() {
 #[tokio::test]
 async fn unload_no_op_inputs() {
     // Go row "nil input" is not representable in Rust.
-    let cases: [(&str, fn(&MockServer) -> Input); 4] = [
+    type NoOpCase = (&'static str, fn(&MockServer) -> Input);
+    let cases: [NoOpCase; 4] = [
         ("empty FromAgent", |s| Input {
             from_agent: String::new(),
             ..dmr_input(s, "")
