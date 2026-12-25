@@ -1,0 +1,260 @@
+# crates/tui (`ruagent-tui`) — renderers
+
+Owner: `ru-tui`. Scope this round: `pkg/tui/styles`, `components/markdown`,
+`components/latex`, `components/mermaid`, plus `pkg/mermaid` (parser, in
+`crates/support/src/mermaid/` as INVENTORY maps it). Messages, dialogs, chat
+page and app wiring are later waves (`ru-tui-core`/`ru-tui-chat` in WAVES.md).
+
+Dependencies: `ruagent-support` only (plus crates.io: `regex`,
+`unicode-width` 0.1.14, `unicode-segmentation`, `serde_yaml`, `tokio`,
+`tokio-util`, `notify`, `syntect`). `ratatui`/`crossterm`/`pulldown-cmark`
+are not needed yet: the Go renderers emit ANSI strings and the markdown
+renderer is hand-written (no AST library), so they arrive with the widgets.
+
+## Module map (Go → Rust)
+
+| Go | Rust |
+|---|---|
+| `pkg/mermaid` | `ruagent_support::mermaid` (`model.rs`, `parser.rs`) |
+| `pkg/tui/components/mermaid` | `tui::components::mermaid` (`render_graph.rs`, `render_primitives.rs`, `render_sequence.rs`, `render_subgraph.rs`) |
+| `pkg/tui/components/latex` | `tui::components::latex` |
+| `pkg/tui/components/markdown` | `tui::components::markdown` (`mod.rs` = block parser of `fast_renderer.go`, `inline.rs`, `codeblock.rs` (+`codeblock.go`), `sgr.rs`, `sanitize.rs`, `incremental.rs`) |
+| `pkg/tui/styles` | `tui::styles` (`mod.rs` = `styles.go`, `theme.rs`, `colorutil.rs`, `agent_colors.rs`, `auto_theme.rs`, `composite.rs`, `fade.rs`, `hooks.rs`, `theme_watcher.rs`) |
+| `charmbracelet/x/ansi` (subset) | `tui::ansi`: `strip`, `string_width`, `grapheme_width`, `first_grapheme_cluster`, `truncate` |
+| `mattn/go-runewidth` | `tui::ansi::string_width` (grapheme) and `markdown::rune_width` (per rune) |
+| `charm.land/lipgloss/v2` (subset) | `tui::lipgloss`: `Color`/`color()`, `Style` (attrs, colors, padding, margins, borders, width/height, align, inline, max width/height, `inherit`, `unset_*`, getters), `wrap` (`ansi.Wrap`), named borders |
+| `charm.land/glamour/v2/ansi` style types | `tui::glamour` (only fields docker-agent sets) |
+| `alecthomas/chroma/v2` styles | `tui::chroma` (`TokenType` hierarchy, `StyleEntry`, `parse_style_entry`, `Style::get` inheritance) |
+
+## Patterns and mapping
+
+- Package-level style variables rebuilt by `ApplyTheme` → one immutable
+  `styles::Styles` snapshot behind a `RwLock<Arc<_>>`; `styles::current()`
+  reads it, `apply_theme` swaps it, then rebuilds agent colors, clears the
+  composite cache, bumps `theme_generation()` and runs `on_theme_change`
+  hooks (Go `init` applies the default theme; Rust applies it lazily on
+  first read).
+- `themeRegistry` + `defaultRegistry` atomic pointer → `ThemeRegistry` +
+  `default_registry()`/`swap_default_registry()`. `fs.FS` → `ThemeFs` trait
+  with `MapFs` (fstest.MapFS) and `DirFs`. Generation counter guards stale
+  cache repopulation exactly like Go.
+- `//go:embed themes/*.yaml` → `include_str!` table; YAML via `serde_yaml`
+  with the Go yaml tags as field names.
+- fsnotify watcher + `context.Context` → `notify` + tokio mpsc +
+  `CancellationToken`; callback returns a future (Go's is synchronous and
+  receives the ctx).
+- `sync.Pool` parser reuse → a fresh `Parser` per render.
+- Markdown style cache invalidated through `styles::on_theme_change`
+  (registered on first use instead of package `init`).
+
+## Deviations
+
+1. **Mermaid parser location**: `pkg/mermaid` lives in `crates/support`
+   (coordinator decision; INVENTORY maps it to `support::mermaid`).
+2. **Invalid UTF-8 / raw C1 bytes**: Rust `&str` cannot hold them. Go's
+   handling of raw 8-bit C1 controls and invalid sequences in
+   `sanitizeForTerminal`/`containsHiddenControl` is unreachable; UTF-8
+   encoded C1 (U+0080–U+009F) is still normalized. Test rows that need raw
+   bytes are skipped (ledger below).
+3. **LaTeX byte-level whitespace**: Go's `unicode.IsSpace(rune(byte))` treats
+   the continuation bytes 0x85/0xA0 as spaces and can split multi-byte
+   characters; the Rust parser only treats ASCII whitespace as spaces there
+   (inline-math delimiter checks in markdown keep Go's byte semantics since
+   they do not slice).
+4. **Syntax highlighting**: chroma lexers → syntect (Sublime syntaxes).
+   Scopes map onto chroma token types (`codeblock.rs::token_type`) so the
+   theme's chroma colors apply; whitespace, ASCII punctuation (in text/name
+   tokens) and URLs are split out like chroma's lexers so code wrapping
+   matches. Exact SGR bytes of highlighted code can differ from Go; visible
+   text and layout match on the corpus (entries flagged `strip`).
+5. **Syntax cache**: Go's 128-entry LRU → 128-entry map cleared when full
+   (`pkg/lrucache` is not ported yet).
+6. **`lipgloss.Wrap` pen replay**: Go re-serialises the SGR pen state at
+   inserted newlines; Rust replays the raw SGR sequences seen since the last
+   reset. Visible output is identical; bytes differ only when a style spans a
+   wrap inside `Style::render` with a width (not used by the renderers).
+7. **Not covered in the lipgloss subset**: transforms, hyperlinks, border
+   gradient blends, custom padding/margin characters, tab width overrides,
+   colour profile downsampling.
+8. **User config**: `pkg/userconfig` (`ruagent-platform::userconfig`) is not
+   compiled yet, so `ResolveThemeRef`, `SaveThemeToUserConfig` and
+   `GetPersistedThemeRef` go through a `UserConfigStore` trait installed with
+   `set_user_config_store`; without one, settings are empty and saving fails.
+9. **`compaction.DefaultThreshold`** is duplicated as
+   `COMPACTION_DEFAULT_THRESHOLD = 0.9` (runtime crate is above the renderers).
+10. **Errors**: Go `(string, error)` renderers never fail; Rust returns
+    `String` / `(String, Vec<CodeBlock>)`. Latex/mermaid `(string, bool)` →
+    `Option<String>`.
+11. **Test isolation**: Go runs style-mutating tests sequentially; Rust tests
+    run in parallel threads, so they hold `styles::test_lock()`.
+
+## Verification against Go
+
+- latex: 7 Go goldens byte-exact; extra edge cases cross-checked with a Go
+  program (same outputs).
+- mermaid: 34 Go goldens byte-exact.
+- lipgloss: 29 `Style.Render` cases captured from lipgloss v2.1.1 byte-exact
+  (`lipgloss/tests.rs`).
+- markdown: `testdata/corpus.json` = 46 inputs rendered by the Go
+  `FastRenderer` (headings, inline styles, links, footnotes, lists, nested
+  quotes, tables incl. wrapping/compact, fences, mermaid, latex, SGR, CRLF,
+  width 0, and `streaming_benchmark.md` at widths 80/40). All byte-exact
+  except the 3 highlighted entries, which match on visible text.
+
+## Test ledger
+
+Status: P = ported, A = adapted, S = skipped. Rust paths are relative to the
+module `tests` directory.
+
+### pkg/mermaid (`crates/support/src/mermaid/tests.rs`)
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestParseFlowchartSubgraphs | parse_flowchart_subgraphs | P |
+| TestParseFlowchartAssignsRepeatedNodeToNestedSubgraph | parse_flowchart_assigns_repeated_node_to_nested_subgraph | P |
+| TestParseFlowchartBuildsGraph | parse_flowchart_builds_graph | P |
+| TestParseSequenceDiagramSeparatesReturnArrowFromParticipantID | parse_sequence_diagram_separates_return_arrow_from_participant_id | P |
+| TestParseSequenceDiagramPreservesNotesAndMessagesInTimelineOrder | parse_sequence_diagram_preserves_notes_and_messages_in_timeline_order | P |
+| TestParseSequenceDiagramWithOnlyNotes | parse_sequence_diagram_with_only_notes | P |
+| TestParseStateDiagram | parse_state_diagram | P |
+| TestParseStateDiagramDirection (4 rows) | parse_state_diagram_direction | P |
+| TestSplitMermaidStatementsHonorsQuotedAndDelimitedSemicolons | split_mermaid_statements_honors_quoted_and_delimited_semicolons | P |
+| TestParseMermaidRejectsUnsupportedOrIncompleteInput | parse_mermaid_rejects_unsupported_or_incomplete_input | P |
+| TestMermaidFlowchartDirective (12 rows) | mermaid_flowchart_directive_table | A (row `"\xff style"` skipped: invalid UTF-8) |
+| — | parse_empty_and_comment_only_input_is_invalid, parse_sequence_without_events_is_invalid, parse_unicode_labels_and_escaped_quotes, parse_br_tags_become_spaces | new |
+
+### components/latex (`components/latex/tests.rs`)
+
+| Go test | Rust | Status |
+|---|---|---|
+| ExampleRender | example_render | P |
+| TestRender (7 goldens) | render_goldens | P |
+| TestRenderRejectsUnsupportedAndMalformed | render_rejects_unsupported_and_malformed | P |
+| — | render_empty_and_trailing_backslash, render_non_ascii_command_is_rejected_without_panicking, render_cases_environment, render_misc_commands | new (Go-verified) |
+
+### components/mermaid (`components/mermaid/tests.rs`)
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestRender (34 goldens) | render_goldens | P |
+| TestBoxPartsAccountsForEmojiGraphemeWidth | box_parts_accounts_for_emoji_grapheme_width | P |
+| TestWriteMermaidCanvasKeepsEmojiGraphemeClustersTogether | write_canvas_keeps_emoji_grapheme_clusters_together | P |
+| TestBoxPartsUsesRoundedCorners | box_parts_uses_rounded_corners | P |
+| TestWriteMermaidCanvasAccountsForWideAndCombiningRunes | write_canvas_accounts_for_wide_and_combining_runes | P |
+| TestFindMermaidTextBoundsMatchesWholeNodeLabel | find_text_bounds_matches_whole_node_label | P |
+| — | render_rejects_unsupported_and_invalid, render_tiny_widths_do_not_panic | new |
+
+### styles (`styles/tests/*.rs`)
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestAgentBadgeStyleFor_UsesRegisteredOrder | agent_colors::agent_badge_style_for_uses_registered_order | P |
+| TestAgentBadgeStyleFor_UnknownAgentReturnsFallback | agent_badge_style_for_unknown_agent_returns_fallback | P |
+| TestAgentBadgeStyleFor_WrapsAroundPaletteSize | agent_badge_style_for_wraps_around_palette_size | P |
+| TestAgentBadgeStyleFor_EmptyRegistryReturnsFallback | agent_badge_style_for_empty_registry_returns_fallback | P (+accent fallback) |
+| TestSetAgentOrder_UpdatesRegistry | set_agent_order_updates_registry | P |
+| TestAgentBadgeStyleFor_ProducesDifferentStylesPerIndex | agent_badge_style_for_produces_different_styles_per_index | P |
+| TestAgentBadgeStyleFor_Deterministic, TestAgentAccentStyleFor_Deterministic | agent_styles_are_deterministic | P |
+| TestAgentBadgeColorsFor_HasFgAndBg | agent_badge_colors_for_has_fg_and_bg | P |
+| TestSetAgentOrder_PopulatesCache | set_agent_order_populates_cache | P |
+| TestInvalidateAgentColorCache_RebuildsCachedStyles | invalidate_agent_color_cache_rebuilds_cached_styles | P |
+| TestAgentBadgeStyleFor_UsesCachedStyle | agent_badge_style_for_uses_cached_style | P |
+| TestAllBuiltinThemes_AgentBadgeContrast | all_builtin_themes_agent_badge_contrast | P |
+| TestAllBuiltinThemes_AgentAccentContrast | all_builtin_themes_agent_accent_contrast | P |
+| TestAllBuiltinThemes_AgentBadgeDistinctness | all_builtin_themes_agent_badge_distinctness | P |
+| TestAllBuiltinThemes_AgentAccentDistinctness | all_builtin_themes_agent_accent_distinctness | P |
+| TestAgentColorAuditReport | agent_color_audit_report | A (prints with --nocapture) |
+| — | set_agent_order_same_order_keeps_generation | new |
+| TestTerminalPolarityDefaultsToDark | auto_theme::terminal_polarity_defaults_to_dark | P |
+| TestAutoThemeEnabledRoundTrip | auto_theme_enabled_round_trip | P |
+| TestResolveThemeRefPassesThroughConcreteRefs | resolve_theme_ref_passes_through_concrete_refs | P |
+| TestResolveThemeRefAutoDefaults | resolve_theme_ref_auto_defaults | P |
+| TestResolveThemeRefAutoHonorsConfiguredPair | resolve_theme_ref_auto_honors_configured_pair | A (fake `UserConfigStore` instead of config.yaml) |
+| TestDefaultLightThemeLoads | default_light_theme_loads | P |
+| TestUserThemeNamedAutoListsUnderUserPrefix | user_theme_named_auto_lists_under_user_prefix | A (registry with temp themes dir instead of `paths.SetDataDir`) |
+| TestDefaultLightThemeContrast (25 checks) | default_light_theme_contrast | P |
+| TestEmphasisStylesReadableOnLightTheme | emphasis_styles_readable_on_light_theme | P |
+| — | save_and_get_persisted_theme_ref | new |
+| colorutil_test.go (32 tests) | colorutil::* (parse_hex_rgb_*, rgb_to_hex_*, linearization_roundtrip, relative_luminance_*, contrast_ratio_*, best_foreground_hex_picks_highest_contrast, rgb_to_hsl_primaries_and_gray (4 Go tests), hsl_to_rgb_roundtrip, muted_contrast_fg_dark_and_light_bg (2), ensure_contrast_* (2), generate_badge_palette_length_and_distinct (2), generate_accent_palette_correct_length, generate_badge_palette_dark_vs_light, color_distance_cie76_cases (3), color_to_rgb_known_values, default_agent_hues_length_and_range (2), rgb_to_color_has_components, lab_f_below_threshold) | P (some Go tests merged into one Rust test) |
+| — | derive_emphasis_bg_passes_through_invalid_and_keeps_hue, blend_color_endpoints | new |
+| TestRenderComposite | misc::render_composite_cascades_colors_only | P |
+| TestRenderComposite_FastPath | render_composite_fast_path | P |
+| TestContextGaugeLevelFor (15 rows) | context_gauge_level_for_table | P |
+| TestFadeLine (8 rows) | fade_line_table | P |
+| TestApplyThemeRef | apply_theme_ref_falls_back_to_default | P |
+| TestOnThemeChange | on_theme_change_runs_after_each_apply | P |
+| TestMain (temp home) | — | S (no global home dependence in tests; user dirs use temp dirs) |
+| — | current_fade_palette_uses_theme, context_percent_formats, star_indicator_renders_glyphs, markdown_style_follows_theme_with_fallbacks, chroma_style_resolves_inheritance | new |
+| TestRegisterBuiltinThemes_Integration | theme::register_builtin_themes_integration | P |
+| TestRegisterBuiltinThemes_PackageAPI | register_builtin_themes_package_api | P |
+| TestRegisterBuiltinThemes | register_builtin_themes_core | P |
+| TestRegisterBuiltinThemes_MultipleSources | register_builtin_themes_multiple_sources | P |
+| TestRegisterBuiltinThemes_OverridesBuiltin | register_builtin_themes_overrides_builtin | P |
+| TestRegisterBuiltinThemes_MasksDefault | register_builtin_themes_masks_default | P |
+| TestRegisterBuiltinThemes_OverrideAfterLoad | register_builtin_themes_override_after_load | P |
+| TestRegisterBuiltinThemes_ConcurrentLoadDoesNotRepopulateStaleCache | register_builtin_themes_concurrent_load_does_not_repopulate_stale_cache | P |
+| TestRegisterBuiltinThemes_Errors | register_builtin_themes_errors | P |
+| TestDefaultThemeRef | default_theme_ref_value | P |
+| TestDefaultTheme | default_theme_contents | P |
+| TestListThemeRefs_EmptyDir / _NonexistentDir / _WithThemes | list_theme_refs_empty_dir / _nonexistent_dir / _with_themes | P |
+| TestLoadTheme_Default / _EmptyRef_Error / _NotFound / _PartialOverride / _YmlExtension | load_theme_default / _empty_ref_error / _not_found / _partial_override / _yml_extension | P |
+| TestValidateThemeRef (7 rows) | validate_theme_ref_table | P |
+| TestApplyTheme | apply_theme_sets_current | P |
+| TestMergeTheme_AllFields | merge_theme_all_fields | P |
+| TestDefaultTheme_AllColorsPopulated | default_theme_all_colors_populated | A (serde instead of reflection) |
+| TestMergeColors/ChromaColors/MarkdownTheme_HandlesAllFields | merge_colors_handles_all_fields, merge_chroma_colors_handles_all_fields, merge_markdown_theme_handles_all_fields | A (serde instead of reflection) |
+| TestAllBuiltinThemes_LoadSuccessfully | all_builtin_themes_load_successfully | P |
+| TestAllBuiltinThemes_HaveCoreColors | all_builtin_themes_have_core_colors | P |
+| — | load_theme_malformed_yaml_is_an_error, user_themes_are_cached_by_mtime, merge_colors_derives_editor_bg | new |
+| TestThemeWatcher_RunNoop | theme_watcher::run_noop | P |
+| TestThemeWatcher_RunCanceledContext | run_canceled_context | P |
+| TestThemeWatcher_RunFileChanges (4 rows) | run_file_changes | P |
+| TestThemeWatcher_ConcurrentRuns (2 rows) | concurrent_runs | P |
+| TestThemeWatcher_Debounce | debounce | A (tokio paused time for synctest) |
+| TestThemeWatcher_Events (8 rows) | events_table | A (tokio paused time) |
+| TestThemeWatcher_CancelBlockedNotification | cancel_blocked_notification | A |
+| TestThemeWatcher_NoopDoesNotSignalReady | noop_does_not_signal_ready | P |
+| TestThemeWatcher_FileReplacement (2 rows) | file_replacement | P |
+
+### components/markdown (`components/markdown/tests/*.rs`)
+
+| Go file | Go tests | Rust | Status |
+|---|---|---|---|
+| fast_renderer_test.go | TestFastRendererBasicText … TestFastRendererRendererInterface (first 40) | fast_renderer_a::* | P (Bold/Italic table tests merged into `bold_and_italic`; list tests merged into `lists`; blockquote + HR into `blockquotes_and_rules`) |
+| fast_renderer_test.go | TestFastRendererListWrapping … TestFastRendererNestedBlockquotesInList | fast_renderer_b::* | P |
+| fast_renderer_test.go | TestFastRendererBlockquoteWithCode … TestRenderLiteralCodeBlock | fast_renderer_c::* | P (auto-link tests merged into `auto_links`, code-block URL tests into `code_block_urls`) |
+| fast_renderer_test.go | Benchmark* (14) | — | S (benchmarks; glamour comparisons have no Rust counterpart) |
+| ansi_test.go | 11 tests | ansi_sanitize::* | P |
+| sanitize_test.go | TestRendererStripsTerminalControls, TestStripTerminalControls, TestIncrementalRendererStripsControlStringsAcrossBlocks | ansi_sanitize::renderer_strips_terminal_controls, strip_terminal_controls_cases, incremental_renderer_strips_control_strings_across_blocks | P |
+| sanitize_test.go | TestStripTerminalControlsHandlesBothC1Encodings (9 rows) | strip_terminal_controls_handles_c1_encodings | A (5 raw-byte rows skipped, Deviation 2) |
+| ansi_test.go | TestAllowSGRKeepsOnlySGR | allow_sgr_keeps_only_sgr | A (raw `\x9b` → encoded U+009B) |
+| copysource_test.go | TestLongFencesAndSourceCode (16), TestSourceCopyHidesAmbiguousBlocks, TestLongFenceIncrementalMatchesFullRender | fences::long_fences_and_source_code, source_copy_hides_ambiguous_blocks, long_fence_incremental_matches_full_render | P |
+| copysource_test.go | TestContainsHiddenControl (7) | contains_hidden_control_table | A (raw c1 / invalid utf8 rows skipped; 2 rows added) |
+| copysource_test.go | TestSourceCopyTrustedSGRDisplaySafety | source_copy_trusted_sgr_display_safety | A (raw `\x9b32m` row skipped) |
+| fence_regression_test.go | 3 tests | fences::closing_fence_requires_contiguous_characters, fence_copy_regression, unicode_fence_incremental_matches_full_render | P |
+| review_fence_regression_test.go | 3 tests | fences::list_marker_whitespace_preserves_fence_and_following_prose, fence_streaming_review_regressions, top_level_fence_streaming_advances_prefix | P |
+| incremental_test.go | 10 tests | incremental::* | P (scaling bound up to 50 KiB instead of 200 KiB to keep debug test time low) |
+| latex_test.go | 6 tests | latex_mermaid::latex_* | P |
+| mermaid_test.go | 9 tests | latex_mermaid::* (mermaid) | P |
+| — | — | corpus::corpus_matches_go_renderer (46 Go-rendered cases) | new |
+| — | — | units::* (13 helper edge-case tests), incremental::hide_copy_icon_applies_to_streamed_blocks | new |
+
+### ansi / lipgloss subsets
+
+`ansi/tests.rs` (rows of `x/ansi` `method_test.go` GraphemeWidth column plus
+strip/truncate cases) and `lipgloss/tests.rs` (29 lipgloss-generated
+`Render` outputs, color parsing, frame sizes).
+
+## Deferred (next round / later waves)
+
+`animation`, `components/spinner`, `scrollbar`, `scrollview`, `statusbar`,
+`internal/*` (ansiline, editorname, resizegrip, termfeatures); everything in
+`ru-tui-core` beyond the renderers.
+
+## Validation status
+
+- `cargo test -p ruagent-tui`: 264 passed. `cargo test -p ruagent-support --lib mermaid`: 15 passed.
+- Build is warning-free.
+- `cargo clippy` and `cargo fmt` could not be run: the machine's Rust
+  toolchain (chocolatey 1.97.1, no rustup) ships neither component.
+  Reported to the coordinator.

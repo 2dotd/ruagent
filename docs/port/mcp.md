@@ -14,16 +14,16 @@ client features; server feature only for in-process test servers).
 | Go file(s) | Rust module | Status |
 |---|---|---|
 | `tools/lifecycle/{errors,state,policy,classify,supervisor}.go` | `ruagent_tools::lifecycle::{errors,state,policy,classify,supervisor}` | **done** |
-| `mcp.go` (Toolset, clientConnector, clientSession, callTool, processMCPContent, descriptions, remotePolicy, mergeChildEnv) | `mcp::toolset`, `mcp::content` | in progress |
-| `mcp.go` `mcpClient` interface | `mcp::client::McpClient` trait | in progress |
-| `session_client.go` | `mcp::session_client` (rmcp `Peer` + `ClientHandler` bridge) | in progress |
-| `stdio.go` | `mcp::stdio` (rmcp `TokioChildProcess`) | in progress |
-| `remote.go` (streamable) | `mcp::remote` (rmcp `StreamableHttpClientTransport` over reqwest) | in progress |
-| `prompts.go` | `mcp::prompts` (`PromptInfo`/`PromptArgument`; re-export from tools once ru-tools ports `pkg/tools/prompts.go`) | in progress |
-| `cancellable_parent.go` | `mcp::cancellable_parent` | in progress |
-| `interactive.go` | re-export of `ruagent_tools::interactive` | in progress |
-| `creator.go`, `CreateToolSet` | `mcp::creator` — blocked on `config::latest::Toolset` (ru-config) | deferred |
-| `gateway.go` (`docker:` refs) | `mcp::gateway` — needs `platform::gateway` (catalog/spec lookup) | deferred |
+| `mcp.go` (Toolset, clientConnector, clientSession, callTool, processMCPContent, descriptions, remotePolicy, mergeChildEnv) | `mcp::toolset`, `mcp::content` | **done** |
+| `mcp.go` `mcpClient` interface | `mcp::client::McpClient` trait | **done** |
+| `session_client.go` | `mcp::session_client` (rmcp `Peer` + `ClientHandler` bridge) | **done** |
+| `stdio.go` | `mcp::stdio` (rmcp `TokioChildProcess`) | **done** |
+| `remote.go` (streamable) | `mcp::remote` (rmcp `StreamableHttpClientTransport` over reqwest) | **done** (OAuth/backoff gate deferred) |
+| `prompts.go` | `mcp::prompts` (`PromptInfo`/`PromptArgument`; re-export from tools once ru-tools ports `pkg/tools/prompts.go`) | **done** |
+| `cancellable_parent.go` | `mcp::cancellable_parent` | **done** |
+| `interactive.go` | re-export of `ruagent_tools::interactive` | **done** |
+| `creator.go`, `CreateToolSet` | `mcp::creator` (`ensureCommand`/toolinstall and the experimental toggles are not wired) | **done** |
+| `gateway.go` (`docker:` refs) | `mcp::gateway`; catalog lookup goes through the `ServerSpecResolver` seam until `platform-ext::gateway` is wired | **done** (seam) |
 | `builtin/mcpcatalog` | `mcp::tools::builtin::mcpcatalog` | after toolset |
 | `oauth*.go`, `oauthflow/`, `pending_oauth.go`, `tokenstore*.go`, `keyringstore/` | `mcp::oauth`, `mcp::oauthflow`, `mcp::keyringstore` | deferred (wave 1b) |
 | `events*.go`, `tasks*.go`, `skills*.go`, `apps.go`, `sse_body.go` (experimental extensions) | — | deferred (off by default in Go) |

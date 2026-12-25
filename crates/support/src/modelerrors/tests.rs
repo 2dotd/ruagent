@@ -776,6 +776,7 @@ fn test_classify_model_error() {
         ("context canceled", Box::new(ContextError::Canceled), false, false, secs(0)),
         ("context deadline exceeded", Box::new(ContextError::DeadlineExceeded), false, false, secs(0)),
         ("context overflow", e("prompt is too long: 200000 tokens > 100000 maximum"), false, false, secs(0)),
+        ("schema enforcement failed", wrapf("anthropic", SchemaEnforcementFailed), true, false, secs(0)),
         ("429 message fallback, no RetryAfter", e("POST /v1/chat: 429 Too Many Requests"), false, true, secs(0)),
         ("429 StatusError no retry-after", se(429, "rate limited"), false, true, secs(0)),
         ("429 StatusError with retry-after", Box::new(StatusError::new(429, e("rate limited")).with_retry_after(secs(20))), false, true, secs(20)),

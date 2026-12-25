@@ -1,0 +1,35 @@
+//! Port of `pkg/model/provider/anthropic`: the Claude Messages API client
+//! (standard and Beta paths over SSE). See docs/port/model.md for what is
+//! pending (strict tools, conversation updates, native compaction,
+//! fallback attribution, federation, documents, rerank).
+
+pub mod adapter;
+pub mod client;
+pub mod convert;
+pub mod fallbacks;
+pub mod replay;
+pub mod thinking;
+pub mod wrap;
+
+pub use client::Client;
+pub use convert::convert_parameters_to_schema;
+
+use std::sync::Arc;
+
+use ruagent_core::{Context, Result};
+
+use crate::config::{environment, ModelConfig};
+use crate::provider::options::Opt;
+
+/// Go `providerStateName`: both Messages APIs record under this name.
+pub const PROVIDER_STATE_NAME: &str = "anthropic";
+
+/// Go `anthropic.NewClient`, shaped for [`crate::provider::adapt`].
+pub async fn new_client(
+    ctx: Context,
+    cfg: ModelConfig,
+    env: Arc<dyn environment::Provider>,
+    opts: Vec<Opt>,
+) -> Result<Client> {
+    Client::new(&ctx, cfg, env, opts).await
+}

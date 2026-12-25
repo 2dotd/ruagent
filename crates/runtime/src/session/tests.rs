@@ -905,7 +905,13 @@ fn attached_files_absolute_and_deduped() {
     let mut s = Session::new();
     s.add_attached_file("relative.txt");
     s.add_attached_file("");
-    s.add_attached_file("/abs/a.txt");
-    s.add_attached_file("/abs/a.txt");
-    assert_eq!(s.attached_files, vec!["/abs/a.txt"]);
+    // filepath.IsAbs semantics differ per OS, as in Go.
+    let abs = if cfg!(windows) {
+        r"C:\abs\a.txt"
+    } else {
+        "/abs/a.txt"
+    };
+    s.add_attached_file(abs);
+    s.add_attached_file(abs);
+    assert_eq!(s.attached_files, vec![abs]);
 }

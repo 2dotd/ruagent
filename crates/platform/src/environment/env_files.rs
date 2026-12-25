@@ -128,8 +128,13 @@ mod tests {
 
     #[test]
     fn absolute_path_traversal() {
-        let r = Path::new("/base");
-        assert!(absolute_path(r, "/etc/../passwd")
+        // Volume-qualified so the absolute case is absolute on Windows too.
+        let root = std::env::temp_dir().ancestors().last().unwrap().to_path_buf();
+        let base = root.join("base");
+        let r = base.as_path();
+        let sep = std::path::MAIN_SEPARATOR;
+        let trav = format!("{}etc{sep}..{sep}passwd", root.display());
+        assert!(absolute_path(r, &trav)
             .unwrap_err()
             .contains("directory traversal"));
         assert!(absolute_path(r, "../escape.env")

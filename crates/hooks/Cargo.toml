@@ -4,21 +4,38 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["hook-templates"]
+# Go build tag `docker_agent_no_hook_templates` inverted: without it,
+# add_context and model hook prompts fail with ERR_HOOK_TEMPLATES_DISABLED.
+hook-templates = []
+
 [dependencies]
 ruagent-core.workspace = true
 ruagent-config.workspace = true
 ruagent-platform.workspace = true
-ruagent-model.workspace = true
+ruagent-platform-ext.workspace = true
 ruagent-support.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
+futures.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+tempfile.workspace = true
+regex = "1"
+url = "2"
+sha2 = "0.10"
+hex = "0.4"
+crc32fast = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 
 [dev-dependencies]
 pretty_assertions.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+wiremock = "0.6"

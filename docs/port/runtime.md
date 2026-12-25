@@ -1,7 +1,7 @@
 # ruagent-runtime port
 
-Owner: `ru-runtime`. Crate: `crates/runtime` (also owns `crates/hooks`, still pending).
-Deps: core, support, config (+ later model, hooks, tools, mcp).
+Owner: `ru-runtime-loop` (loop, fallback, LocalRuntime, toolexec, delegation, sessiontitle, toolapproval, modelpicker). Crate: `crates/runtime`.
+Deps: core, support, config, hooks, tools. Not yet wired: `crates/tools`, `crates/memory`, `crates/configload` (see "Seams").
 
 ## Go → Rust mapping
 
@@ -9,62 +9,129 @@ Deps: core, support, config (+ later model, hooks, tools, mcp).
 |---|---|---|
 | `pkg/compaction` | `compaction` | done |
 | `pkg/session/session.go`, truncate, cap | `session` | done |
+| `pkg/session/session.go` safety policy, PermissionsConfig | `session::safety` | done |
 | `pkg/session/store.go` | `session::store` (trait, InMemory, SQLite) | trait done; schema not yet Go-identical |
 | `pkg/agent` | `agent` (builder `with_*`) | core done |
 | `pkg/team/team.go` | `team` | done (permissions/evaluators deferred) |
-| `pkg/modelerrors`, `pkg/backoff` | `modelerrors` → adapter over `ruagent_support` | done |
-| `pkg/runtime/event.go`, `event_registry.go` | `runtime::event` | done (all 49 registry types) |
+| `pkg/modelerrors`, `pkg/backoff` | `modelerrors` → adapter over `ruagent_support` (+ core `Error::Status`, `wrap`, `overflow_kind_of`) | done |
+| `pkg/runtime/event.go`, `event_registry.go` | `runtime::event` | done, **frozen** |
 | `pkg/runtime/streaming.go`, `xml_tool_calls.go` | `runtime::streaming` | done |
 | `pkg/runtime/resume.go`, `toolexec.ResumeRequest` | `runtime::resume` | done |
-| `pkg/runtime/runtime.go` `Runtime` interface | `runtime::Runtime` trait | done (subset, see below) |
-| `fallback.go`, `loop.go`, `loop_steps.go`, LocalRuntime | — | TODO |
-| `pkg/hooks`, `pkg/hooks/builtins` | `crates/hooks` | TODO |
-| toolapproval, tools/builtin/agent, sessiontitle, plans, modelpicker | — | TODO |
+| `pkg/runtime/runtime.go` `Runtime` interface | `runtime::Runtime` trait | done, **frozen** |
+| `runtime.go` `LocalRuntime`, `NewLocalRuntime`, Opts; `startup_info.go`; `persistence.go`; `pause.go`; `pricing.ComputeMessageCost` | `runtime::local` (`LocalRuntime::builder(team)…build()`) | done (subset, see Deviations) |
+| `loop.go` (`RunStream`, `runStreamLoop`, `runTurn`, `callModel`, `runTools`, `afterAnswer`, `recordAssistantMessage`, `getTools`), `continuation.go`, `tool_dispatch.go` | `runtime::run_loop` | done (subset) |
+| `loop_steps.go` | `runtime::loop_steps` | done |
+| `fallback.go`, `cooldown_manager.go` | `runtime::fallback`, `runtime::cooldown_manager` | done (no budget/serving-model) |
+| `session_compaction.go`, `compaction_controller.go`, `compactor/compactor.go` (RunLLM) | `runtime::session_compaction` | done (direct summary call) |
+| `message_queue.go` | `runtime::message_queue` | done |
+| `agent_delegation.go` (transfer_task, handoff, guards, newSubSession, runForwarding) | `runtime::agent_delegation` | done; background agents deferred |
+| `toolexec/dispatcher.go`, `approval.go`, `permissions.go`, `loop_detector.go`, `hooks_input.go` | `runtime::toolexec` | done (subset) |
+| `pkg/hooks` dispatch (`hooksExecByAgent`, `buildHooksExecutors`, `notify`) | `runtime::hooks::HookDispatcher` seam + `runtime::hooks_executor::HooksExecutors` over `ruagent_hooks::Executor` | done; wire with `LocalRuntime::builder(team).with_hooks(Arc::new(HooksExecutors::new(&team, wd, env, registry)))` |
+| `pkg/toolapproval` | `toolapproval` | done |
+| `pkg/sessiontitle` | `sessiontitle` | done (no provider clone options) |
+| `pkg/modelpicker` | `modelpicker` (fzf FuzzyMatchV1 port) | done (local `ModelChoice`) |
+| `pkg/plans` | `plans` (`new_service(storage)`, `Service`, `PlansError`) over `ruagent_tools::builtin::plan::Storage` | done |
+| `pkg/tools/builtin/agent` (background agents), `wait.go` | — | deferred: needs background runtime derivation, worktrees |
+| `pkg/hooks`, `pkg/hooks/builtins` | `crates/hooks` (ru-hooks) | other owner |
 
 ## Patterns
 
-- Interfaces become traits: `Runtime`, `session::store::Store` (async_trait).
-- Functional options become builders: `Agent::builder(..).with_*()` and `Session::new().with_*()`.
-- `context.Context` becomes `ruagent_core::Context`, with cancellation via `ctx.cancelled()`.
-- The event stream uses `EventSink` over `tokio::sync::mpsc::unbounded_channel`, carrying the `Event` enum.
-- Typed Go errors become `Error::Other(anyhow)`. Classification walks the source chain using `ruagent_support::modelerrors`.
+- Interfaces become traits: `Runtime`, `Store`, `ModelStore`, `HookDispatcher`, `Emitter`, `Approval`, `RuntimeToolHandler`, `MessageQueue`, `PermissionChecker`, `sessiontitle::Completer`.
+- Functional options become builders: `LocalRuntime::builder(team).with_*()`, `Agent::builder`, `Session::new().with_*()`.
+- `context.Context` → `ruagent_core::Context`; `context.WithoutCancel` → `ctx.without_cancel()`; batch cancel cause → shared `BatchCause`.
+- `go runStreamLoop` + buffered channel → `tokio::spawn` + `EventSink` (unbounded). The receiver closes when the loop returns; `StreamStopped` is always the last event.
+- `resumeChan` (cap 1) + `confirmationMu` → `ResumeChannel` (`mpsc(1)` + `tokio::Mutex` around the receiver); non-blocking `send`, `arm` drops stale decisions.
+- Per-call runtime handlers (`transfer_task`, `handoff`) are bound per batch, like Go's caller-bound handlers in `processToolCalls`.
+- Typed Go errors → `Error::Other(anyhow)` chains; classification walks the chain (support `StatusError` or core `Error::Status`).
 
-## Public API (frozen)
+## Frozen API
 
-1. **`runtime::Event`** (`pkg/runtime/event.go`, `event_registry.go`, `routing.go`, `mcp_apps.go`, `evaluator_usage.go`)
-   - The enum is serde-tagged by `type`, and each variant flattens `AgentContext{agent_name (omitempty), timestamp}`.
-   - `EVENT_TYPES` lists all 49 registry tags, and a test round-trips every one.
-   - Field names match the Go JSON tags.
-   - Payloads whose packages are not ported yet are kept opaque as `serde_json::Value`: budget `stop_message`/`budgets`, `evaluation`, `decision`, elicitation `schema`, MCP app `tool`/`result`.
-   - `MessageAdded.message` is `serde(skip)`, matching Go `json:"-"`.
-2. **`runtime::Runtime`** (`pkg/runtime/runtime.go:52`)
-   - Methods: current_agent_info/name, set_current_agent, current_agent_tools, restart_toolset, emit_startup_info, emit_agent_info, reset_startup_info, run_stream (returns `UnboundedReceiver<Event>`), run, resume(`ResumeRequest`), resume_elicitation, session_store, summarize, update_session_title.
-   - Deferred: toolset statuses (→ `ruagent_tools::lifecycle`), PermissionsInfo, skills, and MCP prompts. These will be added later as default methods, which is non-breaking.
-3. **`session::store::Store`** (`pkg/session/store.go`)
-   - Methods: add/get/get_sessions/get_session_summaries/delete/update_session, set_session_starred, add_message→i64, update_message, add_sub_session, add_summary, persist_compaction, add_error, add_termination, update_session_tokens, update_session_title, close.
-   - Not yet included: GetSessionByOrigin, AddEvaluation, AddRoutingDecision, UpdateTitleState.
-   - **Open:** the SQLite store currently creates a simplified current-state schema. Go replays 34 migrations from `pkg/session/migrations.go`, including the `UpFunc` `migrateMessagesToSessionItems`. Porting those migrations verbatim, so that Go databases open unchanged, is the next store task.
+Do not change without telling the coordinator first.
+
+### `runtime::Event` (49 wire tags, `serde(tag = "type")`)
+
+agent_choice, agent_choice_reasoning, agent_choice_reasoning_reset, agent_info, agent_route, agent_switching, authorization_event, background_agent_status, budget_exceeded, budget_usage, elicitation_closed, elicitation_request, error, evaluation_usage, hook_blocked, hook_finished, hook_started, max_iterations_reached, mcp_app, mcp_app_result, mcp_init_finished, mcp_init_started, message_added, model_fallback, partial_tool_call, plan_changed, rag_indexing_completed, rag_indexing_progress, rag_indexing_started, routing_decision, runtime_paused, session_compaction, session_recovered, session_summary, session_title, shell, stream_started, stream_stopped, sub_session_completed, team_info, token_usage, tool_call, tool_call_confirmation, tool_call_output, tool_call_response, tool_calls_retracted, toolset_info, user_message, warning.
+
+- Every variant except `error` and `max_iterations_reached` flattens `AgentContext { agent_name (omitempty), timestamp }`. Equality ignores `timestamp`.
+- Fields added at freeze (Go JSON names, all omitempty): `stream_stopped.stream_id`; `token_usage.assistant_message_empty`; `Usage.unpriced`, `Usage.snapshot_only`, `Usage.compaction_threshold`; `session_summary.cost`, `.model`, `.usage`; `tool_call_confirmation.metadata` (map).
+- Opaque until their packages land (`serde_json::Value`): budget `stop_message`/`budgets`, `evaluation`, routing `decision`, elicitation `schema`, MCP app `tool`/`result`.
+- `message_added.message` is `serde(skip)` (Go `json:"-"`).
+- Not yet in Rust (Go-only optional fields; will be added as omitempty fields): `agent_info.compaction_model`, `primary_context_limit`, `execution_capabilities`.
+
+### `runtime::Runtime` trait (`crates/runtime/src/runtime/mod.rs`)
+
+Required: `current_agent_info`, `current_agent_name`, `set_current_agent`, `current_agent_tools`, `restart_toolset`, `emit_startup_info`, `emit_agent_info`, `reset_startup_info`, `run_stream` (→ `UnboundedReceiver<Event>`), `run`, `resume(ResumeRequest)`, `resume_elicitation`, `session_store`, `summarize`, `update_session_title`.
+
+Default methods (Go unsupported behaviour unless overridden; `LocalRuntime` overrides all but the two handlers and `close`): `permissions_info`, `steer`, `follow_up`, `queue_status`, `toggle_pause`, `set_agent_model`, `supports_model_switching`, `on_tools_changed`, `on_background_event`, `close`.
+
+Still to add as default methods (non-breaking): `current_agent_toolset_statuses`, `read_skill_content`, `current_agent_skills_toolset`, `run_skill_fork`, `current_mcp_prompts`, `execute_mcp_prompt`, `title_generator`, `cycle/set_agent_thinking_level`, `available_models`, `on_elicitation_request`.
+
+Error texts: `ERR_UNSUPPORTED` "operation not supported by this runtime", "steer queue full", "follow-up queue full", "compaction already in progress".
+
+## Seams (owned here until the other crates are wired)
+
+- `runtime::hooks::HookDispatcher` + `Input`/`HookResult`/`Decision`: the subset of `ruagent_hooks` the loop uses; kept so tests can fake hooks. `HooksExecutors` adapts it onto `ruagent_hooks::Executor::dispatch(ctx, &EventType, &mut Input)` (signature confirmed with ru-hooks). Dispatch errors are logged and treated as no opinion; on_error passes the message as `notification_level=error` / `notification_message`.
+- `toolexec::PermissionChecker` + `SimpleChecker` (exact and trailing-`*` names only; argument patterns ask, fail-safe). Adapter over `ruagent_tools::permissions::Checker` pending.
+- `local::ModelStore` / `ModelDefinition` / `ModelCost` stand in for `modelsdev`.
+- Toolset lifecycle (`StartableToolSet`, statuses, restart) from `ruagent_tools` not wired yet: `restart_toolset` errors, `ToolsetInfo` counts listed tools.
 
 ## Deviations
 
-- Session is shared as `Arc<RwLock<Session>>`, and no lock is held across `.await`.
-- Agent parents are held as `Weak` because of the Arc graph.
-- Core has no Media, OpenAIResponse, ProviderState, ThoughtSignature, ServerFallback or UsageAttempts. `handle_stream` skips those, along with the media-file markers and answer-draft checkpointing; the related Go tests are skipped.
-- The Go reader goroutine is replaced by `select!` on `stream.next()`, and the idle watchdog uses `tokio::time::timeout`. Dropping the stream stands in for Go's `cancelStream`.
-- `reported_message_tokens` in compaction keeps reasoning tokens only for stored `reasoning_content`, because there is no OpenAIResponse.
+- Session is shared as `Arc<RwLock<Session>>`; no lock is held across `.await`.
+- Agent parents are `Weak` (Arc graph).
+- Core has no Media, OpenAIResponse, ProviderState, ThoughtSignature, ServerFallback, UsageAttempts, RetryOf; streaming, fallback and recordAssistantMessage skip them.
+- Loop: no routing, harnesses, response cache, durable run records, budgets, structured output, MCP apps, plan/toolset subscriptions, reprobe, per-tool model override, telemetry/OTel.
+- Dispatcher: no run journal, tool_input_transform / tool_guard / preempt-yolo lanes, tool_response_transform, todo ordering, nested `RunTool`/`ConfirmAndRun`. Confirmation metadata is empty.
+- Delegation: no transfer stack; transfer_task swaps nothing in the shared slot (the child is pinned) and emits AgentSwitching/AgentInfo around the child run. No subagent_stop hooks.
+- Compaction: one direct summary call on the agent's model (no provider clone with MaxTokens, no sub-runtime), no native/background compaction or summary overflow retries.
+- `sessiontitle`: no provider clone options (MaxTokens 128, NoThinking).
+- `modelpicker`: local `ModelChoice` until `modelcatalog` lands.
+- Cancellation during a tool batch: like Go, the stream's reason stays the last turn's ("continue") because the loop exits at the next cancellation check.
+- **clippy/fmt not run**: neither is installed on this machine (choco `rust` ships only cargo/rustc). Verified with `RUSTFLAGS=-D warnings cargo test --no-run` instead.
 
-## Test ledger (114 passing)
+## Test ledger (215 passing; clippy/fmt not run)
 
 | Go test file | Rust | Status |
 |---|---|---|
 | compaction_test.go | compaction/tests.rs (24) | ported (document-text case skipped) |
-| session_test.go, truncate_test.go, add_message_tool_result_cap_test.go, last_message_content tests | session/tests.rs | ported |
-| store_test.go, store_memory_test.go (core cases) | session/store.rs tests (both stores) | partial: branch, resolve-ref and migration tests pending |
+| session_test.go, truncate_test.go, add_message_tool_result_cap_test.go | session/tests.rs | ported (attached-files test made OS-aware) |
+| session safety_policy_test.go | session/safety.rs | ported |
+| store_test.go, store_memory_test.go (core cases) | session/store.rs | partial |
 | team tests | team.rs | ported |
-| streaming_test.go | runtime/streaming/tests.rs | ported, media/marker cases skipped |
-| xml_tool_calls_test.go | streaming tests | ported |
-| event tests | runtime/event.rs | registry round-trip |
-| runtime_test.go, fallback_test.go, loop tests, hooks (53 files) | — | TODO |
+| streaming_test.go, xml_tool_calls_test.go | runtime/streaming/tests.rs | ported, media cases skipped |
+| event_registry_test.go | runtime/event.rs | registry round-trip |
+| fallback_test.go | runtime/fallback/tests.rs: build_model_chain_shapes, effective_retries_and_cooldown, idle_retry_eligibility, fallback_order, non_retryable_skips_straight_to_fallback, fallback_retries_with_backoff, primary_success_never_touches_fallback, rate_limit_with_fallbacks_skips_and_sets_cooldown, rate_limit_without_fallbacks_fails_immediately_by_default, rate_limit_opt_in_retries_same_model, retry_after_is_honoured, all_models_failed_prefix_and_error_code, idle_retry_is_one_extra_immediate_request | ported; budget idle-retry cases skipped (no budgets) |
+| cooldown_manager_test.go | runtime/cooldown_manager.rs | ported + concurrency |
+| message_queue_test.go | runtime/message_queue.rs | ported |
+| loop_detector_test.go | runtime/toolexec/loop_detector.rs | ported |
+| permissions_test.go (Decide/applyMode) | runtime/toolexec/permissions.rs | ported (table) |
+| dispatcher_test.go, approval_test.go, tool_cancel_test.go (core) | runtime/toolexec/dispatcher/tests.rs | partial: client deferral, missing handlers, deny rule, stale resume, resume verdicts, EmitOutput |
+| loop_steps_test.go | run_loop/tests.rs: max_iterations_non_interactive_auto_stops, max_iterations_interactive_approve_extends_reject_stops; loop_steps.rs classify_error_codes | ported |
+| runtime_test.go (TestSimple, tool calls, approvals, empty turns, refusal, Run) | run_loop/tests.rs: simple_conversation_event_order, run_returns_messages_and_surfaces_errors, build_requires_model, tool_round_trip_records_result_and_cost, unknown_tool_and_handler_error_become_tool_errors, empty_tool_output_is_no_output, confirmation_*, approve_tool_*, autonomous_and_non_interactive_policies, empty_response_warns_and_refusal_warns, empty_turn_warning_variants, startup_info_once_until_reset, set_current_agent_validates, messages_are_persisted_to_store | partial: ported the loop core; cases needing routing, budgets, media, structured output, MCP, skills skipped |
+| compaction_trigger_test.go, overflow_compaction_test.go | run_loop/tests.rs: proactive_compaction_at_threshold, overflow_triggers_compaction_and_retry_once; session_compaction.rs | partial |
+| agent_delegation_test.go | agent_delegation.rs (guards, system message, sub-session) + run_loop/tests.rs transfer_task_runs_sub_agent, transfer_task_rejects_unknown_target, handoff_switches_agent_for_next_turn | partial: background agents, worktrees, skills skipped |
+| pre_tool_use_approval_test.go, hooks_wiring_test.go, before/after_llm_call_test.go, user_prompt_submit_test.go | run_loop/tests.rs: lifecycle_hooks_fire_in_order, blocking_hooks_stop_the_run, pre_tool_use_hook_can_allow_deny_or_ask, embedder_approval_answers_prompt | partial (via the HookDispatcher seam) |
+| toolapproval_test.go | toolapproval.rs | ported |
+| sessiontitle/generator_test.go | sessiontitle.rs | ported except clone-option and image-output cases |
+| modelpicker/search_test.go | modelpicker.rs | ported + unicode |
+| plans/service_test.go, json_test.go | plans.rs (9): list/sort/metadata, get+create+errors, content cap, update preserve/conflict/force, set_status+delete, export (no-replace, force, dir, temp cleanup), concurrent single winner, publish_no_replace, JSON shapes | ported; symlink cases not ported (Windows dev box) |
+| tools/builtin/agent/*_test.go | - | deferred (see mapping) |
+| hooks wiring | runtime/hooks_executor.rs (3) | adapter mapping + no-hooks agent |
 
-Edge cases already covered: out-of-order and interleaved tool-call deltas, an empty or whitespace assistant turn, a provider error mid-stream and before any data, cancellation mid-stream, idle-timeout boundaries, typed errors surviving wrapping, and concurrent store writes.
-Still to add, once the loop exists: a tool error, cancellation during a tool run, concurrent sessions, and compaction thresholds in the loop.
+Edge cases beyond Go: cancellation while waiting for confirmation, during a slow tool and during fallback backoff; concurrent sessions on one runtime; steer + follow-up in one run; queue-full errors; stale resume decisions; core `Error::Status` classification; unicode in title truncation and model search.
+
+## Skipped Go runtime tests (and why)
+
+Ported equivalents above cover the loop core. These `pkg/runtime/*_test.go` files are skipped because the feature they test is not ported (their packages are missing in Rust):
+
+- Routing (`routing*_test.go`, `agent_router_test.go`, `force_handoff_test.go`, `with_agent_model_test.go`): pkg/runtime routing + evaluators.
+- Budgets (`budget*_test.go`, `compaction_budget_test.go`, `native_compaction_budget_test.go`, `server_fallback_budget_test.go`, `empty_response_cost_test.go`, `fallback_billing_evidence_test.go`, `fallback_pricing_test.go`, `attempt_cost_test.go`, `cost_test.go`, `service_tier_cost_test.go`, `routing_pricing_test.go`): pkg/budget, modelsdev pricing tiers, UsageAttempts.
+- Durable runs, journal, resume handshake (`durable_test.go`, `toolexec/journal_test.go`, `resume_handshake_test.go`, `stream_retry_persistence_test.go`, `stream_checkpoint_test.go`): RunStore and answer-draft checkpoints.
+- Media / artifacts (`generated_media_*`, `materialize_generated_media_test.go`, `media_escape_test.go`, `image_*`, `strip_*`, `artifacts/*`): core has no media deltas.
+- Provider-specific state (`openai_*`, `claude5_*`, `gemini_finish_reason_test.go`, `provider_state_test.go`, `runtime_response_api_test.go`, `server_fallback_test.go`, `reasoning_reset_test.go`, `chat_completions_*`, `native_compaction_test.go`): OpenAIResponse/ProviderState/ServerFallback fields absent in core.
+- Structured output (`structured_output_test.go`, `schema_enforcement_test.go`): structured-output tool mode.
+- Elicitation, OAuth, MCP apps, MCP prompts (`elicitation*_test.go`, `oauth_noninteractive_test.go`, `codemode_events_test.go`, `toolset_events_test.go`, `toolsetstatus_test.go`, `ontoolschanged_race_test.go`, `extra_toolsets_test.go`, `openai_tool_search_integration_test.go`, `tool_catalog_test.go`, `client_tools_test.go`): elicitation bridge, MCP, toolset lifecycle not wired.
+- Skills, prompt files, commands, harnesses (`skill_*`, `prompt_file_guard_test.go`, `prompt_announcement_test.go`, `commands_test.go`, `command_*`, `harness*_test.go`): skills/harness/commands packages.
+- Background agents, worktrees, live sessions (`background_*`, `live_sessions_test.go`, `toolexec/todo_order_test.go`, `todo_test.go`, `plan_events_test.go`, `think_test.go`): tools/builtin/agent, worktree, todo/plan/think builtins.
+- Model switching/catalog (`model_switcher_test.go`, `model_picker_test.go`, `modelcatalog/*`, `lazy_model_store_test.go`, `model_context_test.go`, `catalog_fallback_test.go`): modelcatalog + provider registry.
+- Other: `cache_test.go` (response cache builtin), `telemetry_test.go`, `session_span_test.go`, `fallback_span_test.go` (OTel), `remote/*`, `wire/*` (remote runtime, server crate), `eventmerge/*`, `inspection` (later waves), `context_breakdown_test.go`, `transforms*_test.go` (message transforms), `background_compaction_test.go`, `compaction_model_integration_test.go`, `compaction_unknown_window_test.go` (dedicated compaction model / background compaction), toolexec `tool_phases*`, `tool_document_redaction_test.go`, `result_meta*`, `shell_grant_test.go`, `confirm_test.go`, `permissions_test.go` command-grant cases (tool_input_transform/tool_guard lanes, ConfirmAndRun, argument-pattern checker).

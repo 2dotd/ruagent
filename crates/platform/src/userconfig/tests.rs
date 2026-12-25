@@ -1,7 +1,9 @@
 //! Ported from `pkg/userconfig/userconfig_test.go`.
 
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use super::lock::acquire_file_lock_timeout;
 use super::test_lock::lock as global_lock;
 use super::*;

@@ -1,30 +1,6 @@
-//! Port of docker-agent `pkg/path/home.go` (`ExpandHomeDir`).
+//! Go `pkg/path/home.go` (`ExpandHomeDir`), re-exported from `ruagent-support`.
 
-use std::path::PathBuf;
-
-/// Expands a leading `~` or `~/` (and `~\` on Windows). Anything else is
-/// returned unchanged; `~user` is not expanded, like Go.
-pub fn expand_home_dir(path: &str) -> Result<String, String> {
-    if !is_home_dir_path(path) {
-        return Ok(path.to_string());
-    }
-    let home = std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-        .or_else(super::paths::home_dir)
-        .ok_or_else(|| "failed to get user home directory".to_string())?;
-    if path == "~" {
-        return Ok(super::paths::clean(&home).display().to_string());
-    }
-    Ok(super::paths::clean(home.join(&path[2..]))
-        .display()
-        .to_string())
-}
-
-fn is_home_dir_path(path: &str) -> bool {
-    path == "~" || path.starts_with("~/") || (cfg!(windows) && path.starts_with("~\\"))
-}
+pub use ruagent_support::path::expand_home_dir;
 
 #[cfg(test)]
 mod tests {

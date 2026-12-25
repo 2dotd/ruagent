@@ -6,6 +6,8 @@
 //! `AgentContext` equality ignores the timestamp so tests can compare events
 //! structurally (Go's `assertEventsEqual` zeroes timestamps the same way).
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use ruagent_core::chat::{FinishReason, MessagePart, Usage as ChatUsage};
 use ruagent_core::tools::{Tool, ToolCall, ToolCallResult};
@@ -53,6 +55,12 @@ pub struct Usage {
     pub cost: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_message: Option<MessageUsage>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unpriced: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot_only: bool,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub compaction_threshold: f64,
 }
 
 /// Go `runtime.MessageUsage` (embeds `chat.Usage`; Go field names are untagged).
@@ -113,6 +121,8 @@ pub enum Event {
         ctx: AgentContext,
         tool_call: ToolCall,
         tool_definition: Tool,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        metadata: BTreeMap<String, String>,
     },
     ToolCallOutput {
         #[serde(flatten)]
@@ -182,6 +192,8 @@ pub enum Event {
         ctx: AgentContext,
         session_id: String,
         usage: Usage,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        assistant_message_empty: bool,
     },
     SessionCompaction {
         #[serde(flatten)]
@@ -198,10 +210,18 @@ pub enum Event {
         summary: String,
         #[serde(default, skip_serializing_if = "is_zero")]
         first_kept_entry: usize,
+        #[serde(default, skip_serializing_if = "is_zero_f64")]
+        cost: f64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<ChatUsage>,
     },
     StreamStopped {
         #[serde(flatten)]
         ctx: AgentContext,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        stream_id: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         session_id: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -491,6 +511,9 @@ fn is_zero(n: &usize) -> bool {
 fn is_zero_i64(n: &i64) -> bool {
     *n == 0
 }
+fn is_zero_f64(n: &f64) -> bool {
+    *n == 0.0
+}
 
 impl Event {
     /// Go `Event.GetAgentName`.
@@ -645,6 +668,7 @@ impl Event {
             ctx: AgentContext::new(agent),
             tool_call,
             tool_definition,
+            metadata: BTreeMap::new(),
         }
     }
     pub fn tool_call_response(
@@ -725,6 +749,7 @@ impl Event {
             ctx: AgentContext::new(agent),
             session_id: session_id.into(),
             usage,
+            assistant_message_empty: false,
         }
     }
     pub fn session_compaction(session_id: &str, status: &str, outcome: &str, agent: &str) -> Self {
@@ -746,6 +771,9 @@ impl Event {
             session_id: session_id.into(),
             summary: summary.into(),
             first_kept_entry,
+            cost: 0.0,
+            model: String::new(),
+            usage: None,
         }
     }
     pub fn stream_stopped(
@@ -756,6 +784,7 @@ impl Event {
     ) -> Self {
         Event::StreamStopped {
             ctx: AgentContext::new(agent),
+            stream_id: String::new(),
             session_id: session_id.into(),
             reason: reason.into(),
             finish_reason,

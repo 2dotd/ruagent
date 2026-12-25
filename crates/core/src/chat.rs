@@ -4,6 +4,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::tools::{FunctionCall, Tool, ToolCall};
 
+mod provider_message;
+pub use provider_message::{
+    active_tool_loop_start, attach_provider_state, has_own_raw_content, replayable_provider_state,
+    visible_content_hash,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum MessageRole {
@@ -204,10 +210,81 @@ impl Usage {
     }
 }
 
+/// Ordered Responses API output kept for stateless continuation (`pkg/chat/openai.go`).
+/// `source` scopes the opaque state to the originating provider and model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct OpenAIResponse {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output: Vec<serde_json::Value>,
+}
+
+/// Raw-state format this build writes and reads (`ProviderStateVersion` in Go).
+pub const PROVIDER_STATE_VERSION: i64 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CacheDiagnostics {
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub missed_input_tokens: i64,
+}
+
+/// An assistant response exactly as the provider returned it, replayed in wire order
+/// while still valid (`pkg/chat/provider_message.go`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ProviderState {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub version: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_diagnostics: Option<CacheDiagnostics>,
+    /// Raw provider content (Go `json.RawMessage`, not omitempty).
+    #[serde(default)]
+    pub content: serde_json::Value,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_context: Option<serde_json::Value>,
+}
+
+/// Prefix of the synthetic user message that carries a compaction summary into the prompt.
+pub const SUMMARY_MESSAGE_PREFIX: &str = "Session Summary: ";
+
+/// Outcome of a provider-native conversation compaction (`pkg/chat/compaction.go`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CompactionResult {
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_context: Option<serde_json::Value>,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default)]
+    pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub iterations: Vec<Usage>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Message {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message_id: String,
+    #[serde(default)]
     pub role: MessageRole,
     #[serde(default)]
     pub content: String,
@@ -239,6 +316,29 @@ pub struct Message {
     pub finish_reason: Option<FinishReason>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub cache_control: bool,
+    /// System reminder for this turn only (Go `TurnScoped`); request-assembly
+    /// state like `cache_control`, ignored on non-system messages.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub turn_scoped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_response: Option<OpenAIResponse>,
+    /// Raw provider response replayed while still valid (Go `ProviderState`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_state: Option<ProviderState>,
+    /// Set on the synthetic compaction-summary message (Go `Compaction`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionResult>,
+    /// Display metadata kept out of model input (Go `ToolResultMeta any`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_result_meta: Option<serde_json::Value>,
+    /// Given for this request only: nothing may persist it (`Message.Unstored` in Go).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unstored: bool,
+}
+
+/// Reports whether a request carries an [`Message::unstored`] message.
+pub fn has_unstored(messages: &[Message]) -> bool {
+    messages.iter().any(|m| m.unstored)
 }
 
 impl Message {
@@ -289,6 +389,55 @@ pub struct MessageDelta {
     pub function_call: Option<FunctionCall>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_response: Option<OpenAIResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_state: Option<ProviderState>,
+    /// Point where the provider handed the turn to a fallback model; work
+    /// streamed before it is superseded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_fallback: Option<ServerFallback>,
+}
+
+/// Go `chat.ServerFallback`: a provider-side handoff within one response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ServerFallback {
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub to: String,
+}
+
+/// Go `chat.UsageAttempt`: one model's share of a response a server fallback
+/// spread across models.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UsageAttempt {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub billed: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dispatched: bool,
+    #[serde(default)]
+    pub input_tokens: i64,
+    #[serde(default)]
+    pub output_tokens: i64,
+    #[serde(default)]
+    pub cached_input_tokens: i64,
+    #[serde(default, rename = "cached_write_tokens")]
+    pub cache_write_tokens: i64,
+}
+
+impl UsageAttempt {
+    pub fn usage(&self) -> Usage {
+        Usage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cached_input_tokens: self.cached_input_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -315,6 +464,13 @@ pub struct MessageStreamResponse {
     pub choices: Vec<MessageStreamChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    /// Per-model usage when a server fallback spread the response across
+    /// models; `usage` describes only the last one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage_attempts: Vec<UsageAttempt>,
+    /// Billed before generating; only matters when the stream fails before `usage`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_usage: Option<Usage>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -331,6 +487,50 @@ fn is_zero_f64(n: &f64) -> bool {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn new_stream_fields_follow_go_json_tags() {
+        let empty = serde_json::to_value(MessageStreamResponse::default()).unwrap();
+        assert!(empty.get("usage_attempts").is_none() && empty.get("start_usage").is_none());
+        assert!(serde_json::to_value(Message::default()).unwrap().get("turn_scoped").is_none());
+
+        let resp = MessageStreamResponse {
+            usage_attempts: vec![UsageAttempt {
+                model: "a".into(),
+                billed: true,
+                ..Default::default()
+            }],
+            start_usage: Some(Usage::default()),
+            choices: vec![MessageStreamChoice {
+                delta: MessageDelta {
+                    server_fallback: Some(ServerFallback {
+                        from: "a".into(),
+                        to: "b".into(),
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&resp).unwrap();
+        assert_eq!(
+            v["usage_attempts"][0],
+            serde_json::json!({"model": "a", "billed": true, "input_tokens": 0, "output_tokens": 0,
+                "cached_input_tokens": 0, "cached_write_tokens": 0})
+        );
+        assert_eq!(
+            v["choices"][0]["delta"]["server_fallback"],
+            serde_json::json!({"from": "a", "to": "b"})
+        );
+        assert!(v["start_usage"].is_object());
+        let m = Message {
+            turn_scoped: true,
+            ..Default::default()
+        };
+        assert_eq!(serde_json::to_value(&m).unwrap()["turn_scoped"], true);
+        assert_eq!(serde_json::from_value::<MessageStreamResponse>(v).unwrap(), resp);
+    }
 
     #[test]
     fn usage_prompt_tokens_sums_cached_and_write() {

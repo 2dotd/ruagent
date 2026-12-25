@@ -8,6 +8,7 @@ license.workspace = true
 ruagent-core.workspace = true
 ruagent-config.workspace = true
 ruagent-platform.workspace = true
+ruagent-platform-ext.workspace = true
 ruagent-model.workspace = true
 ruagent-support.workspace = true
 anyhow.workspace = true
@@ -15,10 +16,19 @@ thiserror.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+url = "2"
+sha2 = "0.10"
+hex = "0.4"
+regex = "1"
+cap-std = "3"
 
 [dev-dependencies]
 pretty_assertions.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+wiremock = "0.6"

@@ -1,0 +1,38 @@
+[package]
+name = "ruagent-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ruagent-core.workspace = true
+ruagent-config.workspace = true
+ruagent-configload.workspace = true
+ruagent-platform.workspace = true
+ruagent-platform-ext.workspace = true
+ruagent-support.workspace = true
+ruagent-hooks.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tempfile.workspace = true
+base64 = "0.22"
+cap-std = "3"
+chrono = { version = "0.4.38", default-features = false, features = ["clock", "std"] }
+dunce = "1"
+hex = "0.4"
+rand = "0.8"
+regex = "1"
+sha2 = "0.10"
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+serde_yaml.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

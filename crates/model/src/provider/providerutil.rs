@@ -106,10 +106,35 @@ pub fn merge_extra_body(
     Ok(())
 }
 
+/// Go `FinalAssistantPrefill` (`prefill.go`): the conversation ends with an
+/// assistant message that is not a tool call. Trailing system messages are ignored.
+pub fn final_assistant_prefill(messages: &[ruagent_core::chat::Message]) -> bool {
+    use ruagent_core::chat::MessageRole;
+    messages
+        .iter()
+        .rev()
+        .find(|m| m.role != MessageRole::System)
+        .is_some_and(|m| m.role == MessageRole::Assistant && m.tool_calls.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn test_final_assistant_prefill() {
+        use ruagent_core::chat::Message;
+        use ruagent_core::tools::ToolCall;
+        assert!(!final_assistant_prefill(&[]));
+        assert!(!final_assistant_prefill(&[Message::user("u")]));
+        assert!(final_assistant_prefill(&[Message::user("u"), Message::assistant("a")]));
+        assert!(final_assistant_prefill(&[Message::assistant("a"), Message::system("s")]));
+        let mut call = Message::assistant("");
+        call.tool_calls = vec![ToolCall::function("c", "t", "{}")];
+        assert!(!final_assistant_prefill(&[Message::user("u"), call]));
+        assert!(!final_assistant_prefill(&[Message::system("s")]));
+    }
 
     fn o(v: Value) -> ProviderOpts {
         v.as_object().unwrap().clone().into_iter().collect()

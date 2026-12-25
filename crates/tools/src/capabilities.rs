@@ -78,6 +78,13 @@ pub trait Catalog: Send + Sync {
     async fn catalog_tools(&self, ctx: &Context) -> Result<Vec<Tool>>;
 }
 
+/// Go `io.Closer` as checked by `Dispose`: construction-time resources
+/// released once, whether or not the toolset ever started.
+#[async_trait]
+pub trait Closer: Send + Sync {
+    async fn close(&self) -> Result<()>;
+}
+
 pub type Unsubscribe = Box<dyn Fn() + Send + Sync>;
 
 /// Go `ChangeSubscriber`. Handlers must not block.

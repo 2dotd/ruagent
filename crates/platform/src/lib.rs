@@ -11,7 +11,7 @@
 pub mod catalog;
 // pub mod desktop;
 pub mod environment;
-// pub mod evaluator;
+pub mod evaluator;
 // pub mod harness;
 pub mod httpclient;
 // pub mod hubauth;
@@ -21,5 +21,5 @@ pub mod modelsdev;
 // pub mod promptattach;
 // pub mod telemetry;
 // pub mod upstream;
-// pub mod userconfig;
+pub mod userconfig;
 // pub mod useragent;

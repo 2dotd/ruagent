@@ -11,7 +11,10 @@
 //! - Toolset instructions (`tools.GetInstructions`) are a `ruagent-tools`
 //!   capability and are not yet added to the invariant system messages.
 
+pub mod safety;
 pub mod store;
+
+pub use safety::{PermissionsConfig, SafetyPolicy};
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -245,6 +248,12 @@ pub struct Session {
     pub created_at: DateTime<Utc>,
     #[serde(default)]
     pub tools_approved: bool,
+    #[serde(default, skip_serializing_if = "SafetyPolicy::is_legacy")]
+    pub safety_policy: SafetyPolicy,
+    #[serde(default, skip_serializing_if = "SafetyPolicy::is_legacy")]
+    pub prior_safety_policy: SafetyPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<PermissionsConfig>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub non_interactive: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -306,6 +315,9 @@ impl Session {
             messages: Vec::new(),
             created_at: Utc::now(),
             tools_approved: false,
+            safety_policy: SafetyPolicy::Legacy,
+            prior_safety_policy: SafetyPolicy::Legacy,
+            permissions: None,
             non_interactive: false,
             tool_approval: false,
             hide_tool_results: false,
@@ -362,9 +374,14 @@ impl Session {
         self.max_tool_result_tokens = n;
         self
     }
+    /// Go `WithToolsApproved`: true backfills an unset policy to autonomous.
     pub fn with_tools_approved(mut self, v: bool) -> Self {
-        self.tools_approved = v;
+        self.set_tools_approved(v);
         self
+    }
+    /// Go `IsSubSession`.
+    pub fn is_sub_session(&self) -> bool {
+        !self.parent_id.is_empty()
     }
     pub fn with_non_interactive(mut self, v: bool) -> Self {
         self.non_interactive = v;

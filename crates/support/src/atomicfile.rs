@@ -1,5 +1,7 @@
 //! Port of `pkg/atomicfile`: atomic write-to-temp + rename with a
-//! configurable file mode (POSIX only; ignored on Windows).
+//! configurable file mode (POSIX only; ignored on Windows). On Windows the
+//! rename uses POSIX semantics, so a destination held open by a reader that
+//! shares deletion, or being replaced by a concurrent writer, is replaced.
 //!
 //! The temp file is a sibling (`.atomic-*`) so the rename stays on one
 //! filesystem. It is synced and chmod-ed before publication, so a failed
@@ -55,12 +57,17 @@ fn write_file(
         .map_err(|e| wrap(e, format!("flushing temp file {tmp_path:?}")))?;
     chmod(tmp.as_file(), mode)
         .map_err(|e| wrap(e, format!("setting mode on temp file {tmp_path:?}")))?;
-    tmp.persist(path).map_err(|e| {
-        wrap(
-            e.error,
-            format!("replacing {path:?} with temp file {tmp_path:?}"),
-        )
+    // Close the handle, then publish with std::fs::rename: on Windows it
+    // renames with POSIX semantics (FileRenameInfoEx), like Go's
+    // os.Root.Rename, so it replaces a destination that another writer or a
+    // reader sharing deletion holds open. tempfile's persist uses
+    // MoveFileEx, which fails there with "Access is denied".
+    let tmp = tmp.into_temp_path();
+    std::fs::rename(&tmp, path).map_err(|e| {
+        wrap(e, format!("replacing {path:?} with temp file {tmp_path:?}"))
     })?;
+    // Renamed away: disarm the guard so it does not delete a reused name.
+    let _ = tmp.keep();
     Ok(())
 }
 
@@ -244,6 +251,24 @@ mod tests {
         let target = dir.path().join("f");
         write(&target, &b"1"[..], 0o644).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "1");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_write_replaces_while_destination_held_open() {
+        // Port of Go TestWriteReplacesWhileDestinationHeldOpen: a reader
+        // that shares deletion must not block publication.
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("held");
+        fs::write(&target, "old").unwrap();
+        let _held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2 | 4)
+            .open(&target)
+            .unwrap();
+        write(&target, &b"new"[..], 0o600).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
     }
 
     #[test]

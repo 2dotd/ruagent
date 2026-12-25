@@ -2,7 +2,7 @@
 //! `xml_tool_calls.go` and the tool-name sanitiser from `loop.go`.
 //!
 //! Deviations (core has no such delta fields yet): media deltas, media-file
-//! markers, OpenAIResponse/ProviderState/ThoughtSignature, server fallbacks,
+//! markers, OpenAIResponse/ThoughtSignature, server fallbacks,
 //! usage attempts and answer-draft checkpointing are not handled. The Go
 //! reader goroutine + `recvCh` becomes a direct `select!` on `stream.next()`;
 //! `cancelStream` is unnecessary because dropping the stream cancels it.
@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use regex::Regex;
-use ruagent_core::chat::{FinishReason, Usage};
+use ruagent_core::chat::{FinishReason, ProviderState, Usage};
 use ruagent_core::provider::MessageStream;
 use ruagent_core::tools::{FunctionCall, Tool, ToolCall};
 use ruagent_core::{Context, Error, Result};
@@ -43,6 +43,8 @@ pub struct StreamResult {
     pub stopped: bool,
     pub finish_reason: Option<FinishReason>,
     pub usage: Option<Usage>,
+    /// The provider's raw response, when it sent one on a chunk.
+    pub provider_state: Option<ProviderState>,
 }
 
 fn valid_tool_name_re() -> &'static Regex {
@@ -138,6 +140,7 @@ struct State<'a> {
     reasoning: String,
     thinking_signature: String,
     usage: Option<Usage>,
+    provider_state: Option<ProviderState>,
     xml_gate: bool,
     response_started: bool,
 }
@@ -245,6 +248,8 @@ impl State<'_> {
         );
         self.content = before;
         self.calls = calls;
+        // The raw response has no tool_use blocks for these calls; never replay it.
+        self.provider_state = None;
         for tc in &mut self.calls {
             tc.function.name = canonical_tool_name(&tc.function.name);
             let def = self
@@ -268,6 +273,7 @@ impl State<'_> {
             response_started: self.response_started,
             finish_reason: Some(finish_reason),
             usage: self.usage,
+            provider_state: self.provider_state,
         }
     }
 
@@ -315,6 +321,7 @@ pub async fn handle_stream(
         reasoning: String::new(),
         thinking_signature: String::new(),
         usage: None,
+        provider_state: None,
         xml_gate: false,
         response_started: false,
     };
@@ -358,6 +365,9 @@ pub async fn handle_stream(
         let delta = choice.delta;
         let finish = choice.finish_reason;
 
+        if delta.provider_state.is_some() {
+            st.provider_state = delta.provider_state.clone();
+        }
         if !delta.tool_calls.is_empty() {
             st.response_started = true;
             for d in &delta.tool_calls {
@@ -403,7 +413,13 @@ pub async fn handle_stream(
                         agent_name,
                     ));
                     st.calls.clear();
+                    // The raw response holds those tool_use blocks too.
+                    st.provider_state = None;
                     st.thinking_signature.clear();
+                }
+                if reason == FinishReason::Refusal {
+                    // A length turn keeps its state unless calls were retracted; a refusal never does.
+                    st.provider_state = None;
                 }
                 return (st.result(reason), Ok(()));
             }

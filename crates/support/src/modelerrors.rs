@@ -35,6 +35,22 @@ impl fmt::Display for InvalidFunctionCall {
 
 impl StdError for InvalidFunctionCall {}
 
+/// Go `ErrSchemaEnforcementFailed`: the output never matched a strict tool or
+/// structured-output schema. The request is valid, so a resend can succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaEnforcementFailed;
+
+impl fmt::Display for SchemaEnforcementFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "model output did not match the required schema; \
+             if this persists, check that the prompt and the schema ask for the same keys and values",
+        )
+    }
+}
+
+impl StdError for SchemaEnforcementFailed {}
+
 /// Go `context.Canceled` / `context.DeadlineExceeded`. `tokio::time::error::Elapsed`
 /// in a chain is treated as `DeadlineExceeded` too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -548,7 +564,13 @@ pub fn parse_retry_after_header(value: &str) -> Duration {
 /// - `retry_after`: provider's Retry-After (only for a 429 [`StatusError`])
 pub fn classify_model_error(err: &DynError) -> (bool, bool, Duration) {
     const NO: (bool, bool, Duration) = (false, false, Duration::ZERO);
-    if is_invalid_function_call(err) || is_context_error(err) || is_context_overflow_error(err) {
+    if is_invalid_function_call(err) || is_context_error(err) {
+        return NO;
+    }
+    if find_in_chain::<SchemaEnforcementFailed>(err).is_some() {
+        return (true, false, Duration::ZERO);
+    }
+    if is_context_overflow_error(err) {
         return NO;
     }
     if let Some(se) = find_in_chain::<StatusError>(err) {

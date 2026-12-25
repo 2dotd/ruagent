@@ -38,11 +38,56 @@ pub fn classify_model_error(err: &Error) -> (bool, bool, Duration) {
     if matches!(err, Error::Cancelled) {
         return (false, false, Duration::ZERO);
     }
+    if me::find_in_chain::<StatusError>(dyn_err(err)).is_none() {
+        if let Some(se) = core_status(err) {
+            return me::classify_model_error(&se);
+        }
+    }
     me::classify_model_error(dyn_err(err))
 }
 
+/// Finds a core `Error::Status` directly or inside an anyhow chain, as a
+/// support `StatusError` (providers may use either form).
+fn core_status(err: &Error) -> Option<StatusError> {
+    let to = |e: &Error| match e {
+        Error::Status {
+            status,
+            retry_after,
+            message,
+        } => Some(
+            StatusError::new(*status, message.clone())
+                .with_retry_after(retry_after.unwrap_or_default()),
+        ),
+        _ => None,
+    };
+    match err {
+        Error::Other(a) => a
+            .chain()
+            .find_map(|c| c.downcast_ref::<Error>().and_then(to)),
+        e => to(e),
+    }
+}
+
 pub fn retry_after_hint(err: &Error) -> Duration {
-    me::find_in_chain::<StatusError>(dyn_err(err)).map_or(Duration::ZERO, |s| s.retry_after)
+    me::find_in_chain::<StatusError>(dyn_err(err))
+        .map(|s| s.retry_after)
+        .or_else(|| core_status(err).map(|s| s.retry_after))
+        .unwrap_or_default()
+}
+
+/// Go `fmt.Errorf("%s: %w", prefix, err)`: keeps the chain for classification.
+pub fn wrap(prefix: &str, err: Error) -> Error {
+    let msg = format!("{prefix}: {err}");
+    match err {
+        Error::Other(a) => Error::Other(a.context(msg)),
+        Error::Cancelled => Error::Cancelled,
+        other => Error::Other(anyhow::Error::new(other).context(msg)),
+    }
+}
+
+/// Go `modelerrors.OverflowKindOf`.
+pub fn overflow_kind_of(err: &Error) -> Option<me::OverflowKind> {
+    me::overflow_kind_of(dyn_err(err))
 }
 
 pub fn format_error(err: &Error) -> String {
@@ -88,6 +133,30 @@ mod tests {
         assert!(is_context_overflow_error(&ov));
         assert!(!classify_model_error(&ov).0, "overflow never retryable");
         assert!(!classify_model_error(&Error::Cancelled).0);
+    }
+
+    #[test]
+    fn core_status_error_classifies_like_status_error() {
+        let rl = Error::Status {
+            status: 429,
+            retry_after: Some(Duration::from_secs(2)),
+            message: "slow".into(),
+        };
+        assert_eq!(
+            classify_model_error(&rl),
+            (false, true, Duration::from_secs(2))
+        );
+        let wrapped = wrap(
+            "model failed",
+            Error::Status {
+                status: 503,
+                retry_after: None,
+                message: "down".into(),
+            },
+        );
+        assert!(classify_model_error(&wrapped).0);
+        assert!(wrapped.to_string().starts_with("model failed: down"));
+        assert_eq!(retry_after_hint(&rl), Duration::from_secs(2));
     }
 
     #[test]
