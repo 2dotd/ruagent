@@ -2,6 +2,7 @@
 //! Being ported; see docs/port/model.md ledger.
 
 pub mod available;
+pub mod configure;
 pub mod dmrmodels;
 pub mod list;
 pub mod schema;
