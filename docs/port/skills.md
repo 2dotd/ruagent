@@ -21,11 +21,11 @@ Status: **in progress** — slice-by-slice; see "Slice log" at the bottom.
 | `frontmatter.go` | `skills/frontmatter.rs` |
 | `local.go` | `skills/local.rs` (✅ wired + real-tree green) |
 | `expand.go` | `skills/expand.rs` (✅ wired + real-tree green) |
-| `cache.go` | `skills/cache.rs` (written; unwired, scratch-verifying) |
+| `cache.go` | `skills/cache.rs` (✅ wired + real-tree green) |
 | `remote.go` | `skills/remote.rs` (pending) |
 | `github.go` + `github_archive.go` | `skills/github.rs` (pending) |
 | `mcp.go` | `skills/mcp.rs` (pending) |
-| `skillsHTTPClient` package var (`cache.go:31-43`) + no-redirect GitHub copy (`github.go:238-240`) | `skills/http.rs` (written; unwired, scratch-verifying) |
+| `skillsHTTPClient` package var (`cache.go:31-43`) + no-redirect GitHub copy (`github.go:238-240`) | `skills/http.rs` (✅ wired + real-tree green) |
 
 Go `Skill` struct → Rust `skills::Skill` (snake_case fields; `Metadata` is `BTreeMap<String,String>`
 for deterministic iteration; `Files`/`AllowedTools`/`Toolsets` are `Vec<String>`, empty == Go nil).
@@ -98,6 +98,16 @@ for deterministic iteration; `Files`/`AllowedTools`/`Toolsets` are `Vec<String>`
     and the inherited-pipes tests verify it.
 17. **`commandTimeout` via `tokio::time::timeout`**: parent-cancel vs deadline classification
     mirrors Go's `ctx.Err()` / `commandCtx.Err()` check order (cancel checked first, wins).
+18. **`TestDiskCache_FileSizeLimit` chunked axis collapses**: Go exercises a chunked response
+    (`Flush` before the body); wiremock always sets Content-Length, so the chunked subcases
+    repeat the same assertions. reqwest handles transfer framing transparently and the limit
+    logic is fully exercised by the size axis (max-1 / max / max+1).
+19. **Cancellation during a body *read***: Go's request context also interrupts an in-progress
+    `io.ReadAll`; the port races cancellation only around connect/send (`http_get`). A hostile
+    stream stays bounded by the 30s client timeout + the 1 MB `read_limited` cap.
+20. **wiremock 0.6 matchers are single closures** (no `.and` combinator like 0.5-era docs);
+    the oversized-response test matches method+path inside one closure per mock, mount order
+    decides precedence.
 
 ## Test mapping (Go func ↔ Rust test)
 
@@ -153,13 +163,28 @@ the two SHELL-mutating tests serialize behind `ENV_LOCK` + `ShellGuard`, deviati
 | `TestRunCommandCancellationWithInheritedPipes` (4 subcases) | ✅ `test_run_command_cancellation_with_inherited_pipes` (4 cases) |
 | `TestRunCommandPreservesDelayedBackgroundOutput` | ✅ `test_run_command_preserves_delayed_background_output` |
 
-### cache.go — slice 4 ⏳
+### cache.go — slice 4 ✅ (wired + real-tree green)
 
-Go tests (cache_test.go, 12): `TestDiskCache_FetchAndStore`, `_Get_NotCached`, `_Get_Cached`,
-`_Get_Expired`, `_NestedFiles`, `_DifferentURLsGetDifferentDirs`, `TestParseCacheControl`,
-`_HTTPError`, `_NoStoreStoresButExpiresImmediately`, `_NoCacheStoresButExpiresImmediately`,
-`_FileSizeLimit`, `_OversizedResponsePreservesExistingEntry`; plus
-cache_isolation_test.go (2) → deviation 7.
+All 12 Go `func Test`s in `cache_test.go` ported 1:1 (Go `t.Context()` → `Context::background()`;
+`assert.WithinDuration(..., 2s)` → |Δepoch| ≤ 2s f64 asserts per deviation 2):
+
+| Go | Rust |
+|---|---|
+| `TestDiskCache_FetchAndStore` | ✅ `cache::tests::test_disk_cache_fetch_and_store` |
+| `TestDiskCache_Get_NotCached` | ✅ `test_disk_cache_get_not_cached` |
+| `TestDiskCache_Get_Cached` | ✅ `test_disk_cache_get_cached` |
+| `TestDiskCache_Get_Expired` | ✅ `test_disk_cache_get_expired` |
+| `TestDiskCache_NestedFiles` | ✅ `test_disk_cache_nested_files` |
+| `TestDiskCache_DifferentURLsGetDifferentDirs` | ✅ `test_disk_cache_different_urls_get_different_dirs` |
+| `TestParseCacheControl` (8 subcases) | ✅ `test_parse_cache_control` (8 cases) |
+| `TestDiskCache_HTTPError` | ✅ `test_disk_cache_http_error` |
+| `TestDiskCache_NoStoreStoresButExpiresImmediately` | ✅ `test_disk_cache_no_store_stores_but_expires_immediately` |
+| `TestDiskCache_NoCacheStoresButExpiresImmediately` | ✅ `test_disk_cache_no_cache_stores_but_expires_immediately` |
+| `TestDiskCache_FileSizeLimit` (2×3 subcases) | ✅ `test_disk_cache_file_size_limit` (6 cases; chunked axis collapses, deviation 18) |
+| `TestDiskCache_OversizedResponsePreservesExistingEntry` | ✅ `test_disk_cache_oversized_response_preserves_existing_entry` |
+
+`cache_isolation_test.go` (2 tests) → deviation 7 (paths-override adaptation), lands with the
+Load family (needs the `paths::cache_dir` resolution the Load family wires).
 
 ### remote.go — slice 5 ⏳
 
@@ -228,6 +253,19 @@ No dedicated Go test file (`mcp.go` is covered indirectly); port `FormatMCPSkill
   --no-deps -- -D warnings` clean. Scratch-found fixes (non-mut `stderr` borrow, invalid
   `for data: &[u8] in` syntax, `into_path` deprecations, Runner closure move/lifetime,
   `is_multiple_of`) all carried over — the real tree confirmed them.
+- **Slice 4 (cache.rs + http.rs — ✅ wired + real-tree green)**: `pkg/skills/cache.go` port
+  (`DiskCache` get/fetch_and_store, `CacheMetadata` epoch-f64 per deviation 2, `CacheDirective`
+  + `parse_cache_control`, `MAX_CACHED_FILE_SIZE`/`DEFAULT_CACHE_TTL`, `httpGet` with ctx-race,
+  `read_limited` = `io.LimitReader(max+1)` via ungated `resp.chunk()`, atomicfile metadata
+  sidecar non-fatal) + `skills/http.rs` (injectable `Http { registry, github }` per deviation 3;
+  `production()` = `new_safe_client(30s, false)` + rebuilt no-redirect GitHub client mirroring
+  Go's `CheckRedirect = ErrUseLastResponse` copy; `for_tests()` = plain clients per TestMain).
+  12 Rust test fns (mapping above). Deviations 18–20. Scratch-verified first (46/46 incl.
+  wiremock loopback servers; fixed: `wrap` needs `Send + Sync` context for `anyhow::Context`,
+  wiremock-0.6 closure matchers for the two-mock oversized test), then wired `pub mod cache;
+  pub mod http;` (mgr-c cleared). Real tree: `cargo check --all-targets` clean;
+  `cargo test -p ruagent-tools` **461/461** (449 + 12 cache; 50 `skills::` fns);
+  `cargo clippy --all-targets --no-deps -D warnings` clean.
 - **Pre-existing, unrelated**: `support::ignore::tests::vcs_matcher_reads_nested_gitignores`
   fails when `TMPDIR` is the `/var/folders/...` symlink (the matcher canonicalizes the root;
   the test passes unresolved paths). Passes with `TMPDIR` set to the realpath. Not caused by

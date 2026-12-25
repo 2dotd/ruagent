@@ -11,11 +11,11 @@
 //! | [`frontmatter`] | `pkg/skills/frontmatter.go` |
 //! | [`local`] | `pkg/skills/local.go` |
 //! | [`expand`] | `pkg/skills/expand.go` |
-//! | `cache` (pending) | `pkg/skills/cache.go` |
+//! | [`cache`] | `pkg/skills/cache.go` |
 //! | `remote` (pending) | `pkg/skills/remote.go` |
 //! | `github` (pending) | `pkg/skills/github.go` + `github_archive.go` |
 //! | `mcp` (pending) | `pkg/skills/mcp.go` |
-//! | `http` (pending) | Go's `skillsHTTPClient` package var (cache.go) + the no-redirect copy in github.go |
+//! | [`http`] | Go's `skillsHTTPClient` package var (cache.go) + the no-redirect copy in github.go |
 //!
 //! Deviations from Go (see `docs/port/skills.md` for the full ledger):
 //! - `Load*` will be `async` here (the Rust `environment::Provider::get` is
@@ -26,8 +26,10 @@
 //!   tests can point requests at a loopback wiremock server the way Go's
 //!   `main_test.go` swaps the client.
 
+pub mod cache;
 pub mod expand;
 pub mod frontmatter;
+pub mod http;
 pub mod local;
 
 use std::collections::BTreeMap;
