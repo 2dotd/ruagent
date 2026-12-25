@@ -64,10 +64,25 @@ pub fn err_origin_mismatch() -> CoreError {
     CoreError::Other(anyhow::anyhow!("session origin cannot be changed"))
 }
 
+/// Go `session.ErrAlreadyExists`.
+pub fn err_already_exists() -> CoreError {
+    CoreError::Other(anyhow::anyhow!("session already exists"))
+}
+
 /// Whether a store error is Go's `ErrNotFound` (the Rust store reports it as
 /// a message-carrying `CoreError::Other`).
 pub fn is_not_found(e: &CoreError) -> bool {
     e.to_string().contains("session not found")
+}
+
+/// Whether a store error is Go's `ErrAlreadyExists`.
+pub fn is_already_exists(e: &CoreError) -> bool {
+    e.to_string().contains("session already exists")
+}
+
+/// Whether a store error is Go's `ErrOriginMismatch`.
+pub fn is_origin_mismatch(e: &CoreError) -> bool {
+    e.to_string().contains("session origin cannot be changed")
 }
 
 /// Go `session.Store`.
@@ -84,6 +99,14 @@ pub trait Store: Send + Sync {
     /// Returns the message row id.
     async fn add_message(&self, session_id: &str, msg: &Message) -> Result<i64>;
     async fn update_message(&self, session_id: &str, message_id: i64, msg: &Message) -> Result<()>;
+    /// Go `Store.AddSubSession`: atomically persist the sub-session snapshot,
+    /// replace its item history, and link it to the parent. The parent link
+    /// is deduplicated, so a repeated completion never duplicates items.
+    /// Errors: empty IDs, a missing parent, an origin mismatch, a child that
+    /// belongs to another parent, or a snapshot missing stored history (a
+    /// stale completion must not erase independently persisted work). Go
+    /// mutates `sub.ParentID` after a successful commit; this takes
+    /// `&Session` and does not — reload to observe the link.
     async fn add_sub_session(&self, parent_id: &str, sub: &Session) -> Result<()>;
     async fn add_summary(&self, session_id: &str, item: &Item) -> Result<()>;
     async fn persist_compaction(
@@ -607,6 +630,11 @@ type ItemRow = (i64, String, String, Option<String>, bool, Option<String>);
 
 fn insert_item(conn: &Connection, session_id: &str, item: &Item) -> Result<i64> {
     let pos = next_position(conn, session_id)?;
+    insert_item_at(conn, session_id, pos, item)
+}
+
+/// Go `addItemTx` column mapping at an explicit position.
+fn insert_item_at(conn: &Connection, session_id: &str, position: i64, item: &Item) -> Result<i64> {
     let (kind, agent, json, implicit, sub, summary): ItemColumns<'_> =
         if let Some(m) = &item.message {
             (
@@ -651,7 +679,7 @@ fn insert_item(conn: &Connection, session_id: &str, item: &Item) -> Result<i64> 
     conn.execute(
         "INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, implicit, subsession_id, summary_text)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![session_id, pos, kind, agent, json, implicit, sub, summary],
+        params![session_id, position, kind, agent, json, implicit, sub, summary],
     )
     .map_err(sql_err)?;
     Ok(conn.last_insert_rowid())
@@ -666,6 +694,135 @@ fn insert_session(conn: &Connection, s: &Session, parent: Option<&str>) -> Resul
     .map_err(sql_err)?;
     for item in &s.messages {
         insert_item(conn, &s.id, item)?;
+    }
+    Ok(())
+}
+
+// --- sub-session completion (Go saveSubSessionTx & friends) ----------------
+
+/// Go `subSessionItemKey`: sub-session items are keyed by the child id (each
+/// child's own history is validated when it is saved); every other item is
+/// keyed by its JSON. Go zeroes `Message.ID` before marshalling, but that
+/// field is `json:"-"` there and `#[serde(skip)]` here, so a row id never
+/// reaches the key either way.
+fn sub_session_item_key(item: &Item) -> Result<String> {
+    if let Some(sub) = &item.sub_session {
+        return Ok(format!("subsession:{}", sub.id));
+    }
+    Ok(serde_json::to_string(item)?)
+}
+
+/// Go `validateSubSessionItems`: every stored item must appear, in order, in
+/// the completion snapshot's history. Refuses a stale completion snapshot
+/// rather than erase independently persisted work. The forward scan mirrors
+/// Go's `next` cursor: stored items only ever match snapshot items at or
+/// after the previous match.
+fn validate_sub_session_items(conn: &Connection, sub: &Session) -> Result<()> {
+    let stored = load_items(conn, &sub.id)?;
+    let mut next = 0;
+    for item in &stored {
+        let key = sub_session_item_key(item)?;
+        let mut matched = false;
+        while next < sub.messages.len() {
+            let candidate = sub_session_item_key(&sub.messages[next])?;
+            next += 1;
+            if candidate == key {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return Err(CoreError::Other(anyhow::anyhow!(
+                "sub-session {:?} has stored history missing from completion snapshot: {}",
+                sub.id,
+                err_already_exists()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Go `addItemTx` on the completion path: a nested sub-session item recurses
+/// through [`save_sub_session_tx`] (the same validation flow); everything
+/// else lands at the explicit position, because the item table was just
+/// cleared and Go numbers items by snapshot index.
+fn add_item_tx(conn: &Connection, session_id: &str, position: i64, item: &Item) -> Result<()> {
+    if let Some(sub) = &item.sub_session {
+        save_sub_session_tx(conn, session_id, sub)?;
+        conn.execute(
+            "INSERT INTO session_items (session_id, position, item_type, subsession_id)
+             VALUES (?1, ?2, 'subsession', ?3)",
+            params![session_id, position, sub.id],
+        )
+        .map_err(sql_err)?;
+        return Ok(());
+    }
+    insert_item_at(conn, session_id, position, item).map(|_| ())
+}
+
+/// Go `SQLiteSessionStore.saveSubSessionTx`: atomically store a completed
+/// sub-session snapshot. A missing child row is inserted from the snapshot;
+/// an existing row must keep its origin and already belong to this parent,
+/// and its stored history must be covered by the snapshot; then the metadata
+/// is upserted and the item table is replaced from the snapshot.
+fn save_sub_session_tx(conn: &Connection, parent_id: &str, sub: &Session) -> Result<()> {
+    if sub.id.is_empty() {
+        return Err(err_empty_id());
+    }
+    if sub.id == parent_id {
+        return Err(CoreError::Other(anyhow::anyhow!(
+            "session {:?} cannot be its own parent",
+            sub.id
+        )));
+    }
+    let stored: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT origin, parent_id FROM sessions WHERE id = ?1",
+            params![sub.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    // Go sets ParentID on the snapshot before branching; the caller's
+    // session is only mutated after a successful commit.
+    let mut snapshot = sub.clone();
+    snapshot.parent_id = parent_id.to_string();
+    match stored {
+        None => {
+            // Go addSessionTx inserts the session row; the item loop below
+            // carries the history.
+            upsert_meta(conn, &snapshot, None)?;
+        }
+        Some((origin, stored_parent)) => {
+            if origin != snapshot.origin {
+                return Err(CoreError::Other(anyhow::anyhow!(
+                    "update sub-session {:?}: {}",
+                    sub.id,
+                    err_origin_mismatch()
+                )));
+            }
+            if stored_parent.unwrap_or_default() != parent_id {
+                return Err(CoreError::Other(anyhow::anyhow!(
+                    "sub-session {:?} belongs to another parent: {}",
+                    sub.id,
+                    err_already_exists()
+                )));
+            }
+            validate_sub_session_items(conn, &snapshot)?;
+            // Go updateSessionTx is an origin-guarded upsert; the explicit
+            // checks above already enforce origin and parent, and the
+            // store's single connection serialises writers, so the plain
+            // upsert suffices here.
+            upsert_meta(conn, &snapshot, None)?;
+            conn.execute(
+                "DELETE FROM session_items WHERE session_id = ?1",
+                params![snapshot.id],
+            )
+            .map_err(sql_err)?;
+        }
+    }
+    for (i, item) in snapshot.messages.iter().enumerate() {
+        add_item_tx(conn, &snapshot.id, i as i64, item)?;
     }
     Ok(())
 }
@@ -730,6 +887,14 @@ fn load_session(conn: &Connection, id: &str) -> Result<Session> {
     s.agent_model_overrides = serde_json::from_str(&row.17).unwrap_or_default();
     s.custom_models_used = serde_json::from_str(&row.18).unwrap_or_default();
 
+    s.messages = load_items(conn, id)?;
+    Ok(s)
+}
+
+/// Go `loadSessionItems`: items ordered by position. Subsession references
+/// with no child row (deleted child, or a NULL reference after
+/// `ON DELETE SET NULL`) are skipped, like Go skips NULL refs and orphans.
+fn load_items(conn: &Connection, id: &str) -> Result<Vec<Item>> {
     let mut stmt = conn
         .prepare(
             "SELECT id, item_type, COALESCE(agent_name, ''), message_json, implicit, subsession_id
@@ -750,6 +915,7 @@ fn load_session(conn: &Connection, id: &str) -> Result<Session> {
         .map_err(sql_err)?
         .collect::<std::result::Result<_, _>>()
         .map_err(sql_err)?;
+    let mut items = Vec::with_capacity(rows.len());
     for (row_id, kind, agent, json, implicit, sub) in rows {
         let json = json.unwrap_or_default();
         let item = match kind.as_str() {
@@ -771,9 +937,9 @@ fn load_session(conn: &Connection, id: &str) -> Result<Session> {
             "termination" => Item::termination(serde_json::from_str(&json)?),
             _ => serde_json::from_str(&json)?,
         };
-        s.messages.push(item);
+        items.push(item);
     }
-    Ok(s)
+    Ok(items)
 }
 
 #[async_trait]
@@ -903,12 +1069,31 @@ impl Store for SqliteSessionStore {
         })
     }
     async fn add_sub_session(&self, parent_id: &str, sub: &Session) -> Result<()> {
+        // Go AddSubSession checks both IDs for emptiness. The parent
+        // existence check is a Rust addition: Go's SQLite store does not
+        // check, but its dangling reference would violate the foreign key
+        // anyway, so a missing parent reports not-found instead.
+        if parent_id.is_empty() || sub.id.is_empty() {
+            return Err(err_empty_id());
+        }
         self.run(|c| {
             if !exists(c, parent_id)? {
                 return Err(err_not_found(parent_id));
             }
             let tx = c.transaction().map_err(sql_err)?;
-            insert_item(&tx, parent_id, &Item::sub_session(sub.clone()))?;
+            save_sub_session_tx(&tx, parent_id, sub)?;
+            // Go: the parent reference is inserted only when absent, so a
+            // repeated completion never duplicates the link.
+            tx.execute(
+                "INSERT INTO session_items (session_id, position, item_type, subsession_id)
+                 SELECT ?1, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?1), 'subsession', ?2
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM session_items
+                     WHERE session_id = ?1 AND item_type = 'subsession' AND subsession_id = ?2
+                 )",
+                params![parent_id, sub.id],
+            )
+            .map_err(sql_err)?;
             tx.commit().map_err(sql_err)
         })
     }
@@ -2129,6 +2314,266 @@ CREATE TABLE IF NOT EXISTS sessions (
         let summaries = st.get_session_summaries().await.unwrap();
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].id, parent.id);
+    }
+
+    // Go TestSQLiteAddSubSessionExistingRow (store_subsession_test.go): a
+    // completion snapshot upserts metadata over an existing child row and
+    // the parent link is deduplicated, so a repeated completion never
+    // duplicates items. Covers the "metadata only" and "partial transcript"
+    // subtests.
+    #[tokio::test]
+    async fn sqlite_add_sub_session_existing_row() {
+        for with_items in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sessions.db");
+            let parent = Session::new().with_id("parent").with_user_message("start");
+            let mut child = Session::new()
+                .with_id("child")
+                .with_parent_id(parent.id.clone())
+                .with_user_message("task");
+            {
+                let st = SqliteSessionStore::open(&path).unwrap();
+                st.add_session(&parent).await.unwrap();
+                if with_items {
+                    st.add_session(&child).await.unwrap();
+                    child.messages[0].message.as_mut().unwrap().id = 123;
+                } else {
+                    st.update_session(&child).await.unwrap();
+                }
+                let mut finished = ChatMessage::assistant("finished");
+                finished.model = "test/model".into();
+                finished.usage = Some(Usage {
+                    input_tokens: 100,
+                    output_tokens: 20,
+                    ..Default::default()
+                });
+                finished.cost = 0.25;
+                child.add_message(Message {
+                    agent_name: "worker".into(),
+                    message: finished,
+                    ..Default::default()
+                });
+                child.input_tokens = 100;
+                child.output_tokens = 20;
+                child.cost = 0.25;
+                child.attributes.insert("completed".into(), "true".into());
+                st.add_sub_session(&parent.id, &child).await.unwrap();
+                st.add_message(&parent.id, &Message::user("after completion"))
+                    .await
+                    .unwrap();
+                st.add_sub_session(&parent.id, &child).await.unwrap(); // repeated completion must not duplicate items
+                st.close().await.unwrap();
+            }
+
+            let st = SqliteSessionStore::open(&path).unwrap();
+            let loaded = st.get_session(&parent.id).await.unwrap();
+            assert_eq!(loaded.messages.len(), 3);
+            {
+                let conn = Connection::open(&path).unwrap();
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM session_items WHERE session_id = 'parent'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    count, 3,
+                    "repeated completion must not leave orphaned parent references"
+                );
+            }
+            assert_eq!(
+                loaded.messages[0].message.as_ref().unwrap().message.content,
+                "start"
+            );
+            assert_eq!(
+                loaded.messages[2].message.as_ref().unwrap().message.content,
+                "after completion"
+            );
+            let got = loaded.messages[1].sub_session.as_ref().expect("embedded");
+            assert_eq!(got.parent_id, parent.id);
+            assert_eq!(got.messages.len(), 2);
+            assert_eq!(
+                got.messages[0].message.as_ref().unwrap().message.content,
+                "task"
+            );
+            assert_eq!(
+                got.messages[1].message.as_ref().unwrap().message,
+                child.messages[1].message.as_ref().unwrap().message
+            );
+            assert_eq!(got.attributes, child.attributes);
+            assert_eq!(got.input_tokens, 100);
+            assert_eq!(got.output_tokens, 20);
+            assert!(approx(got.cost, 0.25), "{}", got.cost);
+            assert!(approx(loaded.total_cost(), 0.25), "{}", loaded.total_cost());
+
+            let summaries = st.get_session_summaries().await.unwrap();
+            assert_eq!(summaries.len(), 1);
+            assert_eq!(summaries[0].id, parent.id);
+        }
+    }
+
+    // Go TestSQLiteAddSubSessionNestedExistingRows
+    // (store_subsession_test.go): repeated completions of a child that
+    // embeds a grandchild re-validate and re-save the nested child through
+    // the same flow, and the embedded cost rolls up to the parent.
+    #[tokio::test]
+    async fn sqlite_add_sub_session_nested_existing_rows() {
+        let st = SqliteSessionStore::in_memory().unwrap();
+        let parent = Session::new().with_id("parent");
+        st.add_session(&parent).await.unwrap();
+        let mut child = Session::new()
+            .with_id("child")
+            .with_parent_id(parent.id.clone())
+            .with_user_message("child task");
+        st.update_session(&child).await.unwrap();
+        let mut grandchild = Session::new()
+            .with_id("grandchild")
+            .with_parent_id(child.id.clone())
+            .with_user_message("nested task");
+        st.update_session(&grandchild).await.unwrap();
+        let mut nested = ChatMessage::assistant("nested result");
+        nested.cost = 0.25;
+        grandchild.add_message(Message {
+            agent_name: "worker".into(),
+            message: nested,
+            ..Default::default()
+        });
+        grandchild.input_tokens = 100;
+        grandchild.output_tokens = 20;
+        grandchild.cost = 0.25;
+        child.add_sub_session(grandchild);
+
+        st.add_sub_session(&parent.id, &child).await.unwrap();
+        st.add_sub_session(&parent.id, &child).await.unwrap();
+        let loaded = st.get_session(&parent.id).await.unwrap();
+        assert_eq!(loaded.messages.len(), 1);
+        let got_child = loaded.messages[0]
+            .sub_session
+            .as_ref()
+            .expect("embedded child");
+        assert_eq!(got_child.messages.len(), 2);
+        let got = got_child.messages[1]
+            .sub_session
+            .as_ref()
+            .expect("embedded grandchild");
+        assert_eq!(got.parent_id, child.id);
+        assert_eq!(got.get_last_assistant_message_content(), "nested result");
+        assert!(approx(loaded.total_cost(), 0.25), "{}", loaded.total_cost());
+        assert_eq!(got.input_tokens, 100);
+        assert_eq!(got.output_tokens, 20);
+    }
+
+    // Go TestSQLiteAddSubSessionRejectsConflictingRow
+    // (store_subsession_test.go): origin, parent, and root conflicts all
+    // reject the completion and leave the stored child and the parent
+    // untouched.
+    #[tokio::test]
+    async fn sqlite_add_sub_session_rejects_conflicting_row() {
+        for conflict in ["origin", "parent", "root"] {
+            let st = SqliteSessionStore::in_memory().unwrap();
+            let parent = Session::new().with_id("parent");
+            st.add_session(&parent).await.unwrap();
+            let mut stored = Session::new()
+                .with_id("child")
+                .with_parent_id(parent.id.clone())
+                .with_title("original")
+                .with_user_message("kept");
+            if conflict == "origin" {
+                stored.origin = "a2a".into();
+            } else if conflict == "parent" {
+                st.add_session(&Session::new().with_id("other-parent"))
+                    .await
+                    .unwrap();
+                stored.parent_id = "other-parent".into();
+            } else {
+                stored.parent_id = String::new();
+            }
+            st.add_session(&stored).await.unwrap();
+            let before = st.get_session(&stored.id).await.unwrap();
+            let child = Session::new()
+                .with_id(stored.id.clone())
+                .with_parent_id(parent.id.clone())
+                .with_user_message("replacement");
+            let err = st.add_sub_session(&parent.id, &child).await.unwrap_err();
+            if conflict == "origin" {
+                assert!(is_origin_mismatch(&err), "{conflict}: {err}");
+            } else {
+                assert!(is_already_exists(&err), "{conflict}: {err}");
+            }
+            let after = st.get_session(&stored.id).await.unwrap();
+            assert_eq!(before, after, "{conflict}");
+            let loaded = st.get_session(&parent.id).await.unwrap();
+            assert!(loaded.messages.is_empty(), "{conflict}");
+        }
+    }
+
+    // Go TestSQLiteAddSubSessionConcurrentCompletion
+    // (store_subsession_test.go): ten concurrent completions of the same
+    // child all succeed and the parent link dedupes to a single reference.
+    #[tokio::test]
+    async fn sqlite_add_sub_session_concurrent_completion() {
+        let st = Arc::new(SqliteSessionStore::in_memory().unwrap());
+        let parent = Session::new().with_id("parent");
+        st.add_session(&parent).await.unwrap();
+        let child = Session::new()
+            .with_id("child")
+            .with_parent_id(parent.id.clone())
+            .with_user_message("task");
+        let mut tasks = Vec::new();
+        for _ in 0..10 {
+            let st = Arc::clone(&st);
+            let child = child.clone();
+            let pid = parent.id.clone();
+            tasks.push(tokio::spawn(async move {
+                st.add_sub_session(&pid, &child).await.unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.expect("concurrent completion failed");
+        }
+        let loaded = st.get_session(&parent.id).await.unwrap();
+        assert_eq!(loaded.messages.len(), 1);
+        let got = loaded.messages[0].sub_session.as_ref().expect("embedded");
+        assert_eq!(got.messages.len(), 1);
+    }
+
+    // Go TestSQLiteAddSubSessionRejectsIncompleteSnapshot
+    // (store_subsession_test.go): a stale completion snapshot is refused
+    // rather than erasing newer stored history. Covers the "message" and
+    // "background child" subtests.
+    #[tokio::test]
+    async fn sqlite_add_sub_session_rejects_incomplete_snapshot() {
+        for nested in [false, true] {
+            let st = SqliteSessionStore::in_memory().unwrap();
+            let parent = Session::new().with_id("parent");
+            st.add_session(&parent).await.unwrap();
+            let child = Session::new()
+                .with_id("child")
+                .with_parent_id(parent.id.clone())
+                .with_user_message("task");
+            st.add_session(&child).await.unwrap();
+            let stale = child.clone();
+            if nested {
+                let grandchild = Session::new()
+                    .with_id("grandchild")
+                    .with_parent_id(child.id.clone())
+                    .with_user_message("nested task");
+                st.add_sub_session(&child.id, &grandchild).await.unwrap();
+            } else {
+                st.add_message(&child.id, &Message::user("newer history"))
+                    .await
+                    .unwrap();
+            }
+            let before = st.get_session(&child.id).await.unwrap();
+            let err = st.add_sub_session(&parent.id, &stale).await.unwrap_err();
+            assert!(
+                is_already_exists(&err),
+                "an older snapshot must not erase newer stored history: {err}"
+            );
+            let after = st.get_session(&child.id).await.unwrap();
+            assert_eq!(before, after);
+        }
     }
 
     fn raw_persisted_fields(
