@@ -101,7 +101,7 @@ Error texts: `ERR_UNSUPPORTED` "operation not supported by this runtime", "steer
 - Cancellation during a tool batch: like Go, the stream's reason stays the last turn's ("continue") because the loop exits at the next cancellation check.
 - **clippy/fmt**: `cargo clippy -p ruagent-runtime --all-targets` is clean for every file touched by the session-title wave; pre-existing warnings remain in `modelpicker.rs`, `runtime/event.rs`, `runtime/fallback.rs`, `toolexec/permissions.rs`, `testutil.rs` (and one pre-existing `MutexGuard`-across-await in `sessiontitle.rs` tests).
 
-## Test ledger (304 passing)
+## Test ledger (323 passing)
 
 Gate rule (coordinator): for every ported Go `_test.go`, count the `func Test`s
 (and table subcases) and list the matching Rust tests below; a module with
@@ -129,7 +129,7 @@ fewer tests than Go is not done.
 | agent_delegation_test.go | agent_delegation.rs (guards, system message, sub-session) + run_loop/tests.rs transfer_task_runs_sub_agent, transfer_task_rejects_unknown_target, handoff_switches_agent_for_next_turn | partial: background agents, worktrees, skills skipped |
 | pre_tool_use_approval_test.go, hooks_wiring_test.go, before/after_llm_call_test.go, user_prompt_submit_test.go | run_loop/tests.rs: lifecycle_hooks_fire_in_order, blocking_hooks_stop_the_run, pre_tool_use_hook_can_allow_deny_or_ask, embedder_approval_answers_prompt | partial (via the HookDispatcher seam) |
 | toolapproval_test.go | toolapproval.rs | ported |
-| sessiontitle/generator_test.go | sessiontitle.rs | ported except clone-option and image-output cases |
+| sessiontitle/generator_test.go (16), routed_cap_test.go (1) | sessiontitle.rs (11) | see "Sessiontitle test parity" below |
 | modelpicker/search_test.go | modelpicker.rs | ported + unicode |
 | model_switcher_test.go: TestDecorateModelChoices (1 func, 8 subtests) | runtime/modelcatalog.rs: decorate_default_marked_current_when_no_override_is_set, decorate_override_matching_a_known_choice_marks_it_current, decorate_synthesizes_choice_for_inline_override_not_in_list, decorate_appends_custom_refs_from_session_history, decorate_does_not_duplicate_custom_ref_already_in_list, decorate_non_provider_override_does_not_synthesize_a_fabricated_choice, decorate_custom_ref_matching_the_active_override_is_marked_current, decorate_does_not_mutate_the_input_slice; + 4 edge cases (decorate_dedupes_repeated_custom_refs, decorate_rewrites_stale_is_current_flags, decorate_multi_slash_ref_cuts_at_first_slash, decorate_ref_matching_is_case_sensitive) | 1:1 (8/8 subtests) + edge |
 | catalog_test.go: TestIsEmbeddingModel (10 cases), TestMapModelsDevProvider (8 cases), TestCatalogMetadata_OmitsUnsupportedInputModalities | runtime/modelcatalog.rs: is_embedding_model_table, map_models_dev_provider_table, deliverable_input_modalities_filters_unsupported (infer drops video; google untouched; unknown provider zero-metadata; source never mutated) | 1:1; metadata-application part deferred (modelsdev::Model lacks Family/Cost) |
@@ -178,6 +178,28 @@ Production fixes landed with this wave:
 - **B6** (mgr-d approved): `cap_tool_result_content` + `tool_result_textual_bytes` now model Go's inline-document handling — document `InlineText` counts toward the aggregate byte budget, is middle-out capped, copy-on-write (caller's document never mutated), and `Size` tracks the kept text (Go `capToolResultContent`, session.go).
 - **B8a**: `Session::add_message` clears `turn_scoped` + `unstored` alongside `cache_control` (Go `addMessageLocked`: transcripts never carry request-assembly marks).
 - **B8b**: `get_messages_and_last_summary` marks copies of caller-supplied extras `turn_scoped = true` (Go `getMessages`, session.go:2773-2780); the caller's messages stay untouched.
+
+## Sessiontitle test parity (`pkg/sessiontitle/{generator,routed_cap}_test.go` → `sessiontitle.rs`)
+
+Gate counts (17 Go `func Test`s → `sessiontitle.rs` `mod tests`, now 11 fns; several Go tests map into one Rust table/loop test):
+
+| Go test | Rust test(s) | Status |
+|---|---|---|
+| `TestNilGenerator` | `no_candidates_is_none` | partial: Rust `Option` encodes eligibility at construction (`New(vec![])`/`from_completers(vec![])` → `None` asserted); Go's callable nil receiver returning `("", nil)` is unrepresentable |
+| `TestGenerateOnceUsesTitleHeadroomAndClearsStructuredOutput` | — | DEFERRED: provider clone/options stack (`MaxTokens=128`, StructuredOutput cleared, NoThinking, GeneratingTitle) — documented deviation `sessiontitle.rs:3-5` |
+| `TestGenerator_Generate_FallsBackOnStreamCreateError` / `…FallsBackOnRecvError` / `…FallsBackOnEmptyOutput` | `falls_back_on_create_recv_and_empty_errors` (3-script loop: create fail, stream error, empty title; asserts fallback title + call counts) | 3/3 ported |
+| `TestGenerator_Generate_AllModelsFail_ReportsEachModel` | `all_fail_reports_each_model` (aggregate prefix + per-model tags + leaf errors; + empty-user-messages → `""`) | ported |
+| `TestNew_ImageOutputCandidateFallsThroughOnFailure` | `image_output_candidate_falls_through_on_failure` | ported (adapted: Rust `Provider` has no output-capability config; the failing candidate pins the same New-eligibility + fallthrough invariant) |
+| `TestNew_AllImageOutputCandidatesRemainEligible` | `all_image_output_candidates_remain_eligible` | ported (adapted as above) |
+| `TestNew_NoUsableCandidates_ReturnsNil` / `TestNewFromCompleters_NoUsableCandidates_ReturnsNil` | `no_candidates_is_none` | 2/2 ported |
+| `TestNew_KeepsUndeclaredAndExplicitFalseCandidates` | `keeps_undeclared_and_explicit_false_candidates` | ported (adapted: capability declarations unrepresentable; pins order-keeping + untried candidate never called) |
+| `TestGenerator_Generate_Completer` / `…CompleterFallsBackAndReportsEachFailure` | `completers_and_refinement_support` (system prompt + numbered user messages; aggregate prefix; per-completer error tags; failing→working fallthrough with call counts) | 2/2 ported |
+| `TestGeneratorCloneFailuresExhaustCandidates` | — | DEFERRED: `RebuildProvider`/`ErrNoRebuilder` clone stack (same deviation as above) |
+| `TestGenerator_GenerateAutoCapsAtMaxAutoCandidates` | `generate_auto_caps_candidates` (cap → error + untouched third candidate; uncapped `generate` reaches it) | ported |
+| `TestGenerator_RefineBoundsContextAndParsesKeepOrReplacement` | `refine_keep_or_replace` (KEEP normalization, replacement, empty-current no-op, `Original request` anchor, recent user/assistant turns, tool-message exclusion `MUST_NOT_APPEAR`) + `completers_and_refinement_support` (completers don't support refinement) + `bounding_and_sanitizing` (`parse_refine_response` backtick/KEEP) | ported |
+| `TestGenerateOnceHonorsRoutedTokenCap` (routed_cap_test.go) | — | DEFERRED: httptest + openai registry + routing rules + `options.WithMaxTokens` stack; `max_completion_tokens=256`/`reasoning_effort=none` assertions need the provider stack absent from Rust core |
+
+Tally: 17 Go → 13 ported/covered, 4 deferred (`TestNilGenerator` nil-receiver aspect, headroom/structured-output, clone-failures, routed-token-cap — all provider clone/options-stack deviations).
 
 ## Skipped Go runtime tests (and why)
 

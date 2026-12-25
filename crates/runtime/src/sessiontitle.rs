@@ -341,6 +341,55 @@ mod tests {
         assert!(Generator::from_completers(vec![]).is_none());
     }
 
+    // Go TestNew_ImageOutputCandidateFallsThroughOnFailure
+    // (generator_test.go), adapted: Rust `Provider` carries no output-
+    // capability config, so the "image-output candidate" is a failing
+    // candidate — the pinned invariant is that New keeps it eligible and a
+    // failed attempt falls through to the next model.
+    #[tokio::test]
+    async fn image_output_candidate_falls_through_on_failure() {
+        let img = FakeProvider::with_scripts(
+            "google/image-primary",
+            vec![Script::fail_with(|| Error::Provider("image-output title attempt failed".into()))],
+        );
+        let safe = FakeProvider::with_scripts("safe/fallback", vec![title("Safe Title")]);
+        let g = Generator::new(vec![img.clone(), safe.clone()]).unwrap();
+        let t = g.generate(&Context::background(), "sess-1", &["hello".into()]).await.unwrap();
+        assert_eq!(t, "Safe Title");
+        assert_eq!((img.call_count(), safe.call_count()), (1, 1));
+    }
+
+    // Go TestNew_AllImageOutputCandidatesRemainEligible (generator_test.go),
+    // adapted like above: every candidate stays eligible, the first failure
+    // falls through to the second.
+    #[tokio::test]
+    async fn all_image_output_candidates_remain_eligible() {
+        let img1 = FakeProvider::with_scripts(
+            "google/image-one",
+            vec![Script::fail_with(|| Error::Provider("image-output title attempt failed".into()))],
+        );
+        let img2 = FakeProvider::with_scripts("google/image-two", vec![title("Image Model Title")]);
+        let g = Generator::new(vec![img1.clone(), img2.clone()]).unwrap();
+        let t = g.generate(&Context::background(), "sess-1", &["hello".into()]).await.unwrap();
+        assert_eq!(t, "Image Model Title");
+        assert_eq!((img1.call_count(), img2.call_count()), (1, 1));
+    }
+
+    // Go TestNew_KeepsUndeclaredAndExplicitFalseCandidates
+    // (generator_test.go), adapted: capability declarations are unrepresentable
+    // in Rust, so the port pins what New guarantees — candidates are kept in
+    // order and an untried candidate is never called when an earlier one wins.
+    #[tokio::test]
+    async fn keeps_undeclared_and_explicit_false_candidates() {
+        let undeclared = FakeProvider::with_scripts("safe/undeclared", vec![title("Ordinary Title")]);
+        let declared_false = FakeProvider::with_scripts("safe/declared-false", vec![title("Fallback Title")]);
+        let g = Generator::new(vec![undeclared.clone(), declared_false.clone()]).unwrap();
+        let t = g.generate(&Context::background(), "sess-1", &["hello".into()]).await.unwrap();
+        assert_eq!(t, "Ordinary Title");
+        assert_eq!(undeclared.call_count(), 1);
+        assert_eq!(declared_false.call_count(), 0);
+    }
+
     // Go TestVisibleAssistantContentSuppressesToolPayloads (via
     // session.TitleMessageText's assistant-role cut).
     #[test]
@@ -439,15 +488,33 @@ mod tests {
 
         let bad = Arc::new(Cli { name: "first", answer: Err("exit status 1".into()), seen: Default::default() });
         let empty = Arc::new(Cli { name: "second", answer: Ok(" ".into()), seen: Default::default() });
-        let g = Generator::from_completers(vec![bad, empty]).unwrap();
+        let g = Generator::from_completers(vec![bad.clone(), empty]).unwrap();
         let e = g.generate(&Context::background(), "s", &["q".into()]).await.unwrap_err().to_string();
+        assert!(e.contains("all 2 title model(s) failed"), "{e}");
         assert!(e.contains("completer \"first\": provider: exit status 1"), "{e}");
         assert!(e.contains("empty title output from completer \"second\""), "{e}");
+
+        // Go TestGenerator_Generate_CompleterFallsBackAndReportsEachFailure,
+        // final phase: a failing completer falls through to a working one and
+        // the call counts pin the attempt order.
+        let working = Arc::new(Cli { name: "third", answer: Ok("Greeting".into()), seen: Default::default() });
+        let g = Generator::from_completers(vec![bad.clone(), working.clone()]).unwrap();
+        assert_eq!(g.generate(&Context::background(), "s", &["hello".into()]).await.unwrap(), "Greeting");
+        assert_eq!(bad.seen.lock().unwrap().len(), 2);
+        assert_eq!(working.seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
     async fn refine_keep_or_replace() {
-        let msgs = vec![Message::user("build a parser"), Message::assistant("sure")];
+        // Go TestGenerator_RefineBoundsContextAndParsesKeepOrReplacement:
+        // tool messages never reach the refine prompt; the first user message
+        // anchors "Original request" and later user/assistant turns are recent.
+        let msgs = vec![
+            Message::user("build a parser"),
+            Message::assistant("sure"),
+            Message::new(MessageRole::Tool, "MUST_NOT_APPEAR"),
+            Message::user("actually switch to fixing SQLite locks"),
+        ];
         let p = FakeProvider::with_scripts("p/m", vec![title("keep.")]);
         let g = Generator::new(vec![p.clone()]).unwrap();
         let (t, changed) = g.refine(&Context::background(), "s", " Parser ", &msgs).await.unwrap();
@@ -456,6 +523,8 @@ mod tests {
         let prompt = p.calls.lock().unwrap()[0][1].content.clone();
         assert!(prompt.starts_with("Current title: Parser\n\nOriginal request:\nbuild a parser"));
         assert!(prompt.contains("Assistant: sure"));
+        assert!(prompt.contains("User: actually switch to fixing SQLite locks"));
+        assert!(!prompt.contains("MUST_NOT_APPEAR"), "tool messages stay out of the refine prompt");
 
         let p = FakeProvider::with_scripts("p/m", vec![title("Lexer work")]);
         let g = Generator::new(vec![p]).unwrap();
