@@ -25,6 +25,7 @@ Size: ~27k Go source lines, ~50k Go test lines (211 test files). Porting happens
 | `pkg/chat/provider_message.go` (`VisibleContentHash`, `AttachProviderState`, `ReplayableProviderState`, `HasOwnRawContent`, `ActiveToolLoopStart`) | `provider::provider_state` | 3 | ported here (core is frozen for this agent); see Deviation 20 |
 | `providerutil/prefill.go` (`FinalAssistantPrefill`) | `provider::providerutil::final_assistant_prefill` | 3 | ported |
 | `provider/rulebased` (`matcher.go`, `client.go`) | `provider::rulebased::{matcher,client}` | 4 | ported (qw-b4): BM25 matcher + rule-based router client. Rust-only serving seam: `RoutedStream::serving_model` replaces the Go `contracts.ServingStream` type assertion (core has no stream metadata trait; runtime does not port serving attribution yet — see `runtime/fallback.rs`). Router wiring in `factory.go` still pending (factory returns a typed error for `routing:` today); `clone.go`, `context_window.go`, `instrument.go` not started |
+| `pkg/modelsgateway` (`normalize.go`, `discovery.go`) + `provider/base/gateway.go` | `provider::modelsgateway::{normalize,gateway,discovery}` | 4 | ported (qw-b4): normalize (IDs → provider/model refs, catalog filtering), the gateway client wrapper (auth token, auth-retry middleware, X-Cagent-* request layer, base-URL join) and discovery (`/v1/models` listing). `relay/` deferred (see section 5) |
 | `httpclient` (client builder, SSE filter, SSRF guard, desktop transport, egress, session ID) | `ruagent_platform::httpclient::{sse,session}` | 1 | SSE decoder + middleware chain (with `Context`) + SDK-equivalent retry ported; `ContextWithSessionID`/`SessionIDFromContext` added in wave 3; SSRF/egress/desktop deferred |
 | `modelinfo` (name predicates, attachment caps, support resolution) | `ruagent_platform::modelinfo` | 1 | predicates + `ModelCapabilities`/`resolve_caps`/support resolution ported; `is_claude` (nil-store name form) and `supports_deferred_tools` (OpenAI/ChatGPT branch) added in wave 3. Round 2: `claude.rs` adds `LookupClaude5`, `RejectsTokenThinking`, `RejectsSampling`, `SupportsAdaptiveThinking`, `SupportsFullThinkingDisplay`, the Anthropic branch of `SupportsDeferredTools`, `DefaultAnthropicContextLimit`. Round 3 (qw-d2): `thinking_levels.rs` ports `SupportedThinkingLevels`/`ThinkingLevelMap`/`ProviderFamily`/`AnthropicTopEfforts`/`OpenAITopEfforts`/`GeminiTopEfforts` (+ drops-minimal predicates); `mod.rs` adds `GeminiGeneration`, `UsesThinkingLevel`, `HasGoogleQualifier` and fixes `is_date_only` to Go `time.Parse(time.DateOnly)` fidelity (rejects `2026-02-30`, day 0, leap-aware month lengths) |
 | `modelsdev` (`ID`, `CanonicalProviderID`, `Store`) | `ruagent_platform::modelsdev` | 1 (subset) | `ID`, canonical IDs, in-memory `Store` stub |
@@ -92,7 +93,7 @@ In the order of the ru-memory-model brief:
 1. Responses API: **done** over SSE, including `response_state.go`.
 2. Prompt-cache breakpoints, hosted tool search and deferred tools: **done**.
 3. WebSocket transport and pool: **done** (`provider::openai::ws`).
-4. Models gateway (`base/gateway.go`, `pkg/modelsgateway`): in progress (qw-b4) — discovery + normalize + the gateway provider wrapper are being ported; `pkg/modelsgateway/relay` (a `net/http` handler) is **deferred**: it belongs in crates/serve or crates/server once an HTTP server framework and a consumer exist. ChatGPT subscription auth (`pkg/chatgpt`, `chatgpt.go`): pending; typed errors at construction.
+4. Models gateway (`base/gateway.go`, `pkg/modelsgateway`): in progress (qw-b4) — `normalize` and the gateway client wrapper (`base/gateway.go`) are **ported**; `discovery` is being ported now; `pkg/modelsgateway/relay` (a `net/http` handler) is **deferred**: it belongs in crates/serve or crates/server once an HTTP server framework and a consumer exist. ChatGPT subscription auth (`pkg/chatgpt`, `chatgpt.go`): pending; typed errors at construction.
 5. OpenCode session and Docker Desktop token: pending.
 
 Also pending: Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), embeddings and rerank on the OpenAI client, request/response debug logging with redaction (`attachment.RedactRequest`, `response_logging.go`), other providers (gemini, vertexai, bedrock, dmr), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), factory wiring for the rule-based router (module itself ported; the factory returns a typed error for `routing:` today) and instrument wrapper.
@@ -288,11 +289,45 @@ Counts (round 2): `cargo test -p ruagent-model` ? 346 passed (anthropic 101, pro
 | client_race_test.go TestServingModel_ConcurrentRoutes (100 concurrent tasks) | client::tests::test_serving_model_concurrent_routes | ported |
 | — | client::tests::test_new_client_propagates_auxiliary_max_tokens | new (Go routeOpts filtering has no direct test) |
 
+### modelsgateway (qw-b4, round 3)
+
+normalize_test.go (3 test fns) → `modelsgateway::normalize::tests`:
+
+| Go | Rust | Status |
+|---|---|---|
+| TestNormalizeIDs | normalize::tests::test_normalize_ids | ported (prefixed/bare/slash-in-model/dup/embedding-by-ID/invalid rows) |
+| TestNormalizeIDsProviderCaseInsensitive | normalize::tests::normalize_ids_provider_case_insensitive | ported |
+| TestNormalizeIDsMetadataFilters | normalize::tests::normalize_ids_metadata_filters | ported (family embedding / image-only / text / no-modalities / not-in-catalog rows) |
+| — | normalize::tests::ref_display | new (`Ref` Display = Go `Ref.String`) |
+
+gateway_test.go (8 test fns, 16 `t.Run` subcases, 6 table rows) → `modelsgateway::gateway::tests`:
+
+| Go | Rust | Status |
+|---|---|---|
+| TestVerifyDockerGatewayAuth (4 subcases) | gateway::tests::test_verify_docker_gateway_auth | ported (all 4 rows asserted in one test) |
+| TestGatewayAuthToken (4 subcases) | gateway::tests::test_gateway_auth_token | ported (all 4 rows) |
+| TestGatewayHTTPOptions (7 subcases) | gateway::tests::test_gateway_http_options | ported (all 7 blocks: identity headers, base_url override, title/compaction markers, nil opts, encrypted-config body option on trusted gateway, not forwarded to untrusted) |
+| TestNewGatewayClientBaseURL (6 table rows) | gateway::tests::test_new_gateway_client_base_url | ported (same 6 join cases, incl. escaped paths/suffixes) |
+| TestNewGatewayClientExtraOptions | gateway::tests::test_new_gateway_client_extra_options | ported; Go asserts transport non-nil + wrapper call count — Rust HttpClient is an owned value, wrapper counted instead |
+| TestNewGatewayClientAuthRetry | gateway::tests::test_new_gateway_client_auth_retry | ported (401 → fresh token → replay once; header swap asserted on the wire) |
+| TestNewGatewayClient_GeneratingTitleSkipsAuthRetry | gateway::tests::test_new_gateway_client_generating_title_skips_auth_retry | ported |
+| TestNewGatewayClientRejectsRelativeURL | gateway::tests::test_new_gateway_client_rejects_relative_url | ported |
+| — | gateway::tests::test_new_gateway_client_invalid_path_suffix, gateway::tests::test_path_unescape | new (PathUnescape validation edge; no `url`/`percent-encoding` dep, hand-rolled decoder) |
+
+Deviations (gateway wrapper):
+- Go `desktop.InvalidateToken(rejected)` before re-auth is not ported (`pkg/desktop` absent); the cached token is left to expire.
+- Go panics on a nil env with a trusted gateway; Rust takes `Option<Arc<dyn Provider>>` and treats `None` as "no token" (safer, unreachable in practice).
+- Go re-encodes merged query params sorted (`url.Values.Encode`); Rust appends in insertion order.
+- Encrypted-config body injection works on buffered bodies only (reqwest exposes no bytes for streaming bodies; Go mutates `[]byte` always).
+- `X-Cagent-Lang/OS/Arch/Runtime/Runtime-Version` (Go `WithProxiedBaseURL`) not ported — httpclient-layer concern, pending gap.
+- Default-port URLs (`https://host:443`) drop the explicit port (url-crate normalization); identical on the wire.
+- Path suffix is validated (PathUnescape) before joining; Go validates after. Same error text.
+
 ## 7. Handoff notes
 
 State (round 2): `provider::{oaistream, openai, anthropic, providers}` ported; `anthropic` is registered in `provider::providers::default_factories`. Next in the coordinator's order: (2) rulebased + base/catalog gaps, (3) gemini, (4) vertexai, (5) bedrock, (6) dmr.
 
-State (round 3, qw-b4): `provider::rulebased` ported (matcher + client, 23 tests; `cargo test -p ruagent-model` = 365 passed, clippy clean). Factory routing wiring still unowned. Models gateway (`discovery` + `normalize` + `base/gateway.go` wrapper) in progress; `pkg/modelsgateway/relay` deferred (see section 5).
+State (round 3, qw-b4): `provider::rulebased` ported (matcher + client, 23 tests; `cargo test -p ruagent-model` = 365 passed, clippy clean). Factory routing wiring still unowned. `provider::modelsgateway`: `normalize` (aa4c80b) + `gateway` (base/gateway.go wrapper, 10 tests) ported; `discovery` in progress; `pkg/modelsgateway/relay` deferred (see section 5).
 
 Reusable pieces for the next providers:
 - HTTP: `ruagent_platform::httpclient::{HttpClient, Middleware, Next, RetryPolicy}`, `oaistream::events_from_response` (bytes ? SSE events). `anthropic::client::Client::{post, send}` show the non-OpenAI pattern: build a `reqwest::Request`, send through `HttpClient::send` with `RetryPolicy::none()` for titles, turn non-2xx into a provider error type.
