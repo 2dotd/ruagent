@@ -19,6 +19,24 @@ pub struct Keybinding {
     pub keys: Vec<String>,
 }
 
+/// The interface fields of `userconfig.Settings`. Go's getters default a
+/// missing value to `GetSplitDiffView` → true and `GetExpandThinking` →
+/// false, which [`Default`] reproduces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceSettings {
+    pub split_diff_view: bool,
+    pub expand_thinking: bool,
+}
+
+impl Default for InterfaceSettings {
+    fn default() -> Self {
+        Self {
+            split_diff_view: true,
+            expand_thinking: false,
+        }
+    }
+}
+
 /// Access to the persisted user settings.
 pub trait UserConfigStore: Send + Sync {
     /// `userconfig.Get()`: current settings, empty on failure.
@@ -31,6 +49,10 @@ pub trait UserConfigStore: Send + Sync {
     fn keybindings(&self) -> Vec<Keybinding> {
         Vec::new()
     }
+    /// `settings.GetSplitDiffView` / `settings.GetExpandThinking`.
+    fn interface(&self) -> InterfaceSettings {
+        InterfaceSettings::default()
+    }
 }
 
 static STORE: RwLock<Option<Arc<dyn UserConfigStore>>> = RwLock::new(None);
@@ -42,4 +64,10 @@ pub fn set_user_config_store(store: Option<Arc<dyn UserConfigStore>>) {
 
 pub(crate) fn store() -> Option<Arc<dyn UserConfigStore>> {
     STORE.read().unwrap().clone()
+}
+
+/// `userconfig.Get()` interface fields: the [`InterfaceSettings`] defaults
+/// when no store is installed.
+pub fn interface_settings() -> InterfaceSettings {
+    store().map(|s| s.interface()).unwrap_or_default()
 }

@@ -13,7 +13,7 @@ bubbles imports), with full test suites ported 1:1 from the Go tests.
 Third round (in progress): the `ui/` sub-packages `leantui` needs, in
 priority order — `types`/`streamcontent` (done), `toolcommon` + `tool` +
 `defaults`, `completion`/`elicitform`, `animation`/`spinner` (done), `ansi`
-helpers, `messages`/`banner`/`service`/`image`.
+helpers, `messages`/`banner`/`service` (done)/`image`.
 
 Dependencies: `ruagent-support` only (plus crates.io: `regex`,
 `unicode-width` 0.1.14, `unicode-segmentation`, `serde_yaml`, `tokio`,
@@ -39,6 +39,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `charm.land/bubbles/v2/{key,help}` (subset) | `tui::bubbles` (`key.rs` = `Binding`/`Help`/`Matches`, `help.rs` = `KeyMap` trait) |
 | `pkg/tui/types` | `tui::types` (`Message`/`MessageType`/`ToolStatus`/`AssistantMedia` + constructors; `tools.*` from `ruagent-core`) |
 | `pkg/tui/animation` | `tui::animation` (`mod.rs`, `coordinator.rs` = `Runtime`/`Scheduler`/legacy facade, `subscription.rs`, `transition.rs`, `hover.rs`, `spinners.rs`, `stopper.rs`, `durations.rs`, `animationtest.rs` = `Clock`) |
+| `pkg/tui/service` | `tui::service` (`sessionstate.rs` = `SessionState`/`SessionStateReader`/`PauseState`/`SessionTitleEvent`, `staticsessionstate.rs`, `embeddedsessionstate.rs`; `supervisor`/`tabstate`/`tuistate` land with later waves) |
 | `pkg/tui/streamcontent` | `tui::streamcontent` (`Identity`/`Tracker`/`Streams`) |
 | `pkg/tui/image` (partial) | `tui::image` (only the `Inline` data type for now; loading/rendering land with the image wave) |
 
@@ -151,6 +152,23 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     port uses `reset_legacy_runtime(Runtime::new())` under
     `tokio::sync::Mutex::const_new` because `clippy::await_holding_lock`
     forbids `std::sync` guards across await points.
+24. **`service` nil receivers and evaluation costs**: Go's nil-receiver
+    defaults (`ExpandThinking` → true, `PauseState` → `PauseNone`,
+    `ApplyTitleEvent` → false) are unreachable in Rust (no nil receiver for
+    a concrete state). `collectAgentCosts`'s `item.Evaluation != nil` case
+    is omitted: `ruagent-runtime`'s `session::Item` defers the evaluation
+    variant, so evaluator costs stay unattributed until it lands
+    (`TestSessionStateRestoredEvaluatorCosts` is skipped for the same
+    reason). `SessionState` guards its fields with a `std::sync::Mutex`
+    (Go shares a `*SessionState`); every access is short and synchronous,
+    so no guard spans an await point. `SessionTitleEvent` is a TUI-facing
+    struct carrying `TitleSource`; the runtime's `Event::SessionTitle`
+    keeps the source as a string and converts via `TitleSource::parse` at
+    the boundary. `NewSessionState` reads the view toggles from
+    `userconfig::interface_settings()` (a new `UserConfigStore::interface`
+    hook; defaults `split_diff_view: true`, `expand_thinking: false` match
+    Go's getters). `PreviousMessage`/`SetPreviousMessage` take owned
+    `Option<Message>` (Go `*types.Message`, Deviation 18 precedent).
 
 ## Verification against Go
 
@@ -404,6 +422,20 @@ snake_case it. All wall-clock-boundary tests run under
 | hover TestHoverFadeNilRuntime | hover_fade_nil_runtime | P |
 | architecture TestSingleGlobalTimingSourceArchitecture | single_global_timing_source_architecture | P |
 
+### service (`src/service/tests.rs`, 5 tests)
+
+Go source: `pkg/tui/service` (`sessionstate_test.go`).
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestSessionState_AgentUsage | agent_usage | P |
+| TestSessionState_AgentCost | agent_cost | P |
+| TestSessionState_AgentCost_SessionHandoffMovesAttribution | agent_cost_session_handoff_moves_attribution | P |
+| TestSessionState_SeedRestoredCosts | seed_restored_costs | P |
+| TestSessionState_SeedRestoredCosts_LiveSnapshotsAddOnlyNewSpend | seed_restored_costs_live_snapshots_add_only_new_spend | P |
+| TestSessionStateRestoredEvaluatorCosts (evaluation_usage_test.go) | — | S (Deviation 24: `session.Evaluation` deferred in `ruagent-runtime`) |
+| TestMain (main_test.go, temp-home wrapper) | — | S (no global home dependence in these tests) |
+
 ## Deferred (next round / later waves)
 
 `components/spinner`, `scrollbar`, `scrollview`, `statusbar`,
@@ -415,13 +447,14 @@ decoding (keypad/mouse escape sequences → `Key` codes), `tea.Every`,
 
 ## Validation status
 
-- `cargo test -p ruagent-tui`: 388 passed (animation 37, tea 36, bubbles 12,
-  types 12, streamcontent 5, image 1; rest as before).
+- `cargo test -p ruagent-tui`: 393 passed (service 5, animation 37, tea 36,
+  bubbles 12, types 12, streamcontent 5, image 1; rest as before).
   `cargo test -p ruagent-support --lib mermaid`: 15 passed.
   (`styles::tests::theme_watcher::*` and
   `components::markdown::tests::fast_renderer_a::hash_like_paragraphs_terminate`
   are timing-flaky under parallel load; pre-existing, pass in isolation.)
-- `cargo clippy -p ruagent-tui --all-targets`: no warnings in `tea`/`bubbles`
-  /`types`/`streamcontent`/`image` (remaining crate warnings are
-  pre-existing, in `ansi`, `components`, `lipgloss`, `styles`).
+- `cargo clippy -p ruagent-tui --all-targets --no-deps -- -D warnings`:
+  clean (exit 0), including `service`/`animation`. No warnings in
+  `tea`/`bubbles`/`types`/`streamcontent`/`image` (remaining crate warnings
+  are pre-existing, in `ansi`, `components`, `lipgloss`, `styles`).
 - Build is warning-free.

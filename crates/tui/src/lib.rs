@@ -14,6 +14,7 @@ pub mod glamour;
 pub mod image;
 pub mod internal;
 pub mod lipgloss;
+pub mod service;
 pub mod streamcontent;
 pub mod styles;
 pub mod tea;
