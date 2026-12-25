@@ -10,29 +10,35 @@
 //! | `loadOptions` (:46) + `With*` opts + `WithExpander` | [`LoadOptions`] + `with_*` builders |
 //! | `inheritOptions` (:1363) | [`inherit_options`] |
 //! | `LoadResult` (:208) | [`LoadResult`] |
+//! | `LoadWithConfig` front half (:271-379) | [`prepare_config`] + [`PreparedConfig`] |
 //!
 //! The full `Load` / `LoadWithConfig` pipeline stays blocked on the sibling
 //! crates listed in `docs/port/teamloader.md`; these are the portable parts
 //! of `teamloader.go`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
 use ruagent_config::latest::{AgentConfig, BudgetConfig, Config, ModelConfig, ProviderConfig};
 use ruagent_config::versions::VersionRegistrar;
-use ruagent_configload::config::requirements::Feature;
-use ruagent_configload::config::DynSource;
+use ruagent_configload::config::requirements::{requires, Feature};
+use ruagent_configload::config::{
+    apply_model_overrides, load as load_config, merge_agent_hooks, merge_global_providers,
+    merge_hooks, DynSource, LoadOptions as ConfigLoadOptions, RuntimeConfig,
+};
 use ruagent_core::tools::ToolSet;
-use ruagent_core::Result;
+use ruagent_core::{Context, Result};
 use ruagent_model::provider::factory::Registry;
 use ruagent_model::provider::options::Opt as ModelOpt;
-use ruagent_platform::environment::Provider;
+use ruagent_platform::environment::{DynProvider, Provider};
+use ruagent_platform::modelsdev::Store;
 use ruagent_runtime::team::Team;
 
 use crate::expander::{Expander, EnvExpander};
 use crate::registry::{new_default_toolset_registry, ToolsetRegistry};
+use crate::skill_loading::SKILL_LOADING_ENABLED;
 
 /// Port of `filepath.Base` (teamloader.go:1241): the last path element, with
 /// trailing separators stripped. `""` → `"."`, an all-separator path → `"/"`.
@@ -387,11 +393,198 @@ pub struct LoadResult {
     pub encrypted_config: String,
 }
 
+// ---- prepare_config: LoadWithConfig front half (teamloader.go:271-379) -----
+
+/// Everything the blocked-back half of Go `LoadWithConfig` (teamloader.go:384+)
+/// consumes: the merged+overridden manifest, the per-load runtime config, the
+/// env provider, the models.dev store, and the snapshot of `first_available`
+/// selectors taken before model resolution rewrites them in place.
+///
+/// Staged port: `pub(crate)` + `#[allow(dead_code)]` until the `Load` body
+/// lands (see `docs/port/teamloader.md`).
+#[allow(dead_code)]
+pub(crate) struct PreparedConfig {
+    /// Go `cfg` after `MergeGlobalProviders`, `MergeAgentHooks` and
+    /// `ApplyModelOverrides` — the post-:379 resolution steps mutate it.
+    pub(crate) cfg: Config,
+    /// The caller's config cloned (:285), with the working-dir override and
+    /// any adopted encrypted config applied.
+    pub(crate) run_config: RuntimeConfig,
+    /// Go `env := runConfig.EnvProvider()` (:370).
+    pub(crate) env: DynProvider,
+    /// Go `modelsStore` (:331): `None` when the store failed to create
+    /// (logged at debug level, like Go's `slog.DebugContext`).
+    pub(crate) models_store: Option<Arc<Store>>,
+    /// Go `firstAvailableSelectors` (:373-379): model names whose config is a
+    /// `first_available` selector, snapshotted before resolution rewrites
+    /// them, so DMR-local models can be preferred for fallback selectors.
+    pub(crate) first_available_selectors: BTreeSet<String>,
+}
+
+/// Port of Go `LoadWithConfig` (teamloader.go:245) front half — :271-379:
+/// clone the runtime config, apply the working-dir override, load the agent
+/// YAML, adopt an encrypted config from the source, merge user-level
+/// providers and hooks, validate evaluators/hooks, create the models.dev
+/// store, apply model overrides, run the strict-mode audit, snapshot the
+/// `first_available` selectors.
+///
+/// Stops before :384 (`ResolveFirstAvailableModels` and the rest of the
+/// model-resolution pipeline), which is blocked on the sibling gaps in
+/// `docs/port/teamloader.md`. Deviations: Go's otel span attributes
+/// (:305-310) are skipped, and the `gateway.Prefetch` kick-off (:364-366)
+/// is deferred — it is a latency-only optimization whose consumer (toolset
+/// creation) lives in the blocked-back half.
+#[allow(dead_code)]
+pub(crate) async fn prepare_config(
+    ctx: &Context,
+    agent_source: &DynSource,
+    run_config: &RuntimeConfig,
+    load_opts: &LoadOptions,
+) -> anyhow::Result<PreparedConfig> {
+    // Loading resolves per-load state into RuntimeConfig for toolset creators.
+    // Keep it isolated from the caller so concurrent loads can safely share a
+    // RuntimeConfig.
+    let mut run_config = run_config.clone_config();
+    if let Some(dir) = &load_opts.working_dir {
+        if !dir.is_empty() {
+            run_config.config.working_dir = dir.clone();
+        }
+    }
+
+    // Load the agent's configuration
+    let mut cfg = load_config(
+        ctx,
+        agent_source.as_ref(),
+        ConfigLoadOptions::new()
+            .with_flavors(run_config.config.flavors.clone())
+            .with_versions(load_opts.config_versions),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!(e))?;
+
+    // When the agent YAML was fetched from a trusted Docker URL that returned
+    // the encrypted config in a response header, adopt it so it is forwarded
+    // to the Docker models gateway on model requests. An explicit
+    // --encrypted-config (or its env var) always wins.
+    if run_config.config.encrypted_config.is_empty() {
+        if let Some(ecs) = agent_source.as_encrypted_config_source() {
+            let enc = ecs.encrypted_config();
+            if !enc.is_empty() {
+                run_config.config.encrypted_config = enc;
+            }
+        }
+    }
+
+    // Merge user-level provider definitions (seeded into the runtime config
+    // from the user config file) so custom providers registered via
+    // `docker agent setup` resolve in every run, including inline
+    // `--model myprovider/mymodel` overrides. Agent-file definitions win.
+    let no_providers = BTreeMap::new();
+    merge_global_providers(
+        &mut cfg,
+        run_config
+            .config
+            .providers
+            .as_ref()
+            .unwrap_or(&no_providers),
+    );
+    merge_agent_hooks(
+        &mut cfg,
+        merge_hooks(
+            run_config.config.global_hooks.as_ref(),
+            run_config.cli_hooks().as_ref(),
+        )
+        .as_ref(),
+    );
+    cfg.validate_evaluators()
+        .map_err(|e| anyhow::anyhow!(e))?;
+    for a in cfg.agents.iter() {
+        // Go calls `a.Hooks.Validate()` unconditionally; a nil receiver's
+        // `Events()` is empty, so skipping `None` is equivalent.
+        if let Some(hooks) = a.hooks.as_ref() {
+            if let Err(e) = hooks.validate() {
+                return Err(anyhow::anyhow!("agents.{}: {e}", a.name));
+            }
+        }
+    }
+
+    // Resolve model aliases (e.g., "claude-haiku-4-5" ->
+    // "claude-haiku-4-5-20251001") with the models.dev store.
+    let models_store = match run_config.models_dev_store() {
+        Ok(store) => Some(store),
+        Err(e) => {
+            tracing::debug!(error = %e, "Failed to create modelsdev store for alias resolution");
+            None
+        }
+    };
+
+    // Apply model overrides from CLI flags before checking required env vars
+    apply_model_overrides(&mut cfg, &load_opts.model_overrides)
+        .map_err(|e| anyhow::anyhow!(e))?;
+
+    // Strict mode audits the config before anything reaches the network or
+    // the environment, so an unsupported provider is reported as such rather
+    // than as a missing credential. Models whose provider depends on the
+    // environment (first_available, auto) are checked once resolved below.
+    if load_opts.strict {
+        let provider_registry = load_opts
+            .provider_registry
+            .clone()
+            .unwrap_or_else(Registry::empty);
+        let toolset_registry = load_opts
+            .toolset_registry
+            .clone()
+            .unwrap_or_else(new_default_toolset_registry);
+        requires(&cfg)
+            .check(
+                |name| provider_registry.has(name),
+                |name| toolset_registry.has(name),
+                &load_opts.features,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+    }
+    if !SKILL_LOADING_ENABLED {
+        for a in cfg.agents.iter() {
+            if a.skills.enabled() {
+                return Err(anyhow::anyhow!(
+                    "agents.{}.skills: skill loading is not available in this build",
+                    a.name
+                ));
+            }
+        }
+    }
+
+    // Go kicks off `gateway.Prefetch(ctx)` here when the config uses catalog
+    // refs (:364-366) — deferred, see the doc comment above.
+
+    // Early check for required env vars before loading models and tools.
+    let env = run_config.env_provider();
+
+    // Snapshot which models are `first_available` selectors before resolution
+    // rewrites them in place, so we can prefer locally-available DMR models
+    // for any selector that falls back to Docker Model Runner.
+    let mut first_available_selectors = BTreeSet::new();
+    for (name, m) in &cfg.models {
+        if m.is_first_available() {
+            first_available_selectors.insert(name.clone());
+        }
+    }
+
+    Ok(PreparedConfig {
+        cfg,
+        run_config,
+        env,
+        models_store,
+        first_available_selectors,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ruagent_config::latest::{Agents, ModelConfig, Toolset};
     use ruagent_config::types::Commands;
+    use ruagent_configload::config::{new_bytes_source, EncryptedConfigSource, Source};
     use ruagent_core::Context;
     use ruagent_platform::environment::MapEnvProvider;
     use std::collections::HashMap;
@@ -818,5 +1011,209 @@ mod tests {
         assert!(result.providers.is_empty());
         assert!(result.provider_registry.types().is_empty());
         assert!(result.encrypted_config.is_empty());
+    }
+
+    // ---- prepare_config ------------------------------------------------------
+    // Go exercises the :271-379 front half through `Load` (blocked on sibling
+    // crates); each test drives `prepare_config` directly with the same
+    // config shapes the Go tests use.
+
+    const MINIMAL_YAML: &str =
+        "agents:\n  root:\n    model: openai/gpt-4o\n    instruction: hello\n";
+
+    /// RuntimeConfig with a hermetic (empty) env provider, so `clone_config`
+    /// never touches the real environment.
+    fn test_runtime_config() -> RuntimeConfig {
+        let mut rc = RuntimeConfig::default();
+        rc.env_provider_for_tests = Some(
+            Arc::new(MapEnvProvider::new([] as [(&str, &str); 0])) as Arc<dyn Provider>,
+        );
+        rc
+    }
+
+    #[tokio::test]
+    async fn prepare_loads_minimal_config() {
+        let ctx = Context::background();
+        let source = new_bytes_source("agent.yaml", MINIMAL_YAML);
+        let prepared = prepare_config(&ctx, &source, &test_runtime_config(), &LoadOptions::new())
+            .await
+            .expect("minimal config prepares");
+        assert_eq!(prepared.cfg.agents.0.len(), 1);
+        assert_eq!(prepared.cfg.agents.0[0].name, "root");
+        assert_eq!(prepared.cfg.agents.0[0].model, "openai/gpt-4o");
+        // The models.dev store resolves to a default store here (Go: a nil
+        // store only when creation fails).
+        assert!(prepared.models_store.is_some());
+        assert!(prepared.first_available_selectors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn prepare_working_dir_override() {
+        let ctx = Context::background();
+        let source = new_bytes_source("agent.yaml", MINIMAL_YAML);
+        let mut rc = test_runtime_config();
+        rc.config.working_dir = "/orig".to_string();
+        // A non-empty override wins on the clone; the caller's config is
+        // untouched (Go clones at :285 before mutating).
+        let opts = LoadOptions::new().with_working_dir("/tmp/session");
+        let prepared = prepare_config(&ctx, &source, &rc, &opts)
+            .await
+            .expect("prepares");
+        assert_eq!(prepared.run_config.config.working_dir, "/tmp/session");
+        assert_eq!(rc.config.working_dir, "/orig");
+        // Go checks `workingDir != ""`: an empty override keeps the value.
+        let opts = LoadOptions::new().with_working_dir("");
+        let prepared = prepare_config(&ctx, &source, &rc, &opts)
+            .await
+            .expect("prepares");
+        assert_eq!(prepared.run_config.config.working_dir, "/orig");
+    }
+
+    /// Source that also carries an encrypted config, like a trusted Docker
+    /// URL fetch (Go `config.EncryptedConfigSource`).
+    struct EncryptedBytesSource {
+        data: Vec<u8>,
+        encrypted: String,
+    }
+
+    #[async_trait::async_trait]
+    impl Source for EncryptedBytesSource {
+        fn name(&self) -> String {
+            "agent.yaml".to_string()
+        }
+
+        fn parent_dir(&self) -> String {
+            String::new()
+        }
+
+        async fn read(&self, _ctx: &Context) -> ruagent_configload::Result<Vec<u8>> {
+            Ok(self.data.clone())
+        }
+
+        fn as_encrypted_config_source(&self) -> Option<&dyn EncryptedConfigSource> {
+            Some(self)
+        }
+    }
+
+    impl EncryptedConfigSource for EncryptedBytesSource {
+        fn encrypted_config(&self) -> String {
+            self.encrypted.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_adopts_encrypted_config_from_source() {
+        let ctx = Context::background();
+        let source: DynSource = Arc::new(EncryptedBytesSource {
+            data: MINIMAL_YAML.as_bytes().to_vec(),
+            encrypted: "enc-blob".to_string(),
+        });
+        // Adopted from the response-header capture when nothing explicit is
+        // set (Go teamloader.go:298-303).
+        let prepared = prepare_config(&ctx, &source, &test_runtime_config(), &LoadOptions::new())
+            .await
+            .expect("prepares");
+        assert_eq!(prepared.run_config.config.encrypted_config, "enc-blob");
+        // An explicit --encrypted-config always wins.
+        let mut rc = test_runtime_config();
+        rc.config.encrypted_config = "explicit".to_string();
+        let prepared = prepare_config(&ctx, &source, &rc, &LoadOptions::new())
+            .await
+            .expect("prepares");
+        assert_eq!(prepared.run_config.config.encrypted_config, "explicit");
+    }
+
+    #[tokio::test]
+    async fn prepare_applies_model_overrides() {
+        let ctx = Context::background();
+        let source = new_bytes_source("agent.yaml", MINIMAL_YAML);
+        let opts = LoadOptions::new()
+            .with_model_overrides(vec!["root=anthropic/claude-sonnet-4-5".to_string()]);
+        let prepared = prepare_config(&ctx, &source, &test_runtime_config(), &opts)
+            .await
+            .expect("prepares");
+        assert_eq!(
+            prepared.cfg.agents.0[0].model,
+            "anthropic/claude-sonnet-4-5"
+        );
+        // `ensure_models_exist` registered the inline spec.
+        assert!(prepared.cfg.models.contains_key("anthropic/claude-sonnet-4-5"));
+    }
+
+    #[tokio::test]
+    async fn prepare_strict_rejects_provider_missing_from_registry() {
+        let yaml = "models:\n  main:\n    provider: openai\n    model: gpt-4o\n\
+                    agents:\n  root:\n    model: main\n    instruction: hello\n";
+        let ctx = Context::background();
+        // Non-strict: the missing provider passes the audit.
+        let source = new_bytes_source("agent.yaml", yaml);
+        prepare_config(&ctx, &source, &test_runtime_config(), &LoadOptions::new())
+            .await
+            .expect("non-strict prepare passes");
+        // Strict + the default (empty) provider registry: rejected with the
+        // provider name in the message (Go strict_test.go style).
+        let source = new_bytes_source("agent.yaml", yaml);
+        let err = prepare_config(
+            &ctx,
+            &source,
+            &test_runtime_config(),
+            &LoadOptions::new().with_strict(std::iter::empty()),
+        )
+        .await
+        .err()
+        .expect("strict prepare rejects openai");
+        let msg = err.to_string();
+        assert!(msg.contains("openai"), "{msg}");
+        assert!(msg.contains("models.main"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn prepare_snapshots_first_available_selectors() {
+        let yaml = "models:\n  smart:\n    first_available:\n      - openai/gpt-4o\n  plain:\n    provider: openai\n    model: gpt-4o\nagents:\n  root:\n    model: smart\n    instruction: hello\n";
+        let ctx = Context::background();
+        let source = new_bytes_source("agent.yaml", yaml);
+        let prepared = prepare_config(&ctx, &source, &test_runtime_config(), &LoadOptions::new())
+            .await
+            .expect("prepares");
+        // Only the selector is snapshotted; the concrete model is not.
+        assert!(prepared.first_available_selectors.contains("smart"));
+        assert!(!prepared.first_available_selectors.contains("plain"));
+        assert_eq!(prepared.first_available_selectors.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn prepare_invalid_yaml_errors() {
+        let ctx = Context::background();
+        // A manifest with no agents fails at load (validate_config).
+        let source = new_bytes_source("agent.yaml", "models:\n");
+        let err = prepare_config(&ctx, &source, &test_runtime_config(), &LoadOptions::new())
+            .await
+            .err()
+            .expect("empty config errors");
+        assert!(
+            err.to_string().contains("at least one agent"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_merges_global_providers() {
+        let ctx = Context::background();
+        let source = new_bytes_source("agent.yaml", MINIMAL_YAML);
+        let mut rc = test_runtime_config();
+        let user_provider = ProviderConfig {
+            provider: "user-provider".to_string(),
+            api_type: "openai_chatcompletions".to_string(),
+            base_url: "https://example.com/v1".to_string(),
+            ..Default::default()
+        };
+        rc.config.providers =
+            Some(BTreeMap::from([("user-provider".to_string(), user_provider)]));
+        let prepared = prepare_config(&ctx, &source, &rc, &LoadOptions::new())
+            .await
+            .expect("prepares");
+        // The user-level provider is merged into the manifest (Go
+        // teamloader.go:317 `config.MergeGlobalProviders`).
+        assert!(prepared.cfg.providers.contains_key("user-provider"));
     }
 }

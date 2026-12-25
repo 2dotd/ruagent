@@ -19,7 +19,8 @@ Owner: qw-a1 (herdr `qw-a1`).
 | `skill_loading.go` | `src/skill_loading.rs` | ported (const) |
 | `strict.go` | pending | needs `loadOptions` + provider/toolset registries wired into `Load` |
 | `teamloader.go` (pure helpers: `compactionThresholdForAgent` :876, `configUsesCatalogRefs` :1216, `configNameFromSource` :1240; `loadOptions` seam :46-232, `LoadResult` :208, `inheritOptions` :1363; `expander.go` `WithExpander` :29) | `src/loader.rs` | ported (`LoadResult.team` pending pipeline) |
-| `teamloader.go` (Load pipeline) | pending (`loader`) | blocked gaps listed below |
+| `teamloader.go` `LoadWithConfig` front half (:271-379: clone, working-dir, config load, encrypted-config adoption, provider/hook merge, evaluator/hook validation, models.dev store, model overrides, strict audit, skill gate, first-available snapshot) | `src/loader.rs` `prepare_config` / `PreparedConfig` | ported (staged: `pub(crate)` until `Load` calls it) |
+| `teamloader.go` (Load pipeline, :384+) | pending (`loader`) | blocked gaps listed below |
 | `toolsets/`, `defaults/` | `src/toolsets/` (catalog only) | catalog ported earlier; rest pending |
 
 ## Deviations from Go (documented)
@@ -37,6 +38,16 @@ Owner: qw-a1 (herdr `qw-a1`).
    below and can be added once `ruagent-mcp`/builtin creator APIs stabilise.
 4. **`Error::Other`.** Go `fmt.Errorf("unknown toolset type: %s", …)` maps to
    `ruagent_core::Error::Other(anyhow!(…))` (displays without prefix).
+5. **`prepare_config` staged deviations** (teamloader.go:271-379):
+   - otel span attributes (`cagent.teamloader.agent_count`/`model_count`,
+     :305-310) skipped — no otel plumbing in the staged port.
+   - `gateway.Prefetch` kick-off (:364-366) deferred: latency-only
+     optimization whose consumer (toolset creation) lives in the blocked-back
+     half; re-add with the `ruagent-platform-ext` dep when that lands.
+   - Per-agent `hooks.Validate()`: Go calls it on a possibly-nil
+     `*HooksConfig` (nil `Events()` is empty); Rust skips `None`, equivalent.
+   - `firstAvailableSelectors` Go `map[string]bool` → `BTreeSet<String>`
+     (only true entries are ever inserted).
 
 ## Cross-crate gaps blocking the full `Load` port (message coordinator)
 
@@ -46,7 +57,9 @@ Owner: qw-a1 (herdr `qw-a1`).
   2026-12-25: `load` + `LoadOptions` (flavors/versions),
   `apply_model_overrides`, `requires`/`Requirements::check`, `Feature`,
   `merge_global_providers`, `merge_agent_hooks`, `RuntimeConfig::clone_config`,
-  `Source`/`DynSource`/`EncryptedConfigSource`, `models_dev_store`.)
+  `Source`/`DynSource`/`EncryptedConfigSource`, `models_dev_store` — all
+  consumed by `prepare_config` (:271-379), which is ported; the remaining
+  blockers start at teamloader.go:384.)
 - ~~`model`: `dmrmodels`~~ DONE — ported at
   `crates/model/src/provider/dmr/dmrmodels/` (docker/list/resolve/unload);
   `provider::factory::Registry` (new/empty/has/types) and
@@ -131,6 +144,8 @@ Rust tests live beside the code (`#[cfg(test)]` modules).
 | `teamloader.go` `configNameFromSource` (:1240) — no Go test exists | `loader::tests::config_name_*` (11 tests; SHA-256 prefixes pinned, incl. `""`/`.`/`..` → `default`, dotfiles, trailing slash, collision + determinism) | A (extra edge cases) |
 | `teamloader.go` `configUsesCatalogRefs` (:1216) — no Go test exists | `loader::tests::catalog_refs_*` (6 tests: nil/empty/agent-ref/agent-no-ref/top-ref/top-no-ref) | A (extra edge cases) |
 | `teamloader.go` `loadOptions` + `With*` opts (no direct Go tests; exercised through `Load`) | `loader::tests::{load_options_default_is_go_zero_value, load_options_new_matches_go_load_defaults, load_options_default_expander_is_env_expander, with_working_dir_and_replacing_lists, with_provider_registry_none_keeps_default, with_strict_appends_features_across_calls, with_model_options_appends_across_calls, with_expander_replaces_factory, inherit_options_copies_shared_fields_only, load_result_constructs_with_empty_maps}` (10) | A (pins builder/inherit/default semantics; Load-level coverage stays D) |
+| `teamloader.go` `LoadWithConfig` front half (:271-379, exercised through `Load` in Go) | `loader::tests::prepare_*` (8: `prepare_loads_minimal_config`, `prepare_working_dir_override`, `prepare_adopts_encrypted_config_from_source`, `prepare_applies_model_overrides`, `prepare_strict_rejects_provider_missing_from_registry`, `prepare_snapshots_first_available_selectors`, `prepare_invalid_yaml_errors`, `prepare_merges_global_providers`) | A (Go drives the front half through `Load`; the Rust tests drive `prepare_config` directly with the same config shapes — strict YAML mirrors `strict_test.go` `strictYAML`, first_available mirrors `teamloader_test.go` selector tests) |
+| `strict_test.go` Load-level strict tests (7 top-level + 4 subtests) | — | D (needs full `Load`; the provider-audit slice is covered by `prepare_strict_rejects_provider_missing_from_registry`) |
 
 ## Validation
 
@@ -142,8 +157,11 @@ the coordinator/manager, Dec 2026.)
 
 ## Test count
 
-102 unit tests pass (96 from the phase-1 + cache + loader modules, 6
+110 unit tests pass (104 from the phase-1 + cache + loader modules, 6
 pre-existing servesafety/toolsets-catalog tests), 0 failed, 1 ignored
-doctest. Clippy clean for this crate (`--no-deps -- -D warnings`).
+doctest. Clippy clean for this crate (`--no-deps -- -D warnings`),
+re-verified 2026-12-26 after the `prepare_config` increment (an earlier
+transient `ruagent-support`/`ruagent-model` break from concurrent agent
+work resolved on its own; this crate's changes were not involved).
 (Per-module: cache 14, diff 9, expander 2, filter 16, instructions 3,
-loader 36, model_override 5, readonly 4, registry 7.)
+loader 44, model_override 5, readonly 4, registry 7.)
