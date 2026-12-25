@@ -3,6 +3,7 @@
 pub mod agent_delegation;
 pub mod cooldown_manager;
 pub mod event;
+pub mod eventmerge;
 pub mod fallback;
 pub mod hooks;
 pub mod hooks_executor;
