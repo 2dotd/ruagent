@@ -7,6 +7,7 @@
 //! app crate (see `crates/leantui/Cargo.toml`).
 
 pub mod keys;
+pub mod render;
 pub mod renderer;
 pub mod rowalign;
 pub mod style;

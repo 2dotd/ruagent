@@ -453,7 +453,127 @@ fn diff_lines(prev: &[String], next: &[String]) -> (isize, isize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::render::render_assistant_lines;
+    use ruagent_tui::ansi;
     use std::sync::{Arc, Mutex};
+
+    /// `scrollbackScreen`: ASCII-only screen fixture covers the cursor/erase
+    /// sequences used by Renderer.
+    struct ScrollbackScreen {
+        rows: Vec<String>,
+        history: Vec<String>,
+        row: usize,
+        col: usize,
+    }
+
+    impl ScrollbackScreen {
+        fn new(height: usize) -> Self {
+            Self {
+                rows: vec![String::new(); height],
+                history: Vec::new(),
+                row: 0,
+                col: 0,
+            }
+        }
+
+        fn write(&mut self, output: &str) {
+            let mut rest = output;
+            while !rest.is_empty() {
+                // Go: `^\x1b\[([?0-9;]*)([A-Za-z])` (FindStringSubmatch).
+                if let Some((consumed, params, final_byte)) = csi_match(rest) {
+                    let n = {
+                        let p = params.trim_start_matches('?');
+                        let n = if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+                            p.parse().unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        if n == 0 {
+                            1
+                        } else {
+                            n
+                        }
+                    };
+                    match final_byte {
+                        'H' => {
+                            self.row = 0;
+                            self.col = 0;
+                        }
+                        'A' => self.row = self.row.saturating_sub(n),
+                        'B' => self.row = (self.row + n).min(self.rows.len() - 1),
+                        'C' => self.col += n,
+                        'K' => self.rows[self.row] = String::new(),
+                        'J' => {
+                            if params == "2" {
+                                for row in &mut self.rows {
+                                    *row = String::new();
+                                }
+                            }
+                            if params == "3" {
+                                self.history = Vec::new();
+                            }
+                        }
+                        _ => {}
+                    }
+                    rest = &rest[consumed..];
+                    continue;
+                }
+                // Go slices one byte at a time; the fixtures are ASCII, so
+                // one char is the same here.
+                let c = rest.chars().next().unwrap();
+                match c {
+                    '\r' => self.col = 0,
+                    '\n' => {
+                        if self.row == self.rows.len() - 1 {
+                            self.history.push(self.rows[0].clone());
+                            for i in 0..self.rows.len() - 1 {
+                                self.rows[i] = self.rows[i + 1].clone();
+                            }
+                            self.rows[self.row] = String::new();
+                        } else {
+                            self.row += 1;
+                        }
+                    }
+                    _ => {
+                        let mut line: Vec<char> = self.rows[self.row].chars().collect();
+                        while line.len() <= self.col {
+                            line.push(' ');
+                        }
+                        line[self.col] = c;
+                        self.rows[self.row] = line.into_iter().collect();
+                        self.col += 1;
+                    }
+                }
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+
+    /// The Go fixture's CSI regex, scanned by hand (no regex dependency).
+    fn csi_match(output: &str) -> Option<(usize, &str, char)> {
+        let b = output.as_bytes();
+        if b.len() < 2 || b[0] != 0x1b || b[1] != b'[' {
+            return None;
+        }
+        let mut i = 2;
+        while i < b.len() && (b[i].is_ascii_digit() || b[i] == b';' || b[i] == b'?') {
+            i += 1;
+        }
+        if i >= b.len() || !b[i].is_ascii_alphabetic() {
+            return None;
+        }
+        Some((i + 1, &output[2..i], b[i] as char))
+    }
+
+    /// history + rows joined, the Go tests' repeated
+    /// `append(slices.Clone(screen.history), screen.rows...)`.
+    fn screen_text(screen: &ScrollbackScreen) -> String {
+        let mut all = screen.history.clone();
+        all.extend(screen.rows.iter().cloned());
+        all.join("\n")
+    }
+
+    // SharedBuf / helpers ...
 
     /// Shared capture buffer mirroring the Go tests' `bytes.Buffer`.
     struct SharedBuf(Arc<Mutex<Vec<u8>>>);
@@ -732,5 +852,299 @@ mod tests {
         );
         assert!(out(&buf).contains("SHORT-FINAL-ANSWER"));
         assert!(!out(&buf).contains("\x1b[3J"));
+    }
+
+    // TestRendererStreamingWrappedParagraphDoesNotDuplicateLines
+    #[test]
+    fn renderer_streaming_wrapped_paragraph_does_not_duplicate_lines() {
+        let (mut r, buf) = new_test_renderer(5);
+        let mut screen = ScrollbackScreen::new(5);
+        let text = "For the personal-agent model you have built, B should not automatically invoke either agent inside A's active thread. Give B a private explanation and a way to start their own conversation.";
+        let mut content = String::new();
+        for (i, word) in text.split_whitespace().enumerate() {
+            if i > 0 {
+                content.push(' ');
+            }
+            content.push_str(word);
+            let mut lines = render_assistant_lines(&content, 80);
+            lines.push(String::new());
+            lines.push("input".to_string());
+            lines.push(String::new());
+            lines.push("footer".to_string());
+            let cursor = lines.len() - 3;
+            r.frame(lines, cursor, 0);
+            screen.write(&out(&buf));
+            buf.lock().unwrap().clear();
+        }
+        let expected: Vec<String> = render_assistant_lines(text, 80)
+            .iter()
+            .map(|line| ansi::strip(line))
+            .collect();
+        let mut actual = screen.history.clone();
+        actual.extend(screen.rows.iter().cloned());
+        let mut want = expected;
+        want.push(String::new());
+        want.push("input".to_string());
+        want.push(String::new());
+        want.push("footer".to_string());
+        assert_eq!(want, actual);
+    }
+
+    // TestRendererShrinkThenGrowDoesNotArchiveVisibleRowsTwice
+    #[test]
+    fn renderer_shrink_then_grow_does_not_archive_visible_rows_twice() {
+        let (mut r, buf) = new_test_renderer(3);
+        let mut screen = ScrollbackScreen::new(3);
+        let frames: Vec<Vec<&str>> = vec![
+            vec!["history", "answer", "temporary", "input", "footer"],
+            vec!["history", "answer", "input", "footer"],
+            vec!["history", "answer", "next", "input", "footer"],
+            vec!["history", "answer", "next", "last", "input", "footer"],
+        ];
+        for frame in frames {
+            let lines = lines(&frame);
+            let cursor = lines.len() - 2;
+            r.frame(lines, cursor, 0);
+            screen.write(&out(&buf));
+            buf.lock().unwrap().clear();
+            assert_eq!(
+                ["history".to_string(), "answer".to_string()],
+                screen.history[..2]
+            );
+        }
+        assert_eq!(
+            ["history".to_string(), "answer".to_string(), "next".to_string()],
+            screen.history[..]
+        );
+        assert_eq!(
+            ["last".to_string(), "input".to_string(), "footer".to_string()],
+            screen.rows[..]
+        );
+    }
+
+    // TestRendererStreamingMarkdownDoesNotDuplicateLines
+    #[test]
+    fn renderer_streaming_markdown_does_not_duplicate_lines() {
+        const TEXT: &str = r#"The garden project has several tasks planned for the weekend:
+
+- Prepare the vegetable beds.
+- Label the seed trays.
+- Inspect the watering system.
+- Move the young plants into larger containers.
+- Replace the damaged fence panels near the compost heap.
+- Set aside spare pots for the next planting season.
+
+The schedule **depends on the weather forecast**.
+
+The main question is **which tasks can happen indoors**:
+
+- Seed trays can stay on the workshop shelves until the seedlings are ready to move outside.
+- Larger containers should remain near the greenhouse where they are protected from cold winds.
+
+Keep the paths clear while moving supplies. Any tools left outside should be cleaned and returned to the shed before the evening rain arrives.
+
+### 3. Supplies
+
+Check the cupboard for **everything needed next week**:
+
+- Extra gardening gloves.
+- Replacement plant labels."#;
+        let text_chars: Vec<char> = TEXT.chars().collect();
+        for height in [5usize, 12, 24] {
+            for chunk_size in [1usize, 7, 40] {
+                let (mut r, buf) = new_test_renderer(height);
+                let mut screen = ScrollbackScreen::new(height);
+                let mut end = chunk_size;
+                while end < text_chars.len() + chunk_size {
+                    let slice: String = text_chars[..end.min(text_chars.len())]
+                        .iter()
+                        .collect();
+                    let mut lines = render_assistant_lines(&slice, 80);
+                    lines.push(String::new());
+                    lines.push("input".to_string());
+                    lines.push(String::new());
+                    lines.push("footer".to_string());
+                    let cursor = lines.len() - 3;
+                    r.frame(lines, cursor, 0);
+                    screen.write(&out(&buf));
+                    buf.lock().unwrap().clear();
+                    end += chunk_size;
+                }
+                let expected: Vec<String> = render_assistant_lines(TEXT, 80)
+                    .iter()
+                    .map(|line| ansi::strip(line))
+                    .collect();
+                let mut actual = screen.history.clone();
+                actual.extend(screen.rows.iter().cloned());
+                // Transient markdown spacing may already be in immutable scrollback.
+                let mut want = expected;
+                want.push(String::new());
+                want.push("input".to_string());
+                want.push(String::new());
+                want.push("footer".to_string());
+                want.retain(|line| !line.trim().is_empty());
+                actual.retain(|line| !line.trim().is_empty());
+                assert_eq!(want, actual, "height={height}/chunk={chunk_size}");
+            }
+        }
+    }
+
+    // TestRendererRepeatedOffscreenChangesDoNotReplayUnchangedAnswers
+    #[test]
+    fn renderer_repeated_offscreen_changes_do_not_replay_unchanged_answers() {
+        let (mut r, buf) = new_test_renderer(3);
+        let mut screen = ScrollbackScreen::new(3);
+        let mut lines: Vec<String> = lines(&[
+            "header",
+            "tool-start",
+            "tool-timer-0",
+            "tool-end",
+            "UNCHANGED-ANSWER",
+            "input",
+            "footer",
+        ]);
+        r.frame(lines.clone(), 5, 0);
+        screen.write(&out(&buf));
+        buf.lock().unwrap().clear();
+        for i in 0..10 {
+            let mut updated = lines.clone();
+            updated[2] = format!("tool-timer-{}", i + 1);
+            r.frame(updated.clone(), 5, 0);
+            screen.write(&out(&buf));
+            buf.lock().unwrap().clear();
+            lines = updated;
+        }
+        assert_eq!(
+            1,
+            screen_text(&screen).matches("UNCHANGED-ANSWER").count(),
+            "the unchanged answer must appear exactly once"
+        );
+        assert!(!screen.history.contains(&"input".to_string()));
+        assert!(!screen.history.contains(&"footer".to_string()));
+        assert_eq!(
+            [
+                "UNCHANGED-ANSWER".to_string(),
+                "input".to_string(),
+                "footer".to_string()
+            ],
+            screen.rows[..]
+        );
+        // one changed timer row per update, not the full transcript suffix
+        assert_eq!(14, screen.history.len());
+    }
+
+    // TestRendererPreservesAnswerPushedOffscreenDuringCorrection
+    #[test]
+    fn renderer_preserves_answer_pushed_offscreen_during_correction() {
+        let (mut r, buf) = new_test_renderer(3);
+        let mut screen = ScrollbackScreen::new(3);
+        r.frame(
+            lines(&["history", "timer-old", "ANSWER", "input", "footer"]),
+            3,
+            0,
+        );
+        screen.write(&out(&buf));
+        buf.lock().unwrap().clear();
+        r.frame(
+            lines(&[
+                "history",
+                "timer-new",
+                "ANSWER",
+                "input",
+                "input-line2",
+                "footer",
+            ]),
+            4,
+            0,
+        );
+        screen.write(&out(&buf));
+        assert_eq!(
+            1,
+            screen_text(&screen).matches("ANSWER").count(),
+            "the pushed-offscreen answer must not duplicate"
+        );
+        assert_eq!(
+            ["input".to_string(), "input-line2".to_string(), "footer".to_string()],
+            screen.rows[..]
+        );
+    }
+
+    // TestRendererOffscreenLiveToolUpdatesDoNotPolluteScrollback
+    #[test]
+    fn renderer_offscreen_live_tool_updates_do_not_pollute_scrollback() {
+        let (mut r, buf) = new_test_renderer(3);
+        let mut screen = ScrollbackScreen::new(3);
+        let mut lines: Vec<String> = lines(&[
+            "history",
+            "tool-timer-0",
+            "command",
+            "body",
+            "input",
+            "footer",
+        ]);
+        let live_rows = [1usize, 4];
+        r.frame_live(lines.clone(), 4, 0, Some(live_rows));
+        screen.write(&out(&buf));
+        buf.lock().unwrap().clear();
+        let history = screen.history.clone();
+        for i in 0..30 {
+            let mut updated = lines.clone();
+            updated[1] = format!("tool-timer-{}", i + 1);
+            r.frame_live(updated.clone(), 4, 0, Some(live_rows));
+            screen.write(&out(&buf));
+            buf.lock().unwrap().clear();
+            lines = updated;
+        }
+        assert_eq!(history, screen.history);
+        assert_eq!(
+            ["body".to_string(), "input".to_string(), "footer".to_string()],
+            screen.rows[..]
+        );
+
+        let mut completed = lines.clone();
+        completed[1] = "tool-completed".to_string();
+        r.frame_live(completed.clone(), 4, 0, Some([0, 0]));
+        screen.write(&out(&buf));
+        buf.lock().unwrap().clear();
+        // final results must still be archived
+        assert!(screen.history.contains(&"tool-completed".to_string()));
+        let history = screen.history.clone();
+        r.frame_live(completed, 4, 0, Some([0, 0]));
+        screen.write(&out(&buf));
+        assert_eq!(history, screen.history);
+    }
+
+    // TestRendererLiveToolGrowthPreservesNewlyOffscreenRows
+    #[test]
+    fn renderer_live_tool_growth_preserves_newly_offscreen_rows() {
+        let (mut r, buf) = new_test_renderer(3);
+        let mut screen = ScrollbackScreen::new(3);
+        r.frame_live(
+            lines(&["history", "timer-old", "command", "input", "footer"]),
+            3,
+            0,
+            Some([1, 3]),
+        );
+        screen.write(&out(&buf));
+        buf.lock().unwrap().clear();
+        r.frame_live(
+            lines(&["history", "timer-new", "command", "body", "input", "footer"]),
+            4,
+            0,
+            Some([1, 4]),
+        );
+        screen.write(&out(&buf));
+        assert_eq!(
+            [
+                "history".to_string(),
+                "timer-old".to_string(),
+                "command".to_string()
+            ],
+            screen.history[..]
+        );
+        assert_eq!(
+            ["body".to_string(), "input".to_string(), "footer".to_string()],
+            screen.rows[..]
+        );
     }
 }
