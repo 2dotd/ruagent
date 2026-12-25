@@ -12,7 +12,7 @@ bubbles imports), with full test suites ported 1:1 from the Go tests.
 
 Third round (in progress): the `ui/` sub-packages `leantui` needs, in
 priority order — `types`/`streamcontent` (done), `toolcommon` + `tool` +
-`defaults`, `completion`/`elicitform`, `animation`/`spinner`, `ansi`
+`defaults`, `completion`/`elicitform`, `animation`/`spinner` (done), `ansi`
 helpers, `messages`/`banner`/`service`/`image`.
 
 Dependencies: `ruagent-support` only (plus crates.io: `regex`,
@@ -38,6 +38,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `charm.land/bubbletea/v2` (subset) | `tui::tea` (`key.rs` = ultraviolet `Key`/`KeyMod`/`keyTypeString`, `mod.rs` = `Cmd`/`Msg`/`Model`/`View`/messages/`batch`/`sequence`/`tick`/`raw`/`ProgressBar`, `program.rs` = headless `Program`) |
 | `charm.land/bubbles/v2/{key,help}` (subset) | `tui::bubbles` (`key.rs` = `Binding`/`Help`/`Matches`, `help.rs` = `KeyMap` trait) |
 | `pkg/tui/types` | `tui::types` (`Message`/`MessageType`/`ToolStatus`/`AssistantMedia` + constructors; `tools.*` from `ruagent-core`) |
+| `pkg/tui/animation` | `tui::animation` (`mod.rs`, `coordinator.rs` = `Runtime`/`Scheduler`/legacy facade, `subscription.rs`, `transition.rs`, `hover.rs`, `spinners.rs`, `stopper.rs`, `durations.rs`, `animationtest.rs` = `Clock`) |
 | `pkg/tui/streamcontent` | `tui::streamcontent` (`Identity`/`Tracker`/`Streams`) |
 | `pkg/tui/image` (partial) | `tui::image` (only the `Inline` data type for now; loading/rendering land with the image wave) |
 
@@ -133,6 +134,23 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 20. **`tui::image` is a stub for now**: only `Inline` (needed by
     `types::Message`); `FromToolResult`, probing, rendering and the writer
     land with the image wave.
+21. **Animation `Scheduler` is dyn-compatible**: Go's `scheduler` interface
+    methods are non-generic; Rust's `Fn(SystemTime) -> Msg` was boxed into
+    `Arc<dyn Fn(SystemTime) -> Msg + Send + Sync>` for `tick`, so
+    `animationtest::Clock`/manual schedulers can be used as `Arc<dyn Scheduler>`.
+22. **Animation test clocks**: Go's `synctest`-based `clock` →
+    `animationtest::Clock` (deterministic, run-time `now`); manual-scheduler
+    tests stamp delivery with `now` read at run time (`ManualScheduler`);
+    pause tests stamp delivery with `now + delay` (`PauseScheduler`);
+    wall-clock tests use `#[tokio::test(start_paused = true)]` so
+    `tea::tick` sleeps resolve instantly. `Cmd` is single-shot in Rust, so
+    the `advance` helper consumes it and returns the successor (Go's
+    `tea.Cmd` is re-callable).
+23. **Legacy-facade tests serialize on an async-aware lock**: Go resets the
+    package-level facade runtime per test (`resetLegacyRuntime`); the Rust
+    port uses `reset_legacy_runtime(Runtime::new())` under
+    `tokio::sync::Mutex::const_new` because `clippy::await_holding_lock`
+    forbids `std::sync` guards across await points.
 
 ## Verification against Go
 
@@ -339,9 +357,56 @@ usage from `pkg/tui/help.go` and `pkg/tui/core/core.go`.
 | streamcontent TestStreamsCompleteOnlyWhenTheLastStreamStops | streamcontent::tests::streams_complete_only_when_the_last_stream_stops | P |
 | — | types::tests::* (9 more: tab expansion, constructors, tool_call_message stamps, output cap incl. UTF-8 boundary rounding, AssistantMedia/Message defaults, action labels, monotonic stamps), streamcontent::tests::* (4 more: independent sessions, legacy identity assignment/stability, Finish), image::tests::inline_fields_and_default | new |
 
+### animation (`src/animation/tests.rs`, 37 tests)
+
+Go source: `pkg/tui/animation` (37 tests across 5 files). `TestX` in the
+ledger is the Go function name; Rust names drop the `Test` prefix and
+snake_case it. All wall-clock-boundary tests run under
+`#[tokio::test(start_paused = true)]` (Deviation 22).
+
+| Go test | Rust | Status |
+|---|---|---|
+| coordinator TestLegacyFacadeContinuesOnDeliveredTickWithoutAccept | legacy_facade_continues_on_delivered_tick_without_accept | P |
+| coordinator TestLegacyIsCurrentGenIsPureAndRejectsStaleTicks | legacy_is_current_gen_is_pure_and_rejects_stale_ticks | P |
+| coordinator TestAcceptedTickCopiesShareDirtyMarker | accepted_tick_copies_share_dirty_marker | P |
+| coordinator TestRejectedTickCannotBecomeDirty | rejected_tick_cannot_become_dirty | P |
+| coordinator TestRuntimeIsolationAndOwnerToken | runtime_isolation_and_owner_token | P |
+| coordinator TestRuntimeStopDoesNotAffectAnotherRuntime | runtime_stop_does_not_affect_another_runtime | P |
+| coordinator TestRuntimeAcceptOnlyOnce | runtime_accept_only_once | P |
+| coordinator TestRuntimeTransitionUsesOwnedClock | runtime_transition_uses_owned_clock | P |
+| coordinator TestTickOwnerIsImmutableAcrossRecovery | tick_owner_is_immutable_across_recovery | P |
+| coordinator TestRuntimeStopInvalidatesQueuedTickAndQuiesces | runtime_stop_invalidates_queued_tick_and_quiesces | P |
+| coordinator TestExactlyOneContinuationPerAcceptedTick | exactly_one_continuation_per_accepted_tick | P |
+| coordinator TestTabBusySpinnerIsOneCellBraille | tab_busy_spinner_is_one_cell_braille | P |
+| coordinator TestRuntimeNowAdvancesByDeliveredTime | runtime_now_advances_by_delivered_time | P |
+| pause TestRuntimePausePreservesSubscriptionsAndRejectsQueuedTicks | runtime_pause_preserves_subscriptions_and_rejects_queued_ticks | P |
+| pause TestRuntimePauseWhileIdlePreventsNewTickChains | runtime_pause_while_idle_prevents_new_tick_chains | P |
+| pause TestRuntimeResumeExcludesHiddenTime | runtime_resume_excludes_hidden_time | P |
+| pause TestRuntimeRestartExcludesIdleTimeAfterLastSubscriberCancels | runtime_restart_excludes_idle_time_after_last_subscriber_cancels | P |
+| transition TestTransition_BasicLifecycle | transition_basic_lifecycle | P |
+| transition TestTransition_Cancel | transition_cancel | P |
+| transition TestTransition_CancelWhenNotRunning | transition_cancel_when_not_running | P |
+| transition TestTransition_Restart | transition_restart | P |
+| transition TestTransition_Lerp | transition_lerp | P |
+| transition TestTransition_LerpReverse | transition_lerp_reverse | P |
+| transition TestEaseOutCubic_BoundsAndMonotonicity | ease_out_cubic_bounds_and_monotonicity | P |
+| transition TestEaseOutCubic_FastStartSlowEnd | ease_out_cubic_fast_start_slow_end | P |
+| transition TestEaseOutQuint_BoundsAndMonotonicity | ease_out_quint_bounds_and_monotonicity | P |
+| transition TestEaseInOutCubic_BoundsAndSymmetry | ease_in_out_cubic_bounds_and_symmetry | P |
+| transition TestTransition_EaseOutCubic_Integration | transition_ease_out_cubic_integration | P |
+| transition TestTransition_TickWhenNotRunning | transition_tick_when_not_running | P |
+| transition TestTransition_ZeroTicks | transition_zero_ticks | P |
+| transition TestTransitionAndSpinnerSampleElapsedTime | transition_and_spinner_sample_elapsed_time | P |
+| transition TestRuntimeExcludesIdleTimeBetweenSubscriptions | runtime_excludes_idle_time_between_subscriptions | P |
+| hover TestHoverFadeLifecycle | hover_fade_lifecycle | P |
+| hover TestHoverFadeMultiKeySweepSingleSubscription | hover_fade_multi_key_sweep_single_subscription | P |
+| hover TestHoverFadeFramerateIndependent | hover_fade_framerate_independent | P |
+| hover TestHoverFadeNilRuntime | hover_fade_nil_runtime | P |
+| architecture TestSingleGlobalTimingSourceArchitecture | single_global_timing_source_architecture | P |
+
 ## Deferred (next round / later waves)
 
-`animation`, `components/spinner`, `scrollbar`, `scrollview`, `statusbar`,
+`components/spinner`, `scrollbar`, `scrollview`, `statusbar`,
 `internal/*` (ansiline, editorname, resizegrip, termfeatures); everything in
 `ru-tui-core` beyond the renderers. From the `tui` subset: terminal input
 decoding (keypad/mouse escape sequences → `Key` codes), `tea.Every`,
@@ -350,11 +415,12 @@ decoding (keypad/mouse escape sequences → `Key` codes), `tea.Every`,
 
 ## Validation status
 
-- `cargo test -p ruagent-tui`: 351 passed (tea 36, bubbles 12, types 12,
-  streamcontent 5, image 1; rest as before).
+- `cargo test -p ruagent-tui`: 388 passed (animation 37, tea 36, bubbles 12,
+  types 12, streamcontent 5, image 1; rest as before).
   `cargo test -p ruagent-support --lib mermaid`: 15 passed.
-  (`styles::tests::theme_watcher::*` are timing-flaky under parallel load;
-  pre-existing, pass in isolation.)
+  (`styles::tests::theme_watcher::*` and
+  `components::markdown::tests::fast_renderer_a::hash_like_paragraphs_terminate`
+  are timing-flaky under parallel load; pre-existing, pass in isolation.)
 - `cargo clippy -p ruagent-tui --all-targets`: no warnings in `tea`/`bubbles`
   /`types`/`streamcontent`/`image` (remaining crate warnings are
   pre-existing, in `ansi`, `components`, `lipgloss`, `styles`).
