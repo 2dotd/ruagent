@@ -10,7 +10,7 @@
 //! | `mod.rs` (this file) | `pkg/skills/skills.go` |
 //! | [`frontmatter`] | `pkg/skills/frontmatter.go` |
 //! | [`local`] | `pkg/skills/local.go` |
-//! | `expand` (pending) | `pkg/skills/expand.go` |
+//! | [`expand`] | `pkg/skills/expand.go` |
 //! | `cache` (pending) | `pkg/skills/cache.go` |
 //! | `remote` (pending) | `pkg/skills/remote.go` |
 //! | `github` (pending) | `pkg/skills/github.go` + `github_archive.go` |
@@ -26,7 +26,9 @@
 //!   tests can point requests at a loopback wiremock server the way Go's
 //!   `main_test.go` swaps the client.
 
+pub mod expand;
 pub mod frontmatter;
+pub mod local;
 
 use std::collections::BTreeMap;
 

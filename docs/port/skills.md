@@ -19,13 +19,13 @@ Status: **in progress** — slice-by-slice; see "Slice log" at the bottom.
 |---|---|
 | `skills.go` | `skills/mod.rs` (package root: `Skill`, `is_http_source`; `Load*` family) |
 | `frontmatter.go` | `skills/frontmatter.rs` |
-| `local.go` | `skills/local.rs` (written; unwired pending mgr-c greenlight) |
-| `expand.go` | `skills/expand.rs` (written; unwired) |
-| `cache.go` | `skills/cache.rs` (pending) |
+| `local.go` | `skills/local.rs` (✅ wired + real-tree green) |
+| `expand.go` | `skills/expand.rs` (✅ wired + real-tree green) |
+| `cache.go` | `skills/cache.rs` (written; unwired, scratch-verifying) |
 | `remote.go` | `skills/remote.rs` (pending) |
 | `github.go` + `github_archive.go` | `skills/github.rs` (pending) |
 | `mcp.go` | `skills/mcp.rs` (pending) |
-| `skillsHTTPClient` package var (`cache.go`) + no-redirect copy (`github.go`) | `skills/http.rs` — injectable `Http { registry, github }` clients (pending) |
+| `skillsHTTPClient` package var (`cache.go:31-43`) + no-redirect GitHub copy (`github.go:238-240`) | `skills/http.rs` (written; unwired, scratch-verifying) |
 
 Go `Skill` struct → Rust `skills::Skill` (snake_case fields; `Metadata` is `BTreeMap<String,String>`
 for deterministic iteration; `Files`/`AllowedTools`/`Toolsets` are `Vec<String>`, empty == Go nil).
@@ -115,7 +115,7 @@ Per coordinator gate: every Go `func Test` (+ table subcases) listed with its Ru
 | `skills_test.go:TestSkill_IsFork` | ✅ (partial — full port in slice 2 with the rest of skills_test.go) `skills`-root `tests::test_is_fork` |
 | — (edge) | ✅ `test_is_inline`, `test_expands_commands`, `test_is_http_source` (Go covers these indirectly via Load tests) |
 
-### local.go — slice 2 ✅ (written; real-tree gate pending) — Load family in skills.go — ⏳
+### local.go — slice 2 ✅ (wired + real-tree green) — Load family in skills.go — ⏳
 
 local.go-specific Go tests (skills_test.go), all ported in `local.rs` (14 Rust fns):
 `TestLoadSkillsFromDir_Flat`, `_Recursive`, `_NameFromDirectory`, `_SkipHiddenAndSymlinks`,
@@ -131,7 +131,7 @@ Still pending (need the `Load*` family in `mod.rs`, slices 6–8): `TestLoad_Int
 `_ProjectOverridesGlobal`, `_CloserDirWins`, `TestLoadWithWarningsFromDir`,
 `TestParseFrontmatter` (→ slice 1 ✅).
 
-### expand.go — slice 3 ✅ (written; real-tree gate pending)
+### expand.go — slice 3 ✅ (wired + real-tree green)
 
 All 14 Go `func Test`s in `expand_test.go` ported 1:1 (Go `skipOnWindows` → `#[cfg(unix)]`;
 the two SHELL-mutating tests serialize behind `ENV_LOCK` + `ShellGuard`, deviation 10):
@@ -220,6 +220,14 @@ No dedicated Go test file (`mcp.go` is covered indirectly); port `FormatMCPSkill
   --all-targets` clean, `cargo clippy --all-targets -- -D warnings` clean, `cargo test` 34/34
   pass (6 frontmatter + 14 local + 14 expand). Real-tree gate (`cargo test -p ruagent-tools` +
   clippy) still pending mgr-c's `ruagent-support` fix; expect ~436+ tests when wired.
+- **Slice 2+3 REAL-TREE GATE (✅ after mgr-c pushed `6e80362`)**: `pub mod expand;` +
+  `pub mod local;` wired into `skills/mod.rs` (mgr-c greenlit). On `main` with slices 1–3:
+  `cargo check -p ruagent-tools --all-targets` clean;
+  `TMPDIR=<realpath> cargo test -p ruagent-tools`: **449/449 pass** (mgr-c's 421 + 14 local
+  + 14 expand; 38 `skills::` test fns total); `cargo clippy -p ruagent-tools --all-targets
+  --no-deps -- -D warnings` clean. Scratch-found fixes (non-mut `stderr` borrow, invalid
+  `for data: &[u8] in` syntax, `into_path` deprecations, Runner closure move/lifetime,
+  `is_multiple_of`) all carried over — the real tree confirmed them.
 - **Pre-existing, unrelated**: `support::ignore::tests::vcs_matcher_reads_nested_gitignores`
   fails when `TMPDIR` is the `/var/folders/...` symlink (the matcher canonicalizes the root;
   the test passes unresolved paths). Passes with `TMPDIR` set to the realpath. Not caused by
