@@ -1,0 +1,44 @@
+[package]
+name = "ruagent-serve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ruagent-core.workspace = true
+ruagent-runtime.workspace = true
+ruagent-platform.workspace = true
+ruagent-config.workspace = true
+ruagent-teamloader.workspace = true
+ruagent-configload.workspace = true
+ruagent-support.workspace = true
+# ruagent-server has no [workspace.dependencies] entry yet (root Cargo.toml is
+# out of qw-f1's edit scope); path dep is equivalent until the coordinator adds one.
+ruagent-server = { path = "../server" }
+anyhow.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+regex = "1"
+axum = { version = "0.8", features = ["ws"] }
+url = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures.workspace = true
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+hex = "0.4"
+rmcp = { version = "3.17.0", default-features = false, features = ["base64", "server", "transport-io", "transport-streamable-http-server"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+pretty_assertions.workspace = true
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+rmcp = { version = "3.17.0", default-features = false, features = ["base64", "client", "server", "transport-io", "transport-streamable-http-client-reqwest", "transport-streamable-http-server", "reqwest"] }
