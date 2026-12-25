@@ -80,6 +80,35 @@ Go struct tags) plus docker-agent `pkg/httpsec` for the seam:
 Validation state: `cargo test -p ruagent-a2a` → **72 passed, 0 failed**;
 `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
 
+### Module 3 — `pushsender` (15 Rust vs 15 Go funcs; Go subcases kept in-table)
+
+Go sources: `pkg/a2a/pushsender/sender.go` (433L) + `sender_test.go` (515L, exactly
+15 `func Test`). All 15 Rust tests are inline in `crates/a2a/src/pushsender.rs`
+(`mod tests`); no Go test omitted.
+
+| Go (`pkg/a2a/pushsender/sender_test.go`) | Rust (`crates/a2a/src/pushsender.rs` `mod tests`) |
+|---|---|
+| `TestDeliversInOrderWithHeaders` | `tests::delivers_in_order_with_headers` (axum webhook; order + token/auth/content-type headers + JSON body) |
+| `TestSendPushDoesNotBlockOnSlowWebhook` | `tests::send_push_does_not_block_on_slow_webhook` (gated slow webhook; send returns before delivery) |
+| `TestQueueFullDropsAndLogs` | `tests::queue_full_drops_and_logs` (queue-size-1 + gate; drop logged, no secret in log) |
+| `TestQueueFullKeepsFinalEvents` | `tests::queue_full_keeps_final_events` (full queue; final evicts oldest intermediate, all finals land) |
+| `TestGuardedSenderBypassesProxy` | `tests::guarded_sender_bypasses_proxy` (env proxy set; guarded sender still reaches webhook) |
+| `TestBlocksPrivateTargets` | `tests::blocks_private_targets` (7 loopback/private/link-local/CGNAT/6to4 targets → `BlockedTarget`) |
+| `TestIsBlockedIP` (34 `t.Run` table cases) | `tests::is_blocked_ip` (same 34 cases in one table assert; `%zone` stripped — std `IpAddr` has no zones, Go `netip` does; classification unaffected) |
+| `TestDeliveryErrorsRedactURL` | `tests::delivery_errors_redact_url` (blocked + DNS targets log `scheme://host` only) |
+| `TestDeliveryErrorsRedactMalformedRedirect` | `tests::delivery_errors_redact_malformed_redirect` (`%zz` Location → redacted hop target, raw Location never logged) |
+| `TestRedirectsStayOnRegisteredOrigin` (4 subcases: cross host, cross port, https→http, scheme-relative) | `tests::redirects_stay_on_registered_origin` (3 live-server subcases + `https→http` pinned via direct `same_origin` unit assert — TLS redirector needs a test certificate; deviation below) |
+| `TestRedirectWithinOriginKeepsCredentialsDropsReferer` (2 subcases: 307, 308) | `tests::redirect_within_origin_keeps_credentials_drops_referer` (POST+body replayed, token+Bearer kept, no Referer) |
+| `TestRedirectDroppingBodyFails` (3 subcases: 301, 302, 303) | `tests::redirect_dropping_body_fails` (Go would replay as bodiless GET → port fails with `MethodRedirect`, target never reached) |
+| `TestDeliveryErrorsRedactReasonPhrase` | `tests::delivery_errors_redact_reason_phrase` (raw-TCP server sends custom reason phrase w/ secrets; log keeps only status code) |
+| `TestSendAfterCloseIsDropped` | `tests::send_after_close_is_dropped` (close → send; zero webhook hits) |
+| `TestRedactURL` | `tests::redact_url` (userinfo/port kept on host, path/query dropped; relative + `%zz` → `<invalid url>`) |
+
+Extra (no Go counterpart): none — every Go test maps 1:1.
+
+Validation state: `cargo test -p ruagent-a2a` → **87 passed, 0 failed** (72 prior +
+15 pushsender); `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
+
 ## Deviations
 
 - **No ADK in Rust**: docker-agent's adapter speaks `google/adk-go` events. The Rust
@@ -107,6 +136,40 @@ Validation state: `cargo test -p ruagent-a2a` → **72 passed, 0 failed**;
   (docker-agent's `isFinalStatus` is local logic); Rust mirrors the SDK exactly.
 - **SecurityRequirements / SecuritySchemes** kept as raw `Value` pass-through (SDK tests for
   those types exercise marshaling we don't otherwise mirror).
+- **pushsender: manual redirect loop** (`reqwest::redirect::Policy::none()` + explicit loop):
+  reqwest's `Policy::custom` cannot see the status/method pair the way Go's `checkRedirect`
+  does, and 301/302/303 must fail (`MethodRedirect`) rather than silently deliver the
+  bodiless GET Go's `redirectBehavior` would replay. The loop reproduces
+  `redirectBehavior` + `checkRedirect` ordering exactly: hop budget → same-origin →
+  body-dropping. Go's `http.Client.Timeout` covers the whole chain, so the timeout wraps
+  the loop, not each hop.
+- **pushsender: `guardDial` has no reqwest equivalent** (Go runs it at dial time via
+  `net.Dialer.Control`): IP-literal hosts are checked per request hop; hostnames go
+  through `GuardResolver` (a `reqwest::dns::Resolve` filtering blocked answers, error
+  carrying a marker `classify_reqwest` maps back to `BlockedTarget`). Covers DNS rebinding
+  and redirect hops like Go. Guarded mode also sets `.no_proxy()` (Go `transport.Proxy = nil`);
+  open mode honors the `proxy` hook else env proxies (reqwest `system-proxy` feature ≙
+  Go `http.ProxyFromEnvironment`).
+- **pushsender: `*slog.Logger` → `PushLogger` seam** (default: `tracing`), so tests capture
+  log text without a global handler; message strings mirror Go's slog `key=value` fields.
+- **pushsender: `Close(ctx)` → `close(timeout)`**: Rust has no context-cancellation value;
+  the timeout plays the role of the caller's deadline, then the cancellation token aborts
+  in-flight deliveries (Go cancels `baseCtx` and waits for `wg`).
+- **pushsender: TLS-redirector test subcase** (Go `https` → `http` cross-origin) cannot run
+  against reqwest+rustls without shipping a test certificate, so the scheme mismatch is
+  pinned by a direct `same_origin` unit assertion instead of a live server.
+- **pushsender: `fe80::1%eth0`** (Go `netip` zone): std `IpAddr` parsing rejects zones, so
+  the test strips `%zone` before parsing; the zone never affects classification (Go
+  `Unmap`s and drops it too).
+- **pushsender: transport knobs** (`TLSHandshakeTimeout`, `ExpectContinueTimeout`,
+  `ForceAttemptHTTP2`, idle-conn pool sizes) have no reqwest equivalents and stay at
+  library defaults; every response body is drained up to `maxResponseDrain` (64 KiB) on
+  every hop (Go drains the final response only — intermediate redirect bodies are net/http
+  internals), which also keeps connections reusable.
+- **pushsender: reqwest dependency** added to `crates/a2a/Cargo.toml`
+  (`default-features = false`, features `rustls-tls, stream, http2, system-proxy` — the
+  platform crate's set minus `json`, plus `system-proxy` for env-proxy parity). Not in the
+  module's original approved dependency list; flagged to the manager.
 
 ## Seams (upstream APIs pending — notices sent)
 

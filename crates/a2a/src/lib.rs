@@ -27,7 +27,7 @@ pub mod error;
 // pub mod executor_wrapper;
 pub mod gourl;
 pub mod jsonrpc;
-// pub mod pushsender;
+pub mod pushsender;
 pub mod seam;
 pub mod sse;
 pub mod types;
