@@ -9,9 +9,21 @@ license.workspace = true
 [dependencies]
 ruagent-core.workspace = true
 ruagent-runtime.workspace = true
+ruagent-config.workspace = true
+ruagent-configload.workspace = true
+ruagent-tools.workspace = true
+ruagent-platform.workspace = true
+ruagent-support.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
+regex = "1.11"
+sha2 = "0.10"
 
 [dev-dependencies]
 pretty_assertions.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
