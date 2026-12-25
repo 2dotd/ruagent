@@ -42,7 +42,11 @@ impl RequestError {
     }
 
     pub fn method_not_found(method: &str) -> Self {
-        Self::new(-32601, "Method not found", Some(json!({ "method": method })))
+        Self::new(
+            -32601,
+            "Method not found",
+            Some(json!({ "method": method })),
+        )
     }
 
     pub fn invalid_params(data: Option<Value>) -> Self {
@@ -93,6 +97,9 @@ mod tests {
         );
         assert_eq!(RequestError::invalid_params(None).code, -32602);
         assert_eq!(RequestError::request_cancelled(None).code, -32800);
-        assert_eq!(RequestError::auth_required(None).message, "Authentication required");
+        assert_eq!(
+            RequestError::auth_required(None).message,
+            "Authentication required"
+        );
     }
 }

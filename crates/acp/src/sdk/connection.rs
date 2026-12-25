@@ -112,7 +112,12 @@ impl Connection {
         W: AsyncWrite + Send + Unpin + 'static,
         R: AsyncRead + Send + Unpin + 'static,
     {
-        Self::with_queue_capacity(handler, peer_input, peer_output, DEFAULT_MAX_QUEUED_NOTIFICATIONS)
+        Self::with_queue_capacity(
+            handler,
+            peer_input,
+            peer_output,
+            DEFAULT_MAX_QUEUED_NOTIFICATIONS,
+        )
     }
 
     pub(crate) fn with_queue_capacity<W, R>(
@@ -207,13 +212,20 @@ impl Connection {
                     });
                 }
                 (None, false) => {
-                    let mut last = self.inner.last_enqueued.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut last = self
+                        .inner
+                        .last_enqueued
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     let seq = *last + 1;
                     match tx.try_send((seq, msg)) {
                         Ok(()) => *last = seq,
                         Err(_) => {
                             drop(last);
-                            tracing::error!(capacity = self.inner.queue_capacity, "failed to queue notification; closing connection");
+                            tracing::error!(
+                                capacity = self.inner.queue_capacity,
+                                "failed to queue notification; closing connection"
+                            );
                             break "notification queue overflow".to_string();
                         }
                     }
@@ -231,13 +243,21 @@ impl Connection {
         self.state().cause.get_or_insert(cause.clone());
         // Fail waiting callers first; the dropped sender lets the queue drain.
         self.inner.done.cancel();
-        let final_seq = *self.inner.last_enqueued.lock().unwrap_or_else(|e| e.into_inner());
+        let final_seq = *self
+            .inner
+            .last_enqueued
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let conn = self.clone();
         // Notification handlers may block until cancelled, so never wait for
         // the drain on the reader task.
         tokio::spawn(async move {
             let mut rx = conn.inner.completed.subscribe();
-            let _ = tokio::time::timeout(NOTIFICATION_QUEUE_DRAIN_TIMEOUT, rx.wait_for(|c| *c >= final_seq)).await;
+            let _ = tokio::time::timeout(
+                NOTIFICATION_QUEUE_DRAIN_TIMEOUT,
+                rx.wait_for(|c| *c >= final_seq),
+            )
+            .await;
             conn.inner.inbound.cancel();
         });
         tracing::info!(cause = %cause, "connection closed");
@@ -261,22 +281,27 @@ impl Connection {
         let Some(tx) = self.state().pending.remove(&key) else {
             return;
         };
-        let watermark = *self.inner.last_enqueued.lock().unwrap_or_else(|e| e.into_inner());
+        let watermark = *self
+            .inner
+            .last_enqueued
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _ = tx.send(Envelope { msg, watermark });
     }
 
     fn handle_cancel_request(&self, msg: &AnyMessage) {
-        let params: CancelRequestParams = match msg.params.as_ref().map(|p| serde_json::from_str(p.get())) {
-            Some(Ok(p)) => p,
-            Some(Err(e)) => {
-                tracing::error!(err = %e, "failed to parse $/cancel_request params");
-                return;
-            }
-            None => {
-                tracing::error!("received $/cancel_request without requestId");
-                return;
-            }
-        };
+        let params: CancelRequestParams =
+            match msg.params.as_ref().map(|p| serde_json::from_str(p.get())) {
+                Some(Ok(p)) => p,
+                Some(Err(e)) => {
+                    tracing::error!(err = %e, "failed to parse $/cancel_request params");
+                    return;
+                }
+                None => {
+                    tracing::error!("received $/cancel_request without requestId");
+                    return;
+                }
+            };
         let raw = params.request_id.get();
         if raw.trim().is_empty() {
             tracing::error!("received $/cancel_request without requestId");
@@ -358,7 +383,10 @@ impl Connection {
         let (tx, rx) = oneshot::channel();
         self.state().pending.insert(key.clone(), tx);
         // Dropping the caller's future (e.g. a timeout) must not leak the slot.
-        let _guard = PendingGuard { conn: self, key: &key };
+        let _guard = PendingGuard {
+            conn: self,
+            key: &key,
+        };
         if let Err(e) = self.send_message(&msg).await {
             return Err(RequestError::internal(e));
         }
@@ -371,7 +399,12 @@ impl Connection {
     }
 
     /// Go `SendRequest[T]`. A response without a result yields `T::default()`.
-    pub async fn send_request<T, P>(&self, ctx: &Context, method: &str, params: Option<&P>) -> Result<T, RequestError>
+    pub async fn send_request<T, P>(
+        &self,
+        ctx: &Context,
+        method: &str,
+        params: Option<&P>,
+    ) -> Result<T, RequestError>
     where
         T: DeserializeOwned + Default,
         P: Serialize + ?Sized,
@@ -384,7 +417,12 @@ impl Connection {
     }
 
     /// Go `SendRequestNoResult`.
-    pub async fn send_request_no_result<P>(&self, ctx: &Context, method: &str, params: Option<&P>) -> Result<(), RequestError>
+    pub async fn send_request_no_result<P>(
+        &self,
+        ctx: &Context,
+        method: &str,
+        params: Option<&P>,
+    ) -> Result<(), RequestError>
     where
         P: Serialize + ?Sized,
     {
@@ -393,7 +431,12 @@ impl Connection {
     }
 
     /// Go `SendNotification`.
-    pub async fn send_notification<P>(&self, ctx: &Context, method: &str, params: Option<&P>) -> Result<(), RequestError>
+    pub async fn send_notification<P>(
+        &self,
+        ctx: &Context,
+        method: &str,
+        params: Option<&P>,
+    ) -> Result<(), RequestError>
     where
         P: Serialize + ?Sized,
     {
@@ -406,7 +449,9 @@ impl Connection {
             params: encode_params(params)?,
             ..Default::default()
         };
-        self.send_message(&msg).await.map_err(RequestError::internal)
+        self.send_message(&msg)
+            .await
+            .map_err(RequestError::internal)
     }
 
     async fn wait_for_response(
@@ -440,7 +485,11 @@ impl Connection {
         }
     }
 
-    async fn wait_notifications_up_to(&self, ctx: &Context, target: u64) -> Result<(), RequestError> {
+    async fn wait_notifications_up_to(
+        &self,
+        ctx: &Context,
+        target: u64,
+    ) -> Result<(), RequestError> {
         if target == 0 {
             return Ok(());
         }
@@ -469,7 +518,10 @@ impl Connection {
         {
             let mut st = self.state();
             if st.pending_cancel.len() >= MAX_PENDING_CANCEL_REQUESTS {
-                tracing::debug!(queue_len = MAX_PENDING_CANCEL_REQUESTS, "dropping $/cancel_request due to full queue");
+                tracing::debug!(
+                    queue_len = MAX_PENDING_CANCEL_REQUESTS,
+                    "dropping $/cancel_request due to full queue"
+                );
                 return;
             }
             st.pending_cancel.push_back(key.to_string());
@@ -489,7 +541,9 @@ impl Connection {
                 let Some(key) = self.state().pending_cancel.pop_front() else {
                     break;
                 };
-                let Ok(raw) = RawValue::from_string(key) else { continue };
+                let Ok(raw) = RawValue::from_string(key) else {
+                    continue;
+                };
                 let params = CancelRequestParams { request_id: raw };
                 let bg = Context::background();
                 let send = self.send_notification(&bg, CANCEL_REQUEST_METHOD, Some(&params));
@@ -558,15 +612,22 @@ impl Serialize for MessageView<'_> {
     }
 }
 
-fn encode_params<P: Serialize + ?Sized>(params: Option<&P>) -> Result<Option<Box<RawValue>>, RequestError> {
+fn encode_params<P: Serialize + ?Sized>(
+    params: Option<&P>,
+) -> Result<Option<Box<RawValue>>, RequestError> {
     params
         .map(|p| serde_json::value::to_raw_value(p))
         .transpose()
-        .map_err(|e| RequestError::invalid_params(Some(serde_json::json!({"error": e.to_string()}))))
+        .map_err(|e| {
+            RequestError::invalid_params(Some(serde_json::json!({"error": e.to_string()})))
+        })
 }
 
 /// `read_until('\n')` capped at Go's 10 MiB scanner buffer.
-async fn read_line_limited<R: AsyncBufReadExt + Unpin>(r: &mut R, out: &mut Vec<u8>) -> std::io::Result<usize> {
+async fn read_line_limited<R: AsyncBufReadExt + Unpin>(
+    r: &mut R,
+    out: &mut Vec<u8>,
+) -> std::io::Result<usize> {
     loop {
         let buf = r.fill_buf().await?;
         if buf.is_empty() {
@@ -579,7 +640,10 @@ async fn read_line_limited<R: AsyncBufReadExt + Unpin>(r: &mut R, out: &mut Vec<
         out.extend_from_slice(&buf[..used]);
         r.consume(used);
         if out.len() > MAX_LINE {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bufio.Scanner: token too long"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "bufio.Scanner: token too long",
+            ));
         }
         if done {
             if out.ends_with(b"\n") {
@@ -707,7 +771,9 @@ fn parse_numeric_id(raw: &str) -> Result<(bool, String, i64), String> {
     if i != b.len() {
         return Err(bad());
     }
-    let digits = format!("{int_digits}{frac_digits}").trim_start_matches('0').to_string();
+    let digits = format!("{int_digits}{frac_digits}")
+        .trim_start_matches('0')
+        .to_string();
     if digits.is_empty() {
         return Ok((false, String::new(), 0));
     }
@@ -717,7 +783,11 @@ fn parse_numeric_id(raw: &str) -> Result<(bool, String, i64), String> {
     Ok((negative, digits, exponent - frac_digits.len() as i64))
 }
 
-fn format_canonical_numeric_id(negative: bool, mut digits: String, mut exp10: i64) -> Result<String, String> {
+fn format_canonical_numeric_id(
+    negative: bool,
+    mut digits: String,
+    mut exp10: i64,
+) -> Result<String, String> {
     while digits.ends_with('0') {
         digits.pop();
         exp10 += 1;

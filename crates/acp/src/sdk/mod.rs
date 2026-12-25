@@ -4,6 +4,17 @@
 
 pub mod connection;
 pub mod errors;
+pub mod types_gen;
 
 pub use connection::{Connection, MethodHandler};
 pub use errors::RequestError;
+
+pub mod helpers;
+
+#[cfg(test)]
+#[path = "types_tests.rs"]
+mod types_tests;
+
+#[cfg(test)]
+#[path = "helpers_tests.rs"]
+mod helpers_tests;
