@@ -21,7 +21,7 @@ will replace them; no real network or real TTY in tests.
 | `ui/text.go` | `ui/text.rs` | ported (no Go test file) |
 | `ui/rowalign.go` | `ui/rowalign.rs` | ported (no Go test file; exercised by scrollback tests) |
 | `ui/render.go` | `ui/render.rs` | ported (3/3 + 1/1 mermaid tests) |
-| `ui/editor.go` | `ui/editor.rs` | pending — next batch (history shim ready) |
+| `ui/editor.go` | `ui/editor.rs` | ported (13/13 tests) |
 | `ui/commands.go` | `ui/commands.rs` | pending — next batch |
 | `ui/usage.go` | `ui/usage.rs` | pending — next batch |
 | `ui/settings.go` | `ui/settings.rs` | pending — next batch |
@@ -90,10 +90,16 @@ Shims (`src/shims/`, all `pub(crate)`, each naming its Go replacement):
 8. **`Renderer.width` is stored but never read** — identical in the Go source
    (`renderer.go` lines 36/50/56 only); kept for parity with an
    `#[allow(dead_code)]`.
+9. **Editor mask is `Option<char>`** (`ui/editor.rs`): Go stores the mask as
+   a `rune` where zero means "show verbatim" (`editor.go` lines 27/45/320);
+   the Rust port uses `Option<char>` with the same semantics.
+10. **Editor history store is owned** (`ui/editor.rs`): Go passes an optional
+    `*history.History` via a variadic constructor (`editor.go` line 35); the
+    Rust port has `Editor::new` / `Editor::new_with_history`.
 
 ## Verification against Go
 
-- 38 Rust tests vs 38 Go `func Test` across the five ported test files
+- 51 Rust tests vs 51 Go `func Test` across the six ported test files
   (ledger below); no Go test skipped.
 - Goldens hit exactly: renderer sequence constants (`seqSyncStart
   \x1b[?2026h`, `seqClearScreen \x1b[2J\x1b[H\x1b[3J`, …), diffLines indices,
@@ -170,6 +176,24 @@ gate step (2026-12-25): Go `func Test` count per file vs matching Rust tests.
 |---|---|---|
 | TestRenderAssistantLinesRendersMermaidInline | render_assistant_lines_renders_mermaid_inline | P |
 
+### `ui/editor_test.go` (13 Go tests) → `ui/editor.rs` (13 Rust)
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestEditorInsertAndText | editor_insert_and_text | P |
+| TestEditorInsertStripsCarriageReturns | editor_insert_strips_carriage_returns | P |
+| TestEditorInsertCopiesInputs | editor_insert_copies_inputs | P |
+| TestEditorEmptyConcatenation | editor_empty_concatenation | P |
+| TestEditorBackspaceAndDelete | editor_backspace_and_delete | P |
+| TestEditorWordOps | editor_word_ops | P |
+| TestEditorLayoutSingleLine | editor_layout_single_line | P |
+| TestEditorLayoutWrapping | editor_layout_wrapping | P |
+| TestEditorLayoutPlaceholder | editor_layout_placeholder | P |
+| TestEditorVerticalMovement | editor_vertical_movement | P |
+| TestEditorHistory | editor_history | P |
+| TestEditorPersistentHistory (tempdir; Go `t.TempDir` → `tempfile::tempdir`) | editor_persistent_history | A |
+| TestEditorHistoryDeduplicates | editor_history_deduplicates | P |
+
 ### Not test cases
 
 | Go | Rust | Status |
@@ -189,18 +213,20 @@ gate step (2026-12-25): Go `func Test` count per file vs matching Rust tests.
 | `ui/autocomplete.go` (+ test) | completion package not ported | — |
 | `ui/elicitation.go` (+ test) | elicitform package not ported | — |
 | `ui/writefile.go`, `toolstate.go`, `tool_test.go`, `transform_test.go` | follow `tool.go`/`transcript.go` | — |
-| `ui/editor.go` (+ `editor_test.go`) | none — next batch | history shim ready; test uses explicit temp dirs |
+| `ui/editor.go` (+ `editor_test.go`) | done — batch 3 (`ui/editor.rs`, 13 tests) | history shim used; test uses `tempfile::tempdir` |
 | `ui/commands.go`, `usage.go`, `settings.go`, `status.go` (+ tests) | none — next batch | status needs toolcommon+path shims (ready) |
 | `ui/terminal.go` (+ `terminal_test.go`, `terminal_unix_test.go`) | none — next batch | crossterm 0.28 approved; pty tests behind a trait, no real TTY |
 | `ui/doc.go` boundary source-scan test | none — planned with next batch | — |
 
 ## Validation status
 
-- `cargo test -p ruagent-leantui`: 38 passed / 0 failed.
+- `cargo test -p ruagent-leantui`: 51 passed / 0 failed.
 - `cargo clippy -p ruagent-leantui --all-targets --no-deps -- -D warnings`: exit 0,
   0 warnings for this crate (the 11 `ruagent-tui` warnings are pre-existing in
   that crate and excluded by `--no-deps`).
 - `cargo check -p ruagent-leantui --all-targets`: clean.
 - Pushed by coordinator: `f674431` (batch 1: manifest, lib.rs, shims,
-  `ui/{keys,renderer,style,text,rowalign}` + Cargo.lock).
-- Batch 2 (this ledger + `ui/render.rs` + scrollback tests) ready to push.
+  `ui/{keys,renderer,style,text,rowalign}` + Cargo.lock), `ac99d3a`
+  (batch 2: `ui/render.rs` + scrollback tests + this ledger).
+- Batch 3 (this ledger update + `ui/editor.rs` + `tempfile` dev-dependency)
+  ready to push.

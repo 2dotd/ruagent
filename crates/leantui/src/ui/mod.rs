@@ -6,6 +6,7 @@
 //! structurally here: `ruagent-leantui` does not depend on any runtime or
 //! app crate (see `crates/leantui/Cargo.toml`).
 
+pub mod editor;
 pub mod keys;
 pub mod render;
 pub mod renderer;

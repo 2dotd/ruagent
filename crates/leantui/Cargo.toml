@@ -22,3 +22,7 @@ crossterm = "0.28"
 unicode-width = "0.1"
 # OSC 52 clipboard encoding (shims/ansi.rs).
 base64 = "0.22"
+
+[dev-dependencies]
+# Editor history tests need isolated directories (Go: t.TempDir()).
+tempfile.workspace = true
