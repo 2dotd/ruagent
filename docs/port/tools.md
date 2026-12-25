@@ -138,7 +138,7 @@ scoped_permission_pattern, always_allow_label, shadowed_ask_patterns}`.
 | builtin think, todo, memory, userprompt, transfertask, handoff, calculator, datetime, random, environment, file, structuredoutput, sessioncontext | `tools::builtin::<pkg>` | W3 |
 | builtin filesystem, shell (+script_shell, askpass, processgroup), fetch, git, backgroundjobs, tasks, scheduler, webhook, openurl, openapi, api | `tools::builtin::<pkg>` | W4 |
 | builtin lsp, skills, plan, deferred | `tools::builtin::<pkg>` | W5 |
-| local `safety`/`fsx`/`path` subsets | `tools::support` | temporary until `crates/support` publishes |
+| local `safety`/`fsx`/`ignore` subsets; `path` + `shellpath` re-exports | `tools::support` | `path`/`shellpath` ✅ re-exported from `ruagent_support` (DEDUPE); rest provisional |
 
 ## Patterns and their Rust mapping
 
@@ -175,6 +175,13 @@ scoped_permission_pattern, always_allow_label, shadowed_ask_patterns}`.
    crate reserves them.
 7. **`decode_result_meta`** takes `Option<&Value>`; Go's in-process typed values
    are covered by integral-float normalisation (Go marshals `float64(3)` as `3`).
+8. **`expand_env` shell special vars**: the canonical `ruagent_support::path::
+   expand_env` leaves `$*`, `$#`, `$@`, `$!`, `$?`, `$-` literal, while Go
+   `os.Expand` maps them through the environment (normally `""`; verified
+   against Go 1.26 `isShellSpecialVar` = `*#$@!?-0-9`). `pkg/path` tests never
+   exercise special vars and the canonical behaviour is pinned by
+   `support::path::tests`, so `tools::support::path` adopts the canonical
+   re-export instead of keeping the local Go-faithful copy (DEDUPE 2026-12-26).
 
 ## Test ledger
 
@@ -200,6 +207,11 @@ Status: ✅ ported · 🟡 adapted · ⏭ skipped (reason) · ⏳ pending wave.
 | `grant_test.go` (3) | `permissions::tests::{build_permission_pattern_rows, always_allow_label_rows, scoped_permission_pattern_rows}` | ✅ |
 | `ask_shadow_test.go` (3) | `permissions::tests::shadowed_ask_*` | ✅ |
 | `agentsignore_test.go` (7) | `permissions::tests::from_agents_ignore_*`, `permission_globs_for_rows` | ✅ |
+| `pkg/path/expand_test.go` (4: `TestExpandPath` 14 rows, `TestExpandEnvRefs` 7, `TestExpandEnvRefsLogsUnset`, `TestExpandWorkingDir`) | `support::path::tests::{expand_path_cases, expand_env_refs_cases, expand_working_dir_cases}` (+ extra `expand_env_handles_unicode_and_lone_dollar`) | 🟡 `TestExpandEnvRefsLogsUnset` ⏭ (asserts slog output; no tracing subscriber in tests) |
+| `pkg/path/home_test.go` (1: `TestExpandHomeDir`, 11 rows) | `support::path::tests::expand_home_dir_cases` (11 rows) | ✅ |
+| `pkg/path/path_test.go` (2: `TestValidatePathInDirectory` 9 rows, `TestValidatePathInDirectoryWithoutAllowedDir` 8) | `support::path::tests::{validate_path_in_directory_cases, validate_path_in_directory_without_allowed_dir}` + tools-side `support::path::tests::validate_rows` | ✅ |
+| `pkg/path/display_test.go` (4: `TestRelativeTo`, `TestShortenHomeUsesPlatformNativeHome`, `TestShortenHomeDir`, `TestIsWithin`) | `support::path::tests::{relative_to_cases, shorten_home_uses_platform_native_home, shorten_home_dir_cases, is_within_cases}` | ✅ |
+| tools-side `support::path` re-export smoke | `tools::support::path::tests::{validate_rows, expand_env_rows, expand_path_home}` (3; `clean_cases` dropped with the local `/`-only `clean`) | ✅ |
 | `startable*_test.go`, `runnable*_test.go`, `start_coordinator_test.go`, `disposal*_test.go`, `stop_result_test.go` | — | ⏳ W2 |
 | `toon_test.go`, `workingdir_test.go` | — | ⏳ W2 |
 | builtin/** | — | ⏳ W3–W5 |

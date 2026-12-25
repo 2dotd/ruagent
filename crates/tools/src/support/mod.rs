@@ -1,8 +1,7 @@
 //! Local subsets of leaf utilities owned by `crates/support`.
-//! `shellpath` re-exports `ruagent_support::shellpath`. `path` stays a local
-//! copy: it cleans paths lexically with `/` on every OS, while
-//! `ruagent_support::path` follows Go `filepath` (native separators), so a
-//! switch changes tool output and test expectations on Windows.
+//! `shellpath` and `path` re-export `ruagent_support::{shellpath, path}`;
+//! see `path.rs` for the one documented `expand_env` deviation from Go
+//! `os.ExpandEnv` (shell special variables stay literal).
 
 pub mod fsx;
 pub mod glob;

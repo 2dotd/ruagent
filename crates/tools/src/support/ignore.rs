@@ -344,6 +344,13 @@ mod tests {
         std::fs::create_dir_all(d.path().join("sub")).unwrap();
         std::fs::write(d.path().join("sub").join(".gitignore"), "local.txt\n!keep.log\n").unwrap();
         std::fs::create_dir(d.path().join("build")).unwrap();
+        // Create every queried file first, as the Go tests do: ShouldIgnore
+        // only resolves symlinks for existing paths, and macOS tempdirs sit
+        // under the `/var` -> `/private/var` symlink, so a missing file
+        // keeps the unresolved prefix and falls outside the repo root.
+        std::fs::write(d.path().join("a.log"), "").unwrap();
+        std::fs::write(d.path().join("sub").join("local.txt"), "").unwrap();
+        std::fs::write(d.path().join("sub").join("keep.log"), "").unwrap();
         let m = VcsMatcher::build(d.path()).unwrap();
         assert!(m.should_ignore(&d.path().join("a.log")));
         assert!(m.should_ignore(&d.path().join("build")));
