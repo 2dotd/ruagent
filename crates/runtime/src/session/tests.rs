@@ -4,7 +4,7 @@
 use super::*;
 use crate::agent::Agent;
 use pretty_assertions::assert_eq;
-use ruagent_core::chat::{MessageImageUrl, MessagePart};
+use ruagent_core::chat::{Document, DocumentSource, MessageImageUrl, MessagePart};
 
 fn cm(role: MessageRole, content: &str) -> ChatMessage {
     ChatMessage::new(role, content)
@@ -98,6 +98,14 @@ fn get_messages_with_summary() {
         ua[0].content,
         "Session Summary: This is a summary of the conversation so far"
     );
+    // Go TestSummaryMessageContentMatchesGetMessages: the output must contain
+    // the exact SummaryMessageContent string.
+    assert!(
+        msgs.iter().any(|m| m.role == MessageRole::User
+            && m.content
+                == summary_message_content("This is a summary of the conversation so far")),
+        "GetMessages output must contain the exact SummaryMessageContent string"
+    );
 }
 
 #[test]
@@ -178,6 +186,48 @@ fn get_messages_cache_control_with_summary_and_extras() {
     assert_eq!(msgs[1].content, extra.content);
     assert!(!extra.cache_control, "caller's message not mutated");
     assert!(!msgs[2].cache_control, "summary is not cache-controlled");
+}
+
+// Go TestGetMessages_ExtrasAreTurnScoped (session_test.go): only the extras
+// are turn-scoped, agent instructions stay stable, and the caller's messages
+// are not mutated.
+#[test]
+fn get_messages_extras_are_turn_scoped() {
+    let a = Agent::new("root", "instructions");
+    let mut s = Session::new();
+    add(&mut s, cm(MessageRole::User, "hi"));
+    let extras = vec![
+        ChatMessage::system("env"),
+        ChatMessage::system("date"),
+    ];
+    let messages = s.get_messages_with_extras(&a, &extras);
+    let scoped: Vec<&str> = messages
+        .iter()
+        .filter(|m| m.turn_scoped)
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(scoped, vec!["env", "date"], "only the extras are turn-scoped");
+    assert!(!messages[0].turn_scoped, "agent instructions stay stable");
+    for extra in &extras {
+        assert!(!extra.turn_scoped, "the caller's messages are not mutated");
+    }
+}
+
+// Go addMessageLocked clears TurnScoped/Unstored alongside CacheControl.
+#[test]
+fn add_message_strips_request_assembly_marks() {
+    let mut s = Session::new();
+    s.add_message(Message {
+        message: ChatMessage {
+            turn_scoped: true,
+            unstored: true,
+            ..cm(MessageRole::User, "hello")
+        },
+        ..Default::default()
+    });
+    let m = s.messages[0].message.as_ref().unwrap();
+    assert!(!m.message.turn_scoped, "transcripts never carry turn marks");
+    assert!(!m.message.unstored);
 }
 
 #[test]
@@ -795,6 +845,283 @@ fn cap_syncs_multi_content_duplicate() {
     assert_eq!(
         m.multi_content[0].text, m.content,
         "duplicate rewritten in lockstep"
+    );
+}
+
+fn stored_tool_message(s: &Session, id: &str) -> ChatMessage {
+    s.messages
+        .iter()
+        .filter_map(|i| i.message.as_ref())
+        .find(|m| m.message.tool_call_id == id)
+        .unwrap()
+        .message
+        .clone()
+}
+
+fn text_part(text: &str) -> MessagePart {
+    MessagePart {
+        kind: Some(MessagePartType::Text),
+        text: text.to_string(),
+        image_url: None,
+        file: None,
+        document: None,
+    }
+}
+
+fn image_part() -> MessagePart {
+    MessagePart {
+        kind: Some(MessagePartType::ImageUrl),
+        text: String::new(),
+        image_url: Some(MessageImageUrl {
+            url: "data:image/png;base64,aGk=".into(),
+            detail: None,
+        }),
+        file: None,
+        document: None,
+    }
+}
+
+fn document_part(name: &str, mime: &str, inline_text: String, inline_data: Vec<u8>) -> MessagePart {
+    MessagePart {
+        kind: Some(MessagePartType::Document),
+        text: String::new(),
+        image_url: None,
+        file: None,
+        document: Some(Document {
+            name: name.into(),
+            mime_type: mime.into(),
+            size: inline_text.len() as i64,
+            source: DocumentSource {
+                inline_text,
+                inline_data,
+                ..Default::default()
+            },
+        }),
+    }
+}
+
+/// Go `toolResultTextTokens` (add_message_tool_result_cap_test.go): the
+/// aggregate token estimate the cap tests assert against.
+fn tool_result_text_tokens(m: &ChatMessage) -> usize {
+    let mut total = m.content.len();
+    let mut dup_seen = false;
+    for p in &m.multi_content {
+        match p.kind {
+            Some(MessagePartType::Text) => {
+                if !dup_seen && p.text == m.content {
+                    dup_seen = true;
+                } else {
+                    total += p.text.len();
+                }
+            }
+            Some(MessagePartType::Document) => {
+                if let Some(d) = &p.document {
+                    total += d.source.inline_text.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    total / 4
+}
+
+// Go TestAddMessageMaxToolResultTokensSyncsMultiContentText
+// (add_message_tool_result_cap_test.go).
+#[test]
+fn add_message_max_tool_result_tokens_syncs_multi_content_text() {
+    let big = "x".repeat(100_000);
+    let mut s = Session::new().with_max_tool_result_tokens(100);
+    let mut m = ChatMessage::tool_result("tc", big.clone(), false);
+    m.multi_content = vec![text_part(&big), image_part()];
+    add(&mut s, m);
+
+    let got = stored_tool_message(&s, "tc");
+    assert_eq!(got.multi_content.len(), 2);
+    assert_eq!(got.multi_content[0].kind, Some(MessagePartType::Text));
+    assert_eq!(
+        got.multi_content[0].text, got.content,
+        "text part must stay in sync with Content"
+    );
+    assert!(got.multi_content[0].text.contains(TOOL_RESULT_TRUNCATION_MARKER));
+    assert_eq!(
+        got.multi_content[1].kind,
+        Some(MessagePartType::ImageUrl),
+        "non-text parts must be untouched"
+    );
+}
+
+// Go TestAddMessageMaxToolResultTokensSyncsOneDuplicateAndBoundsIdenticalExtraText
+// (add_message_tool_result_cap_test.go).
+#[test]
+fn add_message_max_tool_result_tokens_syncs_one_duplicate_and_bounds_identical_extra_text() {
+    let big = "x".repeat(100_000);
+    let mut s = Session::new().with_max_tool_result_tokens(100);
+    let mut m = ChatMessage::tool_result("tc", big.clone(), false);
+    m.multi_content = vec![text_part(&big), text_part(&big)];
+    add(&mut s, m);
+
+    let got = stored_tool_message(&s, "tc");
+    assert_eq!(got.multi_content.len(), 2);
+    assert_eq!(
+        got.multi_content[0].text, got.content,
+        "first matching text part must stay in sync with Content"
+    );
+    assert!(
+        got.multi_content[1].text.is_empty(),
+        "distinct identical text must still consume the exhausted budget"
+    );
+    assert!(tool_result_text_tokens(&got) <= 100);
+}
+
+// Go TestAddMessageMaxToolResultTokensCapsInlineTextDocument
+// (add_message_tool_result_cap_test.go).
+#[test]
+fn add_message_max_tool_result_tokens_caps_inline_text_document() {
+    let content = "short tool output";
+    let doc_text = "€".repeat(50_000);
+    let mut s = Session::new().with_max_tool_result_tokens(100);
+    let mut m = ChatMessage::tool_result("tc", content, false);
+    m.multi_content = vec![
+        text_part(content),
+        document_part("big.md", "text/markdown", doc_text, Vec::new()),
+        document_part("blob.pdf", "application/pdf", String::new(), b"PDFDATA".to_vec()),
+    ];
+    add(&mut s, m);
+
+    let got = stored_tool_message(&s, "tc");
+    assert_eq!(got.content, content, "content within budget must stay intact");
+    assert_eq!(got.multi_content.len(), 3);
+
+    let doc = got.multi_content[1].document.as_ref().unwrap();
+    assert_eq!(doc.name, "big.md", "document metadata must be preserved");
+    assert_eq!(doc.mime_type, "text/markdown", "document metadata must be preserved");
+    assert!(doc.source.inline_text.contains(TOOL_RESULT_TRUNCATION_MARKER));
+    // String guarantees valid UTF-8 (Go: utf8.ValidString).
+    assert_eq!(
+        doc.size as usize,
+        doc.source.inline_text.len(),
+        "size must track the kept text"
+    );
+
+    let binary = got.multi_content[2].document.as_ref().unwrap();
+    assert_eq!(
+        binary.source.inline_data, b"PDFDATA",
+        "binary documents must be untouched"
+    );
+
+    assert!(tool_result_text_tokens(&got) <= 100);
+}
+
+// Go TestAddMessageMaxToolResultTokensDoesNotMutateCallerDocument
+// (add_message_tool_result_cap_test.go). Adapted: Rust messages are owned
+// values, so Go's NotSame pointer check has no counterpart — the cap must
+// still copy-on-write and track Size, and the caller's document value must
+// come out untouched.
+#[test]
+fn add_message_max_tool_result_tokens_does_not_mutate_caller_document() {
+    let doc_text = "d".repeat(100_000);
+    let caller_doc = Document {
+        name: "big.md".into(),
+        mime_type: "text/markdown".into(),
+        size: doc_text.len() as i64,
+        source: DocumentSource {
+            inline_text: doc_text.clone(),
+            ..Default::default()
+        },
+    };
+    let mut s = Session::new().with_max_tool_result_tokens(100);
+    let mut m = ChatMessage::tool_result("tc", "short tool output", false);
+    m.multi_content = vec![
+        text_part("short tool output"),
+        MessagePart {
+            kind: Some(MessagePartType::Document),
+            text: String::new(),
+            image_url: None,
+            file: None,
+            document: Some(caller_doc.clone()),
+        },
+    ];
+    add(&mut s, m);
+
+    let got = stored_tool_message(&s, "tc");
+    assert_eq!(got.multi_content.len(), 2);
+    let stored = got.multi_content[1].document.as_ref().unwrap();
+    assert!(stored.source.inline_text.contains(TOOL_RESULT_TRUNCATION_MARKER));
+    assert!(stored.source.inline_text.len() < doc_text.len());
+    assert_eq!(
+        stored.size as usize,
+        stored.source.inline_text.len(),
+        "stored size must track the kept text"
+    );
+    assert_eq!(
+        caller_doc.source.inline_text, doc_text,
+        "caller's document text must stay untouched"
+    );
+}
+
+// Go TestAddMessageMaxToolResultTokensBoundsAggregateAcrossDocuments
+// (add_message_tool_result_cap_test.go).
+#[test]
+fn add_message_max_tool_result_tokens_bounds_aggregate_across_documents() {
+    let big = "x".repeat(100_000);
+    let content = "c".repeat(100);
+    let mut parts = vec![text_part(&content)];
+    for i in 0..6 {
+        parts.push(document_part(
+            &format!("doc-{i}.txt"),
+            "text/plain",
+            big.clone(),
+            Vec::new(),
+        ));
+    }
+    parts.push(image_part());
+    let mut s = Session::new().with_max_tool_result_tokens(100);
+    let mut m = ChatMessage::tool_result("tc", content.clone(), false);
+    m.multi_content = parts;
+    add(&mut s, m);
+
+    let got = stored_tool_message(&s, "tc");
+    assert!(
+        tool_result_text_tokens(&got) <= 100,
+        "aggregate must never exceed the per-result cap"
+    );
+    assert_eq!(got.content, content, "content within budget must stay intact");
+
+    assert_eq!(got.multi_content.len(), 8, "text + 6 documents + image");
+    assert_eq!(
+        got.multi_content[0].text, got.content,
+        "duplicate text part must stay in sync"
+    );
+    for i in 1..=6 {
+        let doc = got.multi_content[i].document.as_ref().unwrap();
+        assert_eq!(doc.name, format!("doc-{}.txt", i - 1), "document metadata must be preserved");
+        assert_eq!(doc.mime_type, "text/plain", "document metadata must be preserved");
+        assert!(doc.source.inline_text.len() < big.len());
+    }
+    assert!(
+        got.multi_content[1]
+            .document
+            .as_ref()
+            .unwrap()
+            .source
+            .inline_text
+            .contains(TOOL_RESULT_TRUNCATION_MARKER),
+        "first document gets the budget left over from content"
+    );
+    assert!(
+        got.multi_content[6]
+            .document
+            .as_ref()
+            .unwrap()
+            .source
+            .inline_text
+            .is_empty(),
+        "documents past an exhausted budget keep metadata but no text"
+    );
+    assert_eq!(
+        got.multi_content[7].kind,
+        Some(MessagePartType::ImageUrl),
+        "non-text parts must be untouched"
     );
 }
 

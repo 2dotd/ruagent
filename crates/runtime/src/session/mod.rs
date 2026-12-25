@@ -462,7 +462,12 @@ impl Session {
             msg.message.message_id = uuid::Uuid::new_v4().to_string();
         }
         cap_tool_result_content(&mut msg.message, self.max_tool_result_tokens);
+        // Go addMessageLocked: transcripts never carry request-assembly
+        // marks; one slipping in (e.g. echoed back by an API client) would
+        // resurface on every future prompt assembly.
         msg.message.cache_control = false;
+        msg.message.turn_scoped = false;
+        msg.message.unstored = false;
         self.messages.push(Item::message(msg));
         self.messages.len() - 1
     }
@@ -760,7 +765,14 @@ impl Session {
 
         if !extra.is_empty() {
             let from = messages.len();
-            messages.extend(extra.iter().cloned());
+            // Go getMessages: copies of caller-supplied transient extras are
+            // marked TurnScoped so a provider can keep them out of the cached
+            // prefix; the caller's messages are left untouched.
+            for e in extra {
+                let mut c = e.clone();
+                c.turn_scoped = true;
+                messages.push(c);
+            }
             mark_last_cache_control(&mut messages[from..]);
         }
         if let Some(li) = last {
@@ -1004,12 +1016,19 @@ fn tool_result_textual_bytes(m: &ChatMessage) -> usize {
             } else {
                 total += p.text.len();
             }
+        } else if p.kind == Some(MessagePartType::Document) {
+            // Go toolResultTextualBytes: inline document text shares the cap.
+            if let Some(d) = &p.document {
+                total += d.source.inline_text.len();
+            }
         }
     }
     total
 }
 
-/// Go `capToolResultContent` (document parts not modelled in core).
+/// Go `capToolResultContent` including the inline-document branch: document
+/// text is charged against the same byte budget and capped copy-on-write so a
+/// document shared with the caller is never mutated behind its back.
 pub fn cap_tool_result_content(m: &mut ChatMessage, max_tokens: i32) {
     if max_tokens <= 0 || m.role != MessageRole::Tool {
         return;
@@ -1023,6 +1042,23 @@ pub fn cap_tool_result_content(m: &mut ChatMessage, max_tokens: i32) {
     let mut remaining = (max_tokens * 4).saturating_sub(m.content.len());
     let mut synced = false;
     for p in &mut m.multi_content {
+        if p.kind == Some(MessagePartType::Document) {
+            let Some(doc) = p.document.clone() else {
+                continue;
+            };
+            if doc.source.inline_text.is_empty() {
+                continue;
+            }
+            let kept = truncate_middle_out_bytes(&doc.source.inline_text, remaining);
+            remaining = remaining.saturating_sub(kept.len());
+            if kept != doc.source.inline_text {
+                let mut doc = doc;
+                doc.source.inline_text = kept;
+                doc.size = doc.source.inline_text.len() as i64;
+                p.document = Some(doc);
+            }
+            continue;
+        }
         if !is_text_part(p.kind) {
             continue;
         }

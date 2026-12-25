@@ -101,7 +101,7 @@ Error texts: `ERR_UNSUPPORTED` "operation not supported by this runtime", "steer
 - Cancellation during a tool batch: like Go, the stream's reason stays the last turn's ("continue") because the loop exits at the next cancellation check.
 - **clippy/fmt**: `cargo clippy -p ruagent-runtime --all-targets` is clean for every file touched by the session-title wave; pre-existing warnings remain in `modelpicker.rs`, `runtime/event.rs`, `runtime/fallback.rs`, `toolexec/permissions.rs`, `testutil.rs` (and one pre-existing `MutexGuard`-across-await in `sessiontitle.rs` tests).
 
-## Test ledger (297 passing)
+## Test ledger (304 passing)
 
 Gate rule (coordinator): for every ported Go `_test.go`, count the `func Test`s
 (and table subcases) and list the matching Rust tests below; a module with
@@ -110,7 +110,7 @@ fewer tests than Go is not done.
 | Go test file | Rust | Status |
 |---|---|---|
 | compaction_test.go | compaction/tests.rs (24) | ported (document-text case skipped) |
-| session_test.go, truncate_test.go, add_message_tool_result_cap_test.go | session/tests.rs | ported (attached-files test made OS-aware); + model-state primitives (snapshot independence, override delete/history, ReplaceModelState) |
+| session_test.go, truncate_test.go, add_message_tool_result_cap_test.go | session/tests.rs | see "Session test parity" below for the full audit; + model-state primitives (snapshot independence, override delete/history, ReplaceModelState) |
 | title_test.go, branch_test.go | session/title.rs (8), session/branch.rs (8) | ported; recall-skip case deferred (no `Recall` field in core) |
 | session safety_policy_test.go (15 `func Test`s) | session/safety.rs (17 = 15 1:1 + 2 extra) | 1:1: `safety_policy_is_valid`, `safety_policy_normalize`, `min_safety_policy` (20 table cases), `with_safety_policy_syncs_tools_approved`, `with_tools_approved_backfills_safety_policy`, `get_safety_policy`, `set_safety_policy_mid_session`, `set_safety_policy_empty_resets_to_legacy_default`, `with_safety_policy_empty_is_no_op`, `toggle_yolo_restores_prior_mode`, `toggle_yolo_restores_restricted`, `toggle_yolo_legacy_round_trip`, `toggle_yolo_legacy_tools_approved_session`, `toggle_yolo_explicit_set_clears_memory`, `toggle_yolo_involution`; extra: `serde_uses_go_strings`, `append_permission_allow_dedupes`. Fixed `with_safety_policy` to no-op on Legacy/empty, matching Go `WithSafetyPolicy("")` (was overwriting the --yolo backfill). |
 | store_test.go, store_memory_test.go (core cases) | session/store.rs | partial: + title ownership/refinement suite (both stores), migration-034 legacy freeze (+ freeze-once gate), origin roundtrip/`get_session_by_origin`, agent-model-overrides trio; see "Store test parity" below for the `store_*_test.go` audit |
@@ -162,6 +162,22 @@ Gate counts (Go `func Test` per file → matching Rust tests in `store.rs` `mod 
 Production fixes landed with this wave (mgr-d decision 2026-12-26): **B2** `persist_compaction` upserts a missing session row and persists the canonical resulting cost (Go `applyCompaction`/snapshot INSERT … ON CONFLICT tokens+cost); **B3** SQLite `update_session` rejects origin reclassification (`ErrOriginMismatch`); **B4** InMemory `add_session` normalizes imported prompt identities (`withPromptID` UUID, on the stored copy); **B5** `upsert_meta` persists `Session.parent_id` when no explicit parent row is given (Go `addSessionTx`).
 
 **B1 DEFERRED to `qw-d1`** (`add_sub_session` lacks Go `saveSubSessionTx` semantics): (a) no `WHERE NOT EXISTS` dedupe of the parent's subsession reference → repeated/concurrent completions duplicate items; (b) no origin/parent conflict checks (`ErrOriginMismatch`/`ErrAlreadyExists`); (c) no `validateSubSessionItems` → a stale snapshot can erase newer stored history; (d) caller's `ParentID` not set after a successful link (Go sets it post-commit). Blocks: `TestSQLiteAddSubSessionExistingRow`, `…NestedExistingRows`, `…RejectsConflictingRow`, `…ConcurrentCompletion`, `…RejectsIncompleteSnapshot`. Port from `docker-agent/pkg/session/store.go` `AddSubSession`/`saveSubSessionTx`/`validateSubSessionItems`/`subSessionItemKey`.
+
+## Session test parity (`pkg/session/{session,truncate,add_message_tool_result_cap}_test.go` → `session/tests.rs`)
+
+Gate counts (Go `func Test` per file → matching Rust tests; `session/tests.rs` now 43 tests):
+
+| Go file (func Tests) | Rust tests | Status |
+|---|---|---|
+| session_test.go (23) | `new_generates_v4_uuid`, `trim_messages_with_tool_calls_never_orphans`, `get_messages_with_tool_calls_balanced`, `get_messages_with_summary` (also Go `TestSummaryMessageContentMatchesGetMessages`: exact `summary_message_content` assertion added), `last_summary_most_recent_wins` (also the non-empty half of Go `TestGetMessagesAndLastSummary`), `get_messages_and_last_summary_empty` (empty half), `get_messages_instructions_are_cache_controlled`, `add_message_strips_cache_control` (+ `add_message_strips_request_assembly_marks` for Go `addMessageLocked`'s TurnScoped/Unstored clearing), `get_messages_extras_are_turn_scoped` (Go `TestGetMessages_ExtrasAreTurnScoped`), `get_messages_cache_control_with_summary_and_extras`, `get_last_user_messages`, `message_unmarshal_agent_name_compat`, `sanitize_tool_calls_cases` (+ `sanitize_drops_orphan_and_duplicate_results`), `get_messages_sanitizes_orphaned_tool_calls`, `transfer_task_prompt_excludes_parents`, `normalize_message_content_table`, `compaction_input_cases`, `embedded_sub_session_cost`, `get_all_errors_in_item_order`, `usage_only_does_not_consume_history_limit` | 21/23 ported; deferred: `TestEvalCriteriaUnmarshalJSON` (**B7**, mgr-d: `EvalCriteria` type absent from Rust) and `TestGetMessages_CacheControl` (tool-set instructions not wired into invariant system messages — documented deviation `session/mod.rs:11-12`; the cache-control marking itself is covered by `get_messages_instructions_are_cache_controlled` + `get_messages_cache_control_with_summary_and_extras`) |
+| truncate_test.go (2) | `approximate_tokens_table` (Go `TestApproximateTokens`), `truncate_old_tool_content_cases` (Go `TestTruncateOldToolContent`, + integration `get_messages_max_old_tool_call_tokens`) | 2/2 ported |
+| add_message_tool_result_cap_test.go (16) | tests 1–7 → `add_message_tool_result_cap_cases` (default-preserved, negative-disables, caps-at-ingestion, keeps-head-and-tail, boundary-unchanged, preserves-UTF8, non-tool-untouched); 8 → `add_message_max_tool_result_tokens_syncs_multi_content_text`; 9 → `add_message_max_tool_result_tokens_syncs_one_duplicate_and_bounds_identical_extra_text`; 10 → `add_message_max_tool_result_tokens_caps_inline_text_document`; 11 → `add_message_max_tool_result_tokens_does_not_mutate_caller_document` (adapted: Go's `NotSame` pointer check has no counterpart — Rust messages are owned values); 12 → `add_message_max_tool_result_tokens_bounds_aggregate_across_documents`; 13–16 → `truncate_middle_out_tiny_caps`, `truncate_middle_out_never_grows_short_input`, `truncate_middle_out_full_marker_when_budget_allows`, `truncate_middle_out_compact_fallback`; extra `cap_syncs_multi_content_duplicate` | 16/16 ported |
+
+Production fixes landed with this wave:
+
+- **B6** (mgr-d approved): `cap_tool_result_content` + `tool_result_textual_bytes` now model Go's inline-document handling — document `InlineText` counts toward the aggregate byte budget, is middle-out capped, copy-on-write (caller's document never mutated), and `Size` tracks the kept text (Go `capToolResultContent`, session.go).
+- **B8a**: `Session::add_message` clears `turn_scoped` + `unstored` alongside `cache_control` (Go `addMessageLocked`: transcripts never carry request-assembly marks).
+- **B8b**: `get_messages_and_last_summary` marks copies of caller-supplied extras `turn_scoped = true` (Go `getMessages`, session.go:2773-2780); the caller's messages stay untouched.
 
 ## Skipped Go runtime tests (and why)
 
