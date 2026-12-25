@@ -29,8 +29,12 @@ rmcp = { version = "3.17.0", default-features = false, features = [
 ] }
 base64 = "0.22"
 url = "2"
-# Same major as rmcp's transport client.
-reqwest = { version = "0.13", default-features = false }
+# Same major as rmcp's transport client. `cookies` powers the sticky-session
+# jar on the remote client (Go `createHTTPClient` attaches a cookie jar).
+reqwest = { version = "0.13", default-features = false, features = ["cookies"] }
+# Same version rmcp's streamable-HTTP client uses; needed to name the SSE
+# event type in the `StreamableHttpClient` wrapper implementation.
+sse-stream = "0.2"
 
 [dev-dependencies]
 pretty_assertions.workspace = true
@@ -49,6 +53,8 @@ rmcp = { version = "3.17.0", default-features = false, features = [
 ] }
 axum = "0.8"
 wiremock = "0.6"
+# Deterministic mtimes for the gateway temp-file sweep age-boundary test.
+filetime = "0.2"
 tokio = { workspace = true, features = ["test-util"] }
 
 [[example]]

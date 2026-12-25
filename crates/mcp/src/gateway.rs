@@ -401,6 +401,70 @@ mod tests {
         assert!(sweep_stale_gateway_temp_files(&d.path().join("missing"), 1, SystemTime::now(), STALE_TEMP_FILE_AGE).is_ok());
     }
 
+    #[test]
+    fn sweep_age_boundary() {
+        // Go TestSweepStaleGatewayTempFiles_AgeBoundary: a maxAge different
+        // from staleTempFileAge proves the parameter is honored.
+        let d = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let max_age = Duration::from_secs(3600);
+        let at_cutoff = d.path().join("mcp-secrets-99999-1");
+        let just_past = d.path().join("mcp-config-8888");
+        std::fs::write(&at_cutoff, b"x").unwrap();
+        std::fs::write(&just_past, b"x").unwrap();
+        let set_mtime = |p: &std::path::Path, t: SystemTime| {
+            filetime::set_file_mtime(p, filetime::FileTime::from_system_time(t)).unwrap();
+        };
+        set_mtime(&at_cutoff, now - max_age);
+        set_mtime(&just_past, now - max_age - Duration::from_secs(1));
+        sweep_stale_gateway_temp_files(d.path(), 4242, now, max_age).unwrap();
+        assert!(at_cutoff.exists(), "exactly maxAge old is not yet stale");
+        assert!(!just_past.exists(), "one second past maxAge is stale");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_ignores_symlinks() {
+        // Go TestSweepStaleGatewayTempFiles_IgnoresSymlinks: the link carries
+        // a sweepable stale name; only its type protects it.
+        let d = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let stale = now - STALE_TEMP_FILE_AGE - Duration::from_secs(3600);
+        let target = target_dir.path().join("target");
+        std::fs::write(&target, b"x").unwrap();
+        filetime::set_file_mtime(&target, filetime::FileTime::from_system_time(stale)).unwrap();
+        let link = d.path().join("mcp-secrets-777-x");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        sweep_stale_gateway_temp_files(d.path(), 4242, now, STALE_TEMP_FILE_AGE).unwrap();
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert!(target.exists(), "out-of-dir target must not be touched");
+    }
+
+    #[test]
+    fn write_temp_file_content_and_permissions() {
+        // Go TestWriteTempFile_ContentAndPermissions. 🔁 The temp-dir identity
+        // assertion is skipped (macOS /var ↔ /private/var symlink); tempfile
+        // places the file in std::env::temp_dir like Go's redirectTempDir.
+        let p = write_temp_file(SECRETS_FILE_PREFIX, b"KEY=value").unwrap();
+        assert!(
+            p.file_name().unwrap().to_string_lossy().starts_with(&format!(
+                "{SECRETS_FILE_PREFIX}{}-",
+                std::process::id()
+            )),
+            "{}",
+            p.display()
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), b"KEY=value");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "temp files must be 0600");
+        }
+        std::fs::remove_file(p).unwrap();
+    }
+
     #[tokio::test]
     async fn write_secrets_to_file_rows() {
         let ctx = Context::background();

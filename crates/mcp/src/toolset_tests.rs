@@ -573,6 +573,19 @@ async fn start_returns_error_when_server_unavailable() {
     }
 }
 
+// Go TestRemoteStartRetriesWhenUnavailable: the remote toolset runs the same
+// mock path as stdio — unavailable server ⇒ unavailable error, un-started.
+#[tokio::test]
+async fn remote_start_returns_error_when_unavailable() {
+    let (ts, _) = test_toolset("test-remote", failing_init(eof, 1));
+    let e = ts.start(&ctx()).await.unwrap_err();
+    assert!(is_unavailable(&e), "{e}");
+    assert!(
+        !ts.is_started(),
+        "remote toolset must not be marked as started when server is unavailable"
+    );
+}
+
 #[tokio::test]
 async fn lazy_retry_succeeds_when_binary_appears() {
     let (ts, _) = test_toolset("test-stdio", failing_init(eof, 1));

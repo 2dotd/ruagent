@@ -139,14 +139,59 @@ Legend: ✅ ported · 🔁 adapted · ⏳ pending (scope in progress) · ⏸ def
 | tools_changed_test.go | `toolset::tests::refresh_tool_cache_notifies_subscribers` | ⏳ |
 | connection_lifetime_test.go | `toolset::tests::connection_close_cancels_refreshes_and_not_newer_connection` | ⏳ |
 | mcp_race_test.go (2) | `toolset::tests::instructions_concurrent`, `supervisor_respects_context_cancellation` | ⏳ |
-| reconnect_test.go (5) | `toolset::tests::*` (StartableToolSet case waits on ru-tools `Startable` wrapper) | ⏳ |
+| reconnect_test.go (5) | `toolset::tests::*` incl. `remote_start_returns_error_when_unavailable` (Go `TestRemoteStartRetriesWhenUnavailable`, remote_test uses the same stdio mock); StartableToolSet case waits on ru-tools `Startable` wrapper | ⏳ |
 | cancellable_parent_test.go (4) | `cancellable_parent::tests::*` | ⏳ |
 | session_client_test.go, elicitation_cancellation_test.go | `session_client::tests::*` | ⏳ |
-| remote_test.go (33) | header/sanitize/cookie/private-IP/unix/env-expansion subset in `remote::tests` | ⏳ (OAuth/backoff-gate rows ⏸) |
-| gateway_test.go (10) | — | ⏸ gateway |
+| remote_test.go (33) | see per-test table below | ✅ 14 ported · ⏸ 16 (OAuth/backoff/enrich/unix/upstream) · ⏳ 1 (from-config, creator slice) |
+| gateway_test.go (10) | see per-test table below | ✅/🔁 all 10 accounted |
 | oauth_test.go, oauth_login_test.go, protected_resource_metadata_test.go, pending_oauth_test.go, tokenstore_*_test.go, keyringstore, oauthflow | — | ⏸ OAuth |
 | events*_test.go, tasks_test.go, skills_test.go, sse_body_test.go, standalone_sse_test.go | — | ⏸ experimental extensions |
 | session_remote_test.go, session_stdio_test.go | — | ⏸ session-owned connections |
+
+#### remote_test.go (33 Go tests → 14 Rust)
+
+| Go test | Rust test (`remote::tests`) | Status |
+|---|---|---|
+| TestSanitizeRemoteAddress | `sanitize_remote_address_rows` | ✅ |
+| TestSanitizeURLForLog | `sanitize_url_for_log_strips_secrets` | ✅ |
+| TestCreateHTTPClient_PersistsCookies | `create_http_client_persists_cookies` | ✅ (reqwest cookie jar; server asserts first request has no cookie, second carries `mcp_session=abc123`) |
+| TestInitialize_SurfacesServerErrorInReturnedError | `initialize_surfaces_server_error` | ✅ (rmcp parses JSON-RPC error bodies from non-2xx) |
+| TestNewRemoteToolsetWithAllowPrivateIPsPropagatesToClient | `allow_private_ips_propagates_to_client` | ✅ |
+| TestRemoteClientRejectsPrivateIPsByDefault | `rejects_private_ips_by_default` | ✅ |
+| TestRemoteClientAllowsPrivateIPsWhenConfigured | `allows_private_ips_when_configured` | 🔁 rmcp has no transport-level SSRF gate; port exercises the initialize-level check |
+| TestRemoteClientCallToolAbortsOnContextCancellation | `call_tool_aborts_on_context_cancellation` | 🔁 server observes cancellation via rmcp token or handler drop (either satisfies Go's observation) |
+| TestRemoteClientCallToolMRTRElicitation | `call_tool_mrt_elicitation` | 🔁 hand-rolled wire server: rmcp refuses `InputRequired` unless negotiated ≥2026-07-28 and the legacy `initialize` handshake can never negotiate that; Go assertions all kept (elicit×1 + exact message, tool×2, state echo, keyed `ElicitResult`, final text) |
+| TestRemoteClientHeadersWithStreamable | `custom_headers_sent_with_streamable` | ✅ (wiremock stands in for httptest) |
+| TestRemoteClientCustomHeaders | (same test) | 🔁 Go variant uses the legacy "sse" transport; header assertions covered by the streamable port |
+| TestRemoteClientNoHeaders | `no_headers_client_reaches_server` | 🔁 Go uses "sse"; port runs "streamable" + wiremock |
+| TestRemoteClientEmptyHeaders | `empty_headers_client_reaches_server` | 🔁 same deviation |
+| TestRemoteClient_ExpandsEnvHeadersPerRequest | `expands_env_headers_per_request` | ✅ (`PerRequestEnvClient` re-expands `${env.X}` per request on one live connection) |
+| TestRemoteToolset_SurvivesSubscriptionsListenRejection | `survives_subscriptions_listen_rejection` | 🔁 hand-rolled GitHub-style server; restart-channel is private so no-restart is asserted via READY state + handshakes ≤1; `listens==0` (rmcp client never sends `subscriptions/listen`, it uses the GET stream) |
+| TestBackoffGate_* (3) | — | ⏸ backoff-gate module |
+| TestEnrichConnectError_* (6) | — | ⏸ `enrichConnectError` |
+| TestInitialize_NonInteractiveCtx…, TestInitialize_OAuthDefers…, TestOAuthHTTPClientWithHeaders_* (5) | — | ⏸ OAuth wave-1b |
+| TestNewRemoteToolsetFromConfig | — | ⏳ creator.rs slice (next) |
+| TestRemoteClientUnixSocket | — | ⏸ unix:// module |
+| TestRemoteClient_ExpandsMixedEnvAndUpstream…, TestRemoteClient_ResolvesUpstreamHeader… (2) | — | ⏸ wave-4 upstream placeholders |
+
+Rust-only additions: `private_ip_classification`, `env_placeholders_expand_and_keep_unknown`,
+`unix_socket_path_strips_scheme`, `unsupported_transports_error`.
+
+#### gateway_test.go (10 Go tests → 6 Rust covering 9 + 1 Rust-only)
+
+| Go test | Rust test (`gateway::tests`) | Status |
+|---|---|---|
+| TestSweepStaleGatewayTempFiles | `sweep_removes_only_stale_foreign_files` | ✅ |
+| …_PreservesLookalikes | (same test: lookalike names `mcp-secretsX-1-a`, `unrelated`, dirs survive) | ✅ |
+| …_AgeBoundary | `sweep_age_boundary` | ✅ (mtime set via `filetime` dev-dep; cutoff not stale, +1s stale) |
+| …_MissingDirIsNoOp | (last row of `sweep_removes_only_stale_foreign_files`: missing dir ⇒ Ok) | ✅ |
+| …_IgnoresSymlinks | `sweep_ignores_symlinks` | ✅ `#[cfg(unix)]` |
+| TestWriteTempFile_ContentAndPermissions | `write_temp_file_content_and_permissions` | 🔁 temp-dir identity assertion omitted (macOS `/var`↔`/private/var`); 0600 mode + content kept |
+| TestWriteSecretsToFile | `write_secrets_to_file_rows` | ✅ (missing env + newline-in-secret error rows) |
+| TestNewGatewayToolset_ErrorLeavesNoFiles + …_DoesNotCreateFilesUntilStart | `gateway_is_inert_until_start_and_failed_start_leaves_no_files` | ✅ |
+| TestNewGatewayToolset_ConfigErrorLeavesNoFiles | — | 🔁 config is a typed `serde_json::Value`; the marshal-failure path cannot occur, the "leaves no files" invariant is covered by the row above |
+
+Rust-only addition: `parse_names` (temp-name parsing table).
 
 ### New edge-case tests (Rust only, planned)
 

@@ -1,23 +1,29 @@
 //! Port of `pkg/tools/mcp/remote.go` (streamable HTTP transport via rmcp).
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
+use futures::stream::BoxStream;
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, GetPromptRequestParams, GetPromptResult,
-    InitializeResult, Prompt, Tool,
+    CallToolRequestParams, CallToolResult, ClientJsonRpcMessage, GetPromptRequestParams,
+    GetPromptResult, InitializeResult, Prompt, Tool,
 };
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
+    StreamableHttpPostResponse, SseError,
+};
 use rmcp::transport::StreamableHttpClientTransport;
 use ruagent_core::Context;
 use ruagent_platform::environment::Provider;
 use ruagent_tools::capabilities::OAuthSuccessHandler;
 use ruagent_tools::elicitation::ElicitationHandler;
 use ruagent_tools::lifecycle;
+use sse_stream::Sse;
 
 use crate::client::{McpClient, NotificationHandler};
 use crate::session_client::SessionClient;
@@ -132,6 +138,17 @@ impl RemoteMcpClient {
         self.opts.read().unwrap().unmanaged_redirect_uri.clone()
     }
 
+    /// Go `createHTTPClient`: the cookie jar keeps sticky-session cookies set
+    /// by the server alive across every request of one connection.
+    fn create_http_client(&self) -> lifecycle::Result<reqwest::Client> {
+        reqwest::Client::builder()
+            .cookie_store(true)
+            .build()
+            .map_err(|e| {
+                lifecycle::Error::context("creating HTTP client", lifecycle::Error::foreign(e))
+            })
+    }
+
     /// Go `expandHeaders`: `${env.X}` placeholders are resolved through the
     /// toolset env provider; unresolvable ones are left as-is. Deviation: Go
     /// resolves per HTTP request (and `${headers.X}` from upstream request
@@ -165,6 +182,27 @@ impl RemoteMcpClient {
             )));
         }
         Ok(())
+    }
+
+    /// Runs the MCP handshake over `transport`, aborting on ctx cancellation.
+    async fn connect<C: StreamableHttpClient>(
+        session: &SessionClient,
+        ctx: &Context,
+        client: C,
+        config: StreamableHttpClientTransportConfig,
+    ) -> lifecycle::Result<InitializeResult> {
+        let transport = StreamableHttpClientTransport::with_client(client, config);
+        let res = tokio::select! {
+            r = session.connect(transport) => r,
+            _ = ctx.cancelled() => Err(lifecycle::Error::canceled()),
+        };
+        res.map_err(|e| {
+            if e.is(lifecycle::Sentinel::Canceled) {
+                e
+            } else {
+                lifecycle::Error::context("failed to connect to MCP server", e)
+            }
+        })
     }
 }
 
@@ -215,6 +253,114 @@ pub async fn expand_env_placeholders(ctx: &Context, value: &str, env: &dyn Provi
     out
 }
 
+/// Go `oauthHTTPClientWithHeaders`' per-request header resolution, env-only
+/// subset: `${env.X}` templates are re-expanded on *every* HTTP request of a
+/// live connection, so a value rotated in the env provider is picked up
+/// without a reconnect (Go `TestRemoteClient_ExpandsEnvHeadersPerRequest`).
+///
+/// Deviations: expansion runs against a background context (rmcp's trait
+/// carries no request context), `${headers.X}` upstream placeholders are not
+/// resolved (wave-4), and header-build failures surface as
+/// `UnexpectedServerResponse` because the error enum has no client-side
+/// variant. The response byte limits the built-in reqwest client enforces are
+/// not re-applied through this wrapper.
+#[derive(Clone)]
+struct PerRequestEnvClient {
+    inner: reqwest::Client,
+    /// Raw (unexpanded) header templates, keyed as configured.
+    templates: BTreeMap<String, String>,
+    env: Arc<dyn Provider>,
+}
+
+impl PerRequestEnvClient {
+    async fn expand_into(
+        &self,
+        headers: &mut HashMap<HeaderName, HeaderValue>,
+    ) -> Result<(), StreamableHttpError<reqwest::Error>> {
+        for (name, template) in &self.templates {
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+                StreamableHttpError::UnexpectedServerResponse(Cow::from(format!(
+                    "invalid header name {name:?}: {e}"
+                )))
+            })?;
+            let value =
+                expand_env_placeholders(&Context::background(), template, self.env.as_ref()).await;
+            let header_value = HeaderValue::from_str(&value).map_err(|e| {
+                StreamableHttpError::UnexpectedServerResponse(Cow::from(format!(
+                    "invalid value for header {name:?}: {e}"
+                )))
+            })?;
+            headers.insert(header_name, header_value);
+        }
+        Ok(())
+    }
+}
+
+impl StreamableHttpClient for PerRequestEnvClient {
+    type Error = reqwest::Error;
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        mut custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        self.expand_into(&mut custom_headers).await?;
+        <reqwest::Client as StreamableHttpClient>::post_message(
+            &self.inner,
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
+        )
+        .await
+    }
+
+    async fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_header: Option<String>,
+        mut custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<(), StreamableHttpError<Self::Error>> {
+        self.expand_into(&mut custom_headers).await?;
+        <reqwest::Client as StreamableHttpClient>::delete_session(
+            &self.inner,
+            uri,
+            session_id,
+            auth_header,
+            custom_headers,
+        )
+        .await
+    }
+
+    async fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        mut custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<
+        BoxStream<'static, Result<Sse, SseError>>,
+        StreamableHttpError<Self::Error>,
+    > {
+        self.expand_into(&mut custom_headers).await?;
+        <reqwest::Client as StreamableHttpClient>::get_stream(
+            &self.inner,
+            uri,
+            session_id,
+            last_event_id,
+            auth_header,
+            custom_headers,
+        )
+        .await
+    }
+}
+
 #[async_trait]
 impl McpClient for RemoteMcpClient {
     async fn initialize(&self, ctx: &Context) -> lifecycle::Result<InitializeResult> {
@@ -239,7 +385,7 @@ impl McpClient for RemoteMcpClient {
         }
         self.check_private_ip()?;
 
-        let mut custom = std::collections::HashMap::new();
+        let mut custom = HashMap::new();
         for (k, v) in self.expand_headers(ctx).await {
             let name = HeaderName::from_bytes(k.as_bytes())
                 .map_err(|e| lifecycle::Error::msg(format!("invalid header name {k:?}: {e}")))?;
@@ -247,22 +393,26 @@ impl McpClient for RemoteMcpClient {
                 .map_err(|e| lifecycle::Error::msg(format!("invalid value for header {k:?}: {e}")))?;
             custom.insert(name, value);
         }
-        let http = reqwest::Client::builder()
-            .build()
-            .map_err(|e| lifecycle::Error::context("creating HTTP client", lifecycle::Error::foreign(e)))?;
+        let http = self.create_http_client()?;
         let config = StreamableHttpClientTransportConfig::with_uri(self.url.as_str()).custom_headers(custom);
-        let transport = StreamableHttpClientTransport::with_client(http, config);
-        let res = tokio::select! {
-            r = self.session.connect(transport) => r,
-            _ = ctx.cancelled() => Err(lifecycle::Error::canceled()),
-        };
-        res.map_err(|e| {
-            if e.is(lifecycle::Sentinel::Canceled) {
-                e
-            } else {
-                lifecycle::Error::context("failed to connect to MCP server", e)
+        // Env-backed `${env.X}` header templates are re-expanded per request
+        // when an env provider is configured (Go per-request resolution).
+        match self.env.clone() {
+            Some(env) if !self.headers.is_empty() => {
+                Self::connect(
+                    &self.session,
+                    ctx,
+                    PerRequestEnvClient {
+                        inner: http,
+                        templates: self.headers.clone(),
+                        env,
+                    },
+                    config,
+                )
+                .await
             }
-        })
+            _ => Self::connect(&self.session, ctx, http, config).await,
+        }
     }
 
     async fn list_tools(&self, ctx: &Context) -> lifecycle::Result<Vec<Tool>> {
@@ -333,6 +483,20 @@ impl McpClient for RemoteMcpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+    use rmcp::model::{
+        CallToolResponse, ContentBlock, ListToolsResult, PaginatedRequestParams,
+        ServerCapabilities, ServerConfig,
+    };
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::ErrorData;
+    use ruagent_tools::elicitation::{
+        ElicitParams, ElicitationAction, ElicitationHandler, ElicitationResult,
+    };
+    use ruagent_tools::lifecycle::{Policy, State};
+    use serde_json::{json, Value};
 
     // Port of TestSanitizeRemoteAddress.
     #[test]
@@ -438,5 +602,762 @@ mod tests {
         assert!(!reqs.is_empty(), "server received no request");
         assert_eq!(reqs[0].headers.get("x-custom-auth").unwrap(), "custom-auth-value");
         assert_eq!(reqs[0].headers.get("authorization").unwrap(), "Bearer t0k");
+    }
+
+    // ---- e2e test support (Go uses httptest + gomcp.NewStreamableHTTPHandler) ----
+
+    /// Go `mutableEnvProvider`: values can change between two requests on the
+    /// same live connection.
+    #[derive(Default)]
+    struct MutableEnv {
+        vals: RwLock<BTreeMap<String, String>>,
+    }
+
+    impl MutableEnv {
+        fn new(pairs: &[(&str, &str)]) -> Self {
+            Self {
+                vals: RwLock::new(
+                    pairs
+                        .iter()
+                        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                        .collect(),
+                ),
+            }
+        }
+        fn set(&self, k: &str, v: &str) {
+            self.vals.write().unwrap().insert(k.to_string(), v.to_string());
+        }
+    }
+
+    #[async_trait]
+    impl Provider for MutableEnv {
+        async fn get(&self, _: &Context, name: &str) -> Option<String> {
+            self.vals.read().unwrap().get(name).cloned()
+        }
+    }
+
+    /// Binds an ephemeral loopback port and serves `app` for the test's
+    /// lifetime (dropped when the test runtime shuts down).
+    async fn spawn_router(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://127.0.0.1:{}/mcp", addr.port())
+    }
+
+    fn tool_def(name: &str) -> Tool {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "description": "d", "inputSchema": {"type": "object"}
+        }))
+        .unwrap()
+    }
+
+    /// A real rmcp streamable-HTTP server (session manager + default config),
+    /// mirroring Go's `gomcp.NewStreamableHTTPHandler`.
+    fn mcp_service<S>(handler: S) -> rmcp::transport::streamable_http_server::tower::StreamableHttpService<
+        S,
+        rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
+    >
+    where
+        S: rmcp::ServerHandler + Send + Clone + 'static,
+    {
+        rmcp::transport::streamable_http_server::tower::StreamableHttpService::new(
+            move || Ok(handler.clone()),
+            Arc::new(
+                rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(),
+            ),
+            rmcp::transport::streamable_http_server::tower::StreamableHttpServerConfig::default(),
+        )
+    }
+
+    // ---- Port of TestRemoteClientNoHeaders ----
+    // 🔁 Go exercises the legacy "sse" transport; rmcp 3 has no legacy SSE
+    // client, so the port runs "streamable" against wiremock and asserts the
+    // request still reaches the server with no custom headers attached.
+    #[tokio::test]
+    async fn no_headers_client_reaches_server() {
+        reaches_server_without_headers(BTreeMap::new()).await;
+    }
+
+    // ---- Port of TestRemoteClientEmptyHeaders ----
+    #[tokio::test]
+    async fn empty_headers_client_reaches_server() {
+        reaches_server_without_headers(BTreeMap::new()).await;
+    }
+
+    async fn reaches_server_without_headers(headers: BTreeMap<String, String>) {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        let c = RemoteMcpClient::new(&server.uri(), "streamable", headers, true, None);
+        // The handshake itself is expected to fail against "{}"; what matters
+        // is that the initialize request was actually sent.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            c.initialize(&Context::background()),
+        )
+        .await;
+        let reqs = server.received_requests().await.unwrap();
+        assert!(!reqs.is_empty(), "server did not receive request within timeout");
+        assert!(
+            reqs[0].headers.get("authorization").is_none(),
+            "no credentials should be attached without configuration"
+        );
+    }
+
+    // ---- Port of TestInitialize_SurfacesServerErrorInReturnedError ----
+    // A 400 carrying a JSON-RPC error body must surface the server's own
+    // explanation. Deviation: rmcp surfaces the JSON-RPC message but drops
+    // the HTTP status metadata for parseable error bodies, so only the
+    // message (not "400") is asserted.
+    #[tokio::test]
+    async fn initialize_surfaces_server_error() {
+        const MSG: &str = "App is not enabled for Slack MCP server access.";
+        let app = axum::Router::new().fallback_service(axum::routing::post(|| async {
+            axum::response::Response::builder()
+                .status(400)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(format!(
+                    r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":-32600,"message":{MSG:?}}}}}"#
+                )))
+                .unwrap()
+        }));
+        let url = spawn_router(app).await;
+        let c = RemoteMcpClient::new(&url, "streamable", BTreeMap::new(), true, None);
+        let e = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            c.initialize(&Context::background()),
+        )
+        .await
+        .expect("initialize hung")
+        .unwrap_err();
+        assert!(e.to_string().contains(MSG), "error must carry the server message: {e}");
+    }
+
+    // ---- Port of TestCreateHTTPClient_PersistsCookies ----
+    #[tokio::test]
+    async fn create_http_client_persists_cookies() {
+        #[derive(Clone)]
+        struct CookieSrv {
+            count: Arc<AtomicUsize>,
+            first_had_cookie: Arc<AtomicBool>,
+            second_saw_cookie: Arc<AtomicBool>,
+        }
+        let srv = CookieSrv {
+            count: Arc::new(AtomicUsize::new(0)),
+            first_had_cookie: Arc::new(AtomicBool::new(false)),
+            second_saw_cookie: Arc::new(AtomicBool::new(false)),
+        };
+        let expect = srv.clone();
+
+        // Serve on every method with request-count branching, recording
+        // whether each request carried the sticky-session cookie.
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let srv = srv.clone();
+            async move {
+                let n = srv.count.fetch_add(1, SeqCst) + 1;
+                let cookie = req
+                    .headers()
+                    .get("cookie")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .contains("mcp_session=abc123");
+                let mut res = axum::response::Response::builder().status(200);
+                if n == 1 {
+                    srv.first_had_cookie.store(cookie, SeqCst);
+                    res = res.header("set-cookie", "mcp_session=abc123; Path=/");
+                } else {
+                    srv.second_saw_cookie.store(cookie, SeqCst);
+                }
+                res.body(axum::body::Body::empty()).unwrap()
+            }
+        });
+        let url = spawn_router(app).await;
+
+        let c = RemoteMcpClient::new(&url, "streamable", BTreeMap::new(), true, None);
+        let http = c.create_http_client().unwrap();
+        http.get(&url).send().await.unwrap();
+        http.get(&url).send().await.unwrap();
+
+        assert_eq!(expect.count.load(SeqCst), 2, "handler should have served both requests");
+        assert!(!expect.first_had_cookie.load(SeqCst), "first request must not carry mcp_session cookie");
+        assert!(
+            expect.second_saw_cookie.load(SeqCst),
+            "subsequent request must carry mcp_session=abc123 (cookie jar must persist)"
+        );
+    }
+
+    // ---- Port of TestRemoteClientAllowsPrivateIPsWhenConfigured ----
+    // 🔁 Go drives `headerTransport` directly; rmcp has no transport-level
+    // SSRF gate, so the port exercises the initialize-level check: with
+    // allow_private_ips the loopback connection is attempted (and fails on
+    // the handshake, not on the address policy).
+    #[tokio::test]
+    async fn allows_private_ips_when_configured() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let c = RemoteMcpClient::new(&server.uri(), "streamable", BTreeMap::new(), true, None);
+        let e = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            c.initialize(&Context::background()),
+        )
+        .await
+        .expect("initialize hung against loopback")
+        .unwrap_err();
+        assert!(
+            !e.to_string().contains("private address"),
+            "allow_private_ips must lift the SSRF gate: {e}"
+        );
+    }
+
+    // ---- Port of TestNewRemoteToolsetWithAllowPrivateIPsPropagatesToClient ----
+    #[test]
+    fn allow_private_ips_propagates_to_client() {
+        let ts = crate::toolset::Toolset::new_remote(
+            "internal",
+            "https://mcp.example.com/mcp",
+            "streamable",
+            BTreeMap::new(),
+            true,
+            None,
+            None,
+        );
+        let client = ts.client().as_any().downcast_ref::<RemoteMcpClient>().unwrap();
+        assert!(client.allow_private_ips(), "allow_private_ips should be stored on remote client");
+    }
+
+    // ---- Port of TestRemoteClientCallToolAbortsOnContextCancellation ----
+    /// Server whose `hang` tool blocks until the request is cancelled or the
+    /// test releases it. `cancelled_observed` records the rmcp cancellation
+    /// token firing; `dropped` records the handler future being dropped
+    /// without either (connection abort), which is also a server-side
+    /// cancellation observation.
+    #[derive(Clone)]
+    struct HangServer {
+        started: Arc<AtomicBool>,
+        cancelled_observed: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    struct ObsGuard {
+        observed: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+    impl Drop for ObsGuard {
+        fn drop(&mut self) {
+            if !self.observed.load(SeqCst) {
+                self.dropped.store(true, SeqCst);
+            }
+        }
+    }
+
+    impl rmcp::ServerHandler for HangServer {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+        async fn list_tools(
+            &self,
+            _: Option<PaginatedRequestParams>,
+            _: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            Ok(ListToolsResult::with_all_items(vec![tool_def("hang")]))
+        }
+        async fn call_tool(
+            &self,
+            req: CallToolRequestParams,
+            ctx: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            if req.name.as_ref() != "hang" {
+                return Err(ErrorData::internal_error("unknown tool", None));
+            }
+            self.started.store(true, SeqCst);
+            let _guard = ObsGuard {
+                observed: self.cancelled_observed.clone(),
+                dropped: self.dropped.clone(),
+            };
+            tokio::select! {
+                _ = ctx.ct.cancelled() => {
+                    self.cancelled_observed.store(true, SeqCst);
+                    Err(ErrorData::internal_error("cancelled", None))
+                }
+                _ = self.release.notified() => Err(ErrorData::internal_error("released", None)),
+            }
+        }
+    }
+
+    async fn wait_for_flag(flag: &AtomicBool, what: &str) {
+        for _ in 0..100 {
+            if flag.load(SeqCst) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("{what} never observed within 5s");
+    }
+
+    #[tokio::test]
+    async fn call_tool_aborts_on_context_cancellation() {
+        let srv = HangServer {
+            started: Arc::new(AtomicBool::new(false)),
+            cancelled_observed: Arc::new(AtomicBool::new(false)),
+            dropped: Arc::new(AtomicBool::new(false)),
+            release: Arc::new(tokio::sync::Notify::new()),
+        };
+        let url = spawn_router(axum::Router::new().fallback_service(mcp_service(srv.clone()))).await;
+        let c = Arc::new(RemoteMcpClient::new(&url, "streamable", BTreeMap::new(), true, None));
+        let ctx = Context::background();
+        c.initialize(&ctx).await.expect("initialize");
+        // Unblock cleanup even if cancellation delivery is what failed.
+        let release = srv.release.clone();
+
+        let cancel = ctx.cancel.clone();
+        let client = c.clone();
+        let call = tokio::spawn(async move {
+            client
+                .call_tool(&ctx, CallToolRequestParams::new("hang"))
+                .await
+                .map_err(|e| e.to_string())
+        });
+        wait_for_flag(&srv.started, "server-side tool handler").await;
+        cancel.cancel();
+
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+            .await
+            .expect("CallTool did not abort after context cancellation")
+            .unwrap()
+            .expect_err("call must fail after cancellation");
+        assert!(
+            err.contains("context canceled") || err.contains("cancel"),
+            "expected a cancellation error, got: {err}"
+        );
+        // The handler observed cancellation either via the rmcp cancellation
+        // token or by being dropped when the POST was aborted; poll for
+        // either for up to 5s (Go selects on the observation channels).
+        let mut observed = false;
+        for _ in 0..100 {
+            if srv.cancelled_observed.load(SeqCst) || srv.dropped.load(SeqCst) {
+                observed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            observed,
+            "server-side tool handler never observed context cancellation"
+        );
+        release.notify_waiters();
+        c.close(&Context::background()).await.ok();
+    }
+
+    // ---- Port of TestRemoteClientCallToolMRTRElicitation ----
+    // 🔁 Deviation: Go runs this against a real mark3labs StreamableHTTP
+    // server (Stateless: true), which emits `input_required` regardless of
+    // protocol version. rmcp's server refuses `InputRequired` unless the
+    // negotiated version is ≥ 2026-07-28, and the legacy `initialize`
+    // handshake can never negotiate that (rmcp caps it at 2025-11-25).
+    // The unit under test is the client-side MRT loop (session_client.rs),
+    // so this hand-rolls the JSON-RPC server emitting exactly the wire
+    // shapes mark3labs produces.
+    #[derive(Clone, Default)]
+    struct MrtSrv {
+        tool_calls: Arc<AtomicUsize>,
+        retry_request_state: Arc<Mutex<Option<String>>>,
+        retry_response: Arc<Mutex<Option<Value>>>,
+        retry_seen: Arc<AtomicBool>,
+    }
+
+    async fn mrt_handler(
+        axum::extract::State(s): axum::extract::State<MrtSrv>,
+        req: axum::extract::Request,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        if req.method() != axum::http::Method::POST {
+            return axum::response::Response::builder()
+                .status(405)
+                .body(axum::body::Body::empty())
+                .unwrap();
+        }
+        let body = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let id = v.get("id").cloned().unwrap_or(Value::Null);
+        if id.is_null() {
+            // Notification (notifications/initialized): no response expected.
+            return axum::response::Response::builder()
+                .status(202)
+                .body(axum::body::Body::empty())
+                .unwrap();
+        }
+        let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = v.get("params").cloned().unwrap_or(Value::Null);
+        let reply = match method {
+            "initialize" => axum::Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"tools": {"listChanged": true}},
+                    "serverInfo": {"name": "mrt-stub", "version": "0.0.1"}
+                }
+            }))
+            .into_response(),
+            "tools/call" => {
+                s.tool_calls.fetch_add(1, SeqCst);
+                let responses = params.get("inputResponses").filter(|r| !r.is_null());
+                if responses.is_none_or(Value::is_null) {
+                    // Round 1: input_required with an elicitation + opaque state.
+                    axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "resultType": "input_required",
+                            "inputRequests": {
+                                "confirm": {
+                                    "method": "elicitation/create",
+                                    "params": {
+                                        "message": "Deploy to production?",
+                                        "requestedSchema": {"type": "object", "properties": {}}
+                                    }
+                                }
+                            },
+                            "requestState": "deploy-state-42"
+                        }
+                    }))
+                    .into_response()
+                } else {
+                    // Round 2: retry carrying the keyed response + echoed state.
+                    *s.retry_request_state.lock().unwrap() =
+                        params.get("requestState").and_then(Value::as_str).map(String::from);
+                    *s.retry_response.lock().unwrap() =
+                        responses.and_then(|r| r.get("confirm").cloned());
+                    s.retry_seen.store(true, SeqCst);
+                    axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{"type": "text", "text": "deployed"}],
+                            "isError": false
+                        }
+                    }))
+                    .into_response()
+                }
+            }
+            _ => (
+                axum::http::StatusCode::NOT_FOUND,
+                axum::Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32601, "message": format!("method not found: {method:?}")}
+                })),
+            )
+                .into_response(),
+        };
+        reply
+    }
+
+    #[tokio::test]
+    async fn call_tool_mrt_elicitation() {
+        let srv = MrtSrv::default();
+        let url = spawn_router(
+            axum::Router::new()
+                .fallback(axum::routing::post(mrt_handler))
+                .with_state(srv.clone()),
+        )
+        .await;
+        let c = RemoteMcpClient::new(&url, "streamable", BTreeMap::new(), true, None);
+        let ctx = Context::background();
+        c.initialize(&ctx).await.expect("initialize");
+
+        let elicit_calls = Arc::new(AtomicUsize::new(0));
+        let elicit_messages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+        let handler: ElicitationHandler = Arc::new({
+            let (calls, messages) = (elicit_calls.clone(), elicit_messages.clone());
+            move |_: Context, p: ElicitParams| {
+                let (calls, messages) = (calls.clone(), messages.clone());
+                Box::pin(async move {
+                    calls.fetch_add(1, SeqCst);
+                    messages.lock().unwrap().push(p.message.clone());
+                    Ok(ElicitationResult {
+                        action: ElicitationAction::Accept,
+                        content: [("confirmed".to_string(), json!(true))].into_iter().collect(),
+                    })
+                })
+            }
+        });
+        c.set_elicitation_handler(Some(handler));
+
+        let result = c
+            .call_tool(&ctx, CallToolRequestParams::new("deploy"))
+            .await
+            .expect("MRT call must complete");
+
+        assert_eq!(elicit_calls.load(SeqCst), 1, "elicitation handler must run exactly once");
+        assert_eq!(
+            *elicit_messages.lock().unwrap(),
+            vec!["Deploy to production?".to_string()],
+            "handler must receive the server's elicitation message"
+        );
+        assert_eq!(
+            srv.tool_calls.load(SeqCst),
+            2,
+            "tool handler must run exactly twice: initial call + middleware retry"
+        );
+        assert!(srv.retry_seen.load(SeqCst), "server never observed the retry");
+        assert_eq!(
+            srv.retry_request_state.lock().unwrap().as_deref(),
+            Some("deploy-state-42"),
+            "retry must echo the exact request state of the input-required result"
+        );
+        let resp = srv.retry_response.lock().unwrap().clone().expect("keyed response");
+        assert_eq!(resp["action"], "accept");
+        assert_eq!(resp["content"], json!({"confirmed": true}));
+
+        let text: Vec<_> = result
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text(t) => Some(t.text.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, vec!["deployed".to_string()]);
+        assert!(result.is_error.is_none_or(|e| !e), "final result must not be an error");
+        c.close(&ctx).await.ok();
+    }
+
+    // ---- Port of TestRemoteClient_ExpandsEnvHeadersPerRequest ----
+    /// Records the headers of every request the server serves (Go
+    /// `headerCaptureMCPServer`).
+    #[derive(Clone, Default)]
+    struct Capture {
+        headers: Arc<Mutex<Vec<axum::http::HeaderMap>>>,
+    }
+
+    async fn capture_mw(
+        axum::extract::State(cap): axum::extract::State<Capture>,
+        req: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        cap.headers.lock().unwrap().push(req.headers().clone());
+        next.run(req).await
+    }
+
+    fn values_since(cap: &Capture, from: usize, header: &str) -> Vec<String> {
+        cap.headers.lock().unwrap()[from..]
+            .iter()
+            .map(|h| {
+                h.get(header)
+                    .map(|v| v.to_str().unwrap().to_string())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    #[derive(Clone, Default)]
+    struct PingServer;
+
+    impl rmcp::ServerHandler for PingServer {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+        async fn list_tools(
+            &self,
+            _: Option<PaginatedRequestParams>,
+            _: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            Ok(ListToolsResult::with_all_items(vec![tool_def("ping")]))
+        }
+        async fn call_tool(
+            &self,
+            _: CallToolRequestParams,
+            _: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            Ok(CallToolResult::success(vec![ContentBlock::text("pong")]).into())
+        }
+    }
+
+    #[tokio::test]
+    async fn expands_env_headers_per_request() {
+        let cap = Capture::default();
+        let app = axum::Router::new()
+            .fallback_service(mcp_service(PingServer))
+            .layer(axum::middleware::from_fn_with_state(cap.clone(), capture_mw));
+        let url = spawn_router(app).await;
+
+        let env = Arc::new(MutableEnv::new(&[("TOKEN", "token-1")]));
+        let env_provider: Arc<dyn Provider> = env.clone();
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Env-Token".to_string(), "${env.TOKEN}".to_string());
+        let c = RemoteMcpClient::new(&url, "streamable", headers, true, Some(env_provider));
+        let ctx = Context::background();
+        c.initialize(&ctx).await.expect("initialize");
+
+        let list = || async { c.list_tools(&ctx).await.expect("tools/list") };
+        list().await;
+        let before = cap.headers.lock().unwrap().len();
+        assert!(before > 0, "server should have seen the initialize + tools/list requests");
+        for v in values_since(&cap, 0, "x-env-token") {
+            assert_eq!(v, "token-1", "every request before the rotation must carry the initial env value");
+        }
+
+        // Rotate the env-backed value; the SAME live connection must pick it up.
+        env.set("TOKEN", "token-2");
+        list().await;
+        let values = values_since(&cap, before, "x-env-token");
+        assert!(!values.is_empty(), "second tools/list must reach the server");
+        for v in values {
+            assert_eq!(v, "token-2", "requests after the env rotation must carry the fresh value, not the stale one");
+        }
+        c.close(&ctx).await.ok();
+    }
+
+    // ---- Port of TestRemoteToolset_SurvivesSubscriptionsListenRejection ----
+    /// Hand-rolled GitHub-style JSON-RPC server (Go `githubStyleMCPServer`):
+    /// rejects unknown methods — including `subscriptions/listen` — with
+    /// 404 + -32601.
+    #[derive(Clone, Default)]
+    struct GhStyle {
+        initializes: Arc<AtomicUsize>,
+        tools_lists: Arc<AtomicUsize>,
+        listens: Arc<AtomicUsize>,
+    }
+
+    async fn gh_handler(
+        axum::extract::State(s): axum::extract::State<GhStyle>,
+        req: axum::extract::Request,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        if req.method() != axum::http::Method::POST {
+            return axum::response::Response::builder()
+                .status(405)
+                .body(axum::body::Body::empty())
+                .unwrap();
+        }
+        let body = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let id = v.get("id").cloned().unwrap_or(Value::Null);
+        if id.is_null() {
+            // Notification: no response expected.
+            return axum::response::Response::builder()
+                .status(202)
+                .body(axum::body::Body::empty())
+                .unwrap();
+        }
+        let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+        let reply = match method {
+            "initialize" => {
+                s.initializes.fetch_add(1, SeqCst);
+                // 🔁 Always answer 2025-11-25: a real server negotiates the
+                // client's 2026-07-28 initialize request down to the newest
+                // version with a handshake; echoing 2026-07-28 would push the
+                // legacy client into per-request-metadata mode.
+                axum::Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"tools": {"listChanged": true}},
+                        "serverInfo": {"name": "github-mcp-stub", "version": "0.0.1"}
+                    }
+                }))
+                .into_response()
+            }
+            "tools/list" => {
+                s.tools_lists.fetch_add(1, SeqCst);
+                axum::Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {"tools": [{"name": "issue_read", "description": "Read a GitHub issue", "inputSchema": {"type": "object"}}]}
+                }))
+                .into_response()
+            }
+            _ => {
+                if method == "subscriptions/listen" {
+                    s.listens.fetch_add(1, SeqCst);
+                }
+                (
+                    axum::http::StatusCode::NOT_FOUND,
+                    axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": -32601, "message": format!("method not found: {method:?}")}
+                    })),
+                )
+                    .into_response()
+            }
+        };
+        reply
+    }
+
+    #[tokio::test]
+    async fn survives_subscriptions_listen_rejection() {
+        let srv = GhStyle::default();
+        let app = axum::Router::new()
+            .fallback(axum::routing::post(gh_handler))
+            .with_state(srv.clone());
+        let url = spawn_router(app).await;
+
+        let client: Arc<dyn McpClient> = Arc::new(RemoteMcpClient::new(
+            &url,
+            "streamable",
+            BTreeMap::new(),
+            true,
+            None,
+        ));
+        let policy = crate::toolset::remote_policy(Policy {
+            backoff: ruagent_tools::lifecycle::Backoff {
+                initial: std::time::Duration::from_millis(10),
+                max: std::time::Duration::from_millis(40),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let ts = crate::toolset::Toolset::with_client(
+            "github",
+            &sanitize_remote_address(&url),
+            "",
+            client,
+            policy,
+        );
+
+        let ctx = Context::background();
+        ts.start(&ctx)
+            .await
+            .expect("Start must succeed against a GitHub-style MCP endpoint");
+        let tools = ts.list_tools(&ctx).await.expect("Tools must succeed after Start");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "github_issue_read");
+        assert!(srv.tools_lists.load(SeqCst) > 0, "tools/list must actually reach the server");
+
+        // 🔁 The supervisor's restart channel is private; assert the
+        // no-restart behaviour instead: the toolset stays Ready and the
+        // handshake ran at most once through the observation window.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            ts.state().state,
+            State::READY,
+            "toolset must stay Ready through the observation window"
+        );
+        assert!(
+            srv.initializes.load(SeqCst) <= 1,
+            "handshake must run at most once, got {}",
+            srv.initializes.load(SeqCst)
+        );
+        // Deviation: the rmcp client never sends subscriptions/listen (it
+        // uses the GET SSE stream for server-initiated messages), so Go's
+        // "probe ran exactly once" becomes "never sent".
+        assert_eq!(srv.listens.load(SeqCst), 0);
+        ts.stop(&ctx).await.ok();
     }
 }

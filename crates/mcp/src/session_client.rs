@@ -7,10 +7,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ElicitRequestParams,
-    ElicitResult, ElicitationAction as WireAction, ElicitationCapability,
-    FormElicitationCapability, GetPromptRequestParams, GetPromptResult, Implementation,
-    InitializeResult, Prompt, Tool, UrlElicitationCapability,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientConfig,
+    DEFAULT_MRTR_MAX_ROUNDS, ElicitRequestParams, ElicitResult, ElicitationAction as WireAction,
+    ElicitationCapability, FormElicitationCapability, GetPromptRequestParams, GetPromptResult,
+    Implementation, InitializeResult, InputRequest, InputRequests, InputResponses, Prompt, Tool,
+    UrlElicitationCapability,
 };
 use rmcp::service::{
     ClientInitializeError, NotificationContext, RequestContext, RoleClient,
@@ -143,6 +144,12 @@ fn elicit_params(req: &ElicitRequestParams) -> ElicitParams {
 
 fn session_not_initialized() -> lifecycle::Error {
     lifecycle::Error::msg("session not initialized")
+}
+
+/// Paces state-only MRTR rounds (server load shedding), mirroring rmcp's own
+/// `sleep_state_only_round`: 50ms doubling per consecutive round, capped 250ms.
+fn state_only_backoff(rounds: usize) -> std::time::Duration {
+    std::time::Duration::from_millis((50u64.saturating_mul(1u64 << rounds.min(3))).min(250))
 }
 
 /// Maps an rmcp request error onto the lifecycle vocabulary.
@@ -286,9 +293,106 @@ impl SessionClient {
     ) -> lifecycle::Result<CallToolResult> {
         let s = self.session().ok_or_else(session_not_initialized)?;
         let id = self.register_call_context(ctx);
-        let res = Self::with_ctx(ctx, s.peer.call_tool(params)).await;
+        let res = tokio::select! {
+            r = self.call_tool_rounds(&s, ctx, params) => r,
+            _ = ctx.cancelled() => Err(lifecycle::Error::canceled()),
+        };
         self.unregister_call_context(id);
         res
+    }
+
+    /// SEP-2322 multi-round-trip retry loop (Go's MRTR middleware in
+    /// `sessionClient.CallTool`): fulfil `input_required` rounds through the
+    /// registered elicitation handler and retry with the responses plus the
+    /// echoed request state, until the server completes the call.
+    ///
+    /// Deviation: only elicitation input requests are fulfilled; sampling and
+    /// roots requests are not wired (they surface as errors). State-only
+    /// rounds (load shedding) are paced like rmcp's own loop.
+    async fn call_tool_rounds(
+        &self,
+        s: &Session,
+        ctx: &Context,
+        mut params: CallToolRequestParams,
+    ) -> lifecycle::Result<CallToolResult> {
+        let mut state_only_rounds = 0usize;
+        for round in 0..DEFAULT_MRTR_MAX_ROUNDS {
+            let resp = s
+                .peer
+                .call_tool_once(params.clone())
+                .await
+                .map_err(service_error)?;
+            match resp {
+                CallToolResponse::Complete(result) => return Ok(result),
+                CallToolResponse::InputRequired(ir) => {
+                    let had_requests =
+                        ir.input_requests.as_ref().is_some_and(|r| !r.is_empty());
+                    if !had_requests && ir.request_state.is_none() {
+                        return Err(lifecycle::Error::msg(
+                            "server returned input_required without requests or state",
+                        ));
+                    }
+                    if round + 1 == DEFAULT_MRTR_MAX_ROUNDS {
+                        return Err(lifecycle::Error::msg(
+                            "server did not complete the tool call within the elicitation round limit",
+                        ));
+                    }
+                    let responses = match ir.input_requests {
+                        Some(requests) => Some(self.fulfill_input_requests(ctx, requests).await?),
+                        None => None,
+                    };
+                    if had_requests {
+                        state_only_rounds = 0;
+                    } else {
+                        tokio::time::sleep(state_only_backoff(state_only_rounds)).await;
+                        state_only_rounds += 1;
+                    }
+                    params.input_responses = responses.filter(|r| !r.is_empty());
+                    params.request_state = ir.request_state;
+                }
+                // SEP-2663 tasks are not driven here (matching rmcp's helper).
+                CallToolResponse::Task(_) => {
+                    return Err(lifecycle::Error::msg(
+                        "tool call materialized a task; the tasks extension is not supported",
+                    ));
+                }
+                _ => {
+                    return Err(lifecycle::Error::msg("unexpected tools/call response"));
+                }
+            }
+        }
+        Err(lifecycle::Error::msg(
+            "server did not complete the tool call within the elicitation round limit",
+        ))
+    }
+
+    /// Fulfils one round of server-initiated input requests. Elicitations run
+    /// in the owning call's handler scope (Go `elicitationContext`); the wire
+    /// `ElicitResult` becomes the opaque JSON response value.
+    async fn fulfill_input_requests(
+        &self,
+        ctx: &Context,
+        requests: InputRequests,
+    ) -> lifecycle::Result<InputResponses> {
+        let mut responses = InputResponses::new();
+        for (key, request) in requests {
+            let InputRequest::Elicitation(elicit) = request else {
+                return Err(lifecycle::Error::msg(
+                    "only elicitation input requests are supported (sampling/roots are not wired)",
+                ));
+            };
+            let (ectx, release) = self.elicitation_context(ctx);
+            let wire = self
+                .invoke_elicitation_handler(&ectx, elicit_params(&elicit.params))
+                .await;
+            release();
+            let value = serde_json::to_value(wire.map_err(|e| {
+                lifecycle::Error::context("elicitation", lifecycle::Error::msg(e.to_string()))
+            })?)
+            .map_err(lifecycle::Error::foreign)?;
+            responses.insert(key, value);
+        }
+        Ok(responses)
     }
 
     pub async fn list_prompts(&self, ctx: &Context) -> lifecycle::Result<Vec<Prompt>> {

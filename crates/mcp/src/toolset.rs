@@ -443,7 +443,7 @@ fn parse_tool_arguments(raw: &str) -> Result<serde_json::Map<String, serde_json:
 pub(crate) fn go_duration(d: Duration) -> String {
     let ms = d.as_millis();
     if d < Duration::from_secs(1) {
-        if d.subsec_nanos() % 1_000_000 == 0 {
+        if d.subsec_nanos().is_multiple_of(1_000_000) {
             return format!("{ms}ms");
         }
         return format!("{}µs", d.as_micros());
