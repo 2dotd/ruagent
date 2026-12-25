@@ -1,0 +1,36 @@
+[package]
+name = "ruagent-a2a"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ruagent-core.workspace = true
+ruagent-runtime.workspace = true
+ruagent-teamloader.workspace = true
+ruagent-tools.workspace = true
+ruagent-platform.workspace = true
+ruagent-support.workspace = true
+ruagent-configload.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json = { workspace = true }
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+futures.workspace = true
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors", "limit", "timeout"] }
+chrono = { version = "0.4.38", default-features = false, features = ["clock", "std", "serde"] }
+uuid = { version = "1.10", features = ["v4", "v7"] }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+base64 = "0.22"
+url = "2"
+regex = "1"
+
+[dev-dependencies]
+tempfile.workspace = true
+pretty_assertions.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
