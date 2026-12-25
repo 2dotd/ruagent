@@ -3301,6 +3301,7 @@ dependencies = [
  "ruagent-config",
  "ruagent-core",
  "ruagent-hooks",
+ "ruagent-platform",
  "ruagent-support",
  "ruagent-tools",
  "rusqlite",
