@@ -8,10 +8,17 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "role", rename_all = "lowercase")]
 pub enum ChatMessage {
-    System { content: Content },
-    User { content: Content },
+    System {
+        content: Content,
+    },
+    User {
+        content: Content,
+    },
     Assistant(AssistantMessage),
-    Tool { content: Content, tool_call_id: String },
+    Tool {
+        content: Content,
+        tool_call_id: String,
+    },
 }
 
 impl ChatMessage {
@@ -116,19 +123,43 @@ impl ContentPart {
     /// Sets the explicit breakpoint; every Chat Completions part type carries one.
     pub fn mark_breakpoint(&mut self) {
         let bp = match self {
-            Self::Text { prompt_cache_breakpoint, .. }
-            | Self::ImageUrl { prompt_cache_breakpoint, .. }
-            | Self::File { prompt_cache_breakpoint, .. }
-            | Self::InputAudio { prompt_cache_breakpoint, .. } => prompt_cache_breakpoint,
+            Self::Text {
+                prompt_cache_breakpoint,
+                ..
+            }
+            | Self::ImageUrl {
+                prompt_cache_breakpoint,
+                ..
+            }
+            | Self::File {
+                prompt_cache_breakpoint,
+                ..
+            }
+            | Self::InputAudio {
+                prompt_cache_breakpoint,
+                ..
+            } => prompt_cache_breakpoint,
         };
         *bp = Some(Breakpoint::explicit());
     }
     pub fn has_metadata(&self) -> bool {
         match self {
-            Self::Text { prompt_cache_breakpoint, .. }
-            | Self::ImageUrl { prompt_cache_breakpoint, .. }
-            | Self::File { prompt_cache_breakpoint, .. }
-            | Self::InputAudio { prompt_cache_breakpoint, .. } => prompt_cache_breakpoint.is_some(),
+            Self::Text {
+                prompt_cache_breakpoint,
+                ..
+            }
+            | Self::ImageUrl {
+                prompt_cache_breakpoint,
+                ..
+            }
+            | Self::File {
+                prompt_cache_breakpoint,
+                ..
+            }
+            | Self::InputAudio {
+                prompt_cache_breakpoint,
+                ..
+            } => prompt_cache_breakpoint.is_some(),
         }
     }
 }

@@ -175,7 +175,8 @@ mod tests {
         assert_eq!(status(&e), Some((503, Some(Duration::from_secs(7)))));
 
         let e = wrap_stream_error(StreamError {
-            data: r#"{"error":{"type":"rate_limit_error","headers":{"retry-after-ms":250}}}"#.into(),
+            data: r#"{"error":{"type":"rate_limit_error","headers":{"retry-after-ms":250}}}"#
+                .into(),
         });
         assert_eq!(status(&e), Some((429, Some(Duration::from_millis(250)))));
 
@@ -229,7 +230,13 @@ mod tests {
     fn request_id_kept_in_message() {
         let mut h = http::HeaderMap::new();
         h.insert("x-request-id", "req_123".parse().unwrap());
-        let e = wrap_http_error("POST", URL, 400, &h, br#"{"error":{"message":"Bad Request"}}"#);
+        let e = wrap_http_error(
+            "POST",
+            URL,
+            400,
+            &h,
+            br#"{"error":{"message":"Bad Request"}}"#,
+        );
         assert_eq!(e.to_string(), "HTTP 400: Bad Request (Request-ID: req_123)");
     }
 
@@ -248,14 +255,23 @@ mod tests {
     #[test]
     fn status_rows_and_retry_after() {
         let mut h = http::HeaderMap::new();
-        assert_eq!(status(&wrap_http_error("POST", URL, 429, &h, b"")), Some((429, None)));
+        assert_eq!(
+            status(&wrap_http_error("POST", URL, 429, &h, b"")),
+            Some((429, None))
+        );
         h.insert("retry-after", "30".parse().unwrap());
         assert_eq!(
             status(&wrap_http_error("POST", URL, 429, &h, b"")),
             Some((429, Some(Duration::from_secs(30))))
         );
         assert_eq!(
-            status(&wrap_http_error("POST", URL, 500, &http::HeaderMap::new(), b"")),
+            status(&wrap_http_error(
+                "POST",
+                URL,
+                500,
+                &http::HeaderMap::new(),
+                b""
+            )),
             Some((500, None))
         );
     }

@@ -52,12 +52,21 @@ pub(crate) fn env(pairs: &[(&str, &str)]) -> Arc<dyn environment::Provider> {
 }
 
 pub(crate) async fn client(cfg: ModelConfig, opts: Vec<Opt>) -> Client {
-    Client::new(&Context::background(), cfg, env(&[("OPENAI_API_KEY", "sk-test")]), opts)
-        .await
-        .unwrap()
+    Client::new(
+        &Context::background(),
+        cfg,
+        env(&[("OPENAI_API_KEY", "sk-test")]),
+        opts,
+    )
+    .await
+    .unwrap()
 }
 
-pub(crate) async fn drain(c: &Client, messages: &[Message], tools: &[Tool]) -> Vec<MessageStreamResponseLite> {
+pub(crate) async fn drain(
+    c: &Client,
+    messages: &[Message],
+    tools: &[Tool],
+) -> Vec<MessageStreamResponseLite> {
     let stream = c
         .create_chat_completion_stream(&Context::background(), messages, tools)
         .await
@@ -117,7 +126,10 @@ async fn streams_content_and_finish() {
     assert_eq!(body["model"], "gpt-4o");
     assert_eq!(body["stream"], true);
     assert_eq!(body["stream_options"], json!({"include_usage": true}));
-    assert_eq!(body["messages"], json!([{"role": "user", "content": "hello"}]));
+    assert_eq!(
+        body["messages"],
+        json!([{"role": "user", "content": "hello"}])
+    );
 }
 
 // --- client_auth_test.go ---
@@ -147,14 +159,22 @@ async fn new_client_refreshes_configured_token_source() {
         .await
         .unwrap()
         .iter()
-        .map(|r| r.headers.get("authorization").unwrap().to_str().unwrap().to_owned())
+        .map(|r| {
+            r.headers
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
         .collect();
     assert_eq!(auth, ["Bearer token-2", "Bearer token-3"]);
 }
 
 #[tokio::test]
 async fn token_source_error_fails_construction() {
-    let source: TokenSource = Arc::new(|_ctx: &Context| Box::pin(async { Err::<String, _>("boom".to_string()) }));
+    let source: TokenSource =
+        Arc::new(|_ctx: &Context| Box::pin(async { Err::<String, _>("boom".to_string()) }));
     let err = Client::new(
         &Context::background(),
         mc("openai", "gpt-4o", "http://127.0.0.1:1"),
@@ -179,7 +199,10 @@ async fn new_client_no_token_key_uses_env_provider() {
     .unwrap();
     drain(&c, &hello(), &[]).await;
     let req = last_request(&srv).await;
-    assert_eq!(req.headers.get("authorization").unwrap(), "Bearer resolved-secret");
+    assert_eq!(
+        req.headers.get("authorization").unwrap(),
+        "Bearer resolved-secret"
+    );
 }
 
 #[tokio::test]
@@ -187,21 +210,35 @@ async fn new_client_github_copilot_falls_back_to_gh_token() {
     let srv = server().await;
     let mut cfg = mc("github-copilot", "gpt-4o", &srv.uri());
     cfg.token_key = "GITHUB_TOKEN".into();
-    let c = Client::new(&Context::background(), cfg, env(&[("GH_TOKEN", "gh-token")]), vec![])
-        .await
-        .unwrap();
+    let c = Client::new(
+        &Context::background(),
+        cfg,
+        env(&[("GH_TOKEN", "gh-token")]),
+        vec![],
+    )
+    .await
+    .unwrap();
     drain(&c, &hello(), &[]).await;
     let req = last_request(&srv).await;
     assert_eq!(req.headers.get("authorization").unwrap(), "Bearer gh-token");
-    assert_eq!(req.headers.get("copilot-integration-id").unwrap(), "copilot-developer-cli");
+    assert_eq!(
+        req.headers.get("copilot-integration-id").unwrap(),
+        "copilot-developer-cli"
+    );
 }
 
 #[tokio::test]
 async fn missing_token_key_errors_with_alternatives() {
     let mut cfg = mc("github-copilot", "gpt-4o", "http://x");
     cfg.token_key = "GITHUB_TOKEN".into();
-    let err = Client::new(&Context::background(), cfg, env(&[]), vec![]).await.unwrap_err();
-    assert!(err.to_string().contains("GITHUB_TOKEN or GH_TOKEN environment variable is required"), "{err}");
+    let err = Client::new(&Context::background(), cfg, env(&[]), vec![])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("GITHUB_TOKEN or GH_TOKEN environment variable is required"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -209,17 +246,26 @@ async fn keyless_alias_omits_openai_key() {
     let srv = server().await;
     let c = client(mc("ollama", "llama3.2", &srv.uri()), vec![]).await;
     drain(&c, &hello(), &[]).await;
-    assert!(last_request(&srv).await.headers.get("authorization").is_none());
+    assert!(last_request(&srv)
+        .await
+        .headers
+        .get("authorization")
+        .is_none());
 }
 
 #[tokio::test]
 async fn custom_provider_without_token_key_sends_no_auth() {
     let srv = server().await;
     let mut cfg = mc("my_vllm", "qwen", &srv.uri());
-    cfg.provider_opts.insert("api_type".into(), json!("openai_chatcompletions"));
+    cfg.provider_opts
+        .insert("api_type".into(), json!("openai_chatcompletions"));
     let c = client(cfg, vec![]).await;
     drain(&c, &hello(), &[]).await;
-    assert!(last_request(&srv).await.headers.get("authorization").is_none());
+    assert!(last_request(&srv)
+        .await
+        .headers
+        .get("authorization")
+        .is_none());
 }
 
 #[tokio::test]
@@ -232,11 +278,20 @@ async fn gateway_and_chatgpt_are_typed_errors() {
     )
     .await
     .unwrap_err();
-    assert!(err.to_string().contains("models gateway is not supported yet"));
-    let err = Client::new(&Context::background(), ModelConfig::new("chatgpt", "gpt-5"), env(&[]), vec![])
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("ChatGPT subscription auth is not supported yet"));
+    assert!(err
+        .to_string()
+        .contains("models gateway is not supported yet"));
+    let err = Client::new(
+        &Context::background(),
+        ModelConfig::new("chatgpt", "gpt-5"),
+        env(&[]),
+        vec![],
+    )
+    .await
+    .unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("ChatGPT subscription auth is not supported yet"));
 }
 
 // --- api_type_test.go ---
@@ -249,8 +304,14 @@ fn test_get_api_type() {
         c
     };
     assert_eq!(get_api_type(&ModelConfig::new("openai", "gpt-4o")), "");
-    assert_eq!(get_api_type(&with(json!("openai_chatcompletions"))), "openai_chatcompletions");
-    assert_eq!(get_api_type(&with(json!("openai_responses"))), "openai_responses");
+    assert_eq!(
+        get_api_type(&with(json!("openai_chatcompletions"))),
+        "openai_chatcompletions"
+    );
+    assert_eq!(
+        get_api_type(&with(json!("openai_responses"))),
+        "openai_responses"
+    );
     assert_eq!(get_api_type(&with(json!(""))), "");
     assert_eq!(get_api_type(&with(json!(123))), "");
     assert!(!is_custom_provider(&with(json!(""))));
@@ -262,9 +323,24 @@ async fn api_type_routes_to_endpoint() {
     for (provider, model, api_type, want) in [
         ("openai", "gpt-4o", None, "/v1/chat/completions"),
         ("openai", "gpt-5", None, "/v1/responses"),
-        ("openai", "gpt-5", Some("openai_chatcompletions"), "/v1/chat/completions"),
-        ("custom", "gpt-4o", Some("openai_responses"), "/v1/responses"),
-        ("custom", "gpt-5", Some("openai_chatcompletions"), "/v1/chat/completions"),
+        (
+            "openai",
+            "gpt-5",
+            Some("openai_chatcompletions"),
+            "/v1/chat/completions",
+        ),
+        (
+            "custom",
+            "gpt-4o",
+            Some("openai_responses"),
+            "/v1/responses",
+        ),
+        (
+            "custom",
+            "gpt-5",
+            Some("openai_chatcompletions"),
+            "/v1/chat/completions",
+        ),
         ("mistral", "gpt-5", None, "/v1/chat/completions"),
     ] {
         let srv = server().await;
@@ -275,7 +351,11 @@ async fn api_type_routes_to_endpoint() {
         let c = client(cfg, vec![]).await;
         let chunks = drain(&c, &hello(), &[]).await;
         assert!(!chunks.is_empty(), "{provider}/{model}");
-        assert_eq!(last_request(&srv).await.url.path(), want, "{provider}/{model}/{api_type:?}");
+        assert_eq!(
+            last_request(&srv).await.url.path(),
+            want,
+            "{provider}/{model}/{api_type:?}"
+        );
     }
 }
 
@@ -288,7 +368,10 @@ async fn empty_messages_rejected() {
         .await
         .err()
         .unwrap();
-    assert_eq!(err.to_string(), "provider: at least one message is required");
+    assert_eq!(
+        err.to_string(),
+        "provider: at least one message is required"
+    );
 }
 
 // --- max_tokens_test.go ---
@@ -296,7 +379,8 @@ async fn empty_messages_rejected() {
 async fn request_max_tokens(max: i64, window: i64) -> Option<i64> {
     let srv = server().await;
     let mut cfg = mc("openai", "my-model", &srv.uri());
-    cfg.provider_opts.insert("api_type".into(), json!("openai_chatcompletions"));
+    cfg.provider_opts
+        .insert("api_type".into(), json!("openai_chatcompletions"));
     cfg.max_tokens = Some(max);
     if window > 0 {
         cfg.context_window = Some(window);
@@ -308,7 +392,10 @@ async fn request_max_tokens(max: i64, window: i64) -> Option<i64> {
 
 #[tokio::test]
 async fn chat_completions_clamps_max_tokens_to_context_window() {
-    assert_eq!(request_max_tokens(262144, 262144).await, Some(262144 - 1024));
+    assert_eq!(
+        request_max_tokens(262144, 262144).await,
+        Some(262144 - 1024)
+    );
 }
 
 #[tokio::test]
@@ -327,11 +414,20 @@ fn test_clamp_max_tokens() {
         ("unknown window passes through", 262144, 0, 262144),
         ("negative window passes through", 500, -1, 500),
         ("equal to window is clamped", 262144, 262144, 262144 - 1024),
-        ("above window minus headroom is clamped", 300000, 262144, 262144 - 1024),
+        (
+            "above window minus headroom is clamped",
+            300000,
+            262144,
+            262144 - 1024,
+        ),
         ("below window minus headroom unchanged", 4096, 262144, 4096),
         ("window smaller than headroom floors at 1", 100, 512, 1),
     ] {
-        assert_eq!(clamp_max_tokens(configured, window, "test-model"), want, "{name}");
+        assert_eq!(
+            clamp_max_tokens(configured, window, "test-model"),
+            want,
+            "{name}"
+        );
     }
 }
 
@@ -339,7 +435,8 @@ fn test_clamp_max_tokens() {
 async fn responses_family_uses_max_completion_tokens_on_chat() {
     let srv = server().await;
     let mut cfg = mc("openai", "gpt-5", &srv.uri());
-    cfg.provider_opts.insert("api_type".into(), json!("openai_chatcompletions"));
+    cfg.provider_opts
+        .insert("api_type".into(), json!("openai_chatcompletions"));
     cfg.max_tokens = Some(1000);
     let c = client(cfg, vec![]).await;
     drain(&c, &hello(), &[]).await;
@@ -388,7 +485,12 @@ async fn sampling_provider_opts_forwarded() {
     let mut cfg = mc("openai", "gpt-4o", &srv.uri());
     cfg.temperature = Some(0.5);
     cfg.top_p = Some(0.9);
-    for (k, v) in [("top_k", json!(40)), ("repetition_penalty", json!(1.1)), ("min_p", json!(0.05)), ("seed", json!(7))] {
+    for (k, v) in [
+        ("top_k", json!(40)),
+        ("repetition_penalty", json!(1.1)),
+        ("min_p", json!(0.05)),
+        ("seed", json!(7)),
+    ] {
         cfg.provider_opts.insert(k.into(), v);
     }
     let c = client(cfg, vec![]).await;
@@ -397,7 +499,11 @@ async fn sampling_provider_opts_forwarded() {
     assert_eq!(body["temperature"], 0.5);
     assert_eq!(body["top_p"], 0.9);
     assert_eq!(body["seed"], 7);
-    assert_eq!(body["top_k"].to_string(), "40", "integer kept as integer on the wire");
+    assert_eq!(
+        body["top_k"].to_string(),
+        "40",
+        "integer kept as integer on the wire"
+    );
     assert_eq!(body["repetition_penalty"], 1.1);
     assert_eq!(body["min_p"], 0.05);
 }
@@ -414,7 +520,10 @@ async fn extra_body_merged_last() {
     let c = client(cfg, vec![]).await;
     drain(&c, &hello(), &[]).await;
     let body = last_body(&srv).await;
-    assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": false}));
+    assert_eq!(
+        body["chat_template_kwargs"],
+        json!({"enable_thinking": false})
+    );
     assert_eq!(body["top_k"], 5, "extra_body wins over sampling keys");
 }
 
@@ -430,7 +539,11 @@ fn extra_body_must_be_object() {
 
 #[tokio::test]
 async fn service_tier_forwarded_and_non_string_ignored() {
-    for (v, want) in [(json!("priority"), Some("priority")), (json!("flex"), Some("flex")), (json!(1), None)] {
+    for (v, want) in [
+        (json!("priority"), Some("priority")),
+        (json!("flex"), Some("flex")),
+        (json!(1), None),
+    ] {
         let srv = server().await;
         let mut cfg = mc("openai", "gpt-4o", &srv.uri());
         cfg.provider_opts.insert("service_tier".into(), v);
@@ -444,7 +557,11 @@ async fn service_tier_forwarded_and_non_string_ignored() {
 
 #[tokio::test]
 async fn merges_system_messages_for_self_hosted_endpoints() {
-    let msgs = vec![Message::system("a"), Message::system("b"), Message::user("q")];
+    let msgs = vec![
+        Message::system("a"),
+        Message::system("b"),
+        Message::user("q"),
+    ];
     // A custom base_url on the openai provider is a self-hosted server.
     let srv = server().await;
     let c = client(mc("openai", "qwen3", &srv.uri()), vec![]).await;
@@ -458,13 +575,20 @@ async fn merges_system_messages_for_self_hosted_endpoints() {
 #[test]
 fn should_merge_rules() {
     let mut custom = ModelConfig::new("x", "m");
-    custom.provider_opts.insert("api_type".into(), json!("openai_chatcompletions"));
+    custom
+        .provider_opts
+        .insert("api_type".into(), json!("openai_chatcompletions"));
     assert!(should_merge_consecutive_messages(&custom));
-    assert!(!should_merge_consecutive_messages(&ModelConfig::new("openai", "gpt-4o")));
+    assert!(!should_merge_consecutive_messages(&ModelConfig::new(
+        "openai", "gpt-4o"
+    )));
     let mut selfhosted = ModelConfig::new("openai", "qwen");
     selfhosted.base_url = "http://localhost:8000/v1".into();
     assert!(should_merge_consecutive_messages(&selfhosted));
-    assert!(!should_merge_consecutive_messages(&ModelConfig::new("anthropic", "claude")));
+    assert!(!should_merge_consecutive_messages(&ModelConfig::new(
+        "anthropic",
+        "claude"
+    )));
 }
 
 #[tokio::test]
@@ -474,10 +598,13 @@ async fn replay_reasoning_opt_out_clears_reasoning() {
     let msgs = vec![Message::user("q"), a, Message::user("again")];
     let srv = server().await;
     let mut cfg = mc("openai", "gpt-4o", &srv.uri());
-    cfg.provider_opts.insert("replay_reasoning".into(), json!(false));
+    cfg.provider_opts
+        .insert("replay_reasoning".into(), json!(false));
     let c = client(cfg, vec![]).await;
     drain(&c, &msgs, &[]).await;
-    assert!(last_body(&srv).await["messages"][1].get("reasoning_content").is_none());
+    assert!(last_body(&srv).await["messages"][1]
+        .get("reasoning_content")
+        .is_none());
 }
 
 // --- headers_test.go (wire) ---
@@ -486,10 +613,14 @@ async fn replay_reasoning_opt_out_clears_reasoning() {
 async fn custom_headers_and_query_params_on_wire() {
     let srv = server().await;
     let mut cfg = mc("openai", "gpt-4o", &srv.uri());
-    cfg.provider_opts.insert("http_headers".into(), json!({"x-custom": "v\r\n"}));
+    cfg.provider_opts
+        .insert("http_headers".into(), json!({"x-custom": "v\r\n"}));
     let c = client(cfg, vec![]).await;
     drain(&c, &hello(), &[]).await;
-    assert_eq!(last_request(&srv).await.headers.get("x-custom").unwrap(), "v");
+    assert_eq!(
+        last_request(&srv).await.headers.get("x-custom").unwrap(),
+        "v"
+    );
 }
 
 // --- reasoning effort ---
@@ -499,7 +630,8 @@ async fn reasoning_effort_rows() {
     let run = |model: &'static str, budget: Option<ThinkingBudget>, opts: Vec<Opt>| async move {
         let srv = server().await;
         let mut cfg = mc("openai", model, &srv.uri());
-        cfg.provider_opts.insert("api_type".into(), json!("openai_chatcompletions"));
+        cfg.provider_opts
+            .insert("api_type".into(), json!("openai_chatcompletions"));
         cfg.thinking_budget = budget;
         cfg.max_tokens = Some(20);
         let c = client(cfg, opts).await;
@@ -511,11 +643,16 @@ async fn reasoning_effort_rows() {
 
     let b = run("o3-mini", None, vec![options::with_no_thinking()]).await;
     assert_eq!(b["reasoning_effort"], "low");
-    assert_eq!(b["max_completion_tokens"], 256, "NoThinking floors a tiny max_tokens (o-series uses max_completion_tokens)");
+    assert_eq!(
+        b["max_completion_tokens"], 256,
+        "NoThinking floors a tiny max_tokens (o-series uses max_completion_tokens)"
+    );
 
     let b = run("gpt-4o", Some(ThinkingBudget::effort("high")), vec![]).await;
-    assert!(b.get("reasoning_effort").is_none(), "non-reasoning models ignore thinking_budget");
-
+    assert!(
+        b.get("reasoning_effort").is_none(),
+        "non-reasoning models ignore thinking_budget"
+    );
 }
 
 #[tokio::test]
@@ -523,14 +660,19 @@ async fn token_budget_on_openai_reasoning_model_errors() {
     let srv = server().await;
     let mut cfg = mc("openai", "o3-mini", &srv.uri());
     cfg.thinking_budget = Some(ThinkingBudget::tokens(1024));
-    cfg.provider_opts.insert("api_type".into(), json!("openai_chatcompletions"));
+    cfg.provider_opts
+        .insert("api_type".into(), json!("openai_chatcompletions"));
     let c = client(cfg, vec![]).await;
     let err = c
         .create_chat_completion_stream(&Context::background(), &hello(), &[])
         .await
         .err()
         .unwrap();
-    assert!(err.to_string().contains("OpenAI reasoning models require a string thinking_budget"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("OpenAI reasoning models require a string thinking_budget"),
+        "{err}"
+    );
 }
 
 // --- structured output ---
@@ -540,7 +682,10 @@ async fn structured_output_response_format_and_claude_shim() {
     let so = StructuredOutput {
         name: "answer".into(),
         description: "an answer".into(),
-        schema: serde_json::from_value(json!({"type": "object", "properties": {"a": {"type": "string"}}})).unwrap(),
+        schema: serde_json::from_value(
+            json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+        )
+        .unwrap(),
         strict: true,
         ..Default::default()
     };
@@ -554,16 +699,24 @@ async fn structured_output_response_format_and_claude_shim() {
     let body = last_body(&srv).await;
     assert_eq!(body["response_format"]["type"], "json_schema");
     assert_eq!(body["response_format"]["json_schema"]["name"], "answer");
-    assert_eq!(body["messages"].as_array().unwrap().len(), 1, "no shim for non-Claude");
+    assert_eq!(
+        body["messages"].as_array().unwrap().len(),
+        1,
+        "no shim for non-Claude"
+    );
 
     let srv = server().await;
     let mut cfg = mc("custom", "claude-sonnet-4-5", &srv.uri());
-    cfg.provider_opts.insert("api_type".into(), json!("openai_chatcompletions"));
+    cfg.provider_opts
+        .insert("api_type".into(), json!("openai_chatcompletions"));
     let c = client(cfg, vec![options::with_structured_output(Some(so))]).await;
     drain(&c, &[Message::system("sys"), Message::user("q")], &[]).await;
     let body = last_body(&srv).await;
     let sys = body["messages"][0]["content"].as_str().unwrap();
-    assert!(sys.starts_with("sys\n\nYour entire reply MUST be a single JSON object"), "{sys}");
+    assert!(
+        sys.starts_with("sys\n\nYour entire reply MUST be a single JSON object"),
+        "{sys}"
+    );
     assert!(sys.contains("Schema name: answer"));
 }
 
@@ -600,7 +753,11 @@ async fn title_generation_disables_retries() {
         .respond_with(ResponseTemplate::new(429))
         .mount(&srv)
         .await;
-    let c = client(mc("openai", "gpt-4o", &srv.uri()), vec![options::with_generating_title()]).await;
+    let c = client(
+        mc("openai", "gpt-4o", &srv.uri()),
+        vec![options::with_generating_title()],
+    )
+    .await;
     let err = c
         .create_chat_completion_stream(&Context::background(), &hello(), &[])
         .await
@@ -624,7 +781,11 @@ async fn cancelled_context_aborts_request() {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         cancel.cancel();
     });
-    let err = c.create_chat_completion_stream(&ctx, &hello(), &[]).await.err().unwrap();
+    let err = c
+        .create_chat_completion_stream(&ctx, &hello(), &[])
+        .await
+        .err()
+        .unwrap();
     assert!(matches!(err, Error::Cancelled), "{err:?}");
 }
 

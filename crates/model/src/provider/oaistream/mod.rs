@@ -11,10 +11,12 @@ pub mod wrap;
 
 pub use adapter::{decode_sse_json, events_from_response, EventStream, StreamAdapter};
 pub use messages::{
-    convert_messages, convert_messages_full, convert_messages_with_transform, convert_multi_content,
-    convert_multi_content_with, DocumentConverter, DropDocuments,
-    merge_consecutive_messages,
+    convert_messages, convert_messages_full, convert_messages_with_transform,
+    convert_multi_content, convert_multi_content_with, merge_consecutive_messages,
+    DocumentConverter, DropDocuments,
 };
 pub use middleware::ErrorBodyMiddleware;
-pub use reasoning_replay::{replay_reasoning, without_replayed_reasoning, PROVIDER_OPT_REPLAY_REASONING};
+pub use reasoning_replay::{
+    replay_reasoning, without_replayed_reasoning, PROVIDER_OPT_REPLAY_REASONING,
+};
 pub use wrap::{wrap_http_error, wrap_stream_error, StreamError};

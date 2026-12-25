@@ -41,7 +41,10 @@ fn validate(root: &Map<String, Value>, schema: &Value, inst: &Value) -> bool {
     if let Some(t) = s.get("type") {
         let ok = match t {
             Value::String(t) => type_matches(t, inst),
-            Value::Array(a) => a.iter().filter_map(Value::as_str).any(|t| type_matches(t, inst)),
+            Value::Array(a) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|t| type_matches(t, inst)),
             _ => true,
         };
         if !ok {
@@ -66,7 +69,11 @@ fn validate(root: &Map<String, Value>, schema: &Value, inst: &Value) -> bool {
     if let Value::Object(o) = inst {
         let props = s.get("properties").and_then(Value::as_object);
         if let Some(Value::Array(req)) = s.get("required") {
-            if req.iter().filter_map(Value::as_str).any(|r| !o.contains_key(r)) {
+            if req
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|r| !o.contains_key(r))
+            {
                 return false;
             }
         }
@@ -226,7 +233,10 @@ fn make_all_required_nested_properties() {
     assert!(has(config_required, "name"));
     assert!(has(config_required, "value"));
 
-    assert_eq!(config["properties"]["value"]["type"], json!(["string", "null"]));
+    assert_eq!(
+        config["properties"]["value"]["type"],
+        json!(["string", "null"])
+    );
 }
 
 #[test]
@@ -318,7 +328,10 @@ fn convert_parameters_to_schema_jira_edit_issue_fields() {
     }));
 
     assert!(!strict);
-    assert_eq!(result["properties"]["fields"]["additionalProperties"], json!({}));
+    assert_eq!(
+        result["properties"]["fields"]["additionalProperties"],
+        json!({})
+    );
 }
 
 #[test]
@@ -460,7 +473,10 @@ fn make_all_required_type_array_with_object() {
     assert!(has(schema_required, "name"));
     assert!(has(schema_required, "age"));
 
-    assert_eq!(schema_props["properties"]["age"]["type"], json!(["number", "null"]));
+    assert_eq!(
+        schema_props["properties"]["age"]["type"],
+        json!(["number", "null"])
+    );
 }
 
 #[test]
@@ -907,7 +923,10 @@ fn make_all_required_ref_leaf() {
     assert_eq!(properties["required_ref"], json!({"$ref": "#/$defs/thing"}));
 
     let any_of = &properties["optional_ref"]["anyOf"];
-    assert!(any_of.is_array(), "optional $ref property must be wrapped in anyOf");
+    assert!(
+        any_of.is_array(),
+        "optional $ref property must be wrapped in anyOf"
+    );
     assert_eq!(len(any_of), 2);
     assert_eq!(any_of[0], json!({"$ref": "#/$defs/thing"}));
     assert_eq!(any_of[1], json!({"type": "null"}));
@@ -934,7 +953,11 @@ fn ensure_type_fields_enum_const_take_value_type() {
     // Go builds these from float64 values (JSON-decoded numbers).
     let tests: Vec<(&str, Value, Value)> = vec![
         ("string enum", json!({"enum": ["a", "b"]}), json!("string")),
-        ("integer enum", json!({"enum": [1.0, 2.0]}), json!("integer")),
+        (
+            "integer enum",
+            json!({"enum": [1.0, 2.0]}),
+            json!("integer"),
+        ),
         ("number enum", json!({"enum": [1.0, 1.5]}), json!("number")),
         ("boolean enum", json!({"enum": [true]}), json!("boolean")),
         (
@@ -1196,7 +1219,10 @@ fn convert_parameters_to_schema_nullable_containers() {
         assert_eq!(property(&out_value), want, "case: {name}");
         assert_eq!(strict, want_strict, "case: {name}: strict");
         if want_strict {
-            assert!(is_strict_compatible(&out), "case: {name}: output strict-compatible");
+            assert!(
+                is_strict_compatible(&out),
+                "case: {name}: output strict-compatible"
+            );
         }
         assert_no_nullable_container_type_pairs(&out);
     }
@@ -1229,7 +1255,10 @@ fn convert_parameters_to_schema_mcp_events_subscribe_arguments() {
         "required": ["name"]
     }))
     .unwrap();
-    assert!(!strict, "schema-form additionalProperties must disable strict mode");
+    assert!(
+        !strict,
+        "schema-form additionalProperties must disable strict mode"
+    );
 
     let out_value = Value::Object(out.clone());
     let obj_variant = &out_value["properties"]["arguments"]["anyOf"][0];
@@ -1258,7 +1287,10 @@ fn convert_parameters_to_schema_mcp_events_subscribe_arguments() {
         json!({"name": "ticker", "arguments": null}),
     ];
     for payload in &valid_payloads {
-        assert!(validate(&out, &out_value, payload), "payload must validate: {payload}");
+        assert!(
+            validate(&out, &out_value, payload),
+            "payload must validate: {payload}"
+        );
     }
 }
 

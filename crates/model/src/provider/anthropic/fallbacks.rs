@@ -82,10 +82,14 @@ pub fn parse_fallbacks(opts: &ProviderOpts) -> Result<FallbackSpec> {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
-            Error::Provider(format!("anthropic: fallbacks entries must be model IDs, got {shown}"))
+            Error::Provider(format!(
+                "anthropic: fallbacks entries must be model IDs, got {shown}"
+            ))
         })?;
         if models.iter().any(|x| x == m) {
-            return Err(Error::Provider(format!("anthropic: fallbacks lists {m:?} twice")));
+            return Err(Error::Provider(format!(
+                "anthropic: fallbacks lists {m:?} twice"
+            )));
         }
         models.push(m.to_owned());
     }
@@ -113,7 +117,11 @@ pub fn replayed_fallback_targets(messages: &[Value]) -> Vec<String> {
         .filter_map(|m| m.get("content").and_then(Value::as_array))
         .flatten()
         .filter(|b| b.get("type").and_then(Value::as_str) == Some("fallback"))
-        .filter_map(|b| b.pointer("/to/model").and_then(Value::as_str).map(str::to_owned))
+        .filter_map(|b| {
+            b.pointer("/to/model")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
         .collect()
 }
 
@@ -124,7 +132,8 @@ pub fn validate_fallback_host(cfg: &ModelConfig, gateway: &str) -> Result<()> {
     }
     if !gateway.is_empty() {
         return Err(Error::Provider(
-            "anthropic: fallbacks requires the Claude API and is not available through a gateway".into(),
+            "anthropic: fallbacks requires the Claude API and is not available through a gateway"
+                .into(),
         ));
     }
     let base_url = if cfg.base_url.is_empty() {
@@ -135,7 +144,10 @@ pub fn validate_fallback_host(cfg: &ModelConfig, gateway: &str) -> Result<()> {
     if !base_url.is_empty() {
         let ok = reqwest::Url::parse(&base_url)
             .ok()
-            .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(CLAUDE_API_HOST)))
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.eq_ignore_ascii_case(CLAUDE_API_HOST))
+            })
             .unwrap_or(false);
         if !ok {
             return Err(Error::Provider(format!(
@@ -149,7 +161,11 @@ pub fn validate_fallback_host(cfg: &ModelConfig, gateway: &str) -> Result<()> {
 /// Go `withoutRejectedSampling`: a no-thinking clone drops sampling a listed
 /// fallback rejects.
 pub fn without_rejected_sampling(cfg: ModelConfig, auxiliary_no_thinking: bool) -> ModelConfig {
-    if !auxiliary_no_thinking || !fallback_targets(&cfg.provider_opts).iter().any(|m| rejects_sampling(m)) {
+    if !auxiliary_no_thinking
+        || !fallback_targets(&cfg.provider_opts)
+            .iter()
+            .any(|m| rejects_sampling(m))
+    {
         return cfg;
     }
     let mut stripped = cfg;
@@ -178,7 +194,9 @@ fn sent_request_shape(cfg: &ModelConfig) -> RequestShape {
     let top_k = cfg.provider_opts.contains_key("top_k");
     let primary_rejects = rejects_sampling(&cfg.model);
     RequestShape {
-        sampling: !thinking && !primary_rejects && (cfg.temperature.is_some() || cfg.top_p.is_some()),
+        sampling: !thinking
+            && !primary_rejects
+            && (cfg.temperature.is_some() || cfg.top_p.is_some()),
         top_k: top_k && !thinking && !primary_rejects,
         token_thinking: thinking && !adaptive && budget.is_some_and(|b| b.tokens > 0),
     }
@@ -226,7 +244,8 @@ pub fn validate_fallback_spec(cfg: &ModelConfig) -> Result<()> {
 impl Client {
     /// Go `serverSideFallbacksEnabled`: title clones never fall back.
     pub(crate) fn server_side_fallbacks_enabled(&self) -> bool {
-        !self.cfg.model_options.generating_title() && fallbacks_enabled(&self.cfg.model_config.provider_opts)
+        !self.cfg.model_options.generating_title()
+            && fallbacks_enabled(&self.cfg.model_config.provider_opts)
     }
 }
 

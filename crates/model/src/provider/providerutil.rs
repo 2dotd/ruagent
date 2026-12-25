@@ -128,8 +128,14 @@ mod tests {
         use ruagent_core::tools::ToolCall;
         assert!(!final_assistant_prefill(&[]));
         assert!(!final_assistant_prefill(&[Message::user("u")]));
-        assert!(final_assistant_prefill(&[Message::user("u"), Message::assistant("a")]));
-        assert!(final_assistant_prefill(&[Message::assistant("a"), Message::system("s")]));
+        assert!(final_assistant_prefill(&[
+            Message::user("u"),
+            Message::assistant("a")
+        ]));
+        assert!(final_assistant_prefill(&[
+            Message::assistant("a"),
+            Message::system("s")
+        ]));
         let mut call = Message::assistant("");
         call.tool_calls = vec![ToolCall::function("c", "t", "{}")];
         assert!(!final_assistant_prefill(&[Message::user("u"), call]));

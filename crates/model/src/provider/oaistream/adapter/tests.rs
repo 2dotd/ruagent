@@ -12,8 +12,7 @@ pub(crate) fn events(sse: &str, trailing_err: bool) -> EventStream {
     }
     let bytes = futures::stream::iter(items);
     Box::pin(
-        crate::httpclient::EventStream::new(Box::pin(bytes))
-            .map(|r| r.map_err(Error::Provider)),
+        crate::httpclient::EventStream::new(Box::pin(bytes)).map(|r| r.map_err(Error::Provider)),
     )
 }
 
@@ -69,8 +68,14 @@ data: [DONE]
 
 "#;
     let mut a = adapter(sse, false);
-    assert_eq!(next(&mut a).await.choices[0].delta.reasoning_content, "The user");
-    assert_eq!(next(&mut a).await.choices[0].delta.reasoning_content, " wants help");
+    assert_eq!(
+        next(&mut a).await.choices[0].delta.reasoning_content,
+        "The user"
+    );
+    assert_eq!(
+        next(&mut a).await.choices[0].delta.reasoning_content,
+        " wants help"
+    );
     assert_eq!(fr(&next(&mut a).await.choices[0]), "stop");
     assert!(a.recv().await.is_none());
 }
@@ -135,14 +140,37 @@ async fn service_tier() {
         ("priority alias", "", r#""priority""#, "priority"),
         ("ultrafast", "", r#""ultrafast""#, "ultrafast"),
         ("early tier retained", r#""fast""#, "", "fast"),
-        ("terminal downgrade wins", r#""fast""#, r#""default""#, "default"),
-        ("null retains earlier tier", r#""ultrafast""#, "null", "ultrafast"),
+        (
+            "terminal downgrade wins",
+            r#""fast""#,
+            r#""default""#,
+            "default",
+        ),
+        (
+            "null retains earlier tier",
+            r#""ultrafast""#,
+            "null",
+            "ultrafast",
+        ),
         ("missing tier", "", "", ""),
         ("null tier", "", "null", ""),
-        ("unknown tier preserved", "", r#""future-tier""#, "future-tier"),
+        (
+            "unknown tier preserved",
+            "",
+            r#""future-tier""#,
+            "future-tier",
+        ),
     ] {
-        let early = if early.is_empty() { String::new() } else { format!(r#","service_tier":{early}"#) };
-        let fin = if fin.is_empty() { String::new() } else { format!(r#","service_tier":{fin}"#) };
+        let early = if early.is_empty() {
+            String::new()
+        } else {
+            format!(r#","service_tier":{early}"#)
+        };
+        let fin = if fin.is_empty() {
+            String::new()
+        } else {
+            format!(r#","service_tier":{fin}"#)
+        };
         let sse = format!(
             "data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-6-astra\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"Hi\"}}}}]{early}}}\n\n\
              data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-6-astra\",\"choices\":[],\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":7,\"total_tokens\":107,\"prompt_tokens_details\":{{\"cached_tokens\":20,\"cache_write_tokens\":30}},\"completion_tokens_details\":{{\"reasoning_tokens\":3}}}}{fin}}}\n\ndata: [DONE]\n\n"
@@ -196,18 +224,111 @@ async fn collect_finish(a: &mut StreamAdapter) -> (Vec<String>, Vec<bool>, Optio
 async fn held_finish_reason() {
     type Case<'a> = (&'a str, String, bool, Vec<&'a str>, Vec<bool>);
     let cases: Vec<Case> = vec![
-        ("length then usage chunk", format!("{CHUNK_CONTENT}{}{CHUNK_USAGE_ONLY}{CHUNK_DONE}", finish_chunk("length")), true, vec!["length"], vec![true]),
-        ("stop then usage chunk", format!("{CHUNK_CONTENT}{}{CHUNK_USAGE_ONLY}{CHUNK_DONE}", finish_chunk("stop")), true, vec!["stop"], vec![true]),
-        ("tool_calls then usage chunk", format!("{CHUNK_CONTENT}{}{CHUNK_USAGE_ONLY}{CHUNK_DONE}", finish_chunk("tool_calls")), true, vec!["tool_calls", "tool_calls"], vec![false, true]),
-        ("stop, no usage, DONE", format!("{CHUNK_CONTENT}{}{CHUNK_DONE}", finish_chunk("stop")), true, vec!["stop"], vec![false]),
-        ("length, no usage, DONE", format!("{CHUNK_CONTENT}{}{CHUNK_DONE}", finish_chunk("length")), true, vec!["length"], vec![false]),
-        ("length, no usage, no DONE", format!("{CHUNK_CONTENT}{}", finish_chunk("length")), true, vec!["length"], vec![false]),
-        ("no finish reason at all", format!("{CHUNK_CONTENT}{CHUNK_DONE}"), true, vec![], vec![]),
-        ("usage chunk without finish", format!("{CHUNK_CONTENT}{CHUNK_USAGE_ONLY}{CHUNK_DONE}"), true, vec!["stop"], vec![true]),
-        ("track_usage off passes length through", format!("{CHUNK_CONTENT}{}{CHUNK_USAGE_ONLY}{CHUNK_DONE}", finish_chunk("length")), false, vec!["length", "length"], vec![false, false]),
-        ("content_filter then usage chunk", format!("{CHUNK_CONTENT}{}{CHUNK_USAGE_ONLY}{CHUNK_DONE}", finish_chunk("content_filter")), true, vec!["refusal"], vec![true]),
-        ("content_filter, no usage, DONE", format!("{CHUNK_CONTENT}{}{CHUNK_DONE}", finish_chunk("content_filter")), true, vec!["refusal"], vec![false]),
-        ("track_usage off maps content_filter", format!("{CHUNK_CONTENT}{}{CHUNK_DONE}", finish_chunk("content_filter")), false, vec!["refusal"], vec![false]),
+        (
+            "length then usage chunk",
+            format!(
+                "{CHUNK_CONTENT}{}{CHUNK_USAGE_ONLY}{CHUNK_DONE}",
+                finish_chunk("length")
+            ),
+            true,
+            vec!["length"],
+            vec![true],
+        ),
+        (
+            "stop then usage chunk",
+            format!(
+                "{CHUNK_CONTENT}{}{CHUNK_USAGE_ONLY}{CHUNK_DONE}",
+                finish_chunk("stop")
+            ),
+            true,
+            vec!["stop"],
+            vec![true],
+        ),
+        (
+            "tool_calls then usage chunk",
+            format!(
+                "{CHUNK_CONTENT}{}{CHUNK_USAGE_ONLY}{CHUNK_DONE}",
+                finish_chunk("tool_calls")
+            ),
+            true,
+            vec!["tool_calls", "tool_calls"],
+            vec![false, true],
+        ),
+        (
+            "stop, no usage, DONE",
+            format!("{CHUNK_CONTENT}{}{CHUNK_DONE}", finish_chunk("stop")),
+            true,
+            vec!["stop"],
+            vec![false],
+        ),
+        (
+            "length, no usage, DONE",
+            format!("{CHUNK_CONTENT}{}{CHUNK_DONE}", finish_chunk("length")),
+            true,
+            vec!["length"],
+            vec![false],
+        ),
+        (
+            "length, no usage, no DONE",
+            format!("{CHUNK_CONTENT}{}", finish_chunk("length")),
+            true,
+            vec!["length"],
+            vec![false],
+        ),
+        (
+            "no finish reason at all",
+            format!("{CHUNK_CONTENT}{CHUNK_DONE}"),
+            true,
+            vec![],
+            vec![],
+        ),
+        (
+            "usage chunk without finish",
+            format!("{CHUNK_CONTENT}{CHUNK_USAGE_ONLY}{CHUNK_DONE}"),
+            true,
+            vec!["stop"],
+            vec![true],
+        ),
+        (
+            "track_usage off passes length through",
+            format!(
+                "{CHUNK_CONTENT}{}{CHUNK_USAGE_ONLY}{CHUNK_DONE}",
+                finish_chunk("length")
+            ),
+            false,
+            vec!["length", "length"],
+            vec![false, false],
+        ),
+        (
+            "content_filter then usage chunk",
+            format!(
+                "{CHUNK_CONTENT}{}{CHUNK_USAGE_ONLY}{CHUNK_DONE}",
+                finish_chunk("content_filter")
+            ),
+            true,
+            vec!["refusal"],
+            vec![true],
+        ),
+        (
+            "content_filter, no usage, DONE",
+            format!(
+                "{CHUNK_CONTENT}{}{CHUNK_DONE}",
+                finish_chunk("content_filter")
+            ),
+            true,
+            vec!["refusal"],
+            vec![false],
+        ),
+        (
+            "track_usage off maps content_filter",
+            format!(
+                "{CHUNK_CONTENT}{}{CHUNK_DONE}",
+                finish_chunk("content_filter")
+            ),
+            false,
+            vec!["refusal"],
+            vec![false],
+        ),
     ];
     for (name, sse, track, want, want_usage) in cases {
         let mut a = adapter(&sse, track);
@@ -231,7 +352,10 @@ async fn held_finish_reason_not_emitted_on_transport_error() {
 async fn refusal() {
     let refusal_chunk = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"refusal\":\"I can't help.\"},\"finish_reason\":null}]}\n\n";
     for track in [true, false] {
-        let sse = format!("{refusal_chunk}{}{CHUNK_USAGE_ONLY}{CHUNK_DONE}", finish_chunk("stop"));
+        let sse = format!(
+            "{refusal_chunk}{}{CHUNK_USAGE_ONLY}{CHUNK_DONE}",
+            finish_chunk("stop")
+        );
         let mut a = adapter(&sse, track);
         let (mut content, mut reasons) = (String::new(), vec![]);
         while let Some(r) = a.recv().await {
@@ -249,16 +373,54 @@ async fn refusal() {
 
 #[tokio::test]
 async fn refusal_per_choice() {
-    let chunk = |choices: String| format!("data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test\",\"choices\":[{choices}]}}\n\n");
-    let text = |i: i32, s: &str| format!("{{\"index\":{i},\"delta\":{{\"role\":\"assistant\",\"content\":{s:?}}},\"finish_reason\":null}}");
-    let refusal = |i: i32, s: &str| format!("{{\"index\":{i},\"delta\":{{\"role\":\"assistant\",\"refusal\":{s:?}}},\"finish_reason\":null}}");
+    let chunk = |choices: String| {
+        format!("data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test\",\"choices\":[{choices}]}}\n\n")
+    };
+    let text = |i: i32, s: &str| {
+        format!("{{\"index\":{i},\"delta\":{{\"role\":\"assistant\",\"content\":{s:?}}},\"finish_reason\":null}}")
+    };
+    let refusal = |i: i32, s: &str| {
+        format!("{{\"index\":{i},\"delta\":{{\"role\":\"assistant\",\"refusal\":{s:?}}},\"finish_reason\":null}}")
+    };
     let stop = |i: i32| format!("{{\"index\":{i},\"delta\":{{}},\"finish_reason\":\"stop\"}}");
     let tail = format!("{CHUNK_USAGE_ONLY}{CHUNK_DONE}");
     let cases = vec![
-        ("refusal in the other choice", chunk(format!("{},{}", text(0, "Fine."), refusal(1, "No."))) + &chunk(format!("{},{}", stop(0), stop(1))) + &tail, "Fine.", "stop"),
-        ("refusal in the read choice", chunk(format!("{},{}", refusal(0, "No."), text(1, "Fine."))) + &chunk(format!("{},{}", stop(0), stop(1))) + &tail, "No.", "refusal"),
-        ("other choice finishes last", chunk(format!("{},{}", text(0, "Fine."), refusal(1, "No."))) + &chunk(stop(0)) + &chunk(stop(1)) + &tail, "Fine.", "stop"),
-        ("other choice refuses and finishes first", chunk(text(0, "Fine")) + &chunk(refusal(1, "No.")) + &chunk(stop(1)) + &chunk(text(0, ".")) + &chunk(stop(0)) + &tail, "Fine.", "stop"),
+        (
+            "refusal in the other choice",
+            chunk(format!("{},{}", text(0, "Fine."), refusal(1, "No.")))
+                + &chunk(format!("{},{}", stop(0), stop(1)))
+                + &tail,
+            "Fine.",
+            "stop",
+        ),
+        (
+            "refusal in the read choice",
+            chunk(format!("{},{}", refusal(0, "No."), text(1, "Fine.")))
+                + &chunk(format!("{},{}", stop(0), stop(1)))
+                + &tail,
+            "No.",
+            "refusal",
+        ),
+        (
+            "other choice finishes last",
+            chunk(format!("{},{}", text(0, "Fine."), refusal(1, "No.")))
+                + &chunk(stop(0))
+                + &chunk(stop(1))
+                + &tail,
+            "Fine.",
+            "stop",
+        ),
+        (
+            "other choice refuses and finishes first",
+            chunk(text(0, "Fine"))
+                + &chunk(refusal(1, "No."))
+                + &chunk(stop(1))
+                + &chunk(text(0, "."))
+                + &chunk(stop(0))
+                + &tail,
+            "Fine.",
+            "stop",
+        ),
     ];
     for (name, sse, want_content, want) in cases {
         for track in [true, false] {
@@ -266,7 +428,10 @@ async fn refusal_per_choice() {
             let (mut content, mut reasons) = (String::new(), vec![]);
             while let Some(r) = a.recv().await {
                 for c in r.unwrap().choices {
-                    assert_eq!(c.index, 0, "{name}: only the first choice is passed through");
+                    assert_eq!(
+                        c.index, 0,
+                        "{name}: only the first choice is passed through"
+                    );
                     content.push_str(&c.delta.content);
                     if c.finish_reason.is_some() {
                         reasons.push(fr(&c).to_owned());
@@ -293,7 +458,10 @@ data: [DONE]
     let mut a = adapter(sse, false);
     let first = next(&mut a).await;
     let tc = &first.choices[0].delta.tool_calls[0];
-    assert_eq!((tc.id.as_str(), tc.kind.as_str(), tc.function.name.as_str()), ("call_1", "function", "shell"));
+    assert_eq!(
+        (tc.id.as_str(), tc.kind.as_str(), tc.function.name.as_str()),
+        ("call_1", "function", "shell")
+    );
     let mut args = String::new();
     for _ in 0..2 {
         let r = next(&mut a).await;
@@ -319,7 +487,10 @@ data: {"choices":[{"index":0,"delta":{"reasoning":{"summary":"x"}}}]}
 
 "#;
     let mut a = adapter(sse, false);
-    assert_eq!(next(&mut a).await.choices[0].delta.reasoning_content, "real");
+    assert_eq!(
+        next(&mut a).await.choices[0].delta.reasoning_content,
+        "real"
+    );
     assert_eq!(next(&mut a).await.choices[0].delta.reasoning_content, "");
 }
 
@@ -328,7 +499,11 @@ async fn in_band_error_event() {
     let sse = "data: {\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow\",\"headers\":{\"retry-after\":\"2\"}}}\n\n";
     let mut a = adapter(sse, false);
     match a.recv().await {
-        Some(Err(Error::Status { status, retry_after, .. })) => {
+        Some(Err(Error::Status {
+            status,
+            retry_after,
+            ..
+        })) => {
             assert_eq!(status, 429);
             assert_eq!(retry_after, Some(std::time::Duration::from_secs(2)));
         }
@@ -342,7 +517,11 @@ async fn function_call_delta_converted() {
 
 "#;
     let mut a = adapter(sse, false);
-    let fc = next(&mut a).await.choices[0].delta.function_call.clone().unwrap();
+    let fc = next(&mut a).await.choices[0]
+        .delta
+        .function_call
+        .clone()
+        .unwrap();
     assert_eq!((fc.name.as_str(), fc.arguments.as_str()), ("f", "{}"));
 }
 

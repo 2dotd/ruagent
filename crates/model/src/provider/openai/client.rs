@@ -108,7 +108,10 @@ pub fn should_merge_consecutive_messages(cfg: &ModelConfig) -> bool {
 }
 
 /// Go `authTokenForTokenKey`: the first non-empty catalog alternative wins.
-async fn auth_token_for_token_key(cfg: &ModelConfig, env: &dyn environment::Provider) -> (String, String) {
+async fn auth_token_for_token_key(
+    cfg: &ModelConfig,
+    env: &dyn environment::Provider,
+) -> (String, String) {
     for key in catalog::token_keys(&cfg.provider, &cfg.token_key) {
         if let Some(t) = env.get(&key).await.filter(|t| !t.is_empty()) {
             return (t, key);
@@ -171,7 +174,10 @@ pub fn service_tier(opts: &BTreeMap<String, Value>) -> String {
 
 /// Go `applyChatProviderOpts`: sampling keys (seed natively) then
 /// `extra_body`; extras override same-named fields like `SetExtraFields`.
-pub fn apply_chat_provider_opts(body: &mut Map<String, Value>, opts: &BTreeMap<String, Value>) -> Result<()> {
+pub fn apply_chat_provider_opts(
+    body: &mut Map<String, Value>,
+    opts: &BTreeMap<String, Value>,
+) -> Result<()> {
     if opts.is_empty() {
         return Ok(());
     }
@@ -202,7 +208,9 @@ pub fn claude_schema_instruction(so: &crate::config::StructuredOutput) -> Result
             so.name
         ))
     })?;
-    let mut s = String::from("Your entire reply MUST be a single JSON object that validates against this JSON schema:");
+    let mut s = String::from(
+        "Your entire reply MUST be a single JSON object that validates against this JSON schema:",
+    );
     if !so.name.is_empty() {
         s.push_str(&format!("\nSchema name: {}", so.name));
     }
@@ -233,10 +241,19 @@ pub fn web_socket_enabled(cfg: &ModelConfig, opts: &options::ModelOptions) -> bo
 }
 
 /// Go `buildWSHeaderFn`: same auth as the HTTP client plus custom headers.
-fn ws_header_fn(cfg: &ModelConfig, api_key: Option<String>, source: Option<TokenSource>) -> super::ws::HeaderFn {
+fn ws_header_fn(
+    cfg: &ModelConfig,
+    api_key: Option<String>,
+    source: Option<TokenSource>,
+) -> super::ws::HeaderFn {
     let headers = build_header_map(cfg);
     Arc::new(move |ctx: &Context| {
-        let (headers, api_key, source, ctx) = (headers.clone(), api_key.clone(), source.clone(), ctx.clone());
+        let (headers, api_key, source, ctx) = (
+            headers.clone(),
+            api_key.clone(),
+            source.clone(),
+            ctx.clone(),
+        );
         Box::pin(async move {
             let key = match source {
                 Some(s) => Some(s(&ctx).await.map_err(Error::Provider)?),
@@ -306,11 +323,16 @@ impl Client {
                 .get("OPENAI_API_KEY")
                 .await
                 .filter(|k| !k.is_empty())
-                .or_else(|| std::env::var("OPENAI_API_KEY").ok().filter(|k| !k.is_empty()));
+                .or_else(|| {
+                    std::env::var("OPENAI_API_KEY")
+                        .ok()
+                        .filter(|k| !k.is_empty())
+                });
         }
 
         let ws_enabled = web_socket_enabled(&cfg, &global);
-        let ws_header_fn = ws_enabled.then(|| ws_header_fn(&cfg, api_key.clone(), global.token_source().cloned()));
+        let ws_header_fn =
+            ws_enabled.then(|| ws_header_fn(&cfg, api_key.clone(), global.token_source().cloned()));
         let lookup = catalog::lookup(&cfg.provider);
         let query = lookup
             .query_params
@@ -328,7 +350,8 @@ impl Client {
         let http = global.wrap_transport(http);
 
         tracing::debug!(model = %cfg.model, "OpenAI client created successfully");
-        let ws_pool = ws_header_fn.map(|f| super::ws::WsPool::new(super::ws::http_to_ws_url(&base_url), f));
+        let ws_pool =
+            ws_header_fn.map(|f| super::ws::WsPool::new(super::ws::http_to_ws_url(&base_url), f));
         Ok(Self {
             cfg: Config::new(cfg, global, env, base_url),
             http,
@@ -376,7 +399,11 @@ impl Client {
     }
 
     /// Sends `req`; a non-2xx response becomes a wrapped status error.
-    pub(crate) async fn send(&self, ctx: &Context, req: reqwest::Request) -> Result<reqwest::Response> {
+    pub(crate) async fn send(
+        &self,
+        ctx: &Context,
+        req: reqwest::Request,
+    ) -> Result<reqwest::Response> {
         let method = req.method().to_string();
         let url = req.url().to_string();
         let policy = if self.cfg.model_options.generating_title() {
@@ -390,7 +417,9 @@ impl Client {
         if status >= 400 {
             let headers = resp.headers().clone();
             let body = resp.bytes().await.unwrap_or_default();
-            return Err(oaistream::wrap_http_error(&method, &url, status, &headers, &body));
+            return Err(oaistream::wrap_http_error(
+                &method, &url, status, &headers, &body,
+            ));
         }
         Ok(resp)
     }
@@ -443,19 +472,29 @@ impl Client {
     /// Go `convertMessages` (Chat Completions). Explicit breakpoints win over
     /// the merge: merging would rewrite the boundaries the markers pin, and
     /// breakpoint endpoints accept several system messages.
-    pub(crate) fn convert_messages(&self, messages: &[Message]) -> Vec<oaistream::types::ChatMessage> {
+    pub(crate) fn convert_messages(
+        &self,
+        messages: &[Message],
+    ) -> Vec<oaistream::types::ChatMessage> {
         let messages = if oaistream::replay_reasoning(&self.cfg.model_config.provider_opts) {
             std::borrow::Cow::Borrowed(messages)
         } else {
             oaistream::without_replayed_reasoning(messages)
         };
-        if sends_explicit_cache_breakpoints(&self.endpoint_config(), self.cfg.model_options.openai_vendor()) {
+        if sends_explicit_cache_breakpoints(
+            &self.endpoint_config(),
+            self.cfg.model_options.openai_vendor(),
+        ) {
             let mut mark = |i: usize, items: &mut Vec<oaistream::types::ChatMessage>| {
                 if messages[i].cache_control {
                     mark_chat_cache_breakpoint(items);
                 }
             };
-            return oaistream::convert_messages_with_transform(&messages, &self.caps(), Some(&mut mark));
+            return oaistream::convert_messages_with_transform(
+                &messages,
+                &self.caps(),
+                Some(&mut mark),
+            );
         }
         let converted = oaistream::convert_messages(&messages, &self.caps());
         if should_merge_consecutive_messages(&self.endpoint_config()) {
@@ -493,9 +532,15 @@ impl Client {
 
         let mut body = Map::new();
         body.insert("model".into(), json!(c.model));
-        body.insert("messages".into(), serde_json::to_value(self.convert_messages(&messages))?);
+        body.insert(
+            "messages".into(),
+            serde_json::to_value(self.convert_messages(&messages))?,
+        );
         body.insert("stream".into(), json!(true));
-        body.insert("stream_options".into(), json!({"include_usage": track_usage}));
+        body.insert(
+            "stream_options".into(),
+            json!({"include_usage": track_usage}),
+        );
         let tier = service_tier(&c.provider_opts);
         if !tier.is_empty() {
             body.insert("service_tier".into(), json!(tier));
@@ -516,7 +561,10 @@ impl Client {
             "max_tokens"
         };
         if let Some(m) = c.max_tokens.filter(|m| *m > 0) {
-            body.insert(max_key.into(), json!(clamp_max_tokens(m, self.context_limit(), &c.model)));
+            body.insert(
+                max_key.into(),
+                json!(clamp_max_tokens(m, self.context_limit(), &c.model)),
+            );
         }
 
         if !tools.is_empty() {
@@ -561,12 +609,18 @@ impl Client {
                     "low"
                 };
                 body.insert("reasoning_effort".into(), json!(e));
-                if let Some(m) = c.max_tokens.filter(|m| *m > 0 && *m < NO_THINKING_MIN_OUTPUT_TOKENS) {
+                if let Some(m) = c
+                    .max_tokens
+                    .filter(|m| *m > 0 && *m < NO_THINKING_MIN_OUTPUT_TOKENS)
+                {
                     let _ = m;
                     body.insert(max_key.into(), json!(NO_THINKING_MIN_OUTPUT_TOKENS));
                 }
             } else if let Some(b) = &c.thinking_budget {
-                body.insert("reasoning_effort".into(), json!(openai_reasoning_effort(b)?));
+                body.insert(
+                    "reasoning_effort".into(),
+                    json!(openai_reasoning_effort(b)?),
+                );
             }
         }
 
@@ -599,11 +653,19 @@ impl Client {
         match get_api_type(c) {
             "openai_responses" => true,
             "openai_chatcompletions" => false,
-            _ => auto_selects_responses_api(&c.provider) && modelinfo::supports_responses_api(&c.model),
+            _ => {
+                auto_selects_responses_api(&c.provider)
+                    && modelinfo::supports_responses_api(&c.model)
+            }
         }
     }
 
-    async fn create_chat_stream(&self, ctx: &Context, messages: &[Message], tools: &[Tool]) -> Result<MessageStream> {
+    async fn create_chat_stream(
+        &self,
+        ctx: &Context,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<MessageStream> {
         let body = self.build_chat_request(messages, tools)?;
         let req = self.build_post("chat/completions", &body)?;
         let resp = self.send(ctx, req).await?;

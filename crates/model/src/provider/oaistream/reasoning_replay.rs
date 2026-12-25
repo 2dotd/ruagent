@@ -87,6 +87,9 @@ mod tests {
     #[test]
     fn without_replayed_reasoning_borrows_when_nothing_to_clear() {
         let msgs = vec![Message::user("q"), Message::assistant("a")];
-        assert!(matches!(without_replayed_reasoning(&msgs), Cow::Borrowed(_)));
+        assert!(matches!(
+            without_replayed_reasoning(&msgs),
+            Cow::Borrowed(_)
+        ));
     }
 }

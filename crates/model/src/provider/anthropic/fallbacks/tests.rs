@@ -24,12 +24,42 @@ async fn new_client(c: ModelConfig, o: Vec<crate::provider::options::Opt>) -> Re
 #[tokio::test]
 async fn test_new_client_claude5_fallbacks() {
     for (name, model, fallbacks, want_err) in [
-        ("fable 5.1 default", "claude-fable-5-1", json!("default"), ""),
-        ("fable 5.1 list", "claude-fable-5-1", json!(["claude-opus-5-5"]), ""),
-        ("legacy to 5.x", "claude-opus-4-8", json!(["claude-sonnet-5-5"]), ""),
-        ("sonnet 5.5 to 5", "claude-sonnet-5-5", json!(["claude-sonnet-5"]), ""),
-        ("haiku 5.5 default", "claude-haiku-5-5", json!("default"), ""),
-        ("haiku 5.5 list", "claude-haiku-5-5", json!(["claude-sonnet-4-6"]), "no server-side fallback"),
+        (
+            "fable 5.1 default",
+            "claude-fable-5-1",
+            json!("default"),
+            "",
+        ),
+        (
+            "fable 5.1 list",
+            "claude-fable-5-1",
+            json!(["claude-opus-5-5"]),
+            "",
+        ),
+        (
+            "legacy to 5.x",
+            "claude-opus-4-8",
+            json!(["claude-sonnet-5-5"]),
+            "",
+        ),
+        (
+            "sonnet 5.5 to 5",
+            "claude-sonnet-5-5",
+            json!(["claude-sonnet-5"]),
+            "",
+        ),
+        (
+            "haiku 5.5 default",
+            "claude-haiku-5-5",
+            json!("default"),
+            "",
+        ),
+        (
+            "haiku 5.5 list",
+            "claude-haiku-5-5",
+            json!(["claude-sonnet-4-6"]),
+            "no server-side fallback",
+        ),
     ] {
         let got = new_client(cfg(model, fallbacks), vec![]).await;
         if want_err.is_empty() {
@@ -50,8 +80,16 @@ fn test_parse_fallbacks() {
         ("absent", None, spec(false, &[])),
         ("empty list", Some(json!([])), spec(false, &[])),
         ("default", Some(json!("default")), spec(true, &[])),
-        ("one model", Some(json!(["claude-opus-4-8"])), spec(false, &["claude-opus-4-8"])),
-        ("three models", Some(json!(["a", "b", "c"])), spec(false, &["a", "b", "c"])),
+        (
+            "one model",
+            Some(json!(["claude-opus-4-8"])),
+            spec(false, &["claude-opus-4-8"]),
+        ),
+        (
+            "three models",
+            Some(json!(["a", "b", "c"])),
+            spec(false, &["a", "b", "c"]),
+        ),
     ] {
         let o = match value {
             Some(v) => opts(json!({ "fallbacks": v })),
@@ -68,7 +106,9 @@ fn test_parse_fallbacks() {
         ("object entry", json!([{"model": "a"}])),
         ("wrong type", json!(42)),
     ] {
-        let err = parse_fallbacks(&opts(json!({ "fallbacks": value }))).unwrap_err().to_string();
+        let err = parse_fallbacks(&opts(json!({ "fallbacks": value })))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("fallbacks"), "{name}: {err}");
     }
 }
@@ -78,10 +118,25 @@ fn test_validate_fallback_spec() {
     for (name, model, fallbacks, want_err) in [
         ("list", "claude-opus-4-8", json!(["claude-sonnet-4-6"]), ""),
         ("default", "claude-opus-4-8", json!("default"), ""),
-        ("entry equals primary", "claude-opus-4-8", json!(["claude-opus-4-8"]), "same as the model"),
+        (
+            "entry equals primary",
+            "claude-opus-4-8",
+            json!(["claude-opus-4-8"]),
+            "same as the model",
+        ),
         ("malformed", "claude-opus-4-8", json!("nope"), "fallbacks"),
-        ("haiku 5.5 list", "claude-haiku-5-5", json!(["claude-sonnet-4-6"]), "no server-side fallback"),
-        ("haiku 5.5 default only", "claude-haiku-5-5", json!("default"), ""),
+        (
+            "haiku 5.5 list",
+            "claude-haiku-5-5",
+            json!(["claude-sonnet-4-6"]),
+            "no server-side fallback",
+        ),
+        (
+            "haiku 5.5 default only",
+            "claude-haiku-5-5",
+            json!("default"),
+            "",
+        ),
     ] {
         let got = validate_fallback_spec(&cfg(model, fallbacks));
         if want_err.is_empty() {
@@ -94,8 +149,14 @@ fn test_validate_fallback_spec() {
 
 #[tokio::test]
 async fn test_new_client_rejects_malformed_fallbacks() {
-    let err = new_client(cfg("claude-opus-4-8", json!("claude-sonnet-4-6")), vec![]).await.unwrap_err();
-    assert!(err.to_string().contains(r#"fallbacks must be "default" or a list"#), "{err}");
+    let err = new_client(cfg("claude-opus-4-8", json!("claude-sonnet-4-6")), vec![])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains(r#"fallbacks must be "default" or a list"#),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -106,13 +167,27 @@ async fn test_new_client_fallbacks_only_on_claude_api() {
         ("claude api", "", "", ""),
         ("explicit claude api", "https://api.anthropic.com", "", ""),
         ("host case", "https://API.anthropic.com/", "", ""),
-        ("custom base_url", "https://proxy.example.com", "", "requires the Claude API"),
-        ("gateway", "", "https://gateway.example.com", "requires the Claude API"),
+        (
+            "custom base_url",
+            "https://proxy.example.com",
+            "",
+            "requires the Claude API",
+        ),
+        (
+            "gateway",
+            "",
+            "https://gateway.example.com",
+            "requires the Claude API",
+        ),
     ] {
         for fallbacks in [json!("default"), json!(["claude-sonnet-4-6"])] {
             let mut c = cfg("claude-opus-4-8", fallbacks);
             c.base_url = base_url.into();
-            let o = if gateway.is_empty() { vec![] } else { vec![with_gateway(gateway)] };
+            let o = if gateway.is_empty() {
+                vec![]
+            } else {
+                vec![with_gateway(gateway)]
+            };
             let got = new_client(c, o).await;
             if want_err.is_empty() {
                 assert!(got.is_ok(), "{name}: {:?}", got.err());
@@ -136,18 +211,78 @@ fn test_validate_fallback_request_shape() {
     };
     let high = || Some(ThinkingBudget::effort("high"));
     for (name, c, want_err) in [
-        ("temperature", mk("claude-opus-4-6", Some(0.7), false, None), "sends temperature or top_p"),
-        ("top_k", mk("claude-opus-4-6", None, true, None), "sends top_k"),
-        ("temperature with thinking on", mk("claude-opus-4-6", Some(0.7), false, high()), ""),
-        ("top_k with thinking on", mk("claude-opus-4-6", None, true, high()), ""),
-        ("top_k with an invalid budget", mk("claude-sonnet-4-6", None, true, Some(ThinkingBudget::tokens(-1))), "sends top_k"),
-        ("temperature with a budget below the minimum", mk("claude-sonnet-4-6", Some(0.7), false, Some(ThinkingBudget::tokens(512))), "sends temperature or top_p"),
-        ("effort sent as tokens", mk("claude-haiku-4-5", None, false, high()), "thinks with a token budget"),
-        ("token budget", mk("claude-haiku-4-5", None, false, Some(ThinkingBudget::tokens(8000))), "thinks with a token budget"),
+        (
+            "temperature",
+            mk("claude-opus-4-6", Some(0.7), false, None),
+            "sends temperature or top_p",
+        ),
+        (
+            "top_k",
+            mk("claude-opus-4-6", None, true, None),
+            "sends top_k",
+        ),
+        (
+            "temperature with thinking on",
+            mk("claude-opus-4-6", Some(0.7), false, high()),
+            "",
+        ),
+        (
+            "top_k with thinking on",
+            mk("claude-opus-4-6", None, true, high()),
+            "",
+        ),
+        (
+            "top_k with an invalid budget",
+            mk(
+                "claude-sonnet-4-6",
+                None,
+                true,
+                Some(ThinkingBudget::tokens(-1)),
+            ),
+            "sends top_k",
+        ),
+        (
+            "temperature with a budget below the minimum",
+            mk(
+                "claude-sonnet-4-6",
+                Some(0.7),
+                false,
+                Some(ThinkingBudget::tokens(512)),
+            ),
+            "sends temperature or top_p",
+        ),
+        (
+            "effort sent as tokens",
+            mk("claude-haiku-4-5", None, false, high()),
+            "thinks with a token budget",
+        ),
+        (
+            "token budget",
+            mk(
+                "claude-haiku-4-5",
+                None,
+                false,
+                Some(ThinkingBudget::tokens(8000)),
+            ),
+            "thinks with a token budget",
+        ),
         ("effort", mk("claude-opus-4-6", None, false, high()), ""),
         ("no sampling", mk("claude-opus-4-6", None, false, None), ""),
-        ("both refuse sampling", mk("claude-fable-5-1", Some(0.7), false, None), ""),
-        ("both refuse token budget", mk("claude-opus-4-6", None, false, Some(ThinkingBudget::tokens(8000))), ""),
+        (
+            "both refuse sampling",
+            mk("claude-fable-5-1", Some(0.7), false, None),
+            "",
+        ),
+        (
+            "both refuse token budget",
+            mk(
+                "claude-opus-4-6",
+                None,
+                false,
+                Some(ThinkingBudget::tokens(8000)),
+            ),
+            "",
+        ),
     ] {
         let got = validate_fallback_spec(&c);
         if want_err.is_empty() {
@@ -161,9 +296,16 @@ fn test_validate_fallback_request_shape() {
 
 #[test]
 fn fallback_param_and_replayed_targets() {
-    assert_eq!(parse_fallbacks(&opts(json!({"fallbacks": "default"}))).unwrap().param(), json!("default"));
     assert_eq!(
-        parse_fallbacks(&opts(json!({"fallbacks": ["a", "b"]}))).unwrap().param(),
+        parse_fallbacks(&opts(json!({"fallbacks": "default"})))
+            .unwrap()
+            .param(),
+        json!("default")
+    );
+    assert_eq!(
+        parse_fallbacks(&opts(json!({"fallbacks": ["a", "b"]})))
+            .unwrap()
+            .param(),
         json!([{"model": "a"}, {"model": "b"}])
     );
     let msgs = [

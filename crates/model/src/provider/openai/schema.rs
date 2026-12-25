@@ -8,7 +8,9 @@ pub type FunctionParameters = Map<String, Value>;
 
 /// Go `ConvertParametersToSchema`: returns the normalized schema and whether
 /// it is compatible with strict mode (only the Responses API reads the flag).
-pub fn convert_parameters_to_schema(params: &Value) -> serde_json::Result<(FunctionParameters, bool)> {
+pub fn convert_parameters_to_schema(
+    params: &Value,
+) -> serde_json::Result<(FunctionParameters, bool)> {
     let p = schema_to_map(params)?;
     let strict = is_strict_compatible(&p);
     let mut s = make_all_required(Some(p));
@@ -122,7 +124,11 @@ fn has_incompatible_node(root: &Map<String, Value>, node: &Map<String, Value>) -
 
 /// Go `isStrictCompatibleRef`: local, resolvable and without siblings
 /// (openai-python#1631).
-fn is_strict_compatible_ref(root: &Map<String, Value>, node: &Map<String, Value>, r: &Value) -> bool {
+fn is_strict_compatible_ref(
+    root: &Map<String, Value>,
+    node: &Map<String, Value>,
+    r: &Value,
+) -> bool {
     let Some(s) = r.as_str() else { return false };
     if s != "#" && !s.starts_with("#/") {
         return false;
@@ -131,7 +137,10 @@ fn is_strict_compatible_ref(root: &Map<String, Value>, node: &Map<String, Value>
 }
 
 /// Go `resolveJSONPointer` (RFC 6901, local pointers only).
-pub fn resolve_json_pointer<'a>(root: &'a Map<String, Value>, pointer: &str) -> Option<&'a Map<String, Value>> {
+pub fn resolve_json_pointer<'a>(
+    root: &'a Map<String, Value>,
+    pointer: &str,
+) -> Option<&'a Map<String, Value>> {
     let p = pointer.strip_prefix('#').unwrap_or(pointer);
     if p.is_empty() {
         return Some(root);
@@ -190,7 +199,10 @@ pub fn make_all_required(schema: Option<FunctionParameters>) -> FunctionParamete
             return;
         }
         let originally_required: Vec<String> = match node.get("required") {
-            Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
             _ => vec![],
         };
         let order = schema_property_names(node);
@@ -274,9 +286,16 @@ fn unconstrained_schema(node: &Map<String, Value>) -> bool {
     if is_composition_node(node) {
         return false;
     }
-    !["type", "enum", "const", "properties", "additionalProperties", "required"]
-        .iter()
-        .any(|k| node.contains_key(*k))
+    ![
+        "type",
+        "enum",
+        "const",
+        "properties",
+        "additionalProperties",
+        "required",
+    ]
+    .iter()
+    .any(|k| node.contains_key(*k))
 }
 
 /// Go `ensureTypeFields`.
@@ -321,8 +340,7 @@ pub fn fix_schema_array_items(schema: &mut FunctionParameters) {
 // Only a plain "array" type counts: Go's JSON-decoded multi-type arrays
 // ([]any) never match there, so e.g. ["string", "array", ...] stays as-is.
 fn add_missing_array_items(schema: &mut Map<String, Value>) {
-    if schema.get("type").and_then(Value::as_str) == Some("array")
-        && !schema.contains_key("items")
+    if schema.get("type").and_then(Value::as_str) == Some("array") && !schema.contains_key("items")
     {
         schema.insert("items".into(), json!({"type": "object"}));
     }

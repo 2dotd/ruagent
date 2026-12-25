@@ -131,7 +131,9 @@ pub fn convert_messages_full(
                     let mut texts = Vec::new();
                     for part in &msg.multi_content {
                         match part.kind {
-                            Some(MessagePartType::Text) => texts.push(ContentPart::text(&part.text)),
+                            Some(MessagePartType::Text) => {
+                                texts.push(ContentPart::text(&part.text))
+                            }
                             Some(MessagePartType::ImageUrl) => {
                                 if let Some(img) = &part.image_url {
                                     attachments.push(ContentPart::image(&img.url, detail_str(img)));
@@ -268,9 +270,12 @@ pub fn merge_consecutive_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> 
 /// lost by a rebuilt message.
 fn has_merge_barrier(run: &[ChatMessage]) -> bool {
     run.iter().any(|m| match m {
-        ChatMessage::System { content: Content::Parts(p) } | ChatMessage::User { content: Content::Parts(p) } => {
-            p.iter().any(ContentPart::has_metadata)
+        ChatMessage::System {
+            content: Content::Parts(p),
         }
+        | ChatMessage::User {
+            content: Content::Parts(p),
+        } => p.iter().any(ContentPart::has_metadata),
         _ => false,
     })
 }
@@ -291,7 +296,11 @@ fn merge_run(run: &[ChatMessage], role: &str) -> ChatMessage {
                     parts.push(ContentPart::text(std::mem::take(&mut text)));
                 }
                 if role == "system" {
-                    parts.extend(p.iter().filter(|x| matches!(x, ContentPart::Text { .. })).cloned());
+                    parts.extend(
+                        p.iter()
+                            .filter(|x| matches!(x, ContentPart::Text { .. }))
+                            .cloned(),
+                    );
                 } else {
                     parts.extend(p.iter().cloned());
                 }

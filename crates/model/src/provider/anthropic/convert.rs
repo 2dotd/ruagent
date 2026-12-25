@@ -64,7 +64,10 @@ pub fn extract_system_blocks(messages: &[Message]) -> Vec<Value> {
                     continue;
                 }
                 if marked >= MAX_SYSTEM_CACHE_BREAKPOINTS {
-                    tracing::debug!(max = MAX_SYSTEM_CACHE_BREAKPOINTS, "Dropping over-budget system cache breakpoint mark");
+                    tracing::debug!(
+                        max = MAX_SYSTEM_CACHE_BREAKPOINTS,
+                        "Dropping over-budget system cache breakpoint mark"
+                    );
                     continue;
                 }
                 last.insert("cache_control".into(), ephemeral());
@@ -172,7 +175,9 @@ fn tool_result_block(msg: &Message) -> Value {
     let mut content = Vec::new();
     for part in &msg.multi_content {
         match part.kind {
-            Some(MessagePartType::Text) if !part.text.trim().is_empty() => content.push(text_block(&part.text)),
+            Some(MessagePartType::Text) if !part.text.trim().is_empty() => {
+                content.push(text_block(&part.text))
+            }
             Some(MessagePartType::ImageUrl) => content.extend(tool_result_image(part)),
             Some(MessagePartType::Document) => drop_document(part),
             _ => {}
@@ -206,7 +211,8 @@ fn user_multi_content(parts: &[MessagePart], beta: bool) -> Vec<Value> {
                         blocks.push(base64_image(data, mt));
                     }
                 } else if img.url.starts_with("http://") || img.url.starts_with("https://") {
-                    blocks.push(json!({"type": "image", "source": {"type": "url", "url": img.url}}));
+                    blocks
+                        .push(json!({"type": "image", "source": {"type": "url", "url": img.url}}));
                 }
             }
             Some(MessagePartType::File) => {
@@ -224,7 +230,10 @@ fn user_multi_content(parts: &[MessagePart], beta: bool) -> Vec<Value> {
 /// Go `deferredToolNamesByCallID`.
 fn deferred_tool_names_by_call_id(tools: &[Tool]) -> HashMap<&str, Vec<String>> {
     let mut out: HashMap<&str, Vec<String>> = HashMap::new();
-    for t in tools.iter().filter(|t| t.deferred && !t.deferred_at_tool_call_id.is_empty()) {
+    for t in tools
+        .iter()
+        .filter(|t| t.deferred && !t.deferred_at_tool_call_id.is_empty())
+    {
         out.entry(t.deferred_at_tool_call_id.as_str())
             .or_default()
             .push(t.name.clone());
@@ -239,7 +248,12 @@ impl Client {
     }
 
     /// Go `flattenedThinking`.
-    pub(crate) fn flattened_thinking(&self, i: usize, loop_start: usize, msg: &Message) -> Result<bool> {
+    pub(crate) fn flattened_thinking(
+        &self,
+        i: usize,
+        loop_start: usize,
+        msg: &Message,
+    ) -> Result<bool> {
         if !has_own_raw_content(msg, PROVIDER_STATE_NAME) {
             return Ok(!msg.thinking_signature.is_empty());
         }
@@ -252,15 +266,26 @@ impl Client {
                 self.cfg.model_config.model
             )));
         }
-        tracing::warn!(index = i, "Anthropic: omitting thinking that changed after it was recorded");
+        tracing::warn!(
+            index = i,
+            "Anthropic: omitting thinking that changed after it was recorded"
+        );
         Ok(false)
     }
 
-    fn assistant_blocks(&self, i: usize, loop_start: usize, msg: &Message, beta: bool) -> Result<Vec<Value>> {
+    fn assistant_blocks(
+        &self,
+        i: usize,
+        loop_start: usize,
+        msg: &Message,
+        beta: bool,
+    ) -> Result<Vec<Value>> {
         if let Some(blocks) = replay_content(msg, beta)? {
             return Ok(blocks);
         }
-        if let Some(blocks) = recovered_params(msg, self.requires_recorded_thinking(i, loop_start), beta) {
+        if let Some(blocks) =
+            recovered_params(msg, self.requires_recorded_thinking(i, loop_start), beta)
+        {
             return Ok(blocks);
         }
         let mut blocks = Vec::new();
@@ -283,7 +308,12 @@ impl Client {
 
     /// Go `convertMessagesWithDeferred` (`beta == false`) and
     /// `convertBetaMessagesWithDeferred` (`beta == true`).
-    pub(crate) fn convert_messages(&self, messages: &[Message], tools: &[Tool], beta: bool) -> Result<Vec<Value>> {
+    pub(crate) fn convert_messages(
+        &self,
+        messages: &[Message],
+        tools: &[Tool],
+        beta: bool,
+    ) -> Result<Vec<Value>> {
         let deferred = deferred_tool_names_by_call_id(tools);
         let loop_start = active_tool_loop_start(messages);
         let mut out: Vec<Value> = Vec::new();

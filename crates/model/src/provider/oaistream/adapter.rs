@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::pin::Pin;
 
 use futures::{Stream, StreamExt};
-use ruagent_core::chat::{FinishReason, MessageDelta, MessageStreamChoice, MessageStreamResponse, Usage};
+use ruagent_core::chat::{
+    FinishReason, MessageDelta, MessageStreamChoice, MessageStreamResponse, Usage,
+};
 use ruagent_core::provider::MessageStream;
 use ruagent_core::tools::{FunctionCall, ToolCall};
 use ruagent_core::{Error, Result};

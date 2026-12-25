@@ -47,7 +47,10 @@ pub fn http_to_ws_url(base_url: &str) -> String {
 
 /// Go `isTerminalEvent`.
 pub fn is_terminal_event(t: &str) -> bool {
-    matches!(t, "response.completed" | "response.done" | "response.failed" | "response.incomplete")
+    matches!(
+        t,
+        "response.completed" | "response.done" | "response.failed" | "response.incomplete"
+    )
 }
 
 struct Conn {
@@ -116,7 +119,11 @@ impl WsPool {
     }
 
     /// Go `Stream`: sends `response.create` on a reused or new connection.
-    pub async fn stream(&self, ctx: &Context, mut body: serde_json::Map<String, Value>) -> Result<EventStream> {
+    pub async fn stream(
+        &self,
+        ctx: &Context,
+        mut body: serde_json::Map<String, Value>,
+    ) -> Result<EventStream> {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -129,7 +136,9 @@ impl WsPool {
         let (idle, auth_gen) = {
             let mut s = self.lock();
             if s.close_gen != close_gen {
-                return Err(Error::Provider("websocket pool closed during header resolution".into()));
+                return Err(Error::Provider(
+                    "websocket pool closed during header resolution".into(),
+                ));
             }
             let headers = match &headers {
                 Ok(h) => h,
@@ -141,14 +150,22 @@ impl WsPool {
                 }
             };
             if s.last_headers.as_ref() != Some(headers) {
-                tracing::debug!("WebSocket handshake headers changed, invalidating pooled connection");
+                tracing::debug!(
+                    "WebSocket handshake headers changed, invalidating pooled connection"
+                );
                 s.invalidate_auth(Some(headers.clone()));
             }
             // An explicit (even null) caller value is never overwritten.
             if !s.last_response_id.is_empty() && !body.contains_key("previous_response_id") {
-                body.insert("previous_response_id".into(), Value::String(s.last_response_id.clone()));
+                body.insert(
+                    "previous_response_id".into(),
+                    Value::String(s.last_response_id.clone()),
+                );
             }
-            let idle = s.idle.take().filter(|c| !c.is_expired() && &c.headers == headers);
+            let idle = s
+                .idle
+                .take()
+                .filter(|c| !c.is_expired() && &c.headers == headers);
             (idle, s.auth_gen)
         };
         let headers = headers?;
@@ -169,7 +186,13 @@ impl WsPool {
         Ok(lease_stream(self.state.clone(), conn))
     }
 
-    async fn dial(&self, ctx: &Context, headers: Headers, auth_gen: u64, msg: &str) -> Result<Conn> {
+    async fn dial(
+        &self,
+        ctx: &Context,
+        headers: Headers,
+        auth_gen: u64,
+        msg: &str,
+    ) -> Result<Conn> {
         let mut req = self
             .url
             .as_str()
@@ -184,7 +207,8 @@ impl WsPool {
             }
         }
         tracing::debug!(url = %self.url, "Opening WebSocket connection");
-        let connect = tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(req));
+        let connect =
+            tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(req));
         let (mut socket, _) = tokio::select! {
             biased;
             _ = ctx.cancelled() => return Err(Error::Cancelled),
@@ -250,9 +274,13 @@ impl Lease {
                     self.done = true;
                     let normal = match cf.as_ref() {
                         None => true,
-                        Some(c) => matches!(c.code, CloseCode::Normal | CloseCode::Away | CloseCode::Status),
+                        Some(c) => matches!(
+                            c.code,
+                            CloseCode::Normal | CloseCode::Away | CloseCode::Status
+                        ),
                     };
-                    return (!normal).then(|| Err(Error::Provider(format!("websocket read: closed: {cf:?}"))));
+                    return (!normal)
+                        .then(|| Err(Error::Provider(format!("websocket read: closed: {cf:?}"))));
                 }
                 _ => continue,
             };
@@ -264,7 +292,9 @@ impl Lease {
                 Ok(v) => v,
                 Err(e) => {
                     self.done = true;
-                    return Some(Err(Error::Provider(format!("websocket unmarshal event: {e}"))));
+                    return Some(Err(Error::Provider(format!(
+                        "websocket unmarshal event: {e}"
+                    ))));
                 }
             };
             let t = ev["type"].as_str().unwrap_or("");
@@ -286,7 +316,11 @@ impl Lease {
             if is_terminal_event(t) {
                 self.done = true;
                 self.completed = true;
-                if let Some(id) = ev.pointer("/response/id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                if let Some(id) = ev
+                    .pointer("/response/id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
                     let mut s = self.pool.lock().unwrap_or_else(|e| e.into_inner());
                     if self.conn.as_ref().is_some_and(|c| c.auth_gen == s.auth_gen) {
                         s.last_response_id = id.to_owned();

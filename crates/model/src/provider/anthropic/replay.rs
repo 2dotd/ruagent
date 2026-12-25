@@ -90,7 +90,9 @@ pub fn tool_use_input(raw: &str) -> Value {
 fn tool_use_matches(msg: &Message, call: usize, b: &Value) -> bool {
     let tc = &msg.tool_calls[call];
     let input = b.get("input").map(Value::to_string).unwrap_or_default();
-    tc.id == str_of(b, "id") && tc.function.name == str_of(b, "name") && tool_input(&tc.function.arguments) == tool_input(&input)
+    tc.id == str_of(b, "id")
+        && tc.function.name == str_of(b, "name")
+        && tool_input(&tc.function.arguments) == tool_input(&input)
 }
 
 /// Go `describes`: the raw blocks still concatenate to the flattened fields.
@@ -137,7 +139,11 @@ pub fn replay_content(msg: &Message, beta: bool) -> Result<Option<Vec<Value>>> {
 
 /// Go `recoveredContent`: rebuilds the recorded response in its original
 /// order with text, tool names and arguments taken from `msg`.
-pub fn recovered_content(msg: &Message, keep_markers: bool, keep_thinking: bool) -> Option<Vec<Value>> {
+pub fn recovered_content(
+    msg: &Message,
+    keep_markers: bool,
+    keep_thinking: bool,
+) -> Option<Vec<Value>> {
     let state = msg.provider_state.as_ref()?;
     if !has_own_raw_content(msg, PROVIDER_STATE_NAME) || state.version > PROVIDER_STATE_VERSION {
         return None;
@@ -255,7 +261,9 @@ pub fn project_server_fallback(content: &Value, keep_markers: bool) -> Value {
             }
             if *i < final_marker {
                 match t {
-                    "thinking" | "redacted_thinking" | "connector_text" | "tool_use" => return false,
+                    "thinking" | "redacted_thinking" | "connector_text" | "tool_use" => {
+                        return false
+                    }
                     "server_tool_use" => return results.contains(&str_of(b, "id")),
                     _ => {}
                 }

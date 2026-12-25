@@ -62,7 +62,10 @@ async fn state_client() -> Client {
 #[tokio::test]
 async fn response_state_replay() {
     let c = state_client().await;
-    let items = c.convert_messages_to_response_input(&[state_message(), Message::tool_result("call_1", "ok", false)]);
+    let items = c.convert_messages_to_response_input(&[
+        state_message(),
+        Message::tool_result("call_1", "ok", false),
+    ]);
     assert_eq!(items.len(), 6);
     assert_eq!(items[..5].to_vec(), output());
     assert_eq!(items[5]["call_id"], "call_1");
@@ -73,14 +76,20 @@ async fn response_state_does_not_bypass_edits() {
     type Edit = fn(&mut Message, &mut ModelConfig);
     let edits: Vec<(&str, Edit)> = vec![
         ("text redaction", |m, _| m.content = "redacted".into()),
-        ("tool argument edit", |m, _| m.tool_calls[0].function.arguments = r#"{"safe":true}"#.into()),
+        ("tool argument edit", |m, _| {
+            m.tool_calls[0].function.arguments = r#"{"safe":true}"#.into()
+        }),
         ("tool removal", |m, _| m.tool_calls.clear()),
         ("model switch", |_, c| c.model = "gpt-6-astra".into()),
         ("vendor switch", |_, c| c.provider = "xai".into()),
-        ("custom endpoint", |_, c| c.base_url = "https://example.com/v1".into()),
+        ("custom endpoint", |_, c| {
+            c.base_url = "https://example.com/v1".into()
+        }),
         ("non assistant", |m, _| m.role = MessageRole::User),
         // Go uses invalid raw JSON; a Value is always valid, so use a non-item.
-        ("invalid item", |m, _| m.openai_response.as_mut().unwrap().output[0] = json!("{")),
+        ("invalid item", |m, _| {
+            m.openai_response.as_mut().unwrap().output[0] = json!("{")
+        }),
     ];
     for (name, edit) in edits {
         let mut m = state_message();
@@ -101,8 +110,14 @@ async fn response_state_stream() {
             .collect();
         // A repeated done event must not duplicate opaque state.
         events.push(events[0].clone());
-        let out = if completed_output { json!(output()) } else { json!([]) };
-        events.push(json!({"type": "response.completed", "response": {"id": "resp_1", "output": out}}));
+        let out = if completed_output {
+            json!(output())
+        } else {
+            json!([])
+        };
+        events.push(
+            json!({"type": "response.completed", "response": {"id": "resp_1", "output": out}}),
+        );
         let sse: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
         let c = state_client().await;
         let ctx = context_with_session_id(&Context::background(), "session_1");
@@ -118,21 +133,65 @@ async fn response_state_stream() {
         let state = state.expect("state attached to terminal chunk");
         assert_eq!(state.id, "resp_1");
         assert_eq!(state.session_id, "session_1");
-        assert_eq!(state.output, output(), "completed_output={completed_output}");
+        assert_eq!(
+            state.output,
+            output(),
+            "completed_output={completed_output}"
+        );
     }
 }
 
 #[tokio::test]
 async fn cache_diagnostics_scoped_to_history() {
     for (name, sid, model, provider, base, enabled, want) in [
-        ("same session", "session_1", None, None, None, true, Some("resp_1")),
+        (
+            "same session",
+            "session_1",
+            None,
+            None,
+            None,
+            true,
+            Some("resp_1"),
+        ),
         ("other session", "session_2", None, None, None, true, None),
         ("no session", "", None, None, None, true, None),
         ("disabled", "session_1", None, None, None, false, None),
-        ("older model", "session_1", Some("gpt-5.4"), None, None, true, None),
-        ("model switch", "session_1", Some("gpt-6-astra"), None, None, true, None),
-        ("custom endpoint", "session_1", None, None, Some("https://example.com"), true, None),
-        ("vendor switch", "session_1", None, Some("xai"), None, true, None),
+        (
+            "older model",
+            "session_1",
+            Some("gpt-5.4"),
+            None,
+            None,
+            true,
+            None,
+        ),
+        (
+            "model switch",
+            "session_1",
+            Some("gpt-6-astra"),
+            None,
+            None,
+            true,
+            None,
+        ),
+        (
+            "custom endpoint",
+            "session_1",
+            None,
+            None,
+            Some("https://example.com"),
+            true,
+            None,
+        ),
+        (
+            "vendor switch",
+            "session_1",
+            None,
+            Some("xai"),
+            None,
+            true,
+            None,
+        ),
     ] {
         let mut cfg = cfg_with(json!({"cache_diagnostics": enabled}));
         if let Some(m) = model {
@@ -162,12 +221,18 @@ async fn tool_search_replay_honors_current_catalog() {
     let items = c.replay_response(&state_message()).unwrap();
     assert_eq!(items.len(), 5);
     let filtered = c.filter_tool_search_history(items.clone(), &[]);
-    assert!(filtered.iter().all(|i| !s(i, "type").starts_with("tool_search")));
+    assert!(filtered
+        .iter()
+        .all(|i| !s(i, "type").starts_with("tool_search")));
     let read = Tool {
         name: "read".into(),
         ..Default::default()
     };
-    assert_eq!(c.filter_tool_search_history(items, std::slice::from_ref(&read)).len(), 5);
+    assert_eq!(
+        c.filter_tool_search_history(items, std::slice::from_ref(&read))
+            .len(),
+        5
+    );
 
     let c = state_client().await;
     let items = c.replay_response(&state_message()).unwrap();
@@ -178,13 +243,18 @@ async fn tool_search_replay_honors_current_catalog() {
 async fn responses_shortlist_wire() {
     let srv = server().await;
     let mut cfg = mc("openai", "gpt-5.6", &srv.uri());
-    cfg.provider_opts = serde_json::from_value(json!({"cache_diagnostics": true, "native_tool_search": true})).unwrap();
+    cfg.provider_opts =
+        serde_json::from_value(json!({"cache_diagnostics": true, "native_tool_search": true}))
+            .unwrap();
     let c = build(cfg).await;
     // A wiremock base_url is not the first-party endpoint, so state stays off.
     assert!(!c.preserves_response_state());
 
     // First-party gating is exercised on the request builder instead.
-    let c = build(cfg_with(json!({"cache_diagnostics": true, "native_tool_search": true}))).await;
+    let c = build(cfg_with(
+        json!({"cache_diagnostics": true, "native_tool_search": true}),
+    ))
+    .await;
     let messages = vec![state_message(), Message::tool_result("call_1", "ok", false)];
     let tools = vec![Tool {
         name: "read".into(),
@@ -197,7 +267,10 @@ async fn responses_shortlist_wire() {
         let ctx = context_with_session_id(&Context::background(), sid);
         let body = c.build_responses_request(&ctx, &messages, &tools).unwrap();
         if sid == "session_1" {
-            assert_eq!(body["prompt_cache_options"], json!({"comparison_response_id": "resp_1"}));
+            assert_eq!(
+                body["prompt_cache_options"],
+                json!({"comparison_response_id": "resp_1"})
+            );
         } else {
             assert!(body.get("prompt_cache_options").is_none());
         }
@@ -207,7 +280,10 @@ async fn responses_shortlist_wire() {
         assert_eq!(decl.len(), 2);
         assert_eq!(decl[0]["name"], "read");
         assert_eq!(decl[0]["defer_loading"], true);
-        assert_eq!(decl[1], json!({"type": "tool_search", "execution": "server"}));
+        assert_eq!(
+            decl[1],
+            json!({"type": "tool_search", "execution": "server"})
+        );
         let input = body["input"].to_string();
         assert!(input.contains(r#""encrypted_content":"opaque""#));
         assert!(input.contains(r#""phase":"commentary""#));
@@ -218,8 +294,7 @@ async fn responses_shortlist_wire() {
 #[tokio::test]
 async fn response_state_rejects_redacted_reasoning() {
     let mut m = state_message();
-    m.openai_response.as_mut().unwrap().output[0] =
-        json!({"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"secret"}],"encrypted_content":"opaque"});
+    m.openai_response.as_mut().unwrap().output[0] = json!({"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"secret"}],"encrypted_content":"opaque"});
     m.reasoning_content = "secret".into();
     let c = state_client().await;
     assert_eq!(c.replay_response(&m).unwrap().len(), 5);
@@ -231,7 +306,14 @@ async fn response_state_rejects_redacted_reasoning() {
 async fn response_state_uses_resolved_model() {
     let mut cfg = cfg_with(json!({"preserve_reasoning": true}));
     cfg.display_model = "friendly-alias".into();
-    assert_eq!(build(cfg.clone()).await.replay_response(&state_message()).unwrap().len(), 5);
+    assert_eq!(
+        build(cfg.clone())
+            .await
+            .replay_response(&state_message())
+            .unwrap()
+            .len(),
+        5
+    );
     cfg.model = "gpt-6-astra".into();
     assert!(build(cfg).await.replay_response(&state_message()).is_none());
 }
@@ -252,10 +334,15 @@ async fn response_state_preserves_multiple_assistant_phases() {
 
 #[tokio::test]
 async fn response_state_orphan_function_call() {
-    let items = state_client().await.convert_messages_to_response_input(&[state_message()]);
+    let items = state_client()
+        .await
+        .convert_messages_to_response_input(&[state_message()]);
     assert_eq!(items.len(), 6);
     assert_eq!(items[5]["call_id"], "call_1");
-    assert!(items[5]["output"].as_str().unwrap().contains("not executed"));
+    assert!(items[5]["output"]
+        .as_str()
+        .unwrap()
+        .contains("not executed"));
 }
 
 #[tokio::test]
@@ -280,18 +367,34 @@ async fn self_hosted_endpoint_disables_state_and_merges() {
     let c = build(cfg).await;
     assert!(!c.cfg.native_tool_search_enabled());
     assert!(c.replay_response(&state_message()).is_none());
-    assert_eq!(c.convert_messages(&[Message::system("a"), Message::system("b")]).len(), 1);
+    assert_eq!(
+        c.convert_messages(&[Message::system("a"), Message::system("b")])
+            .len(),
+        1
+    );
 }
 
 #[test]
 fn replayable_item_rules() {
-    assert!(replayable_response_item(&json!({"type": "reasoning", "encrypted_content": "x"})));
+    assert!(replayable_response_item(
+        &json!({"type": "reasoning", "encrypted_content": "x"})
+    ));
     assert!(!replayable_response_item(&json!({"type": "reasoning"})));
-    assert!(!replayable_response_item(&json!({"type": "message", "role": "user", "content": [{"type": "output_text"}]})));
-    assert!(!replayable_response_item(&json!({"type": "message", "role": "assistant", "content": [{"type": "refusal"}]})));
-    assert!(!replayable_response_item(&json!({"type": "function_call", "call_id": "c"})));
-    assert!(!replayable_response_item(&json!({"type": "tool_search_call", "execution": "client"})));
-    assert!(!replayable_response_item(&json!({"type": "web_search_call"})));
+    assert!(!replayable_response_item(
+        &json!({"type": "message", "role": "user", "content": [{"type": "output_text"}]})
+    ));
+    assert!(!replayable_response_item(
+        &json!({"type": "message", "role": "assistant", "content": [{"type": "refusal"}]})
+    ));
+    assert!(!replayable_response_item(
+        &json!({"type": "function_call", "call_id": "c"})
+    ));
+    assert!(!replayable_response_item(
+        &json!({"type": "tool_search_call", "execution": "client"})
+    ));
+    assert!(!replayable_response_item(
+        &json!({"type": "web_search_call"})
+    ));
 }
 
 #[test]
@@ -307,10 +410,16 @@ fn cache_diagnostics_logging_ignores_missing_payload() {
 
 #[tokio::test]
 async fn supports_deferred_tools_compatibility() {
-    assert!(build(ModelConfig::new("openai", "gpt-5.4")).await.supports_deferred_tools());
-    assert!(!build(ModelConfig::new("openai", "gpt-5.4-nano")).await.supports_deferred_tools());
+    assert!(build(ModelConfig::new("openai", "gpt-5.4"))
+        .await
+        .supports_deferred_tools());
+    assert!(!build(ModelConfig::new("openai", "gpt-5.4-nano"))
+        .await
+        .supports_deferred_tools());
     let mut custom = ModelConfig::new("custom", "gpt-5.4");
-    custom.provider_opts.insert("supports_deferred_tools".into(), json!(true));
+    custom
+        .provider_opts
+        .insert("supports_deferred_tools".into(), json!(true));
     assert!(build(custom).await.supports_deferred_tools());
 }
 
@@ -318,7 +427,8 @@ async fn supports_deferred_tools_compatibility() {
 async fn responses_api_loads_deferred_tools_through_client_tool_search() {
     let srv = server().await;
     let mut cfg = mc("openai", "gpt-5.4", &srv.uri());
-    cfg.provider_opts.insert("api_type".into(), json!("openai_responses"));
+    cfg.provider_opts
+        .insert("api_type".into(), json!("openai_responses"));
     let c = build(cfg).await;
     let read = Tool {
         name: "read".into(),
@@ -333,7 +443,9 @@ async fn responses_api_loads_deferred_tools_through_client_tool_search() {
         ..Default::default()
     };
     let ctx = Context::background();
-    let first = c.build_responses_request(&ctx, &[Message::user("hi")], std::slice::from_ref(&read)).unwrap();
+    let first = c
+        .build_responses_request(&ctx, &[Message::user("hi")], std::slice::from_ref(&read))
+        .unwrap();
     assert_eq!(first["tools"].as_array().unwrap().len(), 1);
     assert_eq!(first["tools"][0]["name"], "read");
 
@@ -346,26 +458,47 @@ async fn responses_api_loads_deferred_tools_through_client_tool_search() {
         },
         Message::tool_result("call-1", "activated", false),
     ];
-    let second = c.build_responses_request(&ctx, &loaded, &[read, search]).unwrap();
-    assert_eq!(second["tools"].as_array().unwrap().len(), 1, "deferred tools are not declared");
+    let second = c
+        .build_responses_request(&ctx, &loaded, &[read, search])
+        .unwrap();
+    assert_eq!(
+        second["tools"].as_array().unwrap().len(),
+        1,
+        "deferred tools are not declared"
+    );
     let input = second["input"].as_array().unwrap();
-    let call = input.iter().find(|i| i["type"] == "tool_search_call").unwrap();
-    let out = input.iter().find(|i| i["type"] == "tool_search_output").unwrap();
+    let call = input
+        .iter()
+        .find(|i| i["type"] == "tool_search_call")
+        .unwrap();
+    let out = input
+        .iter()
+        .find(|i| i["type"] == "tool_search_output")
+        .unwrap();
     assert_eq!(call["execution"], "client");
     assert_eq!(call["call_id"], out["call_id"]);
-    assert!(call["call_id"].as_str().unwrap().starts_with("cagent_tool_load_"));
+    assert!(call["call_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("cagent_tool_load_"));
     assert_eq!(call["arguments"], json!({"query": "search", "limit": 1}));
     assert_eq!(out["tools"][0]["name"], "search");
     assert_eq!(out["tools"][0]["defer_loading"], true);
     // The pair follows the output of the activating call.
-    let pos = input.iter().position(|i| i["type"] == "function_call_output").unwrap();
+    let pos = input
+        .iter()
+        .position(|i| i["type"] == "function_call_output")
+        .unwrap();
     assert_eq!(input[pos + 1]["type"], "tool_search_call");
 }
 
 #[test]
 fn inject_deferred_tool_loads_is_deterministic_and_noop_without_deferrals() {
     let input = vec![json!({"type": "function_call_output", "call_id": "c1", "output": "ok"})];
-    assert_eq!(inject_deferred_tool_loads(input.clone(), &[]).unwrap(), input);
+    assert_eq!(
+        inject_deferred_tool_loads(input.clone(), &[]).unwrap(),
+        input
+    );
     let t = Tool {
         name: "x".into(),
         parameters: json!({"type": "object"}),
@@ -383,9 +516,24 @@ fn inject_deferred_tool_loads_is_deterministic_and_noop_without_deferrals() {
 async fn hosted_tool_search_off_drops_search_only_tools() {
     let c = build(cfg_with(json!({}))).await;
     let tools = vec![
-        Tool { name: "keep".into(), parameters: json!({"type": "object"}), ..Default::default() },
-        Tool { name: "listed".into(), in_catalog: true, parameters: json!({"type": "object"}), ..Default::default() },
-        Tool { name: "hidden".into(), in_catalog: true, search_only: true, parameters: json!({"type": "object"}), ..Default::default() },
+        Tool {
+            name: "keep".into(),
+            parameters: json!({"type": "object"}),
+            ..Default::default()
+        },
+        Tool {
+            name: "listed".into(),
+            in_catalog: true,
+            parameters: json!({"type": "object"}),
+            ..Default::default()
+        },
+        Tool {
+            name: "hidden".into(),
+            in_catalog: true,
+            search_only: true,
+            parameters: json!({"type": "object"}),
+            ..Default::default()
+        },
     ];
     let (regular, hosted) = c.hosted_tool_search_tools(&tools).unwrap();
     assert!(hosted.is_empty());
@@ -397,15 +545,37 @@ async fn hosted_tool_search_off_drops_search_only_tools() {
 async fn hosted_tool_search_on_sorts_and_clears_client_marks() {
     let c = build(cfg_with(json!({"native_tool_search": true}))).await;
     let tools = vec![
-        Tool { name: "regular".into(), deferred: true, deferred_at_tool_call_id: "c".into(), parameters: json!({"type": "object"}), ..Default::default() },
-        Tool { name: "zeta".into(), in_catalog: true, parameters: json!({"type": "object"}), ..Default::default() },
-        Tool { name: "alpha".into(), in_catalog: true, parameters: json!({"type": "object"}), ..Default::default() },
+        Tool {
+            name: "regular".into(),
+            deferred: true,
+            deferred_at_tool_call_id: "c".into(),
+            parameters: json!({"type": "object"}),
+            ..Default::default()
+        },
+        Tool {
+            name: "zeta".into(),
+            in_catalog: true,
+            parameters: json!({"type": "object"}),
+            ..Default::default()
+        },
+        Tool {
+            name: "alpha".into(),
+            in_catalog: true,
+            parameters: json!({"type": "object"}),
+            ..Default::default()
+        },
     ];
     let (regular, hosted) = c.hosted_tool_search_tools(&tools).unwrap();
     assert_eq!(regular.len(), 1);
     assert!(!regular[0].deferred && regular[0].deferred_at_tool_call_id.is_empty());
-    let names: Vec<_> = hosted.iter().map(|h| h["name"].as_str().unwrap_or("")).collect();
+    let names: Vec<_> = hosted
+        .iter()
+        .map(|h| h["name"].as_str().unwrap_or(""))
+        .collect();
     assert_eq!(names, ["alpha", "zeta", ""]);
-    assert_eq!(hosted[2], json!({"type": "tool_search", "execution": "server"}));
+    assert_eq!(
+        hosted[2],
+        json!({"type": "tool_search", "execution": "server"})
+    );
     assert!(tools[0].deferred, "input not mutated");
 }

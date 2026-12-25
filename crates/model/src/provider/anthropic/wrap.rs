@@ -37,14 +37,22 @@ impl ApiError {
     pub fn error_type(&self) -> String {
         serde_json::from_str::<Value>(&self.body)
             .ok()
-            .and_then(|v| v.pointer("/error/type").and_then(Value::as_str).map(str::to_owned))
+            .and_then(|v| {
+                v.pointer("/error/type")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .unwrap_or_default()
     }
 
     fn error_message(&self) -> String {
         serde_json::from_str::<Value>(&self.body)
             .ok()
-            .and_then(|v| v.pointer("/error/message").and_then(Value::as_str).map(str::to_owned))
+            .and_then(|v| {
+                v.pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .unwrap_or_default()
     }
 }
@@ -85,9 +93,14 @@ pub fn is_context_length_error(err: &ApiError) -> bool {
         return false;
     }
     let msg = err.error_message();
-    ["prompt is too long", "too many tokens", "context length", "maximum context"]
-        .iter()
-        .any(|s| msg.contains(s))
+    [
+        "prompt is too long",
+        "too many tokens",
+        "context length",
+        "maximum context",
+    ]
+    .iter()
+    .any(|s| msg.contains(s))
 }
 
 #[cfg(test)]
@@ -102,7 +115,9 @@ mod tests {
     }
 
     fn in_band(kind: &str, message: &str) -> ApiError {
-        let body = format!(r#"{{"type":"error","error":{{"type":{kind:?},"message":{message:?}}},"request_id":"req_test"}}"#);
+        let body = format!(
+            r#"{{"type":"error","error":{{"type":{kind:?},"message":{message:?}}},"request_id":"req_test"}}"#
+        );
         ApiError::new("POST", URL, 200, "req_test", &body)
     }
 
@@ -131,9 +146,13 @@ mod tests {
         let e = wrap_anthropic_error(http_err(429), Some("20"));
         assert_eq!(status(&e), (429, Some(Duration::from_secs(20))));
 
-        assert_eq!(status(&wrap_anthropic_error(http_err(500), None)), (500, None));
+        assert_eq!(
+            status(&wrap_anthropic_error(http_err(500), None)),
+            (500, None)
+        );
 
-        let (retryable, rate_limited, after) = classify(wrap_anthropic_error(http_err(429), Some("15")));
+        let (retryable, rate_limited, after) =
+            classify(wrap_anthropic_error(http_err(429), Some("15")));
         assert!(!retryable && rate_limited);
         assert_eq!(after, Duration::from_secs(15));
     }
@@ -186,14 +205,41 @@ mod tests {
 
     #[test]
     fn context_length_detection() {
-        let body = |m: &str| format!(r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"{m}"}}}}"#);
-        for m in ["prompt is too long: 210000 tokens", "too many tokens", "exceeds context length", "maximum context"] {
-            assert!(is_context_length_error(&ApiError::new("POST", URL, 400, "", &body(m))), "{m}");
+        let body = |m: &str| {
+            format!(
+                r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"{m}"}}}}"#
+            )
+        };
+        for m in [
+            "prompt is too long: 210000 tokens",
+            "too many tokens",
+            "exceeds context length",
+            "maximum context",
+        ] {
+            assert!(
+                is_context_length_error(&ApiError::new("POST", URL, 400, "", &body(m))),
+                "{m}"
+            );
         }
-        assert!(!is_context_length_error(&ApiError::new("POST", URL, 400, "", &body("bad tool"))));
-        assert!(!is_context_length_error(&ApiError::new("POST", URL, 500, "", &body("prompt is too long"))));
-        let other = r#"{"type":"error","error":{"type":"api_error","message":"prompt is too long"}}"#;
-        assert!(!is_context_length_error(&ApiError::new("POST", URL, 400, "", other)));
+        assert!(!is_context_length_error(&ApiError::new(
+            "POST",
+            URL,
+            400,
+            "",
+            &body("bad tool")
+        )));
+        assert!(!is_context_length_error(&ApiError::new(
+            "POST",
+            URL,
+            500,
+            "",
+            &body("prompt is too long")
+        )));
+        let other =
+            r#"{"type":"error","error":{"type":"api_error","message":"prompt is too long"}}"#;
+        assert!(!is_context_length_error(&ApiError::new(
+            "POST", URL, 400, "", other
+        )));
     }
 
     #[test]

@@ -67,9 +67,20 @@ fn test_convert_multi_content() {
     for (name, parts, want) in [
         ("empty", vec![], 0),
         ("text only", vec![text("Hello"), text("World")], 2),
-        ("with image", vec![text("Check this out"), image("http://example.com/img.png", None)], 2),
+        (
+            "with image",
+            vec![
+                text("Check this out"),
+                image("http://example.com/img.png", None),
+            ],
+            2,
+        ),
         ("image with nil URL produces no part", vec![no_url], 0),
-        ("whitespace-only text part forwarded as-is", vec![text("   "), text("hello")], 2),
+        (
+            "whitespace-only text part forwarded as-is",
+            vec![text("   "), text("hello")],
+            2,
+        ),
     ] {
         assert_eq!(convert_multi_content(&parts, &caps()).len(), want, "{name}");
     }
@@ -87,13 +98,37 @@ fn test_convert_messages() {
     };
     let cases: Vec<(&str, Vec<Message>, usize)> = vec![
         ("empty", vec![], 0),
-        ("system message", vec![with(MessageRole::System, "You are helpful")], 1),
+        (
+            "system message",
+            vec![with(MessageRole::System, "You are helpful")],
+            1,
+        ),
         ("user message", vec![with(MessageRole::User, "Hello")], 1),
-        ("assistant message", vec![with(MessageRole::Assistant, "Hi there!")], 1),
-        ("skip empty assistant message", vec![with(MessageRole::Assistant, "   ")], 0),
-        ("assistant with tool calls not skipped", vec![tool_calls(&["1"])], 1),
-        ("reasoning-only assistant message not skipped", vec![reasoning("thinking")], 1),
-        ("whitespace-only reasoning assistant message skipped", vec![reasoning("   ")], 0),
+        (
+            "assistant message",
+            vec![with(MessageRole::Assistant, "Hi there!")],
+            1,
+        ),
+        (
+            "skip empty assistant message",
+            vec![with(MessageRole::Assistant, "   ")],
+            0,
+        ),
+        (
+            "assistant with tool calls not skipped",
+            vec![tool_calls(&["1"])],
+            1,
+        ),
+        (
+            "reasoning-only assistant message not skipped",
+            vec![reasoning("thinking")],
+            1,
+        ),
+        (
+            "whitespace-only reasoning assistant message skipped",
+            vec![reasoning("   ")],
+            0,
+        ),
         (
             "tool message",
             vec![Message::tool_result("call_123", "Result", false)],
@@ -121,7 +156,10 @@ fn test_merge_consecutive_messages() {
         ("single message", vec![ChatMessage::system("Hello")], 1),
         (
             "two consecutive system messages",
-            vec![ChatMessage::system("You are helpful"), ChatMessage::system("Be concise")],
+            vec![
+                ChatMessage::system("You are helpful"),
+                ChatMessage::system("Be concise"),
+            ],
             1,
         ),
         (
@@ -131,7 +169,11 @@ fn test_merge_consecutive_messages() {
         ),
         (
             "alternating roles",
-            vec![ChatMessage::system("System"), ChatMessage::user("User"), ChatMessage::user("User2")],
+            vec![
+                ChatMessage::system("System"),
+                ChatMessage::user("User"),
+                ChatMessage::user("User2"),
+            ],
             2,
         ),
         (
@@ -146,7 +188,12 @@ fn test_merge_consecutive_messages() {
 
 fn part_texts(m: &ChatMessage) -> Vec<String> {
     match m {
-        ChatMessage::System { content: Content::Parts(p) } | ChatMessage::User { content: Content::Parts(p) } => p
+        ChatMessage::System {
+            content: Content::Parts(p),
+        }
+        | ChatMessage::User {
+            content: Content::Parts(p),
+        } => p
             .iter()
             .filter_map(|x| match x {
                 ContentPart::Text { text, .. } => Some(text.clone()),
@@ -219,7 +266,11 @@ fn test_merge_keeps_assistant_and_tool_turns() {
         content: c.into(),
         tool_call_id: id.into(),
     };
-    let input = vec![assistant, tool("call-a", "result a"), tool("call-b", "result b")];
+    let input = vec![
+        assistant,
+        tool("call-a", "result a"),
+        tool("call-b", "result b"),
+    ];
     assert_eq!(merge_consecutive_messages(&input), input);
 }
 
@@ -238,7 +289,10 @@ fn test_merge_does_not_hoist_late_system() {
 fn test_merge_preserves_multimodal_order() {
     let url = "https://example.com/image.png";
     let merged = merge_consecutive_messages(&[
-        ChatMessage::user(vec![ContentPart::text("before"), ContentPart::image(url, "high")]),
+        ChatMessage::user(vec![
+            ContentPart::text("before"),
+            ContentPart::image(url, "high"),
+        ]),
         ChatMessage::user("after"),
     ]);
     assert_eq!(
@@ -275,7 +329,10 @@ fn test_convert_tool_images_as_attachments() {
         image_url: None,
         ..image("", None)
     };
-    for (name, part, want) in [("image URL", image(url, None), Some(url)), ("nil image URL", nil_url, None)] {
+    for (name, part, want) in [
+        ("image URL", image(url, None), Some(url)),
+        ("nil image URL", nil_url, None),
+    ] {
         let messages = vec![
             tool_calls(&["A", "B"]),
             Message {
@@ -285,13 +342,19 @@ fn test_convert_tool_images_as_attachments() {
             },
             Message::tool_result("B", "Done", false),
         ];
-        let result = convert_messages(&messages, &crate::modelinfo::caps_with(true, true, false, false));
+        let result = convert_messages(
+            &messages,
+            &crate::modelinfo::caps_with(true, true, false, false),
+        );
         match want {
             None => assert_eq!(result.len(), 3, "{name}"),
             Some(url) => {
                 assert_eq!(result.len(), 4, "{name}");
                 let j = to_json(&result[3]);
-                assert!(j["content"][0]["text"].as_str().unwrap().contains("tool_call_id=A"));
+                assert!(j["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("tool_call_id=A"));
                 assert_eq!(j["content"][1]["image_url"]["url"], url);
             }
         }
@@ -310,7 +373,10 @@ fn test_tool_attachments_follow_complete_results() {
     let assistant = tool_calls(&["A", "B"]);
     let image_msg = |id: &str| Message {
         tool_call_id: id.into(),
-        multi_content: vec![text(&format!("read {id}")), image(url, Some(ImageUrlDetail::High))],
+        multi_content: vec![
+            text(&format!("read {id}")),
+            image(url, Some(ImageUrlDetail::High)),
+        ],
         ..msg(MessageRole::Tool)
     };
     let failure = Message::tool_result("A", "read failed", true);
@@ -318,12 +384,64 @@ fn test_tool_attachments_follow_complete_results() {
     let empty_assistant = Message::assistant(" \n");
     type Case<'a> = (&'a str, Vec<Message>, Vec<&'a str>, Vec<&'a str>);
     let cases: Vec<Case> = vec![
-        ("reverse completion", vec![assistant.clone(), image_msg("B"), image_msg("A")], vec!["assistant", "tool", "tool", "user", "user"], vec!["B", "A"]),
-        ("tool error", vec![assistant.clone(), image_msg("B"), failure.clone()], vec!["assistant", "tool", "tool", "user"], vec!["B"]),
-        ("empty assistant", vec![assistant.clone(), image_msg("B"), empty_assistant, image_msg("A")], vec!["assistant", "tool", "tool", "user", "user"], vec!["B", "A"]),
-        ("following user", vec![assistant.clone(), image_msg("B"), failure.clone(), user], vec!["assistant", "tool", "tool", "user", "user"], vec!["B"]),
-        ("consecutive batches", vec![assistant.clone(), failure.clone(), image_msg("B"), assistant.clone(), image_msg("A"), image_msg("B")], vec!["assistant", "tool", "tool", "user", "assistant", "tool", "tool", "user", "user"], vec!["B", "A", "B"]),
-        ("missing result is not invented", vec![assistant.clone(), image_msg("A")], vec!["assistant", "tool", "user"], vec!["A"]),
+        (
+            "reverse completion",
+            vec![assistant.clone(), image_msg("B"), image_msg("A")],
+            vec!["assistant", "tool", "tool", "user", "user"],
+            vec!["B", "A"],
+        ),
+        (
+            "tool error",
+            vec![assistant.clone(), image_msg("B"), failure.clone()],
+            vec!["assistant", "tool", "tool", "user"],
+            vec!["B"],
+        ),
+        (
+            "empty assistant",
+            vec![
+                assistant.clone(),
+                image_msg("B"),
+                empty_assistant,
+                image_msg("A"),
+            ],
+            vec!["assistant", "tool", "tool", "user", "user"],
+            vec!["B", "A"],
+        ),
+        (
+            "following user",
+            vec![assistant.clone(), image_msg("B"), failure.clone(), user],
+            vec!["assistant", "tool", "tool", "user", "user"],
+            vec!["B"],
+        ),
+        (
+            "consecutive batches",
+            vec![
+                assistant.clone(),
+                failure.clone(),
+                image_msg("B"),
+                assistant.clone(),
+                image_msg("A"),
+                image_msg("B"),
+            ],
+            vec![
+                "assistant",
+                "tool",
+                "tool",
+                "user",
+                "assistant",
+                "tool",
+                "tool",
+                "user",
+                "user",
+            ],
+            vec!["B", "A", "B"],
+        ),
+        (
+            "missing result is not invented",
+            vec![assistant.clone(), image_msg("A")],
+            vec!["assistant", "tool", "user"],
+            vec!["A"],
+        ),
     ];
     for (name, messages, want_roles, want_origins) in cases {
         let before = messages.clone();
@@ -336,12 +454,21 @@ fn test_tool_attachments_follow_complete_results() {
             let j = to_json(m);
             if let ChatMessage::Tool { tool_call_id, .. } = m {
                 calls.push(tool_call_id.clone());
-                assert!(!j.to_string().contains("data:"), "{name}: tool text has no data URI");
+                assert!(
+                    !j.to_string().contains("data:"),
+                    "{name}: tool text has no data URI"
+                );
             }
-            if let ChatMessage::User { content: Content::Parts(p) } = m {
+            if let ChatMessage::User {
+                content: Content::Parts(p),
+            } = m
+            {
                 assert_eq!(p.len(), 2, "{name}");
                 let id = want_origins[origins.len()];
-                assert!(j["content"][0]["text"].as_str().unwrap().contains(&format!("tool_call_id={id}")));
+                assert!(j["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("tool_call_id={id}")));
                 assert_eq!(j["content"][1]["image_url"]["url"], url);
                 assert_eq!(j["content"][1]["image_url"]["detail"], "high");
                 origins.push(id);
@@ -384,12 +511,36 @@ fn test_convert_messages_reasoning_content_wire_format() {
         ..msg(MessageRole::Assistant)
     };
     let cases = vec![
-        ("reasoning-only turn replays reasoning with empty content", a("", "the answer requires two steps"), json!({"role":"assistant","content":"","reasoning_content":"the answer requires two steps"})),
-        ("reasoning alongside text", a("Paris.", "France's capital, from memory"), json!({"role":"assistant","content":"Paris.","reasoning_content":"France's capital, from memory"})),
-        ("reasoning alongside tool calls", with_tools, json!({"role":"assistant","reasoning_content":"I should call the weather tool","tool_calls":[{"id":"call_1","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Paris\"}"}}]})),
-        ("no stored reasoning adds no extension", a("Hi there!", ""), json!({"role":"assistant","content":"Hi there!"})),
-        ("whitespace-only reasoning is not replayed", a("Hi there!", "   "), json!({"role":"assistant","content":"Hi there!"})),
-        ("reasoning is replayed on a multi-content turn", multi, json!({"role":"assistant","content":[{"type":"text","text":"answer"}],"reasoning_content":"reasoning"})),
+        (
+            "reasoning-only turn replays reasoning with empty content",
+            a("", "the answer requires two steps"),
+            json!({"role":"assistant","content":"","reasoning_content":"the answer requires two steps"}),
+        ),
+        (
+            "reasoning alongside text",
+            a("Paris.", "France's capital, from memory"),
+            json!({"role":"assistant","content":"Paris.","reasoning_content":"France's capital, from memory"}),
+        ),
+        (
+            "reasoning alongside tool calls",
+            with_tools,
+            json!({"role":"assistant","reasoning_content":"I should call the weather tool","tool_calls":[{"id":"call_1","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Paris\"}"}}]}),
+        ),
+        (
+            "no stored reasoning adds no extension",
+            a("Hi there!", ""),
+            json!({"role":"assistant","content":"Hi there!"}),
+        ),
+        (
+            "whitespace-only reasoning is not replayed",
+            a("Hi there!", "   "),
+            json!({"role":"assistant","content":"Hi there!"}),
+        ),
+        (
+            "reasoning is replayed on a multi-content turn",
+            multi,
+            json!({"role":"assistant","content":[{"type":"text","text":"answer"}],"reasoning_content":"reasoning"}),
+        ),
     ];
     for (name, m, want) in cases {
         let result = convert_messages(&[m], &caps());
@@ -416,7 +567,10 @@ fn test_convert_messages_assistant_always_marshalable() {
     assert_eq!(result.len(), messages.len());
     for (i, m) in result.iter().enumerate() {
         let j = to_json(m);
-        assert!(j.get("content").is_some() || j.get("tool_calls").is_some(), "message {i}: {j}");
+        assert!(
+            j.get("content").is_some() || j.get("tool_calls").is_some(),
+            "message {i}: {j}"
+        );
     }
 }
 
@@ -441,13 +595,20 @@ fn tool_multi_content_without_text_falls_back_to_content() {
         ..msg(MessageRole::Tool)
     };
     let out = convert_messages(&[m], &caps());
-    assert_eq!(to_json(&out[0]), json!({"role":"tool","content":"fallback","tool_call_id":"c"}));
+    assert_eq!(
+        to_json(&out[0]),
+        json!({"role":"tool","content":"fallback","tool_call_id":"c"})
+    );
     assert_eq!(to_json(&out[1])["content"][1]["image_url"]["detail"], "low");
 }
 
 struct FakeDocs;
 impl DocumentConverter for FakeDocs {
-    fn convert(&self, doc: &ruagent_core::chat::Document, _mc: &ModelCapabilities) -> Vec<ContentPart> {
+    fn convert(
+        &self,
+        doc: &ruagent_core::chat::Document,
+        _mc: &ModelCapabilities,
+    ) -> Vec<ContentPart> {
         vec![ContentPart::text(format!("doc:{}", doc.name))]
     }
 }
@@ -473,12 +634,23 @@ fn document_converter_seam_is_used_for_user_and_tool_parts() {
         multi_content: vec![text("r"), doc.clone()],
         ..msg(MessageRole::Tool)
     };
-    let out = convert_messages_full(&[tool_calls(&["t"]), tool, user.clone()], &caps(), &FakeDocs, None);
+    let out = convert_messages_full(
+        &[tool_calls(&["t"]), tool, user.clone()],
+        &caps(),
+        &FakeDocs,
+        None,
+    );
     assert_eq!(out.len(), 4);
     assert_eq!(to_json(&out[2])["content"][1]["text"], "doc:a.pdf");
     assert_eq!(to_json(&out[3])["content"][1]["text"], "doc:a.pdf");
     // Default drops documents.
-    assert_eq!(to_json(&convert_messages(&[user], &caps())[0])["content"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        to_json(&convert_messages(&[user], &caps())[0])["content"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]

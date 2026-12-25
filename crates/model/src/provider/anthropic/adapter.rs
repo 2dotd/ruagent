@@ -83,7 +83,10 @@ impl WireUsage {
         if let Some(n) = Self::int(v, "cache_read_input_tokens") {
             self.cache_read_input_tokens = n;
         }
-        if let Some(n) = v.pointer("/output_tokens_details/thinking_tokens").and_then(Value::as_i64) {
+        if let Some(n) = v
+            .pointer("/output_tokens_details/thinking_tokens")
+            .and_then(Value::as_i64)
+        {
             self.thinking_tokens = n;
         }
         if let Some(s) = v.get("speed").and_then(Value::as_str) {
@@ -130,7 +133,10 @@ impl Accumulator {
                 *self = Accumulator {
                     id: str_of(&msg, "id"),
                     model: str_of(&msg, "model"),
-                    usage: msg.get("usage").map(WireUsage::from_value).unwrap_or_default(),
+                    usage: msg
+                        .get("usage")
+                        .map(WireUsage::from_value)
+                        .unwrap_or_default(),
                     diagnostics: msg.get("diagnostics").filter(|d| !d.is_null()).cloned(),
                     ..Default::default()
                 };
@@ -155,7 +161,8 @@ impl Accumulator {
                         self.content.len()
                     ));
                 }
-                self.content.push(ev.get("content_block").cloned().unwrap_or(Value::Null));
+                self.content
+                    .push(ev.get("content_block").cloned().unwrap_or(Value::Null));
                 self.inputs.push(None);
             }
             "content_block_delta" => {
@@ -164,12 +171,18 @@ impl Accumulator {
                 let block = self.content[i].as_object_mut();
                 match (str_of(&delta, "type").as_str(), block) {
                     ("text_delta", Some(b)) => append_str(b, "text", &str_of(&delta, "text")),
-                    ("thinking_delta", Some(b)) => append_str(b, "thinking", &str_of(&delta, "thinking")),
-                    ("signature_delta", Some(b)) => append_str(b, "signature", &str_of(&delta, "signature")),
+                    ("thinking_delta", Some(b)) => {
+                        append_str(b, "thinking", &str_of(&delta, "thinking"))
+                    }
+                    ("signature_delta", Some(b)) => {
+                        append_str(b, "signature", &str_of(&delta, "signature"))
+                    }
                     ("input_json_delta", _) => {
                         let partial = str_of(&delta, "partial_json");
                         if !partial.is_empty() {
-                            self.inputs[i].get_or_insert_with(String::new).push_str(&partial);
+                            self.inputs[i]
+                                .get_or_insert_with(String::new)
+                                .push_str(&partial);
                         }
                     }
                     ("citations_delta", Some(b)) => {
@@ -212,7 +225,8 @@ impl Accumulator {
         let Some(raw) = self.inputs[i].take() else {
             return;
         };
-        let input = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| Value::Object(Map::new()));
+        let input =
+            serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| Value::Object(Map::new()));
         if let Some(b) = self.content[i].as_object_mut() {
             b.insert("input".into(), input);
         }
@@ -229,7 +243,11 @@ fn append_str(b: &mut Map<String, Value>, key: &str, s: &str) {
 }
 
 /// Go `newProviderState`: the content blocks in wire order, or `None`.
-pub fn new_provider_state(message_id: &str, model: &str, blocks: &[Value]) -> Option<ProviderState> {
+pub fn new_provider_state(
+    message_id: &str,
+    model: &str,
+    blocks: &[Value],
+) -> Option<ProviderState> {
     let blocks: Vec<Value> = blocks.iter().filter(|b| !b.is_null()).cloned().collect();
     if blocks.is_empty() {
         return None;
@@ -350,11 +368,21 @@ impl StreamAdapter {
                         "error" => {
                             self.done = true;
                             let (m, u) = &self.method_url;
-                            let err = ApiError::new(m, u, 200, &str_of(&value, "request_id"), &event.data);
+                            let err = ApiError::new(
+                                m,
+                                u,
+                                200,
+                                &str_of(&value, "request_id"),
+                                &event.data,
+                            );
                             return Some(Err(wrap_anthropic_error(err, None)));
                         }
-                        "message_start" | "message_delta" | "message_stop" | "content_block_start"
-                        | "content_block_delta" | "content_block_stop" => break (kind, value),
+                        "message_start"
+                        | "message_delta"
+                        | "message_stop"
+                        | "content_block_start"
+                        | "content_block_delta"
+                        | "content_block_stop" => break (kind, value),
                         _ => continue,
                     }
                 }
@@ -419,7 +447,11 @@ impl StreamAdapter {
                     "signature_delta" => delta.thinking_signature = str_of(&d, "signature"),
                     "input_json_delta" => {
                         delta.tool_calls = vec![ToolCall {
-                            id: self.tool_id_by_block.get(&index).cloned().unwrap_or_default(),
+                            id: self
+                                .tool_id_by_block
+                                .get(&index)
+                                .cloned()
+                                .unwrap_or_default(),
                             kind: "function".into(),
                             function: FunctionCall {
                                 name: String::new(),
@@ -446,7 +478,8 @@ impl StreamAdapter {
                 }
             }
             "message_stop" => {
-                response.choices[0].finish_reason = Some(finish_reason(&self.stop_reason, self.tool_call));
+                response.choices[0].finish_reason =
+                    Some(finish_reason(&self.stop_reason, self.tool_call));
                 let mut state = if self.raw_lost {
                     None
                 } else {

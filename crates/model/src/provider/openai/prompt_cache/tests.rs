@@ -5,7 +5,9 @@ use crate::config::ModelConfigExt;
 use crate::provider::openai::client::tests::{client, drain, last_body, mc, server};
 use crate::provider::options::{self, Opt};
 use pretty_assertions::assert_eq;
-use ruagent_core::chat::{ImageUrlDetail, Message, MessageImageUrl, MessagePart, MessagePartType, MessageRole};
+use ruagent_core::chat::{
+    ImageUrlDetail, Message, MessageImageUrl, MessagePart, MessagePartType, MessageRole,
+};
 use ruagent_core::Context;
 
 fn bp() -> Value {
@@ -22,7 +24,10 @@ fn marked(role: MessageRole, content: &str) -> Message {
 }
 
 fn messages() -> Vec<Message> {
-    vec![marked(MessageRole::System, "You are helpful."), Message::user("hi")]
+    vec![
+        marked(MessageRole::System, "You are helpful."),
+        Message::user("hi"),
+    ]
 }
 
 fn image_part() -> MessagePart {
@@ -48,7 +53,13 @@ fn text_part(t: &str) -> MessagePart {
     }
 }
 
-async fn chat_request(provider: &str, model: &str, api_type: Option<&str>, msgs: &[Message], opts: Vec<Opt>) -> Value {
+async fn chat_request(
+    provider: &str,
+    model: &str,
+    api_type: Option<&str>,
+    msgs: &[Message],
+    opts: Vec<Opt>,
+) -> Value {
     let srv = server().await;
     let mut cfg = mc(provider, model, &srv.uri());
     if let Some(t) = api_type {
@@ -64,7 +75,10 @@ async fn responses_request(provider: &str, model: &str, msgs: &[Message], opts: 
 }
 
 fn assert_no_prompt_cache_fields(req: &Value) {
-    assert!(!req.to_string().contains("prompt_cache_breakpoint"), "{req}");
+    assert!(
+        !req.to_string().contains("prompt_cache_breakpoint"),
+        "{req}"
+    );
     assert!(req.get("prompt_cache_options").is_none());
 }
 
@@ -73,7 +87,10 @@ async fn chat_completions_prompt_cache_breakpoint_gpt56() {
     let req = chat_request("azure", "gpt-5.6", None, &messages(), vec![]).await;
     let msgs = req["messages"].as_array().unwrap();
     assert_eq!(msgs.len(), 2);
-    assert_eq!(msgs[0], json!({"role": "system", "content": [{"type": "text", "text": "You are helpful.", "prompt_cache_breakpoint": bp()}]}));
+    assert_eq!(
+        msgs[0],
+        json!({"role": "system", "content": [{"type": "text", "text": "You are helpful.", "prompt_cache_breakpoint": bp()}]})
+    );
     assert_eq!(msgs[1], json!({"role": "user", "content": "hi"}));
     assert!(req.get("prompt_cache_options").is_none());
 }
@@ -101,13 +118,24 @@ async fn chat_completions_no_prompt_cache_breakpoint_older_model_and_alias() {
     for (provider, model) in [("azure", "gpt-5.5"), ("xai", "gpt-5.6")] {
         let req = chat_request(provider, model, None, &messages(), vec![]).await;
         assert_no_prompt_cache_fields(&req);
-        assert_eq!(req["messages"][0], json!({"role": "system", "content": "You are helpful."}), "{provider}/{model}");
+        assert_eq!(
+            req["messages"][0],
+            json!({"role": "system", "content": "You are helpful."}),
+            "{provider}/{model}"
+        );
     }
 }
 
 #[tokio::test]
 async fn chat_completions_no_prompt_cache_breakpoint_self_hosted_merge_path() {
-    let req = chat_request("openai", "gpt-5.6", Some("openai_chatcompletions"), &messages(), vec![]).await;
+    let req = chat_request(
+        "openai",
+        "gpt-5.6",
+        Some("openai_chatcompletions"),
+        &messages(),
+        vec![],
+    )
+    .await;
     assert_no_prompt_cache_fields(&req);
 }
 
@@ -134,11 +162,23 @@ async fn responses_prompt_cache_breakpoint_gpt56() {
         marked(MessageRole::User, "remember this"),
         Message::user("hi"),
     ];
-    let req = responses_request("my_openai", "gpt-5.6", &msgs, vec![options::with_openai_vendor(true)]).await;
+    let req = responses_request(
+        "my_openai",
+        "gpt-5.6",
+        &msgs,
+        vec![options::with_openai_vendor(true)],
+    )
+    .await;
     let input = req["input"].as_array().unwrap();
     assert_eq!(input.len(), 3);
-    assert_eq!(input[0], json!({"role": "system", "content": [{"type": "input_text", "text": "You are helpful.", "prompt_cache_breakpoint": bp()}]}));
-    assert_eq!(input[1], json!({"role": "user", "content": [{"type": "input_text", "text": "remember this", "prompt_cache_breakpoint": bp()}]}));
+    assert_eq!(
+        input[0],
+        json!({"role": "system", "content": [{"type": "input_text", "text": "You are helpful.", "prompt_cache_breakpoint": bp()}]})
+    );
+    assert_eq!(
+        input[1],
+        json!({"role": "user", "content": [{"type": "input_text", "text": "remember this", "prompt_cache_breakpoint": bp()}]})
+    );
     assert_eq!(input[2], json!({"role": "user", "content": "hi"}));
     assert!(req.get("prompt_cache_options").is_none());
 }
@@ -151,7 +191,13 @@ async fn responses_prompt_cache_breakpoint_multipart_message() {
         cache_control: true,
         ..Default::default()
     };
-    let req = responses_request("my_openai", "gpt-5.6", &[m], vec![options::with_openai_vendor(true)]).await;
+    let req = responses_request(
+        "my_openai",
+        "gpt-5.6",
+        &[m],
+        vec![options::with_openai_vendor(true)],
+    )
+    .await;
     assert_eq!(
         req["input"][0],
         json!({"role": "user", "content": [
@@ -163,18 +209,41 @@ async fn responses_prompt_cache_breakpoint_multipart_message() {
 
 #[tokio::test]
 async fn responses_no_prompt_cache_breakpoint_rows() {
-    let req = responses_request("my_openai", "gpt-5.5", &messages(), vec![options::with_openai_vendor(true)]).await;
+    let req = responses_request(
+        "my_openai",
+        "gpt-5.5",
+        &messages(),
+        vec![options::with_openai_vendor(true)],
+    )
+    .await;
     assert_no_prompt_cache_fields(&req);
-    assert_eq!(req["input"][0], json!({"role": "system", "content": [{"type": "input_text", "text": "You are helpful."}]}));
+    assert_eq!(
+        req["input"][0],
+        json!({"role": "system", "content": [{"type": "input_text", "text": "You are helpful."}]})
+    );
     assert_no_prompt_cache_fields(&responses_request("xai", "gpt-5.6", &messages(), vec![]).await);
-    assert_no_prompt_cache_fields(&responses_request("openai", "gpt-5.6", &messages(), vec![options::with_openai_vendor(true)]).await);
+    assert_no_prompt_cache_fields(
+        &responses_request(
+            "openai",
+            "gpt-5.6",
+            &messages(),
+            vec![options::with_openai_vendor(true)],
+        )
+        .await,
+    );
 }
 
 #[tokio::test]
 async fn responses_prompt_cache_breakpoint_provider_qualified_and_named_custom() {
     let req = responses_request("vercel", "openai/gpt-5.6-sol", &messages(), vec![]).await;
     assert!(req.to_string().contains("prompt_cache_breakpoint"));
-    let req = responses_request("my_openai", "gpt-5.6", &messages(), vec![options::with_openai_vendor(true)]).await;
+    let req = responses_request(
+        "my_openai",
+        "gpt-5.6",
+        &messages(),
+        vec![options::with_openai_vendor(true)],
+    )
+    .await;
     assert!(req.to_string().contains("prompt_cache_breakpoint"));
 }
 
@@ -186,12 +255,42 @@ fn sends_explicit_cache_breakpoints_gating() {
         c
     };
     for (name, c, vendor, want) in [
-        ("direct openai, no base_url", cfg("openai", "gpt-5.6", ""), false, true),
-        ("azure custom endpoint", cfg("azure", "gpt-5.6", "https://res.openai.azure.com"), false, true),
-        ("provider-qualified model behind gateway", cfg("vercel", "openai/gpt-5.6-sol", "https://gw.example.com/v1"), false, true),
-        ("trusted named custom provider", cfg("my_openai", "gpt-5.6", "https://proxy.example.com/v1"), true, true),
-        ("self-hosted openai base_url (vLLM)", cfg("openai", "gpt-5.6", "http://box:8000/v1"), false, false),
-        ("self-hosted openai base_url ignores vendor bit", cfg("openai", "gpt-5.6", "http://box:8000/v1"), true, false),
+        (
+            "direct openai, no base_url",
+            cfg("openai", "gpt-5.6", ""),
+            false,
+            true,
+        ),
+        (
+            "azure custom endpoint",
+            cfg("azure", "gpt-5.6", "https://res.openai.azure.com"),
+            false,
+            true,
+        ),
+        (
+            "provider-qualified model behind gateway",
+            cfg("vercel", "openai/gpt-5.6-sol", "https://gw.example.com/v1"),
+            false,
+            true,
+        ),
+        (
+            "trusted named custom provider",
+            cfg("my_openai", "gpt-5.6", "https://proxy.example.com/v1"),
+            true,
+            true,
+        ),
+        (
+            "self-hosted openai base_url (vLLM)",
+            cfg("openai", "gpt-5.6", "http://box:8000/v1"),
+            false,
+            false,
+        ),
+        (
+            "self-hosted openai base_url ignores vendor bit",
+            cfg("openai", "gpt-5.6", "http://box:8000/v1"),
+            true,
+            false,
+        ),
         ("older model", cfg("openai", "gpt-5.5", ""), false, false),
         ("unrelated alias", cfg("xai", "gpt-5.6", ""), false, false),
     ] {
@@ -216,7 +315,9 @@ async fn convert_messages_cache_control_tool_image_attachment() {
     let msgs = converted.as_array().unwrap();
     assert_eq!(msgs.len(), 2);
     assert!(!msgs[0].to_string().contains("prompt_cache_breakpoint"));
-    assert!(msgs[1]["content"][0].get("prompt_cache_breakpoint").is_none());
+    assert!(msgs[1]["content"][0]
+        .get("prompt_cache_breakpoint")
+        .is_none());
     assert_eq!(msgs[1]["content"][1]["prompt_cache_breakpoint"], bp());
 }
 
@@ -230,7 +331,10 @@ async fn convert_messages_cache_control_empty_messages() {
         cache_control: true,
         ..Default::default()
     };
-    let converted = serde_json::to_value(c.convert_messages(&[tool_only, marked(MessageRole::Assistant, "  ")])).unwrap();
+    let converted = serde_json::to_value(
+        c.convert_messages(&[tool_only, marked(MessageRole::Assistant, "  ")]),
+    )
+    .unwrap();
     assert!(!converted.to_string().contains("prompt_cache_breakpoint"));
 }
 
@@ -238,7 +342,8 @@ async fn convert_messages_cache_control_empty_messages() {
 async fn responses_prompt_cache_breakpoint_tool_result_and_tool_items() {
     let srv = server().await;
     let mut cfg = mc("my_openai", "gpt-5.6", &srv.uri());
-    cfg.provider_opts.insert("api_type".into(), json!("openai_responses"));
+    cfg.provider_opts
+        .insert("api_type".into(), json!("openai_responses"));
     let c = client(cfg, vec![options::with_openai_vendor(true)]).await;
     let assistant = Message {
         role: MessageRole::Assistant,
@@ -254,9 +359,15 @@ async fn responses_prompt_cache_breakpoint_tool_result_and_tool_items() {
     let input = c.convert_messages_to_response_input(&[assistant, result]);
     // Assistant text and function_call items cannot carry breakpoints.
     for item in &input[..2] {
-        assert!(!item.to_string().contains("prompt_cache_breakpoint"), "{item}");
+        assert!(
+            !item.to_string().contains("prompt_cache_breakpoint"),
+            "{item}"
+        );
     }
-    assert_eq!(input[2]["output"], json!([{"type": "input_text", "text": "done", "prompt_cache_breakpoint": bp()}]));
+    assert_eq!(
+        input[2]["output"],
+        json!([{"type": "input_text", "text": "done", "prompt_cache_breakpoint": bp()}])
+    );
     let _ = Context::background();
 }
 
@@ -264,7 +375,10 @@ async fn responses_prompt_cache_breakpoint_tool_result_and_tool_items() {
 fn mark_chat_cache_breakpoint_scans_backwards() {
     use crate::provider::oaistream::types::AssistantMessage;
     let mut msgs = vec![
-        ChatMessage::Tool { content: "r".into(), tool_call_id: "t".into() },
+        ChatMessage::Tool {
+            content: "r".into(),
+            tool_call_id: "t".into(),
+        },
         ChatMessage::Assistant(AssistantMessage::default()),
     ];
     assert!(mark_chat_cache_breakpoint(&mut msgs));

@@ -17,7 +17,10 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 }
 
 fn opt_bool(cfg: &crate::config::ModelConfig, key: &str) -> bool {
-    cfg.provider_opts.get(key).and_then(Value::as_bool).unwrap_or(false)
+    cfg.provider_opts
+        .get(key)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Go `replayableResponseItem`.
@@ -57,7 +60,10 @@ impl Client {
 
     /// Scoped to the resolved model: display aliases do not scope state.
     pub(crate) fn response_source(&self) -> String {
-        format!("{}/{}", self.cfg.model_config.provider, self.cfg.model_config.model)
+        format!(
+            "{}/{}",
+            self.cfg.model_config.provider, self.cfg.model_config.model
+        )
     }
 
     pub(crate) fn cache_diagnostics_enabled(&self) -> bool {
@@ -69,8 +75,15 @@ impl Client {
     }
 
     /// Go `configureResponseState`.
-    pub(crate) fn configure_response_state(&self, ctx: &Context, body: &mut Map<String, Value>, messages: &[Message]) {
-        if self.preserves_response_state() && modelinfo::uses_reasoning_effort(&self.cfg.model_config.model) {
+    pub(crate) fn configure_response_state(
+        &self,
+        ctx: &Context,
+        body: &mut Map<String, Value>,
+        messages: &[Message],
+    ) {
+        if self.preserves_response_state()
+            && modelinfo::uses_reasoning_effort(&self.cfg.model_config.model)
+        {
             body.insert("include".into(), json!(["reasoning.encrypted_content"]));
         }
         if !self.cache_diagnostics_enabled() {
@@ -81,10 +94,20 @@ impl Client {
             return;
         }
         // Compare only against the latest assistant turn; never across a model switch.
-        if let Some(msg) = messages.iter().rev().find(|m| m.role == MessageRole::Assistant) {
+        if let Some(msg) = messages
+            .iter()
+            .rev()
+            .find(|m| m.role == MessageRole::Assistant)
+        {
             if let Some(state) = &msg.openai_response {
-                if state.source == self.response_source() && state.session_id == sid && !state.id.is_empty() {
-                    body.insert("prompt_cache_options".into(), json!({"comparison_response_id": state.id}));
+                if state.source == self.response_source()
+                    && state.session_id == sid
+                    && !state.id.is_empty()
+                {
+                    body.insert(
+                        "prompt_cache_options".into(),
+                        json!({"comparison_response_id": state.id}),
+                    );
                 }
             }
         }
@@ -95,7 +118,10 @@ impl Client {
     /// sanitization and provider/model switches are never bypassed.
     pub(crate) fn replay_response(&self, msg: &Message) -> Option<Vec<Value>> {
         let state = msg.openai_response.as_ref()?;
-        if !self.preserves_response_state() || state.source != self.response_source() || msg.role != MessageRole::Assistant {
+        if !self.preserves_response_state()
+            || state.source != self.response_source()
+            || msg.role != MessageRole::Assistant
+        {
             return None;
         }
         let (mut text, mut reasoning) = (String::new(), String::new());
@@ -117,7 +143,12 @@ impl Client {
                 }
                 "message" => {
                     has_state = has_state || !s(raw, "phase").is_empty();
-                    for part in raw.get("content").and_then(Value::as_array).into_iter().flatten() {
+                    for part in raw
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
                         if s(part, "type") != "output_text" {
                             return None;
                         }
@@ -141,7 +172,11 @@ impl Client {
         if !reasoning.is_empty() && reasoning != msg.reasoning_content {
             return None;
         }
-        if !has_state || text != msg.content || calls != msg.tool_calls || !msg.multi_content.is_empty() {
+        if !has_state
+            || text != msg.content
+            || calls != msg.tool_calls
+            || !msg.multi_content.is_empty()
+        {
             return None;
         }
         Some(input)
@@ -149,13 +184,24 @@ impl Client {
 
     /// Go `filterToolSearchHistory`: loaded tool definitions cannot outlive
     /// the current permission-filtered catalog.
-    pub(crate) fn filter_tool_search_history(&self, input: Vec<Value>, request_tools: &[Tool]) -> Vec<Value> {
-        let allowed: std::collections::HashSet<&str> = request_tools.iter().map(|t| t.name.as_str()).collect();
-        let is_server = |item: &Value, t: &str| s(item, "type") == t && s(item, "execution") == "server";
+    pub(crate) fn filter_tool_search_history(
+        &self,
+        input: Vec<Value>,
+        request_tools: &[Tool],
+    ) -> Vec<Value> {
+        let allowed: std::collections::HashSet<&str> =
+            request_tools.iter().map(|t| t.name.as_str()).collect();
+        let is_server =
+            |item: &Value, t: &str| s(item, "type") == t && s(item, "execution") == "server";
         let mut keep = self.cfg.native_tool_search_enabled();
         for item in &input {
             if is_server(item, "tool_search_output") {
-                for tool in item.get("tools").and_then(Value::as_array).into_iter().flatten() {
+                for tool in item
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
                     if s(tool, "type") != "function" || !allowed.contains(s(tool, "name")) {
                         keep = false;
                     }
@@ -174,10 +220,12 @@ impl Client {
 
     /// Template state for the stream adapter (Go `responseAdapter`).
     pub(crate) fn response_state_template(&self, ctx: &Context) -> Option<OpenAIResponse> {
-        (self.preserves_response_state() || self.cache_diagnostics_enabled()).then(|| OpenAIResponse {
-            source: self.response_source(),
-            session_id: session_id_from_context(ctx).to_owned(),
-            ..Default::default()
+        (self.preserves_response_state() || self.cache_diagnostics_enabled()).then(|| {
+            OpenAIResponse {
+                source: self.response_source(),
+                session_id: session_id_from_context(ctx).to_owned(),
+                ..Default::default()
+            }
         })
     }
 }
@@ -195,7 +243,10 @@ pub fn log_cache_diagnostics(ctx: &Context, response: &Value) {
         .and_then(Value::as_i64)
         .unwrap_or(0);
     let int = |k: &str| d.get(k).and_then(serde_json::Value::as_i64).unwrap_or(0);
-    let (reusable, missed) = (int("comparison_reusable_tokens"), int("cache_missed_tokens"));
+    let (reusable, missed) = (
+        int("comparison_reusable_tokens"),
+        int("cache_missed_tokens"),
+    );
     tracing::debug!(
         session_id = %session_id_from_context(ctx),
         response_id = %s(response, "id"),

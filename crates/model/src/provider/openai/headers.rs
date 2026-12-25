@@ -104,13 +104,19 @@ mod tests {
     #[test]
     fn test_sanitize_header_value() {
         assert_eq!(sanitize_header_value("  a\r\nb\n "), "ab");
-        assert_eq!(sanitize_header_value("value\r\nInjected: evil"), "valueInjected: evil");
+        assert_eq!(
+            sanitize_header_value("value\r\nInjected: evil"),
+            "valueInjected: evil"
+        );
     }
 
     #[test]
     fn copilot_default_header_and_user_override() {
         let h = build_header_map(&cfg("github-copilot", None));
-        assert_eq!(h.get("Copilot-Integration-Id").map(String::as_str), Some("copilot-developer-cli"));
+        assert_eq!(
+            h.get("Copilot-Integration-Id").map(String::as_str),
+            Some("copilot-developer-cli")
+        );
         let h = build_header_map(&cfg(
             "github-copilot",
             Some(json!({"copilot-integration-id": "custom"})),

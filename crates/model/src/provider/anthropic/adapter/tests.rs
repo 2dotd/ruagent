@@ -16,19 +16,33 @@ pub(crate) fn sse_event(kind: &str, payload: Value) -> String {
 }
 
 pub(crate) fn adapter(sse: &str, track: bool) -> StreamAdapter {
-    StreamAdapter::new(events(sse, false), track, "POST", "https://api.anthropic.com/v1/messages")
+    StreamAdapter::new(
+        events(sse, false),
+        track,
+        "POST",
+        "https://api.anthropic.com/v1/messages",
+    )
 }
 
 fn start(index: i64, block: Value) -> String {
-    sse_event("content_block_start", json!({"type": "content_block_start", "index": index, "content_block": block}))
+    sse_event(
+        "content_block_start",
+        json!({"type": "content_block_start", "index": index, "content_block": block}),
+    )
 }
 
 fn delta(index: i64, d: Value) -> String {
-    sse_event("content_block_delta", json!({"type": "content_block_delta", "index": index, "delta": d}))
+    sse_event(
+        "content_block_delta",
+        json!({"type": "content_block_delta", "index": index, "delta": d}),
+    )
 }
 
 fn stop(index: i64) -> String {
-    sse_event("content_block_stop", json!({"type": "content_block_stop", "index": index}))
+    sse_event(
+        "content_block_stop",
+        json!({"type": "content_block_stop", "index": index}),
+    )
 }
 
 fn message_start(id: &str, usage: Value) -> String {
@@ -39,7 +53,10 @@ fn message_start(id: &str, usage: Value) -> String {
 }
 
 fn message_delta(stop_reason: &str, usage: Value) -> String {
-    sse_event("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": stop_reason}, "usage": usage}))
+    sse_event(
+        "message_delta",
+        json!({"type": "message_delta", "delta": {"stop_reason": stop_reason}, "usage": usage}),
+    )
 }
 
 fn message_stop() -> String {
@@ -55,29 +72,62 @@ pub(crate) fn interleaved_thinking_events(with_message_start: bool) -> String {
         ));
     }
     for part in [
-        start(0, json!({"type": "thinking", "thinking": "", "signature": ""})),
-        delta(0, json!({"type": "thinking_delta", "thinking": "first <plan>"})),
+        start(
+            0,
+            json!({"type": "thinking", "thinking": "", "signature": ""}),
+        ),
+        delta(
+            0,
+            json!({"type": "thinking_delta", "thinking": "first <plan>"}),
+        ),
         delta(0, json!({"type": "thinking_delta", "thinking": " & more"})),
-        delta(0, json!({"type": "signature_delta", "signature": "sig1-part1"})),
+        delta(
+            0,
+            json!({"type": "signature_delta", "signature": "sig1-part1"}),
+        ),
         delta(0, json!({"type": "signature_delta", "signature": "-part2"})),
         stop(0),
-        start(1, json!({"type": "redacted_thinking", "data": "REDACTED_BLOB"})),
+        start(
+            1,
+            json!({"type": "redacted_thinking", "data": "REDACTED_BLOB"}),
+        ),
         stop(1),
         start(2, json!({"type": "text", "text": ""})),
         delta(2, json!({"type": "text_delta", "text": "Let me look."})),
         stop(2),
-        start(3, json!({"type": "thinking", "thinking": "", "signature": ""})),
-        delta(3, json!({"type": "signature_delta", "signature": "sig-omitted"})),
+        start(
+            3,
+            json!({"type": "thinking", "thinking": "", "signature": ""}),
+        ),
+        delta(
+            3,
+            json!({"type": "signature_delta", "signature": "sig-omitted"}),
+        ),
         stop(3),
-        start(4, json!({"type": "tool_use", "id": "toolu_A", "name": "read_file", "input": {}})),
-        delta(4, json!({"type": "input_json_delta", "partial_json": "{\"path\":"})),
-        delta(4, json!({"type": "input_json_delta", "partial_json": "\"a.go\"}"})),
+        start(
+            4,
+            json!({"type": "tool_use", "id": "toolu_A", "name": "read_file", "input": {}}),
+        ),
+        delta(
+            4,
+            json!({"type": "input_json_delta", "partial_json": "{\"path\":"}),
+        ),
+        delta(
+            4,
+            json!({"type": "input_json_delta", "partial_json": "\"a.go\"}"}),
+        ),
         stop(4),
         start(5, json!({"type": "text", "text": ""})),
         delta(5, json!({"type": "text_delta", "text": "and"})),
         stop(5),
-        start(6, json!({"type": "tool_use", "id": "toolu_B", "name": "list_dir", "input": {}})),
-        delta(6, json!({"type": "input_json_delta", "partial_json": "{\"dir\":\".\"}"})),
+        start(
+            6,
+            json!({"type": "tool_use", "id": "toolu_B", "name": "list_dir", "input": {}}),
+        ),
+        delta(
+            6,
+            json!({"type": "input_json_delta", "partial_json": "{\"dir\":\".\"}"}),
+        ),
         stop(6),
         message_delta("tool_use", json!({"output_tokens": 42})),
         message_stop(),
@@ -110,7 +160,9 @@ pub(crate) async fn drain(sse: &str) -> Message {
     let mut index: HashMap<String, usize> = HashMap::new();
     while let Some(r) = a.recv().await {
         let r = r.unwrap();
-        let Some(choice) = r.choices.first() else { continue };
+        let Some(choice) = r.choices.first() else {
+            continue;
+        };
         let d = &choice.delta;
         msg.content.push_str(&d.content);
         msg.reasoning_content.push_str(&d.reasoning_content);
@@ -132,7 +184,10 @@ pub(crate) async fn drain(sse: &str) -> Message {
             if !tc.function.name.is_empty() {
                 msg.tool_calls[i].function.name = tc.function.name.clone();
             }
-            msg.tool_calls[i].function.arguments.push_str(&tc.function.arguments);
+            msg.tool_calls[i]
+                .function
+                .arguments
+                .push_str(&tc.function.arguments);
         }
     }
     attach_provider_state(&mut msg, state);
@@ -151,7 +206,13 @@ fn test_usage_from_message_records_reasoning_tokens() {
     }
     .to_usage();
     assert_eq!(
-        (u.input_tokens, u.output_tokens, u.cached_input_tokens, u.cache_write_tokens, u.reasoning_tokens),
+        (
+            u.input_tokens,
+            u.output_tokens,
+            u.cached_input_tokens,
+            u.cache_write_tokens,
+            u.reasoning_tokens
+        ),
         (100, 80, 20, 10, 55)
     );
 }
@@ -206,7 +267,12 @@ async fn test_stream_usage_preserves_cumulative_counts() {
     let start_usage = json!({"input_tokens":100,"cache_read_input_tokens":300,"cache_creation_input_tokens":20,"output_tokens":1,"output_tokens_details":{"thinking_tokens":1}});
     type Case<'a> = (&'a str, Option<Value>, Vec<Value>, Vec<Usage>);
     let cases: Vec<Case> = vec![
-        ("output-only delta preserves start counts", Some(start_usage.clone()), vec![json!({"output_tokens":25})], vec![usage(100, 300, 20, 25, 1)]),
+        (
+            "output-only delta preserves start counts",
+            Some(start_usage.clone()),
+            vec![json!({"output_tokens":25})],
+            vec![usage(100, 300, 20, 25, 1)],
+        ),
         (
             "deltas replace cumulative counts",
             Some(start_usage.clone()),
@@ -228,13 +294,17 @@ async fn test_stream_usage_preserves_cumulative_counts() {
         (
             "null counts preserve start counts",
             Some(start_usage.clone()),
-            vec![json!({"input_tokens":null,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"output_tokens":25,"output_tokens_details":null})],
+            vec![
+                json!({"input_tokens":null,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"output_tokens":25,"output_tokens_details":null}),
+            ],
             vec![usage(100, 300, 20, 25, 1)],
         ),
         (
             "delta without message start",
             None,
-            vec![json!({"input_tokens":100,"cache_read_input_tokens":300,"cache_creation_input_tokens":20,"output_tokens":25,"output_tokens_details":{"thinking_tokens":10}})],
+            vec![
+                json!({"input_tokens":100,"cache_read_input_tokens":300,"cache_creation_input_tokens":20,"output_tokens":25,"output_tokens_details":{"thinking_tokens":10}}),
+            ],
             vec![usage(100, 300, 20, 25, 10)],
         ),
     ];
@@ -260,7 +330,10 @@ async fn test_stream_usage_preserves_cumulative_counts() {
                     snapshots.push(u);
                 }
                 if raw_failure {
-                    assert!(r.choices.iter().all(|c| c.delta.provider_state.is_none()), "{name}");
+                    assert!(
+                        r.choices.iter().all(|c| c.delta.provider_state.is_none()),
+                        "{name}"
+                    );
                 }
             }
             if !track {
@@ -292,9 +365,15 @@ async fn test_parallel_tool_call_ids_are_not_cross_wired() {
     assert_eq!(msg.tool_calls.len(), 2);
     assert_eq!(msg.tool_calls[0].id, "toolu_AAA");
     assert_eq!(msg.tool_calls[0].function.name, "memory_refresh_complete");
-    assert_eq!(msg.tool_calls[0].function.arguments, r#"{"refresh_id":"abc-def"}"#);
+    assert_eq!(
+        msg.tool_calls[0].function.arguments,
+        r#"{"refresh_id":"abc-def"}"#
+    );
     assert_eq!(msg.tool_calls[1].id, "toolu_BBB");
-    assert_eq!(msg.tool_calls[1].function.arguments, r#"{"category":"tool_failure","summary":"x"}"#);
+    assert_eq!(
+        msg.tool_calls[1].function.arguments,
+        r#"{"category":"tool_failure","summary":"x"}"#
+    );
     for tc in &msg.tool_calls {
         serde_json::from_str::<Value>(&tc.function.arguments).expect("valid JSON arguments");
     }
@@ -326,7 +405,12 @@ async fn test_stream_adapter_raw_content_without_message_start() {
 
 #[tokio::test]
 async fn test_stream_adapter_no_raw_content_for_empty_response() {
-    let sse = [message_start("msg_e", json!({})), message_delta("end_turn", json!({"output_tokens": 0})), message_stop()].concat();
+    let sse = [
+        message_start("msg_e", json!({})),
+        message_delta("end_turn", json!({"output_tokens": 0})),
+        message_stop(),
+    ]
+    .concat();
     assert!(drain(&sse).await.provider_state.is_none());
 }
 
@@ -350,28 +434,47 @@ async fn test_stream_adapter_accumulate_failure_keeps_streaming() {
 #[tokio::test]
 async fn cut_off_tool_input_is_recorded_as_empty_object() {
     let sse = [
-        start(0, json!({"type": "tool_use", "id": "toolu_C", "name": "read_file", "input": {}})),
-        delta(0, json!({"type": "input_json_delta", "partial_json": "{\"path\":"})),
+        start(
+            0,
+            json!({"type": "tool_use", "id": "toolu_C", "name": "read_file", "input": {}}),
+        ),
+        delta(
+            0,
+            json!({"type": "input_json_delta", "partial_json": "{\"path\":"}),
+        ),
         message_delta("max_tokens", json!({"output_tokens": 3})),
         message_stop(),
     ]
     .concat();
     let msg = drain(&sse).await;
-    assert_eq!(msg.provider_state.unwrap().content, json!([{"type": "tool_use", "id": "toolu_C", "name": "read_file", "input": {}}]));
+    assert_eq!(
+        msg.provider_state.unwrap().content,
+        json!([{"type": "tool_use", "id": "toolu_C", "name": "read_file", "input": {}}])
+    );
 }
 
 #[tokio::test]
 async fn test_schema_enforcement_failed_is_an_error() {
     let sse = [
-        start(0, json!({"type": "tool_use", "id": "t", "name": "x", "input": {}})),
-        message_delta(STOP_REASON_SCHEMA_ENFORCEMENT_FAILED, json!({"output_tokens": 9})),
+        start(
+            0,
+            json!({"type": "tool_use", "id": "t", "name": "x", "input": {}}),
+        ),
+        message_delta(
+            STOP_REASON_SCHEMA_ENFORCEMENT_FAILED,
+            json!({"output_tokens": 9}),
+        ),
         message_stop(),
     ]
     .concat();
     let mut a = adapter(&sse, true);
     assert!(a.recv().await.unwrap().is_ok());
     let billed = a.recv().await.unwrap().unwrap();
-    assert_eq!(billed.usage.unwrap().output_tokens, 9, "the failed response's usage is reported first");
+    assert_eq!(
+        billed.usage.unwrap().output_tokens,
+        9,
+        "the failed response's usage is reported first"
+    );
     let err = a.recv().await.unwrap().unwrap_err().to_string();
     assert!(err.contains(SCHEMA_ENFORCEMENT_FAILED), "{err}");
     assert!(a.recv().await.is_none());
@@ -387,9 +490,14 @@ async fn in_band_error_event_maps_to_status() {
     let mut a = adapter(&sse, true);
     assert!(a.recv().await.unwrap().is_ok());
     match a.recv().await.unwrap().unwrap_err() {
-        Error::Status { status, message, .. } => {
+        Error::Status {
+            status, message, ..
+        } => {
             assert_eq!(status, 529);
-            assert!(message.contains("overloaded_error: Overloaded"), "{message}");
+            assert!(
+                message.contains("overloaded_error: Overloaded"),
+                "{message}"
+            );
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -413,7 +521,11 @@ async fn ping_is_skipped_and_unknown_delta_errors() {
 
 #[tokio::test]
 async fn message_start_carries_id_and_model() {
-    let sse = [message_start("msg_1", json!({"input_tokens": 3})), message_stop()].concat();
+    let sse = [
+        message_start("msg_1", json!({"input_tokens": 3})),
+        message_stop(),
+    ]
+    .concat();
     let mut a = adapter(&sse, true);
     let r = a.recv().await.unwrap().unwrap();
     assert_eq!((r.id.as_str(), r.model.as_str()), ("msg_1", "claude-test"));
@@ -425,10 +537,19 @@ async fn message_start_carries_id_and_model() {
 #[tokio::test]
 async fn fallback_marker_supersedes_tool_calls() {
     let sse = [
-        start(0, json!({"type": "tool_use", "id": "t", "name": "x", "input": {}})),
-        start(1, json!({"type": "fallback", "from": {"model": "a"}, "to": {"model": "b"}})),
+        start(
+            0,
+            json!({"type": "tool_use", "id": "t", "name": "x", "input": {}}),
+        ),
+        start(
+            1,
+            json!({"type": "fallback", "from": {"model": "a"}, "to": {"model": "b"}}),
+        ),
         start(2, json!({"type": "text", "text": "hi"})),
-        sse_event("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": null}})),
+        sse_event(
+            "message_delta",
+            json!({"type": "message_delta", "delta": {"stop_reason": null}}),
+        ),
         message_stop(),
     ]
     .concat();
@@ -453,7 +574,10 @@ async fn cache_diagnostics_are_recorded_on_the_state() {
         ]
         .concat()
     };
-    let msg = drain(&diag(json!({"cache_miss_reason": {"type": "system_changed"}}))).await;
+    let msg = drain(&diag(
+        json!({"cache_miss_reason": {"type": "system_changed"}}),
+    ))
+    .await;
     let state = msg.provider_state.unwrap();
     assert_eq!(state.message_id, "msg_d");
     assert_eq!(state.content, json!([]));
@@ -464,7 +588,17 @@ async fn cache_diagnostics_are_recorded_on_the_state() {
             missed_input_tokens: 0
         })
     );
-    let msg = drain(&diag(json!({"cache_miss_reason": {"type": "tools_changed", "cache_missed_input_tokens": 120}}))).await;
-    assert_eq!(msg.provider_state.unwrap().cache_diagnostics.unwrap().missed_input_tokens, 120);
+    let msg = drain(&diag(
+        json!({"cache_miss_reason": {"type": "tools_changed", "cache_missed_input_tokens": 120}}),
+    ))
+    .await;
+    assert_eq!(
+        msg.provider_state
+            .unwrap()
+            .cache_diagnostics
+            .unwrap()
+            .missed_input_tokens,
+        120
+    );
     assert!(drain(&diag(json!({}))).await.provider_state.is_none());
 }

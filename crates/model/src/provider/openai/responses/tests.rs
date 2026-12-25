@@ -46,7 +46,9 @@ fn item_done(item_id: &str, call_id: &str, name: &str, args: &str) -> Value {
 }
 
 /// Go `drainToolCalls`: names overwrite, argument bytes append.
-async fn drain_tool_calls(a: &mut ResponseStreamAdapter) -> (BTreeMap<String, (String, String)>, Option<FinishReason>) {
+async fn drain_tool_calls(
+    a: &mut ResponseStreamAdapter,
+) -> (BTreeMap<String, (String, String)>, Option<FinishReason>) {
     let mut calls: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut finish = None;
     while let Some(r) = a.recv().await {
@@ -84,12 +86,42 @@ async fn response_stream_function_call_name() {
     for (name, top, item_name, want) in [
         ("item name", None, Some("shell"), Some("shell")),
         ("top-level name", Some(json!("shell")), None, Some("shell")),
-        ("top-level name takes precedence", Some(json!("shell")), Some("other"), Some("shell")),
-        ("empty top-level name", Some(json!("")), Some("shell"), Some("shell")),
-        ("null top-level name", Some(Value::Null), Some("shell"), Some("shell")),
-        ("numeric top-level name", Some(json!(42)), Some("shell"), Some("shell")),
-        ("object top-level name", Some(json!({"name": "other"})), Some("shell"), Some("shell")),
-        ("array top-level name", Some(json!(["other"])), Some("shell"), Some("shell")),
+        (
+            "top-level name takes precedence",
+            Some(json!("shell")),
+            Some("other"),
+            Some("shell"),
+        ),
+        (
+            "empty top-level name",
+            Some(json!("")),
+            Some("shell"),
+            Some("shell"),
+        ),
+        (
+            "null top-level name",
+            Some(Value::Null),
+            Some("shell"),
+            Some("shell"),
+        ),
+        (
+            "numeric top-level name",
+            Some(json!(42)),
+            Some("shell"),
+            Some("shell"),
+        ),
+        (
+            "object top-level name",
+            Some(json!({"name": "other"})),
+            Some("shell"),
+            Some("shell"),
+        ),
+        (
+            "array top-level name",
+            Some(json!(["other"])),
+            Some("shell"),
+            Some("shell"),
+        ),
         ("missing names", None, None, None),
     ] {
         let mut item = json!({"type": "function_call", "id": "fc_1", "call_id": "call_1"});
@@ -122,7 +154,12 @@ async fn response_stream_function_call_name() {
 async fn response_stream_arguments_only_in_done_event() {
     let args = r#"{"cmd":"ls -la"}"#;
     let mut a = adapter(
-        &[added("fc_1", "call_1", "shell"), args_done("fc_1", "shell", args), item_done("fc_1", "call_1", "shell", args), tool_calls_completed("r")],
+        &[
+            added("fc_1", "call_1", "shell"),
+            args_done("fc_1", "shell", args),
+            item_done("fc_1", "call_1", "shell", args),
+            tool_calls_completed("r"),
+        ],
         true,
     );
     let r = next(&mut a).await;
@@ -131,7 +168,10 @@ async fn response_stream_arguments_only_in_done_event() {
     let r = next(&mut a).await;
     assert_eq!(r.choices[0].delta.tool_calls[0].id, "call_1");
     assert_eq!(r.choices[0].delta.tool_calls[0].function.arguments, args);
-    assert!(next(&mut a).await.choices.is_empty(), "snapshot must not duplicate");
+    assert!(
+        next(&mut a).await.choices.is_empty(),
+        "snapshot must not duplicate"
+    );
     let r = next(&mut a).await;
     assert_eq!(r.choices[0].finish_reason, Some(FinishReason::ToolCalls));
     assert!(a.recv().await.is_none());
@@ -141,14 +181,31 @@ async fn response_stream_arguments_only_in_done_event() {
 async fn response_stream_late_delta_after_arguments_done_ignored() {
     let args = r#"{"cmd":"ls -la"}"#;
     let mut a = adapter(
-        &[added("fc_1", "call_1", "shell"), args_done("fc_1", "shell", args), args_delta("fc_1", "EXTRA"), item_done("fc_1", "call_1", "shell", args), tool_calls_completed("r")],
+        &[
+            added("fc_1", "call_1", "shell"),
+            args_done("fc_1", "shell", args),
+            args_delta("fc_1", "EXTRA"),
+            item_done("fc_1", "call_1", "shell", args),
+            tool_calls_completed("r"),
+        ],
         true,
     );
     next(&mut a).await;
-    assert_eq!(next(&mut a).await.choices[0].delta.tool_calls[0].function.arguments, args);
+    assert_eq!(
+        next(&mut a).await.choices[0].delta.tool_calls[0]
+            .function
+            .arguments,
+        args
+    );
     assert!(next(&mut a).await.choices.is_empty(), "late delta ignored");
-    assert!(next(&mut a).await.choices.is_empty(), "snapshot not duplicated");
-    assert_eq!(next(&mut a).await.choices[0].finish_reason, Some(FinishReason::ToolCalls));
+    assert!(
+        next(&mut a).await.choices.is_empty(),
+        "snapshot not duplicated"
+    );
+    assert_eq!(
+        next(&mut a).await.choices[0].finish_reason,
+        Some(FinishReason::ToolCalls)
+    );
 }
 
 #[tokio::test]
@@ -168,7 +225,10 @@ async fn response_stream_arguments_only_in_output_item_done_snapshot() {
     let r = next(&mut a).await;
     assert_eq!(r.choices[0].delta.tool_calls[0].id, "call_1");
     assert_eq!(r.choices[0].delta.tool_calls[0].function.arguments, args);
-    assert_eq!(next(&mut a).await.choices[0].finish_reason, Some(FinishReason::ToolCalls));
+    assert_eq!(
+        next(&mut a).await.choices[0].finish_reason,
+        Some(FinishReason::ToolCalls)
+    );
 }
 
 #[tokio::test]
@@ -188,7 +248,11 @@ async fn response_stream_streamed_deltas_not_duplicated_by_done_events() {
         evs.push(tool_calls_completed("r"));
         let (calls, finish) = drain_tool_calls(&mut adapter(&evs, true)).await;
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls["call_1"], ("shell".to_owned(), args.to_owned()), "late={late}");
+        assert_eq!(
+            calls["call_1"],
+            ("shell".to_owned(), args.to_owned()),
+            "late={late}"
+        );
         assert_eq!(finish, Some(FinishReason::ToolCalls));
     }
 }
@@ -217,9 +281,24 @@ async fn response_stream_interleaved_calls_mixed_argument_delivery() {
 async fn response_stream_final_arguments_buffered_before_output_item_added() {
     let args = r#"{"cmd":"ls"}"#;
     let cases = vec![
-        ("arguments done then output item added", vec![args_done("fc_1", "shell", args)]),
-        ("late delta after arguments done is ignored", vec![args_done("fc_1", "shell", args), args_delta("fc_1", "EXTRA")]),
-        ("arguments done replaces partially buffered deltas", vec![args_delta("fc_1", r#"{"cmd":"#), args_done("fc_1", "shell", args)]),
+        (
+            "arguments done then output item added",
+            vec![args_done("fc_1", "shell", args)],
+        ),
+        (
+            "late delta after arguments done is ignored",
+            vec![
+                args_done("fc_1", "shell", args),
+                args_delta("fc_1", "EXTRA"),
+            ],
+        ),
+        (
+            "arguments done replaces partially buffered deltas",
+            vec![
+                args_delta("fc_1", r#"{"cmd":"#),
+                args_done("fc_1", "shell", args),
+            ],
+        ),
     ];
     for (name, mut evs) in cases {
         evs.push(added("fc_1", "call_1", "shell"));
@@ -227,7 +306,11 @@ async fn response_stream_final_arguments_buffered_before_output_item_added() {
         evs.push(tool_calls_completed("r"));
         let (calls, finish) = drain_tool_calls(&mut adapter(&evs, true)).await;
         assert_eq!(calls.len(), 1, "{name}");
-        assert_eq!(calls["call_1"], ("shell".to_owned(), args.to_owned()), "{name}");
+        assert_eq!(
+            calls["call_1"],
+            ("shell".to_owned(), args.to_owned()),
+            "{name}"
+        );
         assert_eq!(finish, Some(FinishReason::ToolCalls), "{name}");
     }
 }
@@ -273,14 +356,21 @@ async fn response_stream_copilot_unstable_item_ids_output_text_not_duplicated() 
         message_done(1, "z", json!([{"type": "output_text", "text": second}])),
         completed(),
     ];
-    assert_eq!(drain_content(&mut adapter(&evs, true)).await.0, format!("{text}{second}"));
+    assert_eq!(
+        drain_content(&mut adapter(&evs, true)).await.0,
+        format!("{text}{second}")
+    );
 }
 
 #[tokio::test]
 async fn response_stream_refusal() {
     let evs = vec![
         json!({"type": "response.refusal.delta", "item_id": "m", "output_index": 0, "content_index": 0, "delta": "I can't help."}),
-        message_done(0, "m", json!([{"type": "refusal", "refusal": "I can't help."}])),
+        message_done(
+            0,
+            "m",
+            json!([{"type": "refusal", "refusal": "I can't help."}]),
+        ),
         completed(),
     ];
     let (got, finish) = drain_content(&mut adapter(&evs, true)).await;
@@ -288,7 +378,10 @@ async fn response_stream_refusal() {
     assert_eq!(finish, Some(FinishReason::Refusal));
 
     // Refusal only in the snapshot.
-    let evs = vec![message_done(0, "m", json!([{"type": "refusal", "refusal": "No."}])), completed()];
+    let evs = vec![
+        message_done(0, "m", json!([{"type": "refusal", "refusal": "No."}])),
+        completed(),
+    ];
     let (got, finish) = drain_content(&mut adapter(&evs, true)).await;
     assert_eq!(got, "No.");
     assert_eq!(finish, Some(FinishReason::Refusal));
@@ -299,7 +392,11 @@ async fn response_stream_snapshot_parts() {
     // Part 0 streamed, part 1 only in the snapshot: add only part 1.
     let evs = vec![
         json!({"type": "response.output_text.delta", "item_id": "m", "output_index": 0, "content_index": 0, "delta": "one "}),
-        message_done(0, "m", json!([{"type": "output_text", "text": "one "}, {"type": "output_text", "text": "two"}])),
+        message_done(
+            0,
+            "m",
+            json!([{"type": "output_text", "text": "one "}, {"type": "output_text", "text": "two"}]),
+        ),
         completed(),
     ];
     assert_eq!(drain_content(&mut adapter(&evs, true)).await.0, "one two");
@@ -307,7 +404,11 @@ async fn response_stream_snapshot_parts() {
     // Deltas without content_index: the whole output counts as emitted.
     let evs = vec![
         json!({"type": "response.output_text.delta", "item_id": "m", "delta": "all"}),
-        message_done(0, "m", json!([{"type": "output_text", "text": "all"}, {"type": "output_text", "text": "more"}])),
+        message_done(
+            0,
+            "m",
+            json!([{"type": "output_text", "text": "all"}, {"type": "output_text", "text": "more"}]),
+        ),
         completed(),
     ];
     assert_eq!(drain_content(&mut adapter(&evs, true)).await.0, "all");
@@ -324,9 +425,15 @@ async fn reasoning_deltas_and_structural_events() {
     ];
     let mut a = adapter(&evs, true);
     assert!(next(&mut a).await.choices.is_empty());
-    assert_eq!(next(&mut a).await.choices[0].delta.reasoning_content, "think");
+    assert_eq!(
+        next(&mut a).await.choices[0].delta.reasoning_content,
+        "think"
+    );
     assert_eq!(next(&mut a).await.choices[0].delta.reasoning_content, "ing");
-    assert!(next(&mut a).await.choices.is_empty(), "unknown events are ignored");
+    assert!(
+        next(&mut a).await.choices.is_empty(),
+        "unknown events are ignored"
+    );
 }
 
 // --- response_stream_terminal_test.go ---
@@ -341,7 +448,15 @@ async fn response_stream_incomplete_max_output_tokens() {
     let r = next(&mut adapter(&[ev], true)).await;
     assert_eq!(r.choices[0].finish_reason, Some(FinishReason::Length));
     let u = r.usage.unwrap();
-    assert_eq!((u.output_tokens, u.reasoning_tokens, u.cache_write_tokens, u.input_tokens), (4000, 4000, 8209, 3));
+    assert_eq!(
+        (
+            u.output_tokens,
+            u.reasoning_tokens,
+            u.cache_write_tokens,
+            u.input_tokens
+        ),
+        (4000, 4000, 8209, 3)
+    );
 }
 
 #[tokio::test]
@@ -373,26 +488,49 @@ async fn response_stream_failed_reports_usage_first() {
     assert_eq!(
         r,
         MessageStreamResponse {
-            usage: Some(Usage { input_tokens: 10, output_tokens: 7, ..Default::default() }),
+            usage: Some(Usage {
+                input_tokens: 10,
+                output_tokens: 7,
+                ..Default::default()
+            }),
             ..Default::default()
         }
     );
-    assert!(a.recv().await.unwrap().unwrap_err().to_string().contains("upstream exploded"));
+    assert!(a
+        .recv()
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .contains("upstream exploded"));
     assert!(a.recv().await.is_none());
 }
 
 #[tokio::test]
 async fn response_stream_failed_overloaded_is_retryable() {
     for (headers, want) in [
-        (json!({"retry-after": "330", "retry-after-ms": "330000"}), Duration::from_secs(330)),
-        (json!({"retry-after": "not-a-number", "retry-after-ms": 2500}), Duration::from_millis(2500)),
+        (
+            json!({"retry-after": "330", "retry-after-ms": "330000"}),
+            Duration::from_secs(330),
+        ),
+        (
+            json!({"retry-after": "not-a-number", "retry-after-ms": 2500}),
+            Duration::from_millis(2500),
+        ),
     ] {
         let ev = json!({"type": "response.failed", "response": {"id": "x", "status": "failed", "error": {
             "code": "server_is_overloaded", "message": "Our servers are currently overloaded. Please try again later.",
             "type": "service_unavailable_error", "headers": headers}}});
         match adapter(&[ev], true).recv().await.unwrap() {
             Err(e @ Error::Status { .. }) => {
-                let Error::Status { status, retry_after, .. } = &e else { unreachable!() };
+                let Error::Status {
+                    status,
+                    retry_after,
+                    ..
+                } = &e
+                else {
+                    unreachable!()
+                };
                 assert_eq!(*status, 503);
                 assert_eq!(*retry_after, Some(want));
                 assert!(e.to_string().contains("overloaded"));
@@ -409,7 +547,12 @@ async fn response_stream_service_tier() {
             ("fast", None, Some("fast"), "fast"),
             ("priority alias", None, Some("priority"), "priority"),
             ("early tier retained", Some("fast"), None, "fast"),
-            ("terminal downgrade wins", Some("fast"), Some("default"), "default"),
+            (
+                "terminal downgrade wins",
+                Some("fast"),
+                Some("default"),
+                "default",
+            ),
             ("missing tier", None, None, ""),
         ] {
             let mut evs = vec![];
@@ -443,7 +586,10 @@ async fn response_stream_tracking_disabled() {
 #[tokio::test]
 async fn in_band_top_level_error_event() {
     let ev = json!({"type": "error", "error": {"type": "rate_limit_error", "message": "slow"}});
-    assert!(matches!(adapter(&[ev], true).recv().await, Some(Err(Error::Status { status: 429, .. }))));
+    assert!(matches!(
+        adapter(&[ev], true).recv().await,
+        Some(Err(Error::Status { status: 429, .. }))
+    ));
 }
 
 // --- request shape (tool_choice_responses_test.go, CreateResponseStream) ---
@@ -461,9 +607,20 @@ fn tool(name: &str, params: Value) -> Tool {
 async fn responses_api_tool_choice_auto_explicit_and_strict_flag() {
     let srv = server().await;
     let c = client(mc("openai", "gpt-5", &srv.uri()), vec![]).await;
-    let strict_tool = tool("a", json!({"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]}));
-    let loose_tool = tool("b", json!({"type": "object", "properties": {"m": {"type": "object", "additionalProperties": {"type": "string"}}}}));
-    crate::provider::openai::client::tests::drain(&c, &[Message::user("hi")], &[strict_tool, loose_tool]).await;
+    let strict_tool = tool(
+        "a",
+        json!({"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]}),
+    );
+    let loose_tool = tool(
+        "b",
+        json!({"type": "object", "properties": {"m": {"type": "object", "additionalProperties": {"type": "string"}}}}),
+    );
+    crate::provider::openai::client::tests::drain(
+        &c,
+        &[Message::user("hi")],
+        &[strict_tool, loose_tool],
+    )
+    .await;
     let body = last_body(&srv).await;
     assert_eq!(body["tool_choice"], "auto");
     assert_eq!(body["tools"][0]["type"], "function");
@@ -478,8 +635,15 @@ async fn responses_api_tool_choice_auto_explicit_and_strict_flag() {
 async fn responses_api_no_tool_choice_without_tools() {
     let srv = server().await;
     let c = client(mc("openai", "gpt-5", &srv.uri()), vec![]).await;
-    let chunks = crate::provider::openai::client::tests::drain(&c, &[Message::user("hi")], &[]).await;
-    assert_eq!(chunks.iter().map(|c| c.content.as_str()).collect::<String>(), "Hi");
+    let chunks =
+        crate::provider::openai::client::tests::drain(&c, &[Message::user("hi")], &[]).await;
+    assert_eq!(
+        chunks
+            .iter()
+            .map(|c| c.content.as_str())
+            .collect::<String>(),
+        "Hi"
+    );
     let body = last_body(&srv).await;
     assert!(body.get("tool_choice").is_none() && body.get("tools").is_none());
     assert_eq!(body["input"], json!([{"role": "user", "content": "hi"}]));
@@ -491,15 +655,22 @@ async fn responses_reasoning_and_max_output_tokens() {
     let mut cfg = mc("openai", "gpt-5", &srv.uri());
     cfg.max_tokens = Some(20);
     let c = client(cfg.clone(), vec![options::with_no_thinking()]).await;
-    let body = c.build_responses_request(&Context::background(), &[Message::user("t")], &[]).unwrap();
+    let body = c
+        .build_responses_request(&Context::background(), &[Message::user("t")], &[])
+        .unwrap();
     assert_eq!(body["reasoning"], json!({"effort": "low"}));
     assert_eq!(body["max_output_tokens"], 256);
 
     cfg.thinking_budget = Some(crate::config::ThinkingBudget::effort("high"));
     cfg.max_tokens = Some(5000);
     let c = client(cfg, vec![]).await;
-    let body = c.build_responses_request(&Context::background(), &[Message::user("t")], &[]).unwrap();
-    assert_eq!(body["reasoning"], json!({"summary": "detailed", "effort": "high"}));
+    let body = c
+        .build_responses_request(&Context::background(), &[Message::user("t")], &[])
+        .unwrap();
+    assert_eq!(
+        body["reasoning"],
+        json!({"summary": "detailed", "effort": "high"})
+    );
     assert_eq!(body["max_output_tokens"], 5000);
 }
 
@@ -510,7 +681,10 @@ async fn responses_input_conversion() {
     let assistant = Message {
         role: MessageRole::Assistant,
         content: "calling".into(),
-        tool_calls: vec![ToolCall::function("call_1", "shell", r#"{"cmd":"ls"}"#), ToolCall::function("call_2", "read", "{}")],
+        tool_calls: vec![
+            ToolCall::function("call_1", "shell", r#"{"cmd":"ls"}"#),
+            ToolCall::function("call_2", "read", "{}"),
+        ],
         ..Default::default()
     };
     let input = c.convert_messages_to_response_input(&[
@@ -542,7 +716,10 @@ async fn responses_tool_result_multimodal_output() {
     let part = |kind, text: &str, url: Option<&str>| MessagePart {
         kind: Some(kind),
         text: text.into(),
-        image_url: url.map(|u| MessageImageUrl { url: u.into(), detail: Some(ImageUrlDetail::High) }),
+        image_url: url.map(|u| MessageImageUrl {
+            url: u.into(),
+            detail: Some(ImageUrlDetail::High),
+        }),
         file: None,
         document: None,
     };
@@ -550,7 +727,11 @@ async fn responses_tool_result_multimodal_output() {
         role: MessageRole::Tool,
         tool_call_id: "c".into(),
         content: "fallback".into(),
-        multi_content: vec![part(MessagePartType::ImageUrl, "", Some("data:image/png;base64,AQID"))],
+        multi_content: vec![part(
+            MessagePartType::ImageUrl,
+            "",
+            Some("data:image/png;base64,AQID"),
+        )],
         ..Default::default()
     };
     assert_eq!(

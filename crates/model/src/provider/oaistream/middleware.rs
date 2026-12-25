@@ -107,7 +107,11 @@ mod tests {
                 429,
                 r#"{"error":{"consumed":24000000000000,"error":"Rate limit exceeded","limit":50000000000000}}"#,
             ),
-            ("rate limit exceeded", 429, r#"{"error":{"message":"rate limit exceeded"}}"#),
+            (
+                "rate limit exceeded",
+                429,
+                r#"{"error":{"message":"rate limit exceeded"}}"#,
+            ),
             ("", 429, r#"{"error":{"message":"Too Many Requests"}}"#),
             (r#""quoted""#, 400, r#"{"error":"quoted"}"#),
         ] {
@@ -129,7 +133,10 @@ mod tests {
 
     async fn through_middleware(resp: ResponseTemplate) -> (u16, String) {
         let srv = MockServer::start().await;
-        Mock::given(method("POST")).respond_with(resp).mount(&srv).await;
+        Mock::given(method("POST"))
+            .respond_with(resp)
+            .mount(&srv)
+            .await;
         let c = HttpClient::new().with_middleware(Arc::new(ErrorBodyMiddleware));
         let req = c.inner().post(srv.uri()).body("{}").build().unwrap();
         let r = c
@@ -145,7 +152,10 @@ mod tests {
             ResponseTemplate::new(400).set_body_string(r#"{"error":"Invalid model"}"#),
         )
         .await;
-        assert_eq!((s, b.as_str()), (400, r#"{"error":{"error":"Invalid model"}}"#));
+        assert_eq!(
+            (s, b.as_str()),
+            (400, r#"{"error":{"error":"Invalid model"}}"#)
+        );
 
         let (_, b) = through_middleware(
             ResponseTemplate::new(400).set_body_string(r#"{"error":{"message":"keep"}}"#),
@@ -154,7 +164,8 @@ mod tests {
         assert_eq!(b, r#"{"error":{"message":"keep"}}"#);
 
         let (_, b) =
-            through_middleware(ResponseTemplate::new(502).set_body_string("Bad gateway html")).await;
+            through_middleware(ResponseTemplate::new(502).set_body_string("Bad gateway html"))
+                .await;
         assert_eq!(b, r#"{"error":{"message":"Bad gateway html"}}"#);
 
         let (s, b) = through_middleware(ResponseTemplate::new(200).set_body_string("ok")).await;

@@ -93,7 +93,10 @@ impl Client {
     /// Go `convertMessagesToResponseInput` (without state replay or cache
     /// breakpoints; see module docs).
     pub fn convert_messages_to_response_input(&self, messages: &[Message]) -> Vec<Value> {
-        let mark_breakpoints = sends_explicit_cache_breakpoints(&self.endpoint_config(), self.cfg.model_options.openai_vendor());
+        let mark_breakpoints = sends_explicit_cache_breakpoints(
+            &self.endpoint_config(),
+            self.cfg.model_options.openai_vendor(),
+        );
         let mut input: Vec<Value> = Vec::new();
         for msg in messages {
             if let Some(replay) = self.replay_response(msg) {
@@ -204,13 +207,20 @@ impl Client {
                 continue;
             }
             tracing::warn!(call_id = %id, "Injecting placeholder output for orphaned function call");
-            input.push(json!({"type": "function_call_output", "call_id": id, "output": ORPHAN_OUTPUT}));
+            input.push(
+                json!({"type": "function_call_output", "call_id": id, "output": ORPHAN_OUTPUT}),
+            );
         }
         input
     }
 
     /// Go `CreateResponseStream` request body (`responses.ResponseNewParams`).
-    pub fn build_responses_request(&self, ctx: &Context, messages: &[Message], tools: &[Tool]) -> Result<Value> {
+    pub fn build_responses_request(
+        &self,
+        ctx: &Context,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<Value> {
         if messages.is_empty() {
             return Err(Error::Provider("at least one message is required".into()));
         }
@@ -276,8 +286,13 @@ impl Client {
                     "low"
                 };
                 body.insert("reasoning".into(), json!({"effort": e}));
-                if c.max_tokens.is_some_and(|m| m > 0 && m < NO_THINKING_MIN_OUTPUT_TOKENS) {
-                    body.insert("max_output_tokens".into(), json!(NO_THINKING_MIN_OUTPUT_TOKENS));
+                if c.max_tokens
+                    .is_some_and(|m| m > 0 && m < NO_THINKING_MIN_OUTPUT_TOKENS)
+                {
+                    body.insert(
+                        "max_output_tokens".into(),
+                        json!(NO_THINKING_MIN_OUTPUT_TOKENS),
+                    );
                 }
             } else {
                 let mut reasoning = Map::new();
@@ -325,7 +340,9 @@ impl Client {
             match pool.stream(ctx, ws_body).await {
                 Ok(events) => return Ok(self.response_adapter(ctx, events).into_stream()),
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
-                Err(err) => tracing::warn!(error = %err, "WebSocket stream failed, falling back to SSE"),
+                Err(err) => {
+                    tracing::warn!(error = %err, "WebSocket stream failed, falling back to SSE")
+                }
             }
         } else if self.uses_websocket_transport() {
             tracing::debug!(model = %self.cfg.model_config.model, "WebSocket transport requested but unavailable here, using SSE");
@@ -337,7 +354,11 @@ impl Client {
     }
 
     /// Go `responseAdapter`.
-    pub(crate) fn response_adapter(&self, ctx: &Context, events: EventStream) -> ResponseStreamAdapter {
+    pub(crate) fn response_adapter(
+        &self,
+        ctx: &Context,
+        events: EventStream,
+    ) -> ResponseStreamAdapter {
         let mut a = ResponseStreamAdapter::new(events, self.cfg.track_usage_enabled());
         a.response_state = self.response_state_template(ctx);
         a.preserve_output = self.preserves_response_state();
@@ -480,7 +501,8 @@ impl ResponseStreamAdapter {
             self.output_has_content.insert(o);
         }
         if let Some(ci) = i64_field(ev, "content_index") {
-            self.part_has_content.insert(PartKey::Item(item_id.to_owned(), ci));
+            self.part_has_content
+                .insert(PartKey::Item(item_id.to_owned(), ci));
             if let Some(o) = out {
                 self.part_has_content.insert(PartKey::Output(o, ci));
             }
@@ -493,7 +515,8 @@ impl ResponseStreamAdapter {
     }
 
     fn has_emitted_part(&self, ev: &Value, item_id: &str, idx: i64) -> bool {
-        self.part_has_content.contains(&PartKey::Item(item_id.to_owned(), idx))
+        self.part_has_content
+            .contains(&PartKey::Item(item_id.to_owned(), idx))
             || i64_field(ev, "output_index")
                 .is_some_and(|o| self.part_has_content.contains(&PartKey::Output(o, idx)))
     }
@@ -585,7 +608,8 @@ impl ResponseStreamAdapter {
             "response.content_part.delta" => {
                 let part_text = ev.get("part").map(|p| s(p, "text")).unwrap_or("");
                 let content =
-                    first_non_empty(&[s(&ev, "delta"), s(&ev, "text"), s(&ev, "code"), part_text]).to_owned();
+                    first_non_empty(&[s(&ev, "delta"), s(&ev, "text"), s(&ev, "code"), part_text])
+                        .to_owned();
                 if !content.is_empty() {
                     self.mark_content_emitted(&ev, &item_id);
                     out.choices = vec![text_choice(content)];
@@ -594,7 +618,8 @@ impl ResponseStreamAdapter {
             "response.output_item.added" => {
                 let item = ev.get("item").cloned().unwrap_or(Value::Null);
                 if s(&item, "type") == "function_call" {
-                    let call_id = first_non_empty(&[s(&item, "call_id"), s(&item, "id"), &item_id]).to_owned();
+                    let call_id = first_non_empty(&[s(&item, "call_id"), s(&item, "id"), &item_id])
+                        .to_owned();
                     let key = first_non_empty(&[s(&item, "id"), &item_id]).to_owned();
                     self.item_call_ids.insert(key.clone(), call_id.clone());
                     // Compatible providers may put the name at top level.
@@ -618,7 +643,10 @@ impl ResponseStreamAdapter {
                         out.choices = vec![tool_choice(&call_id, "", &args)];
                     }
                 } else if !args.is_empty() {
-                    self.pending_args.entry(item_id.clone()).or_default().push_str(&args);
+                    self.pending_args
+                        .entry(item_id.clone())
+                        .or_default()
+                        .push_str(&args);
                 }
             }
             "response.function_call_arguments.done" => {
@@ -651,8 +679,13 @@ impl ResponseStreamAdapter {
                 }
                 let id = first_non_empty(&[&item_id, s(&item, "id")]).to_owned();
                 if s(&item, "type") == "message" {
-                    let content = item.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
-                    let emitted = self.has_emitted_content(&ev, &id) && !self.has_emitted_parts(&ev, &id, content.len());
+                    let content = item
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let emitted = self.has_emitted_content(&ev, &id)
+                        && !self.has_emitted_parts(&ev, &id, content.len());
                     let mut text = String::new();
                     for (i, part) in content.iter().enumerate() {
                         let pt = s(part, "type");
@@ -677,11 +710,9 @@ impl ResponseStreamAdapter {
                 if s(&item, "type") == "function_call" && !self.item_has_args.contains(&id) {
                     let args = s(&item, "arguments").to_owned();
                     if !args.is_empty() {
-                        let call_id = self
-                            .item_call_ids
-                            .get(&id)
-                            .cloned()
-                            .unwrap_or_else(|| first_non_empty(&[s(&item, "call_id"), &id]).to_owned());
+                        let call_id = self.item_call_ids.get(&id).cloned().unwrap_or_else(|| {
+                            first_non_empty(&[s(&item, "call_id"), &id]).to_owned()
+                        });
                         self.item_has_args.insert(id.clone());
                         self.item_args_final.insert(id.clone());
                         out.choices.push(tool_choice(&call_id, "", &args));
@@ -762,7 +793,11 @@ impl ResponseStreamAdapter {
         if let (Some(template), true) = (&self.response_state, terminal) {
             let mut state = template.clone();
             state.id = s(&resp_obj, "id").to_owned();
-            let output = resp_obj.get("output").and_then(Value::as_array).cloned().unwrap_or_default();
+            let output = resp_obj
+                .get("output")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
             if self.preserve_output && !output.is_empty() {
                 for (i, item) in output.iter().enumerate() {
                     // Terminal snapshots may omit encrypted reasoning that item.done carried.
@@ -798,7 +833,10 @@ impl ResponseStreamAdapter {
 fn wrap_failed_response_error(e: &Value, msg: String) -> Error {
     let code = s(e, "code");
     let kind = s(e, "type");
-    if code != "server_is_overloaded" && code != "service_unavailable" && kind != "service_unavailable_error" {
+    if code != "server_is_overloaded"
+        && code != "service_unavailable"
+        && kind != "service_unavailable_error"
+    {
         return Error::Provider(msg);
     }
     let retry = e

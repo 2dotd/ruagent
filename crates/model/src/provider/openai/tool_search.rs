@@ -43,7 +43,10 @@ impl Client {
     /// `defer_loading` declarations (sorted by name so activation cannot
     /// change the bytes) next to a server `tool_search` tool; otherwise
     /// search-only tools are dropped. `tools` is never mutated.
-    pub(crate) fn hosted_tool_search_tools(&self, tools: &[Tool]) -> Result<(Vec<Tool>, Vec<Value>)> {
+    pub(crate) fn hosted_tool_search_tools(
+        &self,
+        tools: &[Tool],
+    ) -> Result<(Vec<Tool>, Vec<Value>)> {
         if !tools.iter().any(|t| t.in_catalog) {
             return Ok((tools.to_vec(), vec![]));
         }
@@ -73,8 +76,14 @@ impl Client {
 /// deferred tools, inserts a client tool_search call/output pair loading them.
 pub fn inject_deferred_tool_loads(input: Vec<Value>, tools: &[Tool]) -> Result<Vec<Value>> {
     let mut by_call: HashMap<&str, Vec<&Tool>> = HashMap::new();
-    for t in tools.iter().filter(|t| t.deferred && !t.deferred_at_tool_call_id.is_empty()) {
-        by_call.entry(t.deferred_at_tool_call_id.as_str()).or_default().push(t);
+    for t in tools
+        .iter()
+        .filter(|t| t.deferred && !t.deferred_at_tool_call_id.is_empty())
+    {
+        by_call
+            .entry(t.deferred_at_tool_call_id.as_str())
+            .or_default()
+            .push(t);
     }
     if by_call.is_empty() {
         return Ok(input);
