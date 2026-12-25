@@ -8,6 +8,7 @@ pub mod contracts;
 pub mod defaults;
 pub mod dmr;
 pub mod factory;
+pub mod gemini;
 pub mod modelsgateway;
 pub mod oaistream;
 pub mod openai;
