@@ -5,6 +5,11 @@ Owner: `ru-tui`. Scope this round: `pkg/tui/styles`, `components/markdown`,
 `crates/support/src/mermaid/` as INVENTORY maps it). Messages, dialogs, chat
 page and app wiring are later waves (`ru-tui-core`/`ru-tui-chat` in WAVES.md).
 
+Second round (this change): `tui::tea` (bubbletea v2 subset — `Cmd`/`Msg`/
+`Model`/`View`, `batch`/`sequence`/`tick`/`raw`, ultraviolet-exact key codes,
+headless `Program`) and `tui::bubbles::{key,help}` (docker-agent's only two
+bubbles imports), with full test suites ported 1:1 from the Go tests.
+
 Dependencies: `ruagent-support` only (plus crates.io: `regex`,
 `unicode-width` 0.1.14, `unicode-segmentation`, `serde_yaml`, `tokio`,
 `tokio-util`, `notify`, `syntect`). `ratatui`/`crossterm`/`pulldown-cmark`
@@ -25,6 +30,8 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `charm.land/lipgloss/v2` (subset) | `tui::lipgloss`: `Color`/`color()`, `Style` (attrs, colors, padding, margins, borders, width/height, align, inline, max width/height, `inherit`, `unset_*`, getters), `wrap` (`ansi.Wrap`), named borders |
 | `charm.land/glamour/v2/ansi` style types | `tui::glamour` (only fields docker-agent sets) |
 | `alecthomas/chroma/v2` styles | `tui::chroma` (`TokenType` hierarchy, `StyleEntry`, `parse_style_entry`, `Style::get` inheritance) |
+| `charm.land/bubbletea/v2` (subset) | `tui::tea` (`key.rs` = ultraviolet `Key`/`KeyMod`/`keyTypeString`, `mod.rs` = `Cmd`/`Msg`/`Model`/`View`/messages/`batch`/`sequence`/`tick`/`raw`/`ProgressBar`, `program.rs` = headless `Program`) |
+| `charm.land/bubbles/v2/{key,help}` (subset) | `tui::bubbles` (`key.rs` = `Binding`/`Help`/`Matches`, `help.rs` = `KeyMap` trait) |
 
 ## Patterns and mapping
 
@@ -87,6 +94,26 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     `Option<String>`.
 11. **Test isolation**: Go runs style-mutating tests sequentially; Rust tests
     run in parallel threads, so they hold `styles::test_lock()`.
+12. **`tea.Program` is headless**: no TTY input decoding, no renderer; frames
+    go through `ProgramOptions::on_frame` (only called when a hook is
+    attached — `tuitest` records frames in its `CaptureModel` wrapper
+    instead) and `tea.RawMsg` strings through `on_raw`. Messages arrive via
+    `ProgramHandle` (buffered, dropped after stop — Go blocks instead).
+13. **`RawMsg` payload**: Go's `RawMsg.Msg any` is `fmt.Sprint`ed by the
+    renderer; the Rust subset carries a `String` directly.
+14. **`ProgressBarState` is an enum**: Go's out-of-range state values read
+    back as `"Unknown"`; the enum makes those unrepresentable.
+15. **Key codes match ultraviolet exactly** (the `dgageot/ultraviolet` fork
+    docker-agent uses): the full `KeyExtended` block including keypad,
+    Kitty, media, volume, modifier and ISO keys, and the complete
+    `keyTypeString` table. Invalid scalar values render as U+FFFD like Go's
+    `strings.Builder.WriteRune`.
+16. **`help.Model` rendering is not ported**: docker-agent renders help
+    through its own dialog (`pkg/tui/dialog`), only the `help.KeyMap`
+    contract is needed. Bubbles widgets (textinput, textarea, viewport…)
+    arrive with the components that need them.
+17. **`tea.Every` not ported**: docker-agent never calls it; its
+    wall-clock-boundary sync has no tokio equivalent yet.
 
 ## Verification against Go
 
@@ -245,16 +272,61 @@ module `tests` directory.
 strip/truncate cases) and `lipgloss/tests.rs` (29 lipgloss-generated
 `Render` outputs, color parsing, frame sizes).
 
+### tea (`src/tea/tests/*.rs`, 36 tests)
+
+Go sources: `charm.land/bubbletea/v2@v2.0.10` (`commands_test.go`,
+`tea_test.go`) and the ultraviolet fork's `key_test.go` (the `Key`
+implementation bubbletea v2 re-exports).
+
+| Go test | Rust | Status |
+|---|---|---|
+| ultraviolet TestKeyString | keys::key_string | P |
+| ultraviolet TestKeystroke (31 rows) | keys::keystroke | P |
+| ultraviolet TestKeystrokeCoverage | keys::keystroke_coverage | P |
+| ultraviolet TestKeyStringMore | keys::key_string_more | P |
+| ultraviolet keyTypeString (full table, ~90 codes) | keys::named_key_table | P |
+| bubbletea TestTick | commands::tick_delivers_message, commands::tick_message_reaches_model | A (timer fire time checked via elapsed) |
+| bubbletea testMultipleCommands (nil/empty/single/mixed rows) | commands::batch_nil_and_empty_are_none, batch_single_command_passes_through, batch_mixed_nils_keep_two, sequence_compacts_like_batch | P |
+| bubbletea TestProgressBarStateStringOutOfRange | commands::progress_bar_state_names | A (Deviation 14: enum, no "Unknown") |
+| bubbletea TestTeaModel / TestTeaQuit / TestTeaWaitQuit | program::program_runs_model_and_quits_on_key | A (Deviation 12: headless, frames via on_frame) |
+| bubbletea TestTeaBatchMsg | program::batch_msg_increments_counter | A (model quits at counter 2 like the Go poll loop, avoiding the send-order race) |
+| bubbletea TestTeaSequenceMsg | program::sequence_msg_increments_in_order | P |
+| bubbletea TestTeaSequenceMsgWithBatchMsg | program::sequence_with_batch_msg | P |
+| bubbletea TestTeaNestedSequenceMsg | program::nested_sequence_msg | P |
+| bubbletea TestTeaSend | program::send_before_and_after_run | A (unbounded buffer instead of blocking send) |
+| bubbletea TestEvery | — | S (Deviation 17) |
+| — | commands::raw_command_carries_content, commands::new_progress_bar_clamps_value, commands::quit_command_produces_quit_msg, keys::keystroke_extra_rows, keys::keystroke_invalid_runes_use_replacement_char, keys::key_mod_basics, keys::key_messages, mouse::* (4), program::on_frame_captures_views, raw_msg_hook_and_update, set_program_and_shutdown_hooks, init_command_runs, standard_messages_pass_through, model_tick_round_trip, ctrl_c_quits | new |
+
+### bubbles (`src/bubbles/tests.rs`, 12 tests)
+
+Go source: `charm.land/bubbles/v2@v2.2.1` `key/key_test.go`; docker-agent
+usage from `pkg/tui/help.go` and `pkg/tui/core/core.go`.
+
+| Go test | Rust | Status |
+|---|---|---|
+| bubbles TestBinding_Enabled | binding_enabled | P |
+| docker-agent `describe` (pkg/tui/help.go) | describe_keeps_keys | P (usage pattern) |
+| docker-agent `helpBindings` filtering | help_bindings_filters_shared_keys | A (clone + `set_keys`; Go mutates copies) |
+| docker-agent `core.NewSimpleHelp` | simple_help_keymap, keymap_as_trait_object | A (`help.KeyMap` trait fake) |
+| — | matches_single_binding, matches_multiple_bindings, matches_skips_disabled_and_unbound, matches_empty_keys, matches_keystroke_strings, set_keys_and_help_replace, help_defaults | new |
+| bubbles help/help_test.go TestFullHelp | — | S (targets `help.Model`, Deviation 16) |
+
 ## Deferred (next round / later waves)
 
 `animation`, `components/spinner`, `scrollbar`, `scrollview`, `statusbar`,
 `internal/*` (ansiline, editorname, resizegrip, termfeatures); everything in
-`ru-tui-core` beyond the renderers.
+`ru-tui-core` beyond the renderers. From the `tui` subset: terminal input
+decoding (keypad/mouse escape sequences → `Key` codes), `tea.Every`,
+`help.Model` rendering, bubbles widgets, `SetClipboard`/`SuspendMsg`/
+`ExecProcess` program options, signals.
 
 ## Validation status
 
-- `cargo test -p ruagent-tui`: 264 passed. `cargo test -p ruagent-support --lib mermaid`: 15 passed.
+- `cargo test -p ruagent-tui`: 333 passed (tea 36, bubbles 12; rest as
+  before). `cargo test -p ruagent-support --lib mermaid`: 15 passed.
+  (`styles::tests::theme_watcher::file_replacement` is timing-flaky under
+  parallel load; passes in isolation.)
+- `cargo clippy -p ruagent-tui --all-targets`: no warnings in `tea`/`bubbles`
+  (remaining crate warnings are pre-existing, in `ansi`, `components`,
+  `lipgloss`, `styles`).
 - Build is warning-free.
-- `cargo clippy` and `cargo fmt` could not be run: the machine's Rust
-  toolchain (chocolatey 1.97.1, no rustup) ships neither component.
-  Reported to the coordinator.

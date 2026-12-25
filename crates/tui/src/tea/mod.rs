@@ -6,7 +6,8 @@
 //!   match on it with `msg.downcast_ref::<T>()`.
 //! - [`Cmd`] is an optional async thunk producing at most one `Msg` (Go
 //!   `tea.Cmd` = `func() tea.Msg`). [`batch`] runs commands concurrently,
-//!   [`sequence`] one after another, [`tick`] after a delay.
+//!   [`sequence`] one after another, [`tick`] after a delay, [`raw`]
+//!   carries a string for the terminal.
 //! - [`Model`] updates in place and returns a `Cmd` (Go returns a new model).
 //! - Views are ANSI strings (lipgloss), so Go goldens stay byte-exact.
 
@@ -39,7 +40,11 @@ pub struct Cmd(pub(crate) Option<CmdFuture>);
 
 impl std::fmt::Debug for Cmd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.is_some() { "Cmd(some)" } else { "Cmd(none)" })
+        f.write_str(if self.0.is_some() {
+            "Cmd(some)"
+        } else {
+            "Cmd(none)"
+        })
     }
 }
 
@@ -97,13 +102,15 @@ pub fn batch(cmds: Vec<Cmd>) -> Cmd {
     }
 }
 
-/// `tea.Sequence`.
+/// `tea.Sequence`. Like [`batch`], a single surviving command is returned
+/// as is (Go `compactCmds`).
 pub fn sequence(cmds: Vec<Cmd>) -> Cmd {
-    let valid: Vec<Cmd> = cmds.into_iter().filter(|c| !c.is_none()).collect();
-    if valid.is_empty() {
-        return Cmd::none();
+    let mut valid: Vec<Cmd> = cmds.into_iter().filter(|c| !c.is_none()).collect();
+    match valid.len() {
+        0 => Cmd::none(),
+        1 => valid.pop().unwrap(),
+        _ => Cmd::msg(SequenceMsg(valid)),
     }
-    Cmd::msg(SequenceMsg(valid))
 }
 
 /// `tea.Tick`: after `d`, calls `f` with the fire time.
@@ -139,17 +146,70 @@ pub struct PasteMsg {
     pub content: String,
 }
 
+/// `tea.RawMsg`: a string for the terminal printed without any
+/// intermediate processing (Go `RawMsg{Msg any}`; the renderer
+/// `fmt.Sprint`s it, the Rust subset carries the string directly).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RawMsg {
+    pub content: String,
+}
+
+/// `tea.Raw`: a command carrying a raw string for the terminal (escape
+/// sequences, queries). The program forwards it to
+/// [`ProgramOptions::on_raw`] and then to the model, like Go's event loop.
+pub fn raw(content: impl Into<String>) -> Cmd {
+    Cmd::msg(RawMsg {
+        content: content.into(),
+    })
+}
+
 /// `tea.FocusMsg` / `tea.BlurMsg`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FocusMsg;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlurMsg;
 
-/// `tea.ProgressBar` (terminal progress indicator, OSC 9;4).
+/// `tea.ProgressBarState` (terminal progress indicator, OSC 9;4). Go's
+/// out-of-range states read back as `"Unknown"`; the enum makes those
+/// unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ProgressBarState {
+    #[default]
+    None,
+    Default,
+    Error,
+    Indeterminate,
+    Warning,
+}
+
+impl ProgressBarState {
+    /// `ProgressBarState.String`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Default => "Default",
+            Self::Error => "Error",
+            Self::Indeterminate => "Indeterminate",
+            Self::Warning => "Warning",
+        }
+    }
+}
+
+/// `tea.ProgressBar`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ProgressBar {
-    pub state: u8,
-    pub value: u8,
+    pub state: ProgressBarState,
+    /// Clamped to 0..=100 by [`new_progress_bar`].
+    pub value: i32,
+}
+
+/// `tea.NewProgressBar`: the value is clamped to 0..=100 (ignored for
+/// [`ProgressBarState::None`] / [`ProgressBarState::Indeterminate`]).
+pub fn new_progress_bar(state: ProgressBarState, value: i32) -> ProgressBar {
+    ProgressBar {
+        state,
+        value: value.clamp(0, 100),
+    }
 }
 
 /// `tea.View`: what a top-level model renders.
