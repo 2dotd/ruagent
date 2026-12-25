@@ -130,7 +130,7 @@ fn minor_after(rest: &str) -> i64 {
 }
 
 /// Go `claudeOpusSonnetVersion`.
-fn claude_opus_sonnet_version(m: &str) -> Option<(i64, i64)> {
+pub(super) fn claude_opus_sonnet_version(m: &str) -> Option<(i64, i64)> {
     for fam in ["opus-", "sonnet-"] {
         let Some((_, rest)) = m.split_once(fam) else {
             continue;

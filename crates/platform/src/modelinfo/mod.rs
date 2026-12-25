@@ -1,11 +1,14 @@
 //! Subset of docker-agent `pkg/modelinfo`: model-name predicates used by the
-//! defaults pipeline and the OpenAI/Anthropic clients. Store-backed capability
-//! resolution is deferred (see docs/port/model.md).
+//! defaults pipeline and the OpenAI/Anthropic clients, plus the thinking-level
+//! ladder (`thinking_levels.rs`). Store-backed capability resolution is
+//! deferred (see docs/port/model.md).
 
 mod caps;
 mod claude;
+mod thinking_levels;
 pub use caps::*;
 pub use claude::*;
+pub use thinking_levels::*;
 
 use crate::catalog::{self, ApiFlavor};
 use crate::modelsdev::{Id, Store};
@@ -87,14 +90,36 @@ fn is_o_series(m: &str) -> bool {
 
 fn is_date_only(s: &str) -> bool {
     let b = s.as_bytes();
-    s.len() == 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b.iter()
+    if s.len() != 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !b
+            .iter()
             .enumerate()
             .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
-        && (1..=12).contains(&s[5..7].parse::<u32>().unwrap_or(0))
-        && (1..=31).contains(&s[8..10].parse::<u32>().unwrap_or(0))
+    {
+        return false;
+    }
+    let year: u32 = s[0..4].parse().unwrap_or(0);
+    let month: u32 = s[5..7].parse().unwrap_or(0);
+    let day: u32 = s[8..10].parse().unwrap_or(0);
+    if !(1..=12).contains(&month) {
+        return false;
+    }
+    // Go validates with time.Parse(time.DateOnly, …), which rejects day 0 and
+    // days beyond the (leap-aware) month length, e.g. "2026-02-30".
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) {
+                29
+            } else {
+                28
+            }
+        }
+    };
+    (1..=days).contains(&day)
 }
 
 pub fn supports_responses_api(model_id: &str) -> bool {
@@ -205,6 +230,63 @@ pub fn has_openai_qualifier(model_id: &str) -> bool {
 pub fn is_openai_vendor(provider: &str, model_id: &str) -> bool {
     let p = provider.trim().to_lowercase();
     catalog::lookup(&p).api_flavor == Some(ApiFlavor::OpenAI) || has_openai_qualifier(model_id)
+}
+
+/// Go `geminiGeneration`: major version and variant suffix of a normalized
+/// Google Gemini 3+ model id of the form
+/// "gemini-<major>[.<minor>|-<minor>]-<variant>" (e.g. "gemini-3.1-pro-preview",
+/// "gemini-4-hydrogen"). `None` for pre-Gemini-3, malformed, or
+/// OpenAI-qualified ids.
+pub fn gemini_generation(model_id: &str) -> Option<(i64, String)> {
+    let m = normalize(model_id);
+    let rest = m.strip_prefix("gemini-")?;
+    let (maj, w) = leading_int(rest);
+    if w != 1 || maj < 3 {
+        return None;
+    }
+    let rest = &rest[w..];
+    if rest.len() < 2 {
+        return None;
+    }
+    match rest.as_bytes()[0] {
+        b'-' => {
+            let after = &rest[1..];
+            let (_, mw) = leading_int(after);
+            if mw == 0 {
+                return Some((maj, after.to_string()));
+            }
+            if mw <= 2 && after.len() > mw + 1 && after.as_bytes()[mw] == b'-' {
+                return Some((maj, after[mw + 1..].to_string()));
+            }
+            None
+        }
+        b'.' => {
+            let (_, mw) = leading_int(&rest[1..]);
+            if mw == 0 || mw > 2 {
+                return None;
+            }
+            let tail = &rest[1 + mw..];
+            if tail.len() < 2 || !tail.starts_with('-') {
+                return None;
+            }
+            Some((maj, tail[1..].to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// Go `UsesThinkingLevel`: Gemini 3+ models configure thinking with levels
+/// (`thinkingLevel`) rather than token budgets.
+pub fn uses_thinking_level(model_id: &str) -> bool {
+    gemini_generation(model_id).is_some()
+}
+
+/// Go `HasGoogleQualifier`: "google/" or "gemini/" vendor qualification, the
+/// convention gateways (Vercel AI Gateway, OpenRouter, Cloudflare AI Gateway)
+/// use to route Google's Gemini models through a shared endpoint.
+pub fn has_google_qualifier(model_id: &str) -> bool {
+    let m = model_id.trim().to_lowercase();
+    m.starts_with("google/") || m.starts_with("gemini/")
 }
 
 fn bedrock_claude_model_name(m: &str) -> Option<&str> {
@@ -378,5 +460,132 @@ mod tests {
         assert_eq!(context_limit(Some(&s), &new_id("openai", "m"), 0), 1000);
         assert_eq!(context_limit(Some(&s), &new_id("openai", "x"), 7), 7);
         assert_eq!(context_limit(None, &new_id("openai", "m"), 0), 0);
+    }
+
+    /// Go `TestGeminiGeneration` (modelinfo_test.go), every row.
+    #[test]
+    fn test_gemini_generation() {
+        let cases: &[(&str, i64, &str, bool)] = &[
+            ("gemini-4-hydrogen", 4, "hydrogen", true),
+            ("gemini-4-neon", 4, "neon", true),
+            ("gemini-4-carbon", 4, "carbon", true),
+            ("gemini-4-argon", 4, "argon", true),
+            ("gemini-4-hydrogen@eu", 4, "hydrogen@eu", true),
+            ("gemini-4.1-neon", 4, "neon", true),
+            ("gemini-3-pro", 3, "pro", true),
+            ("gemini-3.1-pro-preview", 3, "pro-preview", true),
+            ("gemini-3.8-flash", 3, "flash", true),
+            ("gemini-3-8-flash", 3, "flash", true),
+            ("google/gemini-4-neon", 4, "neon", true),
+            ("vercel/google/gemini-4-carbon", 4, "carbon", true),
+            ("GEMINI-4-HYDROGEN", 4, "hydrogen", true),
+            ("gemini-5-foo", 5, "foo", true),
+            // Pre-Gemini-3, malformed, or OpenAI-qualified ids.
+            ("gemini-2.5-flash", 0, "", false),
+            ("gemini-2.0-flash", 0, "", false),
+            ("gemini-1.5-pro", 0, "", false),
+            ("gemini-3", 0, "", false),
+            ("gemini-4", 0, "", false),
+            ("gemini-4-", 0, "", false),
+            ("gemini-30-pro", 0, "", false),
+            ("gemini-3.", 0, "", false),
+            ("gemini-3.1", 0, "", false),
+            ("gemini-3.1-", 0, "", false),
+            ("gemini-3-1", 0, "", false),
+            ("gemini-3.1pro", 0, "", false),
+            ("gemini-3.-pro", 0, "", false),
+            ("gemini-3.20260709-pro", 0, "", false),
+            ("gemini-embedding-2", 0, "", false),
+            ("openai/gemini-4-hydrogen", 0, "", false),
+            ("", 0, "", false),
+        ];
+        for (model, want_major, want_variant, want_ok) in cases {
+            let got = gemini_generation(model);
+            assert_eq!(got.is_some(), *want_ok, "ok mismatch {model:?}");
+            if *want_ok {
+                assert_eq!(got, Some((*want_major, want_variant.to_string())), "{model:?}");
+            }
+        }
+    }
+
+    /// Go `TestUsesThinkingLevel`, every row.
+    #[test]
+    fn test_uses_thinking_level() {
+        for m in [
+            "gemini-3-pro",
+            "gemini-3-pro-preview",
+            "gemini-3-flash",
+            "gemini-3-flash-preview",
+            "gemini-3.1-pro-preview",
+            "gemini-3.1-flash-preview",
+            "gemini-3.5-pro",
+            "gemini-3.5-flash",
+            "gemini-3.8-flash",
+            "gemini-3-8-flash",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-4-hydrogen@eu",
+            "gemini-4.1-neon",
+            // case-insensitive
+            "GEMINI-3-PRO",
+            "GEMINI-4-HYDROGEN",
+            "  gemini-3-pro  ",
+            "  gemini-4-neon  ",
+            // provider-qualified id
+            "google/gemini-3-pro",
+            "google/gemini-4-carbon",
+            "gemini-3.1-flash-image",
+            "google/gemini-3.1-flash-image",
+        ] {
+            assert!(uses_thinking_level(m), "{m:?} should match");
+        }
+        for m in [
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "gemini-2.0-flash",
+            "gemini-1.5-pro",
+            "gpt-4o",
+            "claude-sonnet-4-0",
+            // no trailing separator
+            "gemini-3",
+            "gemini-4",
+            // trailing dash with no variant
+            "gemini-4-",
+            // "0" is neither '-' nor '.'
+            "gemini-30-pro",
+            // dot with no version digit or dash
+            "gemini-3.",
+            // dot-version but no trailing dash
+            "gemini-3.1",
+            // dot with no minor digits
+            "gemini-3.-pro",
+            "",
+            // An "openai/" qualifier must NOT be stripped by the generic
+            // normalize(): a weird qualified id naming a Gemini model must not
+            // be recognized as level-based thinking just because it starts
+            // with the gateway's OpenAI vendor prefix.
+            "openai/gemini-3-pro",
+            "openai/gemini-4-hydrogen",
+        ] {
+            assert!(!uses_thinking_level(m), "{m:?} should not match");
+        }
+    }
+
+    /// Go `TestHasGoogleQualifier`, every row.
+    #[test]
+    fn test_has_google_qualifier() {
+        for (model_id, want) in [
+            ("google/gemini-4-neon", true),
+            ("GOOGLE/gemini-4-carbon", true),
+            ("  gemini/gemini-4-argon  ", true),
+            ("gemini-4-neon", false),
+            ("openai/gemini-4-neon", false),
+            ("anthropic/claude-sonnet-5.5", false),
+            ("", false),
+        ] {
+            assert_eq!(has_google_qualifier(model_id), want, "{model_id}");
+        }
     }
 }
