@@ -11,17 +11,18 @@
 //! | `inheritOptions` (:1363) | [`inherit_options`] |
 //! | `LoadResult` (:208) | [`LoadResult`] |
 //! | `LoadWithConfig` front half (:271-379) | [`prepare_config`] + [`PreparedConfig`] |
+//! | `getToolsForAgent` (:960), `wrapToolset` (:1158), `withToon` (:1175) | [`get_tools_for_agent`], `wrap_toolset`, `apply_toon`, [`AppFilters`] |
 //!
 //! The full `Load` / `LoadWithConfig` pipeline stays blocked on the sibling
 //! crates listed in `docs/port/teamloader.md`; these are the portable parts
 //! of `teamloader.go`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use ruagent_config::latest::{AgentConfig, BudgetConfig, Config, ModelConfig, ProviderConfig};
+use ruagent_config::latest::{AgentConfig, BudgetConfig, Config, ModelConfig, ProviderConfig, Toolset};
 use ruagent_config::versions::VersionRegistrar;
 use ruagent_configload::config::requirements::{requires, Feature};
 use ruagent_configload::config::{
@@ -35,8 +36,14 @@ use ruagent_model::provider::options::Opt as ModelOpt;
 use ruagent_platform::environment::{DynProvider, Provider};
 use ruagent_platform::modelsdev::Store;
 use ruagent_runtime::team::Team;
+use ruagent_tools::capabilities::{Mergeable, MergeSibling};
+use ruagent_tools::graph;
 
 use crate::expander::{Expander, EnvExpander};
+use crate::filter::{with_no_tools_filter, with_tools_exclude_filter, with_tools_filter};
+use crate::instructions::with_instructions;
+use crate::model_override::with_model_override;
+use crate::readonly::with_read_only_filter;
 use crate::registry::{new_default_toolset_registry, ToolsetRegistry};
 use crate::skill_loading::SKILL_LOADING_ENABLED;
 
@@ -180,7 +187,13 @@ pub trait DeferredToolSet: ToolSet {
 
 /// Go `WithDeferredTools` factory (teamloader.go:183): constructs the
 /// deferred-toolset collector for one load.
-pub type DeferredFactory = Arc<dyn Fn() -> Box<dyn DeferredToolSet> + Send + Sync>;
+///
+/// Deviation: Go's factory returns the `DeferredToolSet` interface value
+/// directly; ruagent's returns `Arc<dyn DeferredToolSet>` so
+/// [`get_tools_for_agent`] can append the collector to its
+/// `Arc<dyn ToolSet>` list via trait upcasting — a `Box<dyn _>` cannot join
+/// that list.
+pub type DeferredFactory = Arc<dyn Fn() -> Arc<dyn DeferredToolSet> + Send + Sync>;
 
 /// Port of Go `loadOptions` (teamloader.go:46).
 ///
@@ -579,15 +592,229 @@ pub(crate) async fn prepare_config(
     })
 }
 
+// ---- getToolsForAgent / wrapToolset / withToon (teamloader.go:960, 1158, 1175) ----
+
+/// Go's anonymous interface `interface{ SetAppFilters(names []string, readOnly bool) }`
+/// that `wrapToolset` downcasts to (teamloader.go:1159-1163). In Go only the
+/// MCP toolset implements it (`pkg/tools/mcp/apps.go:39`).
+///
+/// ruagent's MCP toolset is not ported yet, so no Rust toolset matches this
+/// downcast today and the app-filter step is a faithful no-op. Placement
+/// note: unlike [`Mergeable`] (which lives in `ruagent-tools`), this trait
+/// lives here because the tools crate cannot depend on teamloader; when the
+/// MCP toolset is ported, move the trait to a crate visible to both.
+pub trait AppFilters: Send + Sync {
+    /// Go `SetAppFilters`: restricts the toolset to the named tools and marks
+    /// it read-only when either the toolset or the agent asks for it.
+    fn set_app_filters(&self, names: &[String], read_only: bool);
+}
+
+/// Port of Go `getToolsForAgent` (teamloader.go:960): the toolsets an agent
+/// declares become wrapped, merge-grouped, deferred-collected and (optionally)
+/// code-mode-wrapped toolsets. Toolset instructions support `${...}`
+/// JavaScript placeholders; they are expanded here using the runtime env
+/// provider.
+///
+/// Returns the toolsets plus per-toolset creation warnings — a toolset whose
+/// creator fails is skipped and the load continues (Go :975-980).
+///
+/// Staged port: `pub(crate)` + `#[allow(dead_code)]` until the `Load` body
+/// calls it (see `docs/port/teamloader.md`). Deviation: Go appends
+/// `transfertask.New()` / `handoff.New()` for agents with `sub_agents` /
+/// `handoffs` (:1043-1048); the ruagent-tools modules for those are
+/// name-constants only, so the two appends are omitted for now.
+#[allow(dead_code)]
+pub(crate) async fn get_tools_for_agent(
+    ctx: &Context,
+    agent: &AgentConfig,
+    parent_dir: &str,
+    run_config: &RuntimeConfig,
+    config_name: &str,
+    load_opts: &LoadOptions,
+    expander: &dyn Expander,
+) -> anyhow::Result<(Vec<Arc<dyn ToolSet>>, Vec<String>)> {
+    let mut tool_sets: Vec<Arc<dyn ToolSet>> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    // Toolsets implementing Mergeable are grouped by key and
+    // combined after the loop, in first-declaration order.
+    let mut merge_groups: BTreeMap<String, Vec<MergeSibling>> = BTreeMap::new();
+    let mut merge_order: Vec<String> = Vec::new();
+
+    // Go's `loadOptions.toolsetRegistry` is always set by `Load`; the ruagent
+    // builder only leaves it `None` via `Default`, so fail here instead of
+    // panicking like a nil dereference would.
+    let Some(registry) = &load_opts.toolset_registry else {
+        anyhow::bail!("load options need a toolset registry (LoadOptions::with_toolset_registry)");
+    };
+
+    let mut deferred_toolset: Option<Arc<dyn DeferredToolSet>> = None;
+
+    for toolset in &agent.toolsets {
+        let tool = match registry
+            .create_tool(ctx, toolset, parent_dir, run_config, config_name)
+            .await
+        {
+            Ok(tool) => tool,
+            // Collect error but continue loading other toolsets
+            Err(err) => {
+                tracing::warn!(
+                    toolset_type = %toolset.r#type,
+                    toolset_ref = %toolset.r#ref,
+                    command = %toolset.command,
+                    error = %err,
+                    "Toolset configuration failed; skipping"
+                );
+                warnings.push(format!("toolset {} failed: {err}", toolset.r#type));
+                continue;
+            }
+        };
+
+        let mut wrapped =
+            wrap_toolset(load_opts, ctx, tool.clone(), toolset, agent.read_only, expander).await?;
+
+        // Handle deferred tools
+        if !toolset.defer.is_empty() {
+            let Some(new_deferred) = &load_opts.new_deferred else {
+                anyhow::bail!(
+                    "toolset defer needs LoadOptions::with_deferred_tools (e.g. deferred.New from pkg/tools/builtin/deferred)"
+                );
+            };
+            if deferred_toolset.is_none() {
+                deferred_toolset = Some(new_deferred());
+            }
+            let deferred = deferred_toolset
+                .as_ref()
+                .expect("deferred toolset created just above");
+            deferred.add_source(
+                wrapped.clone(),
+                toolset.defer.defer_all,
+                toolset.defer.tools.clone(),
+            );
+            wrapped = if toolset.defer.defer_all {
+                with_no_tools_filter(wrapped)
+            } else {
+                let excluded: Vec<&str> =
+                    toolset.defer.tools.iter().map(String::as_str).collect();
+                with_tools_exclude_filter(wrapped, &excluded)
+            };
+        }
+
+        if let Some(m) = graph::as_::<dyn Mergeable>(&tool) {
+            let key = m.merge_key();
+            if !merge_groups.contains_key(&key) {
+                merge_order.push(key.clone());
+            }
+            merge_groups.entry(key).or_default().push(MergeSibling {
+                raw: tool.clone(),
+                wrapped,
+            });
+            continue;
+        }
+
+        tool_sets.push(wrapped);
+    }
+
+    // A single mergeable toolset is used as-is; several sharing a key are
+    // combined so the model sees one set of tools instead of duplicates.
+    for key in merge_order {
+        let group = &merge_groups[&key];
+        if group.len() == 1 {
+            tool_sets.push(group[0].wrapped.clone());
+            continue;
+        }
+        let m = graph::as_::<dyn Mergeable>(&group[0].raw)
+            .expect("merge group raw implements Mergeable");
+        tool_sets.push(m.merge(group.clone()));
+    }
+
+    if let Some(deferred) = &deferred_toolset {
+        if deferred.has_sources() {
+            // Trait upcasting: `Arc<dyn DeferredToolSet>` → `Arc<dyn ToolSet>`.
+            let as_tool_set: Arc<dyn ToolSet> = deferred.clone();
+            tool_sets.push(as_tool_set);
+        }
+    }
+
+    // TODO(port): Go appends `transfertask.New()` when the agent declares
+    // `sub_agents` and `handoff.New()` when it declares `handoffs`
+    // (teamloader.go:1043-1048). The ruagent-tools `transfertask`/`handoff`
+    // modules are name-constants only; re-add once those toolsets land.
+
+    // Wrap all tools in a single Code Mode toolset.
+    // This allows the agent to call multiple tools in a single response.
+    // It also allows to combine the results of multiple tools in a single response.
+    if agent.code_mode_tools || run_config.global_code_mode {
+        let Some(wrap) = &load_opts.code_mode else {
+            anyhow::bail!(
+                "code_mode_tools needs LoadOptions::with_code_mode (e.g. codemode.Wrap from pkg/tools/codemode)"
+            );
+        };
+        tool_sets = vec![wrap(tool_sets)];
+    }
+
+    Ok((tool_sets, warnings))
+}
+
+/// Port of Go `(o *loadOptions).wrapToolset` (teamloader.go:1158): applies
+/// the app filters when the toolset supports them, then layers the toolset
+/// config's name filter, read-only filter, expanded instruction, TOON
+/// wrapper and model override — in that order.
+async fn wrap_toolset(
+    load_opts: &LoadOptions,
+    ctx: &Context,
+    inner: Arc<dyn ToolSet>,
+    cfg: &Toolset,
+    agent_read_only: bool,
+    expander: &dyn Expander,
+) -> anyhow::Result<Arc<dyn ToolSet>> {
+    if let Some(apps) = graph::as_::<dyn AppFilters>(&inner) {
+        apps.set_app_filters(&cfg.tools, cfg.read_only || agent_read_only);
+    }
+    let tool_names: Vec<&str> = cfg.tools.iter().map(String::as_str).collect();
+    let wrapped = with_tools_filter(inner, &tool_names);
+    let wrapped = with_read_only_filter(wrapped, cfg.read_only || agent_read_only);
+    // Go passes `nil` expansion values (:1167).
+    let instruction = expander.expand(ctx, &cfg.instruction, &HashMap::new()).await;
+    let wrapped = with_instructions(wrapped, &instruction);
+    let wrapped = apply_toon(load_opts, wrapped, &cfg.toon)?;
+    Ok(with_model_override(wrapped, &cfg.model))
+}
+
+/// Port of Go `(o *loadOptions).withToon` (teamloader.go:1175): applies the
+/// configured TOON wrapper when a toolset asks for it.
+fn apply_toon(
+    load_opts: &LoadOptions,
+    inner: Arc<dyn ToolSet>,
+    spec: &str,
+) -> anyhow::Result<Arc<dyn ToolSet>> {
+    if spec.is_empty() {
+        return Ok(inner);
+    }
+    match &load_opts.toon {
+        Some(wrap) => Ok(wrap(inner, spec)),
+        None => anyhow::bail!(
+            "toolset toon needs LoadOptions::with_toon (e.g. toon.Wrap from pkg/tools/toon)"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ruagent_config::latest::{Agents, ModelConfig, Toolset};
+    use crate::registry::{creator, new_toolset_registry, ToolsetCreator};
+    use crate::testutil::{
+        all_tool_names, read_only_tool, shell_creator, tool, tool_names, MockToolSet,
+    };
+    use async_trait::async_trait;
+    use ruagent_config::latest::{Agents, DeferConfig, ModelConfig, Toolset};
     use ruagent_config::types::Commands;
     use ruagent_configload::config::{new_bytes_source, EncryptedConfigSource, Source};
+    use ruagent_core::tools::Tool;
     use ruagent_core::Context;
     use ruagent_platform::environment::MapEnvProvider;
+    use std::any::{Any, TypeId};
     use std::collections::HashMap;
+    use std::sync::Mutex;
 
     fn model(threshold: Option<f64>, tokens: Option<i64>) -> ModelConfig {
         ModelConfig {
@@ -1215,5 +1442,897 @@ mod tests {
         // The user-level provider is merged into the manifest (Go
         // teamloader.go:317 `config.MergeGlobalProviders`).
         assert!(prepared.cfg.providers.contains_key("user-provider"));
+    }
+
+    // ---- get_tools_for_agent (teamloader.go:960) ----------------------------
+    // Ported from merge_test.go, teamloader_test.go
+    // (TestGetToolsForAgent_ContinuesOnCreateToolError),
+    // readonly_integration_test.go and deferred_integration_test.go. The LSP
+    // merge tests (teamloader_test.go:1140/:1207) stay D — the `lsp` creator
+    // is not ported.
+
+    /// Go's `config.RuntimeConfig{Config: config.Config{WorkingDir: ...},
+    /// EnvProviderForTests: &noEnvProvider{}}` (readonly_integration_test.go:36):
+    /// hermetic empty env provider, like Go's `noEnvProvider`
+    /// (teamloader_test.go:80).
+    fn hermetic_run_config(working_dir: &str) -> RuntimeConfig {
+        let mut rc = RuntimeConfig::default();
+        rc.config.working_dir = working_dir.to_string();
+        rc.env_provider_for_tests = Some(
+            Arc::new(MapEnvProvider::new([] as [(&str, &str); 0])) as Arc<dyn Provider>,
+        );
+        rc
+    }
+
+    /// Go `mergeableSet` (merge_test.go:14): a fake whose single tool name is
+    /// the declaration's `Command`; every instance shares the merge key
+    /// `"fake"`.
+    struct MergeableSet {
+        name: String,
+    }
+
+    #[async_trait]
+    impl ToolSet for MergeableSet {
+        async fn tools(&self, _ctx: &Context) -> Result<Vec<Tool>> {
+            Ok(vec![tool(&self.name)])
+        }
+        fn provide(self: Arc<Self>, cap: TypeId) -> Option<Box<dyn Any + Send + Sync>> {
+            ruagent_tools::provide_caps!(self, cap, dyn Mergeable, Self)
+        }
+    }
+
+    impl Mergeable for MergeableSet {
+        fn merge_key(&self) -> String {
+            "fake".to_string()
+        }
+        fn merge(&self, siblings: Vec<MergeSibling>) -> Arc<dyn ToolSet> {
+            Arc::new(MergedSet { siblings })
+        }
+    }
+
+    /// Go `mergedSet` (merge_test.go:29): the result of merging sibling sets.
+    struct MergedSet {
+        siblings: Vec<MergeSibling>,
+    }
+
+    #[async_trait]
+    impl ToolSet for MergedSet {
+        async fn tools(&self, _ctx: &Context) -> Result<Vec<Tool>> {
+            Ok(vec![tool("merged")])
+        }
+        fn provide(self: Arc<Self>, cap: TypeId) -> Option<Box<dyn Any + Send + Sync>> {
+            ruagent_tools::provide_caps!(self, cap, Self)
+        }
+    }
+
+    /// Go `plainSet` (merge_test.go:37): a non-mergeable fake.
+    struct PlainSet;
+
+    #[async_trait]
+    impl ToolSet for PlainSet {
+        async fn tools(&self, _ctx: &Context) -> Result<Vec<Tool>> {
+            Ok(vec![tool("plain")])
+        }
+    }
+
+    fn mergeable_creator() -> ToolsetCreator {
+        Arc::new(|_ctx, toolset, _parent_dir, _run_config, _agent_name| {
+            let command = toolset.command.clone();
+            Box::pin(async move {
+                Ok(Arc::new(MergeableSet { name: command }) as Arc<dyn ToolSet>)
+            })
+        })
+    }
+
+    fn plain_creator() -> ToolsetCreator {
+        Arc::new(|_ctx, _toolset, _parent_dir, _run_config, _agent_name| {
+            Box::pin(async { Ok(Arc::new(PlainSet) as Arc<dyn ToolSet>) })
+        })
+    }
+
+    /// Go `merge_test.go:38` registry: `fake` (mergeable) + `plain`.
+    fn merge_test_registry() -> Arc<dyn ToolsetRegistry> {
+        new_toolset_registry(HashMap::from([
+            ("fake".to_string(), mergeable_creator()),
+            ("plain".to_string(), plain_creator()),
+        ]))
+    }
+
+    /// Go `TestGetToolsForAgent_MergesSiblingMergeableToolsets` subtest
+    /// `single mergeable toolset is used as-is` (merge_test.go:41).
+    #[tokio::test]
+    async fn get_tools_for_agent_single_mergeable_used_as_is() {
+        let ctx = Context::background();
+        let run_config = hermetic_run_config("");
+        let expander = EnvExpander::new(run_config.env_provider());
+        let agent = AgentConfig {
+            toolsets: vec![
+                Toolset {
+                    r#type: "fake".into(),
+                    command: "a".into(),
+                    ..Default::default()
+                },
+                Toolset {
+                    r#type: "plain".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let load_opts = LoadOptions::new().with_toolset_registry(merge_test_registry());
+
+        let (got, warnings) = get_tools_for_agent(
+            &ctx,
+            &agent,
+            ".",
+            &run_config,
+            "cfg",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .expect("loads");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(got.len(), 2);
+        let mut names = all_tool_names(&got).await;
+        names.sort();
+        assert_eq!(names, vec!["a", "plain"]);
+    }
+
+    /// Go `TestGetToolsForAgent_MergesSiblingMergeableToolsets` subtest
+    /// `several are merged into one` (merge_test.go:57).
+    #[tokio::test]
+    async fn get_tools_for_agent_mergeables_merged_into_one() {
+        let ctx = Context::background();
+        let run_config = hermetic_run_config("");
+        let expander = EnvExpander::new(run_config.env_provider());
+        let agent = AgentConfig {
+            toolsets: vec![
+                Toolset {
+                    r#type: "fake".into(),
+                    command: "a".into(),
+                    ..Default::default()
+                },
+                Toolset {
+                    r#type: "plain".into(),
+                    ..Default::default()
+                },
+                Toolset {
+                    r#type: "fake".into(),
+                    command: "b".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let load_opts = LoadOptions::new().with_toolset_registry(merge_test_registry());
+
+        let (got, _warnings) = get_tools_for_agent(
+            &ctx,
+            &agent,
+            ".",
+            &run_config,
+            "cfg",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .expect("loads");
+        assert_eq!(got.len(), 2);
+        assert_eq!(all_tool_names(&got).await, vec!["plain", "merged"]);
+        let merged = graph::as_::<MergedSet>(&got[1]).expect("second set is the merged set");
+        assert_eq!(merged.siblings.len(), 2);
+        let first = graph::as_::<MergeableSet>(&merged.siblings[0].raw).expect("sibling 0 raw");
+        assert_eq!(first.name, "a");
+        let second = graph::as_::<MergeableSet>(&merged.siblings[1].raw).expect("sibling 1 raw");
+        assert_eq!(second.name, "b");
+    }
+
+    /// Go `TestGetToolsForAgent_ContinuesOnCreateToolError`
+    /// (teamloader_test.go:86).
+    #[tokio::test]
+    async fn get_tools_for_agent_continues_on_create_tool_error() {
+        let ctx = Context::background();
+        let run_config = hermetic_run_config("");
+        let expander = EnvExpander::new(run_config.env_provider());
+        // Agent with a bogus toolset type to force createTool error without
+        // network access.
+        let agent = AgentConfig {
+            instruction: "test".into(),
+            toolsets: vec![Toolset {
+                r#type: "does-not-exist".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // Go passes a zero `&toolsetRegistry{}` — no creators registered.
+        let load_opts =
+            LoadOptions::new().with_toolset_registry(new_toolset_registry(HashMap::new()));
+
+        let (got, warnings) = get_tools_for_agent(
+            &ctx,
+            &agent,
+            ".",
+            &run_config,
+            "test-config",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .expect("loads");
+
+        assert!(got.is_empty());
+        assert!(!warnings.is_empty());
+        assert!(
+            warnings[0].contains("toolset does-not-exist failed"),
+            "{}",
+            warnings[0]
+        );
+    }
+
+    /// Rust-side stand-in for Go's `testToolsetRegistry()`
+    /// (registry_test.go:23), limited to the two creators the readonly
+    /// integration tests need: `shell` uses the real [`shell_creator`], and
+    /// `background_jobs` uses a test-local fake mirroring the real toolset's
+    /// five tools and read-only annotations (backgroundjobs.go:611-641 —
+    /// list/view/wait are read-only; run/stop are not), because the real
+    /// backgroundjobs creator is blocked (name-constants only). The mcp /
+    /// fetch / lsp creators stay unported; Go tests needing them stay D.
+    fn readonly_test_registry() -> Arc<dyn ToolsetRegistry> {
+        new_toolset_registry(HashMap::from([
+            ("shell".to_string(), shell_creator()),
+            (
+                "background_jobs".to_string(),
+                creator(|| async {
+                    Ok(Arc::new(MockToolSet::with_tools(vec![
+                        tool("run_background_job"),
+                        read_only_tool("list_background_jobs", true),
+                        read_only_tool("view_background_job", true),
+                        tool("stop_background_job"),
+                        read_only_tool("wait_background_job", true),
+                    ])) as Arc<dyn ToolSet>)
+                }),
+            ),
+        ]))
+    }
+
+    /// Go `TestGetToolsForAgent_ToolsetReadOnly`
+    /// (readonly_integration_test.go:28): the toolset-level flag filters out
+    /// mutating tools.
+    #[tokio::test]
+    async fn get_tools_for_agent_toolset_readonly() {
+        let ctx = Context::background();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run_config = hermetic_run_config(dir.path().to_str().expect("utf8 path"));
+        let expander = EnvExpander::new(run_config.env_provider());
+        let agent = AgentConfig {
+            instruction: "test".into(),
+            toolsets: vec![Toolset {
+                r#type: "background_jobs".into(),
+                read_only: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let load_opts = LoadOptions::new().with_toolset_registry(readonly_test_registry());
+
+        let (got, warnings) = get_tools_for_agent(
+            &ctx,
+            &agent,
+            ".",
+            &run_config,
+            "test-config",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .expect("loads");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(got.len(), 1);
+
+        let mut names = tool_names(&got[0]).await;
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["list_background_jobs", "view_background_job", "wait_background_job"]
+        );
+    }
+
+    /// Go `TestGetToolsForAgent_AgentReadOnly`
+    /// (readonly_integration_test.go:53): the agent-level flag applies the
+    /// read-only filter to every toolset, even though the toolset itself
+    /// does not set readonly.
+    #[tokio::test]
+    async fn get_tools_for_agent_agent_readonly() {
+        let ctx = Context::background();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run_config = hermetic_run_config(dir.path().to_str().expect("utf8 path"));
+        let expander = EnvExpander::new(run_config.env_provider());
+        let agent = AgentConfig {
+            instruction: "test".into(),
+            read_only: true,
+            toolsets: vec![Toolset {
+                r#type: "background_jobs".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let load_opts = LoadOptions::new().with_toolset_registry(readonly_test_registry());
+
+        let (got, warnings) = get_tools_for_agent(
+            &ctx,
+            &agent,
+            ".",
+            &run_config,
+            "test-config",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .expect("loads");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(got.len(), 1);
+
+        let mut names = tool_names(&got[0]).await;
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["list_background_jobs", "view_background_job", "wait_background_job"]
+        );
+    }
+
+    /// Go `TestGetToolsForAgent_NoReadOnlyKeepsAllTools`
+    /// (readonly_integration_test.go:78).
+    #[tokio::test]
+    async fn get_tools_for_agent_no_readonly_keeps_all_tools() {
+        let ctx = Context::background();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run_config = hermetic_run_config(dir.path().to_str().expect("utf8 path"));
+        let expander = EnvExpander::new(run_config.env_provider());
+        let agent = AgentConfig {
+            instruction: "test".into(),
+            toolsets: vec![
+                Toolset {
+                    r#type: "shell".into(),
+                    ..Default::default()
+                },
+                Toolset {
+                    r#type: "background_jobs".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let load_opts = LoadOptions::new().with_toolset_registry(readonly_test_registry());
+
+        let (got, warnings) = get_tools_for_agent(
+            &ctx,
+            &agent,
+            ".",
+            &run_config,
+            "test-config",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .expect("loads");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(got.len(), 2);
+
+        let mut shell_names = tool_names(&got[0]).await;
+        shell_names.sort();
+        assert_eq!(shell_names, vec!["shell"]);
+
+        let mut bg_names = tool_names(&got[1]).await;
+        bg_names.sort();
+        assert_eq!(
+            bg_names,
+            vec![
+                "list_background_jobs",
+                "run_background_job",
+                "stop_background_job",
+                "view_background_job",
+                "wait_background_job",
+            ]
+        );
+    }
+
+    /// Test-local stand-in for Go's `deferred.New()`
+    /// (pkg/tools/builtin/deferred): the real deferred toolset is blocked
+    /// (name-constants only), so this fake records `add_source` calls and
+    /// lists nothing, letting the defer branch of `get_tools_for_agent` be
+    /// verified (adapted from deferred_integration_test.go:106/:198 — whose
+    /// real-package assertions stay D).
+    /// A recorded `add_source` call: (source toolset, defer_all, tool names).
+    type DeferredSource = (Arc<dyn ToolSet>, bool, Vec<String>);
+
+    struct FakeDeferred {
+        sources: Mutex<Vec<DeferredSource>>,
+    }
+
+    impl DeferredToolSet for FakeDeferred {
+        fn add_source(&self, toolset: Arc<dyn ToolSet>, defer_all: bool, tool_names: Vec<String>) {
+            self.sources
+                .lock()
+                .expect("poisoned")
+                .push((toolset, defer_all, tool_names));
+        }
+        fn has_sources(&self) -> bool {
+            !self.sources.lock().expect("poisoned").is_empty()
+        }
+    }
+
+    #[async_trait]
+    impl ToolSet for FakeDeferred {
+        async fn tools(&self, _ctx: &Context) -> Result<Vec<Tool>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Factory sharing one recorder so tests can inspect what was added.
+    fn deferred_factory(fake: &Arc<FakeDeferred>) -> DeferredFactory {
+        let fake = fake.clone();
+        Arc::new(move || fake.clone() as Arc<dyn DeferredToolSet>)
+    }
+
+    /// Go's `staticToolSet` stub (deferred_integration_test.go:174): two
+    /// tools, one read-only.
+    fn stub_creator() -> ToolsetCreator {
+        creator(|| async {
+            Ok(Arc::new(MockToolSet::with_tools(vec![
+                read_only_tool("read_file", true),
+                tool("write_file"),
+            ])) as Arc<dyn ToolSet>)
+        })
+    }
+
+    fn stub_registry() -> Arc<dyn ToolsetRegistry> {
+        new_toolset_registry(HashMap::from([("stub".to_string(), stub_creator())]))
+    }
+
+    /// Adapted from Go `TestDeferredToolsSurviveSlowSourceStart`'s loader
+    /// wiring (deferred_integration_test.go:106): a `defer_all` source is
+    /// hidden from the model entirely and the deferred aggregator is
+    /// appended. Go's real-package version (slow start, search_tool /
+    /// add_tool handlers) stays D — ruagent-tools' `deferred` is
+    /// name-constants only.
+    #[tokio::test]
+    async fn get_tools_for_agent_defer_all_hides_source_and_adds_aggregator() {
+        let ctx = Context::background();
+        let run_config = hermetic_run_config("");
+        let expander = EnvExpander::new(run_config.env_provider());
+        let fake = Arc::new(FakeDeferred {
+            sources: Mutex::new(Vec::new()),
+        });
+        let agent = AgentConfig {
+            instruction: "test".into(),
+            toolsets: vec![Toolset {
+                r#type: "stub".into(),
+                defer: DeferConfig {
+                    defer_all: true,
+                    tools: vec![],
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let load_opts = LoadOptions::new()
+            .with_toolset_registry(stub_registry())
+            .with_deferred_tools(deferred_factory(&fake));
+
+        let (got, warnings) = get_tools_for_agent(
+            &ctx,
+            &agent,
+            ".",
+            &run_config,
+            "test-config",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .expect("loads");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // Source (with all tools hidden) + deferred aggregator (Go :110).
+        assert_eq!(got.len(), 2);
+        assert!(tool_names(&got[0]).await.is_empty());
+        assert!(tool_names(&got[1]).await.is_empty());
+
+        let recorded = {
+            let sources = fake.sources.lock().expect("poisoned");
+            assert_eq!(sources.len(), 1);
+            sources[0].clone()
+        };
+        let (raw, defer_all, names) = recorded;
+        assert!(defer_all);
+        assert!(names.is_empty());
+        // The aggregator's source is the wrapToolset output before the defer
+        // filtering is applied (Go :1004).
+        assert_eq!(tool_names(&raw).await, vec!["read_file", "write_file"]);
+    }
+
+    /// Same source with a named `defer: [write_file]` (adapted from
+    /// deferred_integration_test.go:198): the source lists without the
+    /// deferred tool and the aggregator records the exclusion list.
+    #[tokio::test]
+    async fn get_tools_for_agent_named_defer_excludes_tools() {
+        let ctx = Context::background();
+        let run_config = hermetic_run_config("");
+        let expander = EnvExpander::new(run_config.env_provider());
+        let fake = Arc::new(FakeDeferred {
+            sources: Mutex::new(Vec::new()),
+        });
+        let agent = AgentConfig {
+            instruction: "test".into(),
+            toolsets: vec![Toolset {
+                r#type: "stub".into(),
+                defer: DeferConfig {
+                    defer_all: false,
+                    tools: vec!["write_file".into()],
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let load_opts = LoadOptions::new()
+            .with_toolset_registry(stub_registry())
+            .with_deferred_tools(deferred_factory(&fake));
+
+        let (got, warnings) = get_tools_for_agent(
+            &ctx,
+            &agent,
+            ".",
+            &run_config,
+            "test-config",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .expect("loads");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(got.len(), 2);
+        assert_eq!(tool_names(&got[0]).await, vec!["read_file"]);
+
+        let recorded = {
+            let sources = fake.sources.lock().expect("poisoned");
+            assert_eq!(sources.len(), 1);
+            sources[0].clone()
+        };
+        let (raw, defer_all, names) = recorded;
+        assert!(!defer_all);
+        assert_eq!(names, vec!["write_file"]);
+        assert_eq!(tool_names(&raw).await, vec!["read_file", "write_file"]);
+    }
+
+    /// Go's error branch (teamloader.go:1000-1002): `defer` without
+    /// `WithDeferredTools` fails the load.
+    #[tokio::test]
+    async fn get_tools_for_agent_defer_needs_factory() {
+        let ctx = Context::background();
+        let run_config = hermetic_run_config("");
+        let expander = EnvExpander::new(run_config.env_provider());
+        let agent = AgentConfig {
+            toolsets: vec![Toolset {
+                r#type: "stub".into(),
+                defer: DeferConfig {
+                    defer_all: true,
+                    tools: vec![],
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let load_opts = LoadOptions::new().with_toolset_registry(stub_registry());
+
+        let err = get_tools_for_agent(
+            &ctx,
+            &agent,
+            ".",
+            &run_config,
+            "test-config",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .err()
+        .expect("defer without factory errors");
+        assert!(
+            err.to_string().contains("needs LoadOptions::with_deferred_tools"),
+            "{err}"
+        );
+    }
+
+    /// Go's `withToon` error branch (teamloader.go:1180-1182): `toon`
+    /// without `WithToon` fails the load.
+    #[tokio::test]
+    async fn get_tools_for_agent_toon_needs_wrap() {
+        let ctx = Context::background();
+        let run_config = hermetic_run_config("");
+        let expander = EnvExpander::new(run_config.env_provider());
+        let agent = AgentConfig {
+            toolsets: vec![Toolset {
+                r#type: "plain".into(),
+                toon: "remote_.*".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let load_opts = LoadOptions::new().with_toolset_registry(merge_test_registry());
+
+        let err = get_tools_for_agent(
+            &ctx,
+            &agent,
+            ".",
+            &run_config,
+            "cfg",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .err()
+        .expect("toon without wrap errors");
+        assert!(
+            err.to_string().contains("needs LoadOptions::with_toon"),
+            "{err}"
+        );
+    }
+
+    /// Go's `withToon` happy path (teamloader.go:1183): the configured wrap
+    /// receives the inner toolset and the spec.
+    #[tokio::test]
+    async fn get_tools_for_agent_applies_toon_wrap() {
+        let ctx = Context::background();
+        let run_config = hermetic_run_config("");
+        let expander = EnvExpander::new(run_config.env_provider());
+        let seen_spec = Arc::new(Mutex::new(String::new()));
+        let capture = seen_spec.clone();
+        let toon: ToonWrap = Arc::new(move |_inner: Arc<dyn ToolSet>, spec: &str| {
+            *capture.lock().expect("poisoned") = spec.to_string();
+            Arc::new(MockToolSet::with_tools(vec![tool("toon-marker")])) as Arc<dyn ToolSet>
+        });
+        let agent = AgentConfig {
+            toolsets: vec![Toolset {
+                r#type: "plain".into(),
+                toon: "x.*".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let load_opts = LoadOptions::new()
+            .with_toolset_registry(merge_test_registry())
+            .with_toon(toon);
+
+        let (got, warnings) = get_tools_for_agent(
+            &ctx,
+            &agent,
+            ".",
+            &run_config,
+            "cfg",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .expect("loads");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(got.len(), 1);
+        assert_eq!(tool_names(&got[0]).await, vec!["toon-marker"]);
+        assert_eq!(*seen_spec.lock().expect("poisoned"), "x.*");
+    }
+
+    /// Go's error branch (teamloader.go:1054-1056): `code_mode_tools`
+    /// without `WithCodeMode` fails the load.
+    #[tokio::test]
+    async fn get_tools_for_agent_code_mode_needs_wrap() {
+        let ctx = Context::background();
+        let run_config = hermetic_run_config("");
+        let expander = EnvExpander::new(run_config.env_provider());
+        let agent = AgentConfig {
+            code_mode_tools: true,
+            toolsets: vec![Toolset {
+                r#type: "plain".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let load_opts = LoadOptions::new().with_toolset_registry(merge_test_registry());
+
+        let err = get_tools_for_agent(
+            &ctx,
+            &agent,
+            ".",
+            &run_config,
+            "cfg",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .err()
+        .expect("code mode without wrap errors");
+        assert!(
+            err.to_string().contains("needs LoadOptions::with_code_mode"),
+            "{err}"
+        );
+    }
+
+    /// Go's code-mode wrap (teamloader.go:1058-1061): both the agent flag
+    /// and `RuntimeConfig.GlobalCodeMode` collapse every toolset into the
+    /// single wrapped set.
+    #[tokio::test]
+    async fn get_tools_for_agent_code_mode_wraps() {
+        let ctx = Context::background();
+        let code_mode: CodeModeWrap = Arc::new(|sets: Vec<Arc<dyn ToolSet>>| {
+            assert_eq!(sets.len(), 1);
+            Arc::new(MockToolSet::with_tools(vec![tool("code-mode")])) as Arc<dyn ToolSet>
+        });
+
+        // Agent-level flag.
+        let run_config = hermetic_run_config("");
+        let expander = EnvExpander::new(run_config.env_provider());
+        let agent = AgentConfig {
+            code_mode_tools: true,
+            toolsets: vec![Toolset {
+                r#type: "plain".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let load_opts = LoadOptions::new()
+            .with_toolset_registry(merge_test_registry())
+            .with_code_mode(code_mode.clone());
+        let (got, warnings) = get_tools_for_agent(
+            &ctx,
+            &agent,
+            ".",
+            &run_config,
+            "cfg",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .expect("loads");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(got.len(), 1);
+        assert_eq!(tool_names(&got[0]).await, vec!["code-mode"]);
+
+        // Run-config-level flag.
+        let mut global_rc = hermetic_run_config("");
+        global_rc.config.global_code_mode = true;
+        let agent = AgentConfig {
+            toolsets: vec![Toolset {
+                r#type: "plain".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let load_opts = LoadOptions::new()
+            .with_toolset_registry(merge_test_registry())
+            .with_code_mode(code_mode);
+        let (got, _warnings) = get_tools_for_agent(
+            &ctx,
+            &agent,
+            ".",
+            &global_rc,
+            "cfg",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .expect("loads");
+        assert_eq!(got.len(), 1);
+        assert_eq!(tool_names(&got[0]).await, vec!["code-mode"]);
+    }
+
+    /// Test-local toolset implementing the named [`AppFilters`] trait —
+    /// Go's anonymous `SetAppFilters` interface (pkg/tools/mcp/apps.go:39).
+    /// No ruagent toolset implements it yet (the MCP toolset is not
+    /// ported), so this fake is the only way to observe the downcast in
+    /// `wrap_toolset` (teamloader.go:1159-1163).
+    struct AppFilterSet {
+        applied: Mutex<Option<(Vec<String>, bool)>>,
+    }
+
+    impl AppFilters for AppFilterSet {
+        fn set_app_filters(&self, names: &[String], read_only: bool) {
+            *self.applied.lock().expect("poisoned") = Some((names.to_vec(), read_only));
+        }
+    }
+
+    #[async_trait]
+    impl ToolSet for AppFilterSet {
+        async fn tools(&self, _ctx: &Context) -> Result<Vec<Tool>> {
+            Ok(vec![tool("app_tool")])
+        }
+        fn provide(self: Arc<Self>, cap: TypeId) -> Option<Box<dyn Any + Send + Sync>> {
+            ruagent_tools::provide_caps!(self, cap, dyn AppFilters, Self)
+        }
+    }
+
+    /// The app-filter step of `wrap_toolset` passes the declaration's tools
+    /// and the combined read-only flag to toolsets that support them.
+    #[tokio::test]
+    async fn get_tools_for_agent_applies_app_filters() {
+        let ctx = Context::background();
+        let run_config = hermetic_run_config("");
+        let expander = EnvExpander::new(run_config.env_provider());
+
+        // Toolset-level readonly.
+        let apps = Arc::new(AppFilterSet {
+            applied: Mutex::new(None),
+        });
+        let capture = apps.clone();
+        let creator: ToolsetCreator = Arc::new(
+            move |_ctx, _toolset, _parent_dir, _run_config, _agent_name| {
+                let capture = capture.clone();
+                Box::pin(async move { Ok(capture as Arc<dyn ToolSet>) })
+            },
+        );
+        let load_opts = LoadOptions::new().with_toolset_registry(new_toolset_registry(
+            HashMap::from([("apps".to_string(), creator)]),
+        ));
+        let agent = AgentConfig {
+            toolsets: vec![Toolset {
+                r#type: "apps".into(),
+                tools: vec!["app_tool".into()],
+                read_only: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (got, warnings) = get_tools_for_agent(
+            &ctx,
+            &agent,
+            ".",
+            &run_config,
+            "cfg",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .expect("loads");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            *apps.applied.lock().expect("poisoned"),
+            Some((vec!["app_tool".to_string()], true))
+        );
+
+        // Agent-level readonly propagates even when the toolset does not
+        // set it (Go: `cfg.ReadOnly || agentReadOnly`).
+        let apps2 = Arc::new(AppFilterSet {
+            applied: Mutex::new(None),
+        });
+        let capture2 = apps2.clone();
+        let creator2: ToolsetCreator = Arc::new(
+            move |_ctx, _toolset, _parent_dir, _run_config, _agent_name| {
+                let capture2 = capture2.clone();
+                Box::pin(async move { Ok(capture2 as Arc<dyn ToolSet>) })
+            },
+        );
+        let load_opts = LoadOptions::new().with_toolset_registry(new_toolset_registry(
+            HashMap::from([("apps".to_string(), creator2)]),
+        ));
+        let agent = AgentConfig {
+            read_only: true,
+            toolsets: vec![Toolset {
+                r#type: "apps".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (_got, warnings) = get_tools_for_agent(
+            &ctx,
+            &agent,
+            ".",
+            &run_config,
+            "cfg",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .expect("loads");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            *apps2.applied.lock().expect("poisoned"),
+            Some((vec![], true))
+        );
     }
 }

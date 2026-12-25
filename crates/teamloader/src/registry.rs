@@ -131,11 +131,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::MockToolSet;
+    use crate::testutil::{shell_creator, MockToolSet};
     use ruagent_core::tools::Tool;
-    use ruagent_core::Error;
     use ruagent_platform::environment::{OsEnvProvider, Provider};
-    use ruagent_tools::builtin::shell::ShellToolSet;
     use ruagent_tools::capabilities::Named;
     use ruagent_tools::graph::as_;
     use ruagent_tools::named::get_name;
@@ -307,26 +305,8 @@ mod tests {
     // lsp creators; only shell is ported in ruagent-tools so far
     // (backgroundjobs is name-constants only, the mcp/fetch/lsp creators are
     // pending their crates), so this test covers shell and the remaining
-    // Go-named real-creator tests stay D.
-
-    /// Go `shell.Creator` (builtin/shell/creator.go:15): the YAML declaration
-    /// plus the runtime config's working dir and env provider build the set.
-    fn shell_creator() -> ToolsetCreator {
-        Arc::new(|ctx, toolset, _parent_dir, run_config, _agent_name| {
-            // The boxed future is 'static, so it owns clones of the borrowed
-            // inputs instead of referencing them.
-            let ctx = ctx.clone();
-            let toolset = toolset.clone();
-            let working_dir = run_config.working_dir.clone();
-            let env = run_config.env_provider();
-            Box::pin(async move {
-                match ShellToolSet::create(&ctx, &toolset, &working_dir, env.as_ref()).await {
-                    Ok(ts) => Ok(ts as Arc<dyn ToolSet>),
-                    Err(e) => Err(Error::Other(anyhow::anyhow!(e))),
-                }
-            })
-        })
-    }
+    // Go-named real-creator tests stay D. The creator itself lives in
+    // `testutil::shell_creator` (shared with the loader's readonly tests).
 
     #[tokio::test]
     async fn create_tool_shell_real_creator() {

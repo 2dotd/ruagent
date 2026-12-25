@@ -9,8 +9,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use ruagent_core::context::Context;
 use ruagent_core::tools::{Tool, ToolSet};
-use ruagent_core::Result;
+use ruagent_core::{Error, Result};
+use ruagent_tools::builtin::shell::ShellToolSet;
 use ruagent_tools::capabilities::Instructable;
+
+use crate::registry::ToolsetCreator;
 
 /// Closure type behind [`MockToolSet::tools_func`].
 pub type ToolsFn = Arc<dyn Fn(&Context) -> Result<Vec<Tool>> + Send + Sync>;
@@ -93,4 +96,44 @@ pub fn tool(name: &str) -> Tool {
         name: name.into(),
         ..Default::default()
     }
+}
+
+/// Go `toolNames` (readonly_integration_test.go:16): the names of the tools
+/// exposed by `ts`.
+pub async fn tool_names(ts: &Arc<dyn ToolSet>) -> Vec<String> {
+    let all = ts
+        .tools(&Context::background())
+        .await
+        .expect("toolset lists tools");
+    all.iter().map(|t| t.name.clone()).collect()
+}
+
+/// Go `allToolNames` (merge_test.go:82): tool names across several toolsets.
+pub async fn all_tool_names(sets: &[Arc<dyn ToolSet>]) -> Vec<String> {
+    let mut names = Vec::new();
+    for s in sets {
+        names.extend(tool_names(s).await);
+    }
+    names
+}
+
+/// Go `shell.Creator` (builtin/shell/creator.go:15): the YAML declaration
+/// plus the runtime config's working dir and env provider build the set.
+/// Shared by the registry tests (`TestCreateShellTool`) and the loader tests
+/// (`TestGetToolsForAgent_*` readonly wiring).
+pub fn shell_creator() -> ToolsetCreator {
+    Arc::new(|ctx, toolset, _parent_dir, run_config, _agent_name| {
+        // The boxed future is 'static, so it owns clones of the borrowed
+        // inputs instead of referencing them.
+        let ctx = ctx.clone();
+        let toolset = toolset.clone();
+        let working_dir = run_config.working_dir.clone();
+        let env = run_config.env_provider();
+        Box::pin(async move {
+            match ShellToolSet::create(&ctx, &toolset, &working_dir, env.as_ref()).await {
+                Ok(ts) => Ok(ts as Arc<dyn ToolSet>),
+                Err(e) => Err(Error::Other(anyhow::anyhow!(e))),
+            }
+        })
+    })
 }

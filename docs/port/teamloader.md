@@ -20,6 +20,7 @@ Owner: qw-a1 (herdr `qw-a1`).
 | `strict.go` | pending | needs `loadOptions` + provider/toolset registries wired into `Load` |
 | `teamloader.go` (pure helpers: `compactionThresholdForAgent` :876, `configUsesCatalogRefs` :1216, `configNameFromSource` :1240; `loadOptions` seam :46-232, `LoadResult` :208, `inheritOptions` :1363; `expander.go` `WithExpander` :29) | `src/loader.rs` | ported (`LoadResult.team` pending pipeline) |
 | `teamloader.go` `LoadWithConfig` front half (:271-379: clone, working-dir, config load, encrypted-config adoption, provider/hook merge, evaluator/hook validation, models.dev store, model overrides, strict audit, skill gate, first-available snapshot) | `src/loader.rs` `prepare_config` / `PreparedConfig` | ported (staged: `pub(crate)` until `Load` calls it) |
+| `teamloader.go` `getToolsForAgent` (:960) + `wrapToolset` (:1158) + `withToon` (:1175) | `src/loader.rs` `get_tools_for_agent` / `wrap_toolset` / `apply_toon` + `AppFilters` trait | ported (staged: `pub(crate)` until `Load` calls it; transfertask/handoff appends omitted, see deviation 6) |
 | `teamloader.go` (Load pipeline, :384+) | pending (`loader`) | blocked gaps listed below |
 | `toolsets/`, `defaults/` | `src/toolsets/` (catalog only) | catalog ported earlier; rest pending |
 
@@ -48,6 +49,31 @@ Owner: qw-a1 (herdr `qw-a1`).
      `*HooksConfig` (nil `Events()` is empty); Rust skips `None`, equivalent.
    - `firstAvailableSelectors` Go `map[string]bool` → `BTreeSet<String>`
      (only true entries are ever inserted).
+6. **`getToolsForAgent` slice deviations** (teamloader.go:960-1184):
+   - `transfertask.New()` / `handoff.New()` appends for `sub_agents` /
+     `handoffs` (:1043-1048) omitted — `ruagent-tools`' `transfertask` /
+     `handoff` modules are name-constants only. Re-add (marked `TODO(port)`
+     in `loader.rs`) once those toolsets land; no Go teamloader test covers
+     the appends, and the only production caller (`Load`) is blocked anyway.
+   - Go's anonymous interface `interface{ SetAppFilters(names []string,
+     readOnly bool) }` (:1159) → named `loader::AppFilters` trait, downcast
+     via `graph::as_::<dyn AppFilters>` (same unwrap-chain semantics as
+     `tools.As`). Placed in teamloader (not `ruagent-tools` like `Mergeable`)
+     because tools cannot depend on teamloader; move it to a shared crate
+     when the MCP toolset (Go's only implementor, `pkg/tools/mcp/apps.go:39`)
+     is ported. No ruagent toolset implements it today → faithful no-op.
+   - `DeferredFactory` returns `Arc<dyn DeferredToolSet>` instead of Go's
+     bare interface value: the collector is appended to the
+     `Arc<dyn ToolSet>` list via trait upcasting, which a `Box<dyn _>`
+     cannot join. Seam refined before first production use.
+   - `loadOptions.toolsetRegistry` is always set by Go's `Load`; the ruagent
+     builder only leaves it `None` via `Default`, so `get_tools_for_agent`
+     bails with a clear error instead of a nil-deref panic.
+   - `slog.WarnContext` fields `type`/`ref` → `toolset_type`/`toolset_ref`
+     (`type` is a Rust keyword); message and semantics unchanged.
+   - Seam-missing error messages keep Go's shape with the ruagent builder
+     method named: e.g. `toolset defer needs LoadOptions::with_deferred_tools
+     (e.g. deferred.New from pkg/tools/builtin/deferred)`.
 
 ## Cross-crate gaps blocking the full `Load` port (message coordinator)
 
@@ -152,6 +178,15 @@ Rust tests live beside the code (`#[cfg(test)]` modules).
 | `teamloader.go` `loadOptions` + `With*` opts (no direct Go tests; exercised through `Load`) | `loader::tests::{load_options_default_is_go_zero_value, load_options_new_matches_go_load_defaults, load_options_default_expander_is_env_expander, with_working_dir_and_replacing_lists, with_provider_registry_none_keeps_default, with_strict_appends_features_across_calls, with_model_options_appends_across_calls, with_expander_replaces_factory, inherit_options_copies_shared_fields_only, load_result_constructs_with_empty_maps}` (10) | A (pins builder/inherit/default semantics; Load-level coverage stays D) |
 | `teamloader.go` `LoadWithConfig` front half (:271-379, exercised through `Load` in Go) | `loader::tests::prepare_*` (8: `prepare_loads_minimal_config`, `prepare_working_dir_override`, `prepare_adopts_encrypted_config_from_source`, `prepare_applies_model_overrides`, `prepare_strict_rejects_provider_missing_from_registry`, `prepare_snapshots_first_available_selectors`, `prepare_invalid_yaml_errors`, `prepare_merges_global_providers`) | A (Go drives the front half through `Load`; the Rust tests drive `prepare_config` directly with the same config shapes — strict YAML mirrors `strict_test.go` `strictYAML`, first_available mirrors `teamloader_test.go` selector tests) |
 | `strict_test.go` Load-level strict tests (7 top-level + 4 subtests) | — | D (needs full `Load`; the provider-audit slice is covered by `prepare_strict_rejects_provider_missing_from_registry`) |
+| `merge_test.go` `TestGetToolsForAgent_MergesSiblingMergeableToolsets` (2 subtests) | `loader::tests::{get_tools_for_agent_single_mergeable_used_as_is, get_tools_for_agent_mergeables_merged_into_one}` | P (Go fakes `mergeableSet`/`mergedSet`/`plainSet` + registry ported as test-local fakes with `provide_caps`; merge order, single-group-as-is and sibling identity asserted as in Go) |
+| `teamloader_test.go` `TestGetToolsForAgent_ContinuesOnCreateToolError` (:84) | `loader::tests::get_tools_for_agent_continues_on_create_tool_error` | P (Go's zero `&toolsetRegistry{}` → empty `new_toolset_registry(HashMap::new())`) |
+| `teamloader_test.go` `TestGetToolsForAgent_MultipleLSPToolsetsAreCombined` (:1137), `TestGetToolsForAgent_SingleLSPToolsetNotWrapped` (:1186) | — | D (needs the `lsp` creator — `ruagent-tools`' lsp module is name-constants only) |
+| `readonly_integration_test.go` `TestGetToolsForAgent_ToolsetReadOnly` (:27), `TestGetToolsForAgent_AgentReadOnly` (:52), `TestGetToolsForAgent_NoReadOnlyKeepsAllTools` (:80) | `loader::tests::{get_tools_for_agent_toolset_readonly, get_tools_for_agent_agent_readonly, get_tools_for_agent_no_readonly_keeps_all_tools}` | A (Go's `testToolsetRegistry` wires 5 real creators; only shell is ported → real `shell_creator`, `background_jobs` is a test-local fake mirroring the real tool's five names + read-only annotations (`backgroundjobs.go:611-641`: list/view/wait read-only, run/stop not). mcp/fetch/lsp stay D) |
+| `deferred_integration_test.go` `TestDeferredToolsSurviveSlowSourceStart` (:85), `TestDeferredCatalogHonoursSourceFilters` (:172) | — | D (needs real `deferred.New()` + `toon.Wrap` + `agent.New` + `lifecycle` slow-start; `ruagent-tools`' deferred/toon are name-constants only) |
+| (adapted) defer branch of `getToolsForAgent` (:995-1013) | `loader::tests::{get_tools_for_agent_defer_all_hides_source_and_adds_aggregator, get_tools_for_agent_named_defer_excludes_tools, get_tools_for_agent_defer_needs_factory}` | A (test-local `FakeDeferred` implementing the `DeferredToolSet` seam records `add_source` and stands in for the blocked `deferred.New()`; defer_all hides the source + aggregator appended, named defer excludes, missing factory errors — mirrors the Go wiring assertions without the real package) |
+| (extra) `withToon` (:1175) branches | `loader::tests::{get_tools_for_agent_toon_needs_wrap, get_tools_for_agent_applies_toon_wrap}` | A (missing-wrap error + wrap receives inner/spec; Go covers `toon.Wrap` itself in the toon package, not here) |
+| (extra) code-mode branch (:1050-1061) | `loader::tests::{get_tools_for_agent_code_mode_needs_wrap, get_tools_for_agent_code_mode_wraps}` | A (missing-wrap error; agent flag and `GlobalCodeMode` both collapse to the single wrapped set) |
+| (extra) `wrapToolset` app-filters step (:1159-1163) | `loader::tests::get_tools_for_agent_applies_app_filters` | A (test-local `AppFilterSet` fake is the only observable for the `dyn AppFilters` downcast until the MCP toolset lands; toolset- and agent-level readonly both asserted) |
 
 ## Validation
 
@@ -163,11 +198,11 @@ the coordinator/manager, Dec 2026.)
 
 ## Test count
 
-111 unit tests pass (105 from the phase-1 + cache + loader + registry modules,
+125 unit tests pass (119 from the phase-1 + cache + loader + registry modules,
 6 pre-existing servesafety/toolsets-catalog tests), 0 failed, 1 ignored
 doctest. Clippy clean for this crate (`--no-deps -- -D warnings`),
-re-verified 2026-12-26 after the `prepare_config` increment (an earlier
-transient `ruagent-support`/`ruagent-model` break from concurrent agent
-work resolved on its own; this crate's changes were not involved).
+re-verified 2026-12-26 after the `getToolsForAgent` slice (dep-crate churn
+from concurrent agents — `configload`, `core` mid-edit — did not affect this
+crate's gates).
 (Per-module: cache 14, diff 9, expander 2, filter 16, instructions 3,
-loader 44, model_override 5, readonly 4, registry 8.)
+loader 58, model_override 5, readonly 4, registry 8.)
