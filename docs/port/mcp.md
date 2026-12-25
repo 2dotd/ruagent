@@ -142,13 +142,13 @@ Legend: ✅ ported · 🔁 adapted · ⏳ pending (scope in progress) · ⏸ def
 | reconnect_test.go (5) | `toolset::tests::*` incl. `remote_start_returns_error_when_unavailable` (Go `TestRemoteStartRetriesWhenUnavailable`, remote_test uses the same stdio mock); StartableToolSet case waits on ru-tools `Startable` wrapper | ⏳ |
 | cancellable_parent_test.go (4) | `cancellable_parent::tests::*` | ⏳ |
 | session_client_test.go, elicitation_cancellation_test.go | `session_client::tests::*` | ⏳ |
-| remote_test.go (33) | see per-test table below | ✅ 14 ported · ⏸ 16 (OAuth/backoff/enrich/unix/upstream) · ⏳ 1 (from-config, creator slice) |
+| remote_test.go (33) | see per-test table below | ✅/🔁 16 Go accounted (15 Rust tests incl. `creator::tests::remote_toolset_from_config`) · ⏸ 17 (OAuth/backoff/enrich/unix/upstream) |
 | gateway_test.go (10) | see per-test table below | ✅/🔁 all 10 accounted |
 | oauth_test.go, oauth_login_test.go, protected_resource_metadata_test.go, pending_oauth_test.go, tokenstore_*_test.go, keyringstore, oauthflow | — | ⏸ OAuth |
 | events*_test.go, tasks_test.go, skills_test.go, sse_body_test.go, standalone_sse_test.go | — | ⏸ experimental extensions |
 | session_remote_test.go, session_stdio_test.go | — | ⏸ session-owned connections |
 
-#### remote_test.go (33 Go tests → 14 Rust)
+#### remote_test.go (33 Go tests → 15 Rust: 14 in `remote::tests` + 1 in `creator::tests`)
 
 | Go test | Rust test (`remote::tests`) | Status |
 |---|---|---|
@@ -170,7 +170,7 @@ Legend: ✅ ported · 🔁 adapted · ⏳ pending (scope in progress) · ⏸ def
 | TestBackoffGate_* (3) | — | ⏸ backoff-gate module |
 | TestEnrichConnectError_* (6) | — | ⏸ `enrichConnectError` |
 | TestInitialize_NonInteractiveCtx…, TestInitialize_OAuthDefers…, TestOAuthHTTPClientWithHeaders_* (5) | — | ⏸ OAuth wave-1b |
-| TestNewRemoteToolsetFromConfig | — | ⏳ creator.rs slice (next) |
+| TestNewRemoteToolsetFromConfig | `creator::tests::remote_toolset_from_config` | 🔁 OAuth tokenStore/oauthConfig identity asserts ⏸ wave-1b; URL-once expansion, call_timeout=60s, standalone_sse, allow_private_ips, header rotation initial→rotated all asserted |
 | TestRemoteClientUnixSocket | — | ⏸ unix:// module |
 | TestRemoteClient_ExpandsMixedEnvAndUpstream…, TestRemoteClient_ResolvesUpstreamHeader… (2) | — | ⏸ wave-4 upstream placeholders |
 

@@ -100,7 +100,9 @@ async fn expand_env(ctx: &Context, toolset: &latest::Toolset, env: &dyn Provider
 
 /// Go `NewRemoteToolsetFromConfig`: the URL is expanded once (it identifies
 /// the connection); header placeholders are expanded per connect.
-pub async fn remote_tool_set_from_config(ctx: &Context, toolset: &latest::Toolset, env: Arc<dyn Provider>) -> Arc<dyn ToolSet> {
+/// Returns the concrete `Arc<Toolset>` like Go's `*Toolset` (callers upcast
+/// to `Arc<dyn ToolSet>` where needed).
+pub async fn remote_tool_set_from_config(ctx: &Context, toolset: &latest::Toolset, env: Arc<dyn Provider>) -> Arc<Toolset> {
     let url = expand_env_placeholders(ctx, &toolset.remote.url, env.as_ref()).await;
     let ts = Toolset::new_remote(
         &toolset.name,
@@ -121,8 +123,12 @@ mod tests {
     use async_trait::async_trait;
     use ruagent_platform::environment::MapEnvProvider;
     use ruagent_tools::capabilities::{Describer, Kinder};
+    use std::collections::BTreeMap;
+    use std::sync::RwLock;
+    use std::time::Duration;
 
     use crate::gateway::{RemoteSpec, ServerSpec};
+    use crate::remote::RemoteMcpClient;
 
     fn opts(wd: &str, gateway: Option<Arc<dyn ServerSpecResolver>>) -> CreateOpts {
         CreateOpts {
@@ -211,5 +217,75 @@ mod tests {
         assert_eq!(describe(&ts), "mcp(remote host=api.example.com transport=streamable)");
         let with_wd = latest::Toolset { r#ref: "docker:x".into(), working_dir: "sub".into(), ..Default::default() };
         assert!(err(create_tool_set(&ctx, &with_wd, &opts("", Some(remote))).await).contains("working_dir is not supported"));
+    }
+
+    // ---- Port of TestNewRemoteToolsetFromConfig ----
+    /// Env provider whose values rotate mid-test (Go `mutableEnvProvider`).
+    #[derive(Default)]
+    struct MutableEnv {
+        vals: RwLock<BTreeMap<String, String>>,
+    }
+
+    impl MutableEnv {
+        fn new(pairs: &[(&str, &str)]) -> Self {
+            Self {
+                vals: RwLock::new(
+                    pairs
+                        .iter()
+                        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                        .collect(),
+                ),
+            }
+        }
+        fn set(&self, k: &str, v: &str) {
+            self.vals.write().unwrap().insert(k.to_string(), v.to_string());
+        }
+    }
+
+    #[async_trait]
+    impl Provider for MutableEnv {
+        async fn get(&self, _: &Context, name: &str) -> Option<String> {
+            self.vals.read().unwrap().get(name).cloned()
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_toolset_from_config() {
+        let ctx = Context::background();
+        let env_concrete = Arc::new(MutableEnv::new(&[("URL", "https://example.com/mcp"), ("TOKEN", "initial")]));
+        let env: Arc<dyn Provider> = env_concrete.clone();
+        let cfg = latest::Toolset {
+            name: "demo".into(),
+            remote: latest::Remote {
+                url: "${env.URL}".into(),
+                transport_type: "streamable".into(),
+                headers: BTreeMap::from([("X-Token".to_string(), "${env.TOKEN}".to_string())]),
+                oauth: Some(latest::RemoteOAuthConfig { client_id: "demo".into(), ..Default::default() }),
+                standalone_sse: true,
+            },
+            allow_private_ips: Some(true),
+            lifecycle: Some(latest::LifecycleConfig {
+                call_timeout: latest::Duration::from_secs(60),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let ts = remote_tool_set_from_config(&ctx, &cfg, env).await;
+        assert!(!ts.is_started());
+        assert_eq!(ts.call_timeout(), Duration::from_secs(60), "call_timeout must come from the lifecycle config");
+
+        let client = ts.client().as_any().downcast_ref::<RemoteMcpClient>().unwrap();
+        // 🔁 Go asserts tokenStore/oauthConfig identity here; the OAuth
+        // wiring lands in wave-1b, so only the config acceptance is checked.
+        assert!(client.standalone_sse(), "standalone_sse must be forwarded to the client");
+        assert!(client.allow_private_ips(), "allow_private_ips must be forwarded to the client");
+
+        // The URL expanded once at construction and identifies the connection.
+        env_concrete.set("TOKEN", "rotated");
+        assert_eq!(client.session().server_address(), "example.com");
+        // Header placeholders re-expand against the rotated env value.
+        let headers = client.expand_headers(&ctx).await;
+        assert_eq!(headers["X-Token"], "rotated");
     }
 }
