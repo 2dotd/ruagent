@@ -129,3 +129,23 @@ pub fn classify_by_message(message: &str) -> (RequestRejectionCategory, bool) {
     }
     (RequestRejectionCategory::OTHER, false)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go `TestURLContextRejection` (url_context_test.go): both url_context
+    /// rejection phrasings classify as IncompatibleFunctionOrBuiltinTools.
+    #[test]
+    fn url_context_rejection() {
+        for message in ["url_context is not supported", "Unsupported urlContext tool"] {
+            let (category, matched) = classify_by_message(message);
+            assert!(matched, "{message}");
+            assert_eq!(
+                category,
+                RequestRejectionCategory::IncompatibleFunctionOrBuiltinTools,
+                "{message}"
+            );
+        }
+    }
+}

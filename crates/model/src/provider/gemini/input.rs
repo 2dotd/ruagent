@@ -285,3 +285,152 @@ fn native_call_id(call: &ToolCall) -> &str {
         &call.provider_id
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ruagent_core::chat::MessageRole;
+
+    // ---- generated_media_placeholder_test.go parity ----------------------
+    //
+    // Go's `wireSteps` helper drives convertMessages through
+    // `client.newInteraction` and reads the request body; the assertions
+    // target the conversation-level steps, which `convert_messages`
+    // produces directly here (newInteraction only wraps the conversation,
+    // it does not reshape steps).
+
+    /// Mirrors the exact wording pkg/runtime's stripGeneratedMediaTransform
+    /// produces for a single stripped artifact.
+    const PLACEHOLDER: &str =
+        "[Generated media omitted from history 1/1: cat.png (image/png)]";
+    /// The exact runtime-normalized per-artifact placeholders for a
+    /// TWO-artifact turn, in source order.
+    const PLACEHOLDER_1: &str =
+        "[Generated media omitted from history 1/2: cat.png (image/png)]";
+    const PLACEHOLDER_2: &str =
+        "[Generated media omitted from history 2/2: dog.jpg (image/jpeg)]";
+
+    fn text_part(text: &str) -> MessagePart {
+        MessagePart {
+            kind: Some(MessagePartType::Text),
+            text: text.to_owned(),
+            image_url: None,
+            file: None,
+            document: None,
+        }
+    }
+
+    /// Go `assistantTexts`: converts and returns the texts of the replayed
+    /// assistant turn.
+    fn assistant_texts(messages: &[Message]) -> Vec<String> {
+        let conv = convert_messages(messages, ModelCapabilities::default());
+        assert_eq!(conv.steps.len(), 2, "the placeholder turn must not be dropped");
+        assert_eq!(conv.steps[1]["type"], json!("model_output"));
+        conv.steps[1]["content"]
+            .as_array()
+            .expect("content array")
+            .iter()
+            .map(|c| c["text"].as_str().expect("text").to_owned())
+            .collect()
+    }
+
+    /// Go `TestConvertMessages_GeneratedMediaPlaceholder_MediaOnly`: a
+    /// media-only assistant turn whose artifact was stripped by the runtime
+    /// still produces a non-empty model output step — the placeholder text
+    /// part must survive the conversion.
+    #[test]
+    fn convert_messages_generated_media_placeholder_media_only() {
+        let messages = vec![
+            Message {
+                role: MessageRole::User,
+                content: "draw a cat".to_owned(),
+                ..Default::default()
+            },
+            Message {
+                role: MessageRole::Assistant,
+                content: PLACEHOLDER.to_owned(),
+                multi_content: vec![text_part(PLACEHOLDER)],
+                ..Default::default()
+            },
+        ];
+        assert_eq!(assistant_texts(&messages), vec![PLACEHOLDER]);
+    }
+
+    /// Go `TestConvertMessages_GeneratedMediaPlaceholder_Mixed`: a mixed
+    /// text+media assistant turn keeps its original text part AND gets the
+    /// placeholder as an additional part.
+    #[test]
+    fn convert_messages_generated_media_placeholder_mixed() {
+        let messages = vec![
+            Message {
+                role: MessageRole::User,
+                content: "draw a cat".to_owned(),
+                ..Default::default()
+            },
+            Message {
+                role: MessageRole::Assistant,
+                content: format!("here you go\n{PLACEHOLDER}"),
+                multi_content: vec![text_part("here you go"), text_part(PLACEHOLDER)],
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            assistant_texts(&messages),
+            vec!["here you go", PLACEHOLDER],
+            "original text plus one placeholder"
+        );
+    }
+
+    /// Go `TestConvertMessages_GeneratedMediaPlaceholder_MultipleArtifacts_MediaOnly`:
+    /// a media-only turn with TWO stripped artifacts converts to exactly two
+    /// text contents, one per artifact, in source order.
+    #[test]
+    fn convert_messages_generated_media_placeholder_multiple_artifacts_media_only() {
+        let messages = vec![
+            Message {
+                role: MessageRole::User,
+                content: "draw two things".to_owned(),
+                ..Default::default()
+            },
+            Message {
+                role: MessageRole::Assistant,
+                content: format!("{PLACEHOLDER_1}\n{PLACEHOLDER_2}"),
+                multi_content: vec![text_part(PLACEHOLDER_1), text_part(PLACEHOLDER_2)],
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            assistant_texts(&messages),
+            vec![PLACEHOLDER_1, PLACEHOLDER_2],
+            "one text per stripped artifact, in source order"
+        );
+    }
+
+    /// Go `TestConvertMessages_GeneratedMediaPlaceholder_MultipleArtifacts_Mixed`:
+    /// the mixed text+multi-artifact-media counterpart.
+    #[test]
+    fn convert_messages_generated_media_placeholder_multiple_artifacts_mixed() {
+        let messages = vec![
+            Message {
+                role: MessageRole::User,
+                content: "draw two things".to_owned(),
+                ..Default::default()
+            },
+            Message {
+                role: MessageRole::Assistant,
+                content: format!("here you go\n{PLACEHOLDER_1}\n{PLACEHOLDER_2}"),
+                multi_content: vec![
+                    text_part("here you go"),
+                    text_part(PLACEHOLDER_1),
+                    text_part(PLACEHOLDER_2),
+                ],
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            assistant_texts(&messages),
+            vec!["here you go", PLACEHOLDER_1, PLACEHOLDER_2],
+            "original text plus one placeholder per stripped artifact"
+        );
+    }
+}

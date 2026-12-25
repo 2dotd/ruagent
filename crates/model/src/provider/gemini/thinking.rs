@@ -23,12 +23,14 @@ pub const MIN_NO_THINKING_OUTPUT_TOKENS: i64 = 512;
 pub const SUMMARIES_AUTO: &str = "auto";
 pub const SUMMARIES_NONE: &str = "none";
 
-/// Go `Client.clampWarnOnce` / `Client.tokenBudgetWarnOnce`: each warning
-/// fires at most once per client.
+/// Go `Client.clampWarnOnce` / `Client.tokenBudgetWarnOnce` /
+/// `Client.unsupportedParamsWarnOnce`: each warning fires at most once per
+/// client. Crate-visible so the request builder and tests share one state.
 #[derive(Debug, Default)]
 pub struct WarnFlags {
-    clamp: AtomicBool,
-    token_budget: AtomicBool,
+    pub(crate) clamp: AtomicBool,
+    pub(crate) token_budget: AtomicBool,
+    pub(crate) unsupported_params: AtomicBool,
 }
 
 /// Go `(c *Client).supportsThinking`.

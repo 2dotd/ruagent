@@ -202,6 +202,27 @@ mod tests {
         .is_ok());
     }
 
+    /// Go `TestWantsImageOutput` (image_output_formats_test.go, 5 rows):
+    /// only an enabled, non-side request wants image output. Go drives it
+    /// through `client.wantsImageOutput(enabled)` with options; the Rust
+    /// bare fn takes the resolved flags.
+    #[test]
+    fn wants_image_output_rows() {
+        for (name, enabled, generating_title, compacting, text_only, want) in [
+            ("enabled", true, false, false, false, true),
+            ("disabled", false, false, false, false, false),
+            ("generating title", true, true, false, false, false),
+            ("compacting", true, false, true, false, false),
+            ("text only", true, false, false, true, false),
+        ] {
+            assert_eq!(
+                wants_image_output(enabled, generating_title, compacting, text_only),
+                want,
+                "{name}"
+            );
+        }
+    }
+
     // ---- image_output_guard_test.go leaf parity --------------------------
     //
     // Go drives the guard through `client.checkImageOutputRequestCompatibility`
