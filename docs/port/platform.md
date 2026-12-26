@@ -16,8 +16,8 @@ module.
 | `pkg/attachment` (`attachment.go`, `redact.go`) | `attachment` | done |
 | `pkg/promptattach` (`promptattach.go`) | `promptattach` | done; Go stdlib `mime` parse/format hand-ported in `mediatype.rs` |
 | `pkg/chatgpt` (`chatgpt.go`, `token.go`, `login.go`, `lock*.go`) | `chatgpt` | done — production + all test files ported (`login_test.go` 23/23, `chatgpt_test.go` 25/25, `lock_process_test.go` 1/1); ledger below |
-| `pkg/hubauth` | pending | |
-| `pkg/telemetry` | pending | |
+| `pkg/hubauth` | `hubauth` | done (slices 1/2a/2b) — see [hubauth.md](hubauth.md) |
+| `pkg/telemetry` | `telemetry` | slice 1 done (`types.go`/`utils.go`/`context.go` + the `Record*` bookkeeping from `events.go`); deferred: client.go, track/send (events.go + http.go), global.go, `genai/`, `mcp/` — see the telemetry ledger below |
 | `pkg/desktop` | pending | |
 | `pkg/environment/expand.go` (+ `pkg/path` subset: `NormalizeEnvRefs`, `ExpandHomeDir`, `ValidatePathInDirectory`) | `environment::{expand, path_util}` | done; `normalize_env_refs`/`expand_home_dir` re-exported from `ruagent_support::path` (DEDUPE 2026-12-26) |
 | `pkg/evaluator` (`evaluator.go`, `terminal.go`, `usage.go`) | `evaluator` | done (core only; `pkg/evaluator/provider` NOT ported — see the evaluator ledger below) |
@@ -35,6 +35,7 @@ module.
 | `promptattach` | 6 | All 3 Go `promptattach_test.go` test funcs 1:1 with every table subcase kept — TestDecodeDataURI (9 cases) → `decode_data_uri_cases`; TestDecodeDataURIRejects (9 cases; errors must never quote the URI) → `decode_data_uri_rejects`; TestDocumentErrorCategories (4 cases) → `document_error_categories`. Plus 3 tests pinning the hand-rolled `mime` port (Go stdlib owns mime's own tests; semantics verified against Go 1.24 directly via a probe): `parse_media_type_cases` (16 rows), `parse_media_type_rejects` (6 rows), `format_media_type_cases` (10 rows). No global state touched, so no `test_lock` needed |
 | `evaluator` | 4 | All 3 Go `evaluator/usage_test.go` tests 1:1 + 1 bonus (no Go test for `terminal.go`/`ProbabilitySumWithin`); full-name ledger below. `evaluator/provider`'s 52 Go tests are BLOCKED — production not ported |
 | `chatgpt` | 82 | Port of `pkg/chatgpt` (claims/store/token/lock/browser/error/login). Full-name ledger for `chatgpt_test.go` (25 funcs — ALL ported) below; `login_test.go` funcs are covered by the 35 `login::tests` (login.rs port); `lock_process_test.go` covered by `lock::tests::credential_file_lock_across_processes` |
+| `telemetry` | 23 | slice 1: both Go `sanitize_test.go` test funcs 1:1 (`TestSanitizeLogValue` + `TestSanitizeLogArgs`' 8 subtests) + 3 bonus ports of `telemetry_test.go` tests that exercise slice-1 files + 2 partial ports (`TestNewClient`/`TestSessionTracking` disabled/bookkeeping halves) + 11 bonus/edge tests; the 2 env-mutating tests hold `crate::test_lock`; full-name ledger below. The rest of `telemetry_test.go` defers to slice 2 |
 
 ### Tests: `evaluator` ledger
 
@@ -151,6 +152,71 @@ save_with_file_lock_for_tests`.
 | Go test | Rust test | Status |
 |---|---|---|
 | `TestCredentialFileLockAcrossProcesses` | `chatgpt::lock::tests::credential_file_lock_across_processes` (Go `os.Executable` + `-test.run` self-re-exec → `std::env::current_exe` + test-filter arg with `--nocapture` — libtest captures `println!` by default; Go's "locked" handshake line is scanned past libtest's `\nrunning 1 test` banner; Go `DOCKER_AGENT_TEST_CREDENTIAL_LOCK_PATH` → `RUAGENT_TEST_CREDENTIAL_LOCK_PATH`; Go `context.DeadlineExceeded` vs `context.Canceled` both map to Rust's cancelled sentinel) | ported (batch 5) |
+
+### Tests: `telemetry` ledger (slice 1)
+
+Core `pkg/telemetry` slice 1 → `crates/platform/src/telemetry` (audited
+2026-12-26, qw-d3): `types.go`, `utils.go`, `context.go`, plus the
+`Client.Record*` bookkeeping from `events.go` (context.go hard-depends on
+it). The track/send machinery, client construction, `global.go`, `genai/`
+and `mcp/` defer to slice 2.
+
+Gate: `cargo test -p ruagent-platform` (360 passing) and
+`cargo clippy -p ruagent-platform --all-targets --no-deps -- -D warnings`
+(clean), run in worktree `.wt/qw-d3`.
+
+All 2 Go test funcs in `pkg/telemetry/sanitize_test.go`: **ported 1:1**
+(`TestSanitizeLogArgs`' 8 subtests):
+
+| Go test | Rust test | Status |
+|---|---|---|
+| `TestSanitizeLogValue` | `telemetry::utils::tests::sanitize_log_value_cases` | ported (7 cases inline) |
+| `TestSanitizeLogArgs/"nil args returned unchanged"` | `telemetry::utils::tests::sanitize_log_args_nil_unchanged` | ported (nil≡empty `Vec` — promptattach precedent) |
+| `TestSanitizeLogArgs/"empty slice returned unchanged"` | `telemetry::utils::tests::sanitize_log_args_empty_unchanged` | ported |
+| `TestSanitizeLogArgs/"plain string values are sanitized"` | `telemetry::utils::tests::sanitize_log_args_plain_strings` | ported |
+| `TestSanitizeLogArgs/"numeric and bool values pass through unchanged (preserve log typing)"` | `telemetry::utils::tests::sanitize_log_args_numeric_and_bool_passthrough` | ported |
+| `TestSanitizeLogArgs/"named string types (EventType) are sanitized via default branch"` | `telemetry::utils::tests::sanitize_log_args_named_string_types` | ported (serde renders `EventType` to `Value::String` before the fn — the string branch covers it; see Deviations) |
+| `TestSanitizeLogArgs/"error values are sanitized via default branch"` | `telemetry::utils::tests::sanitize_log_args_errors` | ported (same collapse) |
+| `TestSanitizeLogArgs/"fmt.Stringer values with newlines are sanitized via default branch"` | `telemetry::utils::tests::sanitize_log_args_stringer_with_newlines` | ported (same collapse) |
+| `TestSanitizeLogArgs/"mixed args: strings sanitized, numerics unchanged, named types sanitized"` | `telemetry::utils::tests::sanitize_log_args_mixed` | ported |
+
+Bonus early ports — `telemetry_test.go` tests that exercise slice-1 files:
+
+| Go test | Rust test | Status |
+|---|---|---|
+| `TestClientContext` (telemetry_test.go:158) | `telemetry::context::tests::client_context_round_trip` | ported (`assert.Same` → `Arc::ptr_eq`; + child/without_cancel propagation) |
+| `TestGetTelemetryEnabled` (:167) | `telemetry::utils::tests::telemetry_enabled_is_disabled_under_test` | ported (`cfg(test)` bypass stands in for `flag.Lookup("test.v")`; holds `crate::test_lock`) |
+| `TestGetTelemetryEnabledFromEnv` (:177) | `telemetry::utils::tests::telemetry_enabled_from_env_rows` | ported (holds `crate::test_lock`) |
+| `TestNewClient` (:100, partial — disabled-client path) | `telemetry::types::tests::disabled_client_record_paths_do_not_panic` | partial — the track/send half needs client.go (slice 2) |
+| `TestSessionTracking` (:119, partial — bookkeeping) | `telemetry::types::tests::session_tracking_bookkeeping` | partial — the HTTP-capture half needs the send path (slice 2) |
+
+Bonus (no Go test; pins slice-1 behaviour):
+
+| Rust test | Pins |
+|---|---|
+| `telemetry::types::tests::record_error_guards` | `RecordError` session_ended/empty-id guards (events.go:80) |
+| `telemetry::types::tests::session_end_event_fields_follow_go` | end-event wire shape + the zero `cost`/`error_count` Go quirk + hardcoded `Action: "end"` |
+| `telemetry::types::tests::payload_omitempty_matches_go_tags` | omitempty/skip translation; `SessionEndEvent.error` has no omitempty |
+| `telemetry::types::tests::client_default_is_zero_value` | `Client::default()` ≡ Go's `new(Client)` |
+| `telemetry::utils::tests::struct_to_map_round_trip` | `structToMap` round-trip + omitempty (Go exercises it through Track — slice 2) |
+| `telemetry::utils::tests::system_info_shape` | `getSystemInfo` shape (os_version `""`, LANG fallback, GOOS naming) |
+| `telemetry::context::tests::record_helpers_without_client_are_no_ops` | context.go nil-client guards |
+| `telemetry::context::tests::record_helpers_delegate_to_client` | context helpers → client bookkeeping through the seam |
+| `telemetry::context::tests::record_session_start_wrapper_preserves_go_wiring` | Go's `(sessionID, agentName)` arg-swap quirk (see Deviations) |
+
+Deferred to slice 2 (full-name rows kept as a checklist):
+
+| Go test | File | Status |
+|---|---|---|
+| `TestNewClient` (full) / `TestSessionTracking` (HTTP-capture half) | `telemetry_test.go` | deferred — needs `newClient` + `sendEvent` |
+| `TestAllEventTypes` | `telemetry_test.go` | deferred |
+| `TestGlobalTelemetryFunctions` | `telemetry_test.go` | deferred — needs `global.go` |
+| `TestHTTPRequestVerification` | `telemetry_test.go` | deferred — needs http.go |
+| `TestTrackSkipsHTTP` | `telemetry_test.go` | deferred — needs `Track`/`track` |
+| `TestCreateEventTelemetryTags` | `telemetry_test.go` | deferred — needs `createEvent` |
+| `TestTelemetryTagsIncludedInRequest` | `telemetry_test.go` | deferred |
+| `TestNon2xxHTTPResponseHandling` | `telemetry_test.go` | deferred |
+| `TestMain` / `TestTempHomeIsolation` | `main_test.go` | deferred |
 
 ## Deviations
 
@@ -286,5 +352,65 @@ save_with_file_lock_for_tests`.
   judge tests inject a recording `FakeEvaluatorFactory`
   (`crates/eval/src/evaluation/tests/judge_factory.rs`) instead of the real
   HTTP client.
+
+- `telemetry`: slice 1 lands `types.go`/`utils.go`/`context.go` plus the
+  `Client.Record*` bookkeeping from `events.go` (context.go hard-depends on
+  it); deferred to slice 2: client construction + logger (client.go), the
+  track/send machinery (events.go `Track`/`track`, http.go
+  `createEvent`/`sendEvent`/`printEvent`), `global.go`, `genai/`, `mcp/`.
+  The sanitize helpers (`sanitizeLogValue`/`sanitizeLogArgs`) live in
+  client.go in Go, but slice 1's ledger (`sanitize_test.go`) targets them
+  and they have no other home until client.go lands, so they are ported in
+  `utils.rs`. Deviations:
+  - `sanitize_log_args` takes `Vec<serde_json::Value>`: String → sanitize;
+    Number/Bool → passthrough; Null/Object/Array → render + sanitize (Go's
+    default branch). Go's named-string-type (EventType), error and
+    `fmt.Stringer` cases collapse to `Value::String` before reaching the fn
+    (serde/Display), so the string branch covers them — behaviour
+    identical, branch nuance documented in the ledger. Rust's `Vec` cannot
+    distinguish nil from empty (promptattach precedent).
+  - `RecordSessionStart`'s arg-swap is preserved bug-for-bug: context.go's
+    wrapper takes `(sessionID, agentName)` but passes them positionally
+    into the client method's `(agentName, sessionID)` params (events.go:53),
+    and Go's only caller — the runtime's `defaultTelemetry`
+    (runtime/telemetry.go:39, fed from loop.go:222) — applies the same swap,
+    so the two swaps cancel and the client receives correct values. The port
+    keeps the positional wiring so the runtime port can mirror Go
+    line-for-line; pinned by
+    `record_session_start_wrapper_preserves_go_wiring`. A future "cleanup"
+    that renames the params without fixing the runtime call would silently
+    swap agent/session in telemetry events.
+  - `telemetry_enabled()`: Go's `flag.Lookup("test.v")` test bypass →
+    `#[cfg(test)] false` / `#[cfg(not(test))]` env logic. Deviation:
+    downstream crates' test binaries get the env logic, not the bypass (Go's
+    check is package-scoped for this package's tests, binary-wide for the
+    test flag).
+  - Go's single `sync.RWMutex` (version + session) → split into
+    `RwLock<String>` + `Mutex<SessionState>`: disjoint state, no Go critical
+    section spans both. Poison recovery via `into_inner`.
+  - Go's zero `time.Time` → `DateTime::<Utc>::MIN_UTC` (never observable:
+    every `Record*` guard rejects an empty id/agent_name before start_time
+    is read).
+  - `record_session_end` leaves the event's `cost`/`error_count` zero even
+    though the session tracked both (events.go:104-115 quirk) — preserved
+    bug-for-bug so slice 2's wire shape matches Go.
+  - Context stores `Arc<Client>` (Go shares `*Client`); `from_context` →
+    `Option<Arc<Client>>`.
+  - `EventType`'s Go `const` values → assoc fns (`String` is not
+    const-constructible); `StructuredEvent::ToStructuredProperties() any` →
+    `Value` (Go's structToMap marshaling collapses into the conversion).
+  - serde: Serialize-only in slice 1 (Go's payload structs are
+    marshal-only); `Duration` fields → `duration_ms` rename; `omitempty` →
+    `skip_serializing_if`; SessionStart/EndPayload hardcode
+    `action: "start"/"end"` regardless of the event's own action field
+    (types.go:193/237); the workspace's `preserve_order` keeps field order
+    where Go re-marshals maps with sorted keys — invisible until slice 2's
+    send path lands.
+  - `get_system_info` → `(String, String, String)` tuple; LANG via
+    `env::var().ok().filter(non-empty)` (Go `cmp.Or` semantics);
+    `struct_to_map` → `anyhow::Result<Map>` carrying the two Go context
+    strings.
+  - `#![allow(dead_code)]` on `types.rs`/`utils.rs` until slice-2 consumers
+    wire in (hubauth exchange.rs/token.rs precedent).
 
 Validation: `cargo test -p ruagent-platform` (never --workspace).

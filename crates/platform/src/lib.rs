@@ -47,7 +47,7 @@ pub mod hubauth;
 pub mod modelinfo;
 pub mod modelsdev;
 pub mod promptattach;
-// pub mod telemetry;
+pub mod telemetry;
 pub mod upstream;
 pub mod userconfig;
 pub mod useragent;
