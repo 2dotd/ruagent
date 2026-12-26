@@ -39,7 +39,7 @@ use ruagent_runtime::session::branch;
 use ruagent_runtime::session::store::Store;
 use ruagent_runtime::session::title::{merge_title_state, normalize_title_source};
 use ruagent_runtime::session::{
-    Message, SafetyPolicy, Session, SharedSession, TitleSource, TitleState,
+    Message, PermissionsConfig, SafetyPolicy, Session, SharedSession, TitleSource, TitleState,
 };
 use ruagent_runtime::sessiontitle::Generator;
 use ruagent_runtime::team::Team;
@@ -1633,6 +1633,211 @@ impl SessionManager {
             // source are the helper's zero values.
             publish(session_title_event(&session_id, "", 0, ""));
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Session mutators (session_manager.go:1760-1891, 2451-2466).
+    // -----------------------------------------------------------------------
+
+    /// Go `ToggleToolApproval` (session_manager.go:1760): the legacy
+    /// blanket tool-approval toggle, routed through the safety mode (Go
+    /// `Session.ToggleYolo`) so the two signals cannot disagree, a
+    /// toggle-off genuinely revokes the blanket approval, and an explicit
+    /// Balanced/Strict choice survives a toggle round-trip. The active
+    /// branch runs the toggle under the model-switch lock with the toggle
+    /// as its own rollback (a failed persist re-flips it).
+    pub async fn toggle_tool_approval(&self, ctx: &Context, session_id: &str) -> Result<()> {
+        // Go: mux.Lock; rt, active := Load; if active && rt.session != nil
+        // { sess := rt.session; mux.Unlock; ...active branch... }
+        let active = {
+            let _mux = self.mux.lock().await;
+            self.runtime_sessions
+                .load(session_id)
+                .and_then(|rs| rs.session_handle().map(|sess| (rs, sess)))
+        };
+        if let Some((rs, sess)) = active {
+            let update_sess = Arc::clone(&sess);
+            let update = Some(Box::new(move || {
+                update_sess.write().unwrap_or_else(|e| e.into_inner()).toggle_yolo();
+            }) as Box<dyn FnOnce() + Send>);
+            // Go passes ToggleYolo as the rollback too: the method is its
+            // own inverse, so re-flipping undoes a half-applied toggle.
+            let rollback_sess = Arc::clone(&sess);
+            let rollback = Some(Box::new(move || {
+                rollback_sess.write().unwrap_or_else(|e| e.into_inner()).toggle_yolo();
+            }) as Box<dyn FnOnce() + Send>);
+            return self
+                .update_active_session(ctx, session_id, &rs, &sess, update, rollback)
+                .await;
+        }
+        // Inactive branch: Go's `defer sm.mux.Unlock()` holds the mux
+        // across the store round-trip.
+        let _mux = self.mux.lock().await;
+        let mut stored = self.session_store.get_session(session_id).await?;
+        stored.toggle_yolo();
+        self.session_store.update_session(&stored).await
+    }
+
+    /// Go `UpdateSessionPermissions` (session_manager.go:1807). Go's
+    /// `Session.SetPermissions` clones the caller's config; the ruagent port
+    /// takes an owned `Option<PermissionsConfig>` (nil → None), so a later
+    /// caller mutation cannot leak into the session by construction.
+    pub async fn update_session_permissions(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        perms: Option<PermissionsConfig>,
+    ) -> Result<()> {
+        let active = {
+            let _mux = self.mux.lock().await;
+            self.runtime_sessions
+                .load(session_id)
+                .and_then(|rs| rs.session_handle().map(|sess| (rs, sess)))
+        };
+        if let Some((rs, sess)) = active {
+            // Go: updateActiveSession(update: SetPermissions(perms), nil).
+            let update_sess = Arc::clone(&sess);
+            let update = Some(Box::new(move || {
+                update_sess.write().unwrap_or_else(|e| e.into_inner()).permissions = perms;
+            }) as Box<dyn FnOnce() + Send>);
+            return self
+                .update_active_session(ctx, session_id, &rs, &sess, update, None)
+                .await;
+        }
+        let _mux = self.mux.lock().await;
+        let mut stored = self.session_store.get_session(session_id).await?;
+        stored.permissions = perms;
+        self.session_store.update_session(&stored).await
+    }
+
+    /// Go `UpdateSessionTitle` (session_manager.go:1853): renames the
+    /// session, discarding the committed state.
+    pub async fn update_session_title(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        title: &str,
+    ) -> Result<()> {
+        self.update_session_title_with_state(ctx, session_id, title)
+            .await
+            .map(|_| ())
+    }
+
+    /// Go `UpdateSessionTitleWithState` (session_manager.go:1860): updates
+    /// the title as manual and returns the committed title state. The
+    /// active branch retires any running title job and replays the
+    /// versioned title event; the inactive branch renames the stored row
+    /// without creating an event log.
+    pub async fn update_session_title_with_state(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        title: &str,
+    ) -> Result<TitleState> {
+        // Go: mux.Lock; rt, active := Load; if active && rt.session != nil
+        // { sess := rt.session; mux.Unlock; ...active branch... }
+        let active = {
+            let _mux = self.mux.lock().await;
+            self.runtime_sessions
+                .load(session_id)
+                .and_then(|rs| rs.session_handle().map(|sess| (rs, sess)))
+        };
+        if let Some((rs, sess)) = active {
+            return self
+                .rename_active_session_title(ctx, session_id, &rs, &sess, title)
+                .await;
+        }
+        // Inactive branch: Go's `defer sm.mux.Unlock()` holds the mux
+        // across the store round-trip. Go uses SaveManualTitle here (NOT
+        // RenameTitle) — an explicit edit passes -1 and a missing session
+        // is not created.
+        let _mux = self.mux.lock().await;
+        let mut stored = self.session_store.get_session(session_id).await?;
+        let (st, _) = stored
+            .save_manual_title(Some(self.session_store.as_ref()), title, -1)
+            .await?;
+        Ok(st)
+    }
+
+    /// Go `UpdateSessionTitleWithState`'s active branch
+    /// (session_manager.go:1866-1885): rename under the model-switch lock,
+    /// retire any running title job, and replay the versioned title event.
+    async fn rename_active_session_title(
+        &self,
+        _ctx: &Context, // ruagent's Store is ctx-free; kept for Go API parity
+        session_id: &str,
+        rs: &Arc<ActiveRuntimes>,
+        sess: &SharedSession,
+        title: &str,
+    ) -> Result<TitleState> {
+        if let Some(hook) = &self.before_persist_active_session {
+            hook();
+        }
+        let _model_switch = rs.model_switch.lock().await;
+        if !self.runtime_active(session_id, rs) || !rs.session_is(sess) {
+            return Err(err_session_not_running());
+        }
+        // Go: sess.RenameTitle(ctx, sm.sessionStore, title) runs the store
+        // transaction on the live session and merges the committed state
+        // under sess.mu. ruagent's SharedSession guard is a std RwLock
+        // guard — not Send across the await — so the rename runs on a
+        // snapshot clone (identical content: the model-switch lock is held,
+        // so no other title writer can interleave) and the committed state
+        // is merged back under a short write guard (same shape as
+        // run_auto_title). RenameTitle's missing-session create path (a
+        // rename before the first turn) rides along in the snapshot.
+        let st = {
+            let mut snapshot = sess.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let st = snapshot.rename_title(self.session_store.as_ref(), title).await?;
+            let mut live = sess.write().unwrap_or_else(|e| e.into_inner());
+            let merged = merge_title_state(&live.title_state(), &st);
+            // Mirrors Session::set_title_state (pub(super) in
+            // ruagent-runtime): the same five fields with the same source
+            // normalization.
+            live.title_source = normalize_title_source(&merged.title, merged.source);
+            live.title = merged.title;
+            live.title_version = merged.version;
+            live.title_auto_attempts = merged.auto_attempts;
+            live.title_refined = merged.refined;
+            st
+        };
+        // Go: rt.cancelTitleJob(); sm.appendTitleEvent(rt, sessionID,
+        // runtime.SessionTitleVersioned(...)) — all under modelSwitch.
+        rs.cancel_title_job();
+        self.append_title_event(
+            rs,
+            session_id,
+            session_title_event(session_id, &st.title, st.version, st.source.as_str()),
+        );
+        Ok(st)
+    }
+
+    /// Go `UpdateSessionTokens` (session_manager.go:2451): a metadata-only
+    /// store update under the manager mux (the live session handle, if any,
+    /// is NOT updated — Go writes the store row directly).
+    pub async fn update_session_tokens(
+        &self,
+        _ctx: &Context, // ruagent's Store is ctx-free; kept for Go API parity
+        session_id: &str,
+        input: i64,
+        output: i64,
+        cost: f64,
+    ) -> Result<()> {
+        let _mux = self.mux.lock().await;
+        self.session_store
+            .update_session_tokens(session_id, input, output, cost)
+            .await
+    }
+
+    /// Go `SetSessionStarred` (session_manager.go:2459).
+    pub async fn set_session_starred(
+        &self,
+        _ctx: &Context, // ruagent's Store is ctx-free; kept for Go API parity
+        session_id: &str,
+        starred: bool,
+    ) -> Result<()> {
+        let _mux = self.mux.lock().await;
+        self.session_store.set_session_starred(session_id, starred).await
     }
 
     // -----------------------------------------------------------------------

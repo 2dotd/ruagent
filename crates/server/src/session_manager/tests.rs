@@ -34,7 +34,10 @@ use ruagent_runtime::runtime::{
     CurrentAgentInfo, ElicitationAction, Event, EventSink, QueuedMessage, ResumeRequest, Runtime,
 };
 use ruagent_runtime::session::store::{InMemorySessionStore, Store};
-use ruagent_runtime::session::{Item, Message, Session, SharedSession, TitleSource, TitleState};
+use ruagent_runtime::session::{
+    Item, Message, PermissionsConfig, SafetyPolicy, Session, SharedSession, TitleSource,
+    TitleState,
+};
 use ruagent_runtime::sessiontitle::Generator;
 use tokio::sync::{mpsc, oneshot};
 
@@ -2361,4 +2364,321 @@ async fn start_auto_title_while_active_returns_false() {
     fx.rs.cancel_title_job();
     wait_for(|| !fx.rs.has_initial_title_job()).await;
     expect_no_event(&mut rx, "active-job refusal");
+}
+
+// ---------------------------------------------------------------------------
+// Session mutators — Go `ToggleToolApproval` / `UpdateSessionPermissions` /
+// `UpdateSessionTitle(WithState)` / `UpdateSessionTokens` /
+// `SetSessionStarred` (session_manager.go:1760-1891, 2451-2466).
+// ---------------------------------------------------------------------------
+
+// Go TestToggleToolApproval_RoundTripsThroughSafetyMode
+// (safety_policy_test.go:88): on ⇒ autonomous, off ⇒ back to the legacy
+// default (empty policy, read-only auto-approve) rather than explicit
+// strict.
+//
+// Deviation: Go asserts on the live `*Session` object (its in-memory store
+// shares the pointer); ruagent's store hands out owned clones, so the
+// assertions read the store row after each toggle.
+#[tokio::test]
+async fn toggle_tool_approval_round_trips_through_safety_mode() {
+    let store: Arc<dyn Store> = Arc::new(InMemorySessionStore::new());
+    let session = Session::new();
+    let sid = session.id.clone();
+    store.add_session(&session).await.unwrap();
+    let sm = new_test_manager(Arc::clone(&store), None).await;
+
+    // On: the legacy blanket approval routes to Autonomous.
+    sm.toggle_tool_approval(&Context::background(), &sid).await.unwrap();
+    let stored = store.get_session(&sid).await.unwrap();
+    assert_eq!(stored.get_safety_policy(), SafetyPolicy::Autonomous);
+    assert!(stored.is_tools_approved());
+
+    // Off: back to the legacy default, not explicit strict.
+    sm.toggle_tool_approval(&Context::background(), &sid).await.unwrap();
+    let stored = store.get_session(&sid).await.unwrap();
+    assert_eq!(stored.get_safety_policy(), SafetyPolicy::Legacy);
+    assert!(!stored.is_tools_approved());
+}
+
+// Go TestToggleToolApproval_RestoresExplicitMode (safety_policy_test.go:103):
+// an explicit balanced choice must survive a toggle round-trip instead of
+// being discarded for the legacy default.
+#[tokio::test]
+async fn toggle_tool_approval_restores_explicit_mode() {
+    let store: Arc<dyn Store> = Arc::new(InMemorySessionStore::new());
+    let session = Session::new().with_safety_policy(SafetyPolicy::Balanced);
+    let sid = session.id.clone();
+    store.add_session(&session).await.unwrap();
+    let sm = new_test_manager(Arc::clone(&store), None).await;
+
+    sm.toggle_tool_approval(&Context::background(), &sid).await.unwrap();
+    let stored = store.get_session(&sid).await.unwrap();
+    assert_eq!(stored.get_safety_policy(), SafetyPolicy::Autonomous);
+
+    sm.toggle_tool_approval(&Context::background(), &sid).await.unwrap();
+    let stored = store.get_session(&sid).await.unwrap();
+    assert_eq!(stored.get_safety_policy(), SafetyPolicy::Balanced);
+    assert!(!stored.is_tools_approved());
+}
+
+// Additive: Go's toggle tests only reach the inactive branch; the active
+// branch (toggle under modelSwitch through updateActiveSession) is pinned
+// here through the same round-trip sequence.
+#[tokio::test]
+async fn toggle_tool_approval_active_session_mutates_live_and_store() {
+    let store: Arc<dyn Store> = Arc::new(InMemorySessionStore::new());
+    let session = Session::new();
+    let sid = session.id.clone();
+    store.add_session(&session).await.unwrap();
+    let live: SharedSession = Arc::new(RwLock::new(session));
+    let sm = new_test_manager(Arc::clone(&store), None).await;
+    let rs = ActiveRuntimes::new(
+        CommandFakeRuntime::new("root"),
+        None,
+        None,
+        None,
+        Some(Arc::clone(&live)),
+    );
+    sm.runtime_sessions.store(sid.clone(), Arc::clone(&rs));
+
+    sm.toggle_tool_approval(&Context::background(), &sid).await.unwrap();
+    {
+        let live_guard = live.read().unwrap();
+        assert_eq!(live_guard.get_safety_policy(), SafetyPolicy::Autonomous);
+        assert!(live_guard.is_tools_approved());
+    }
+    let stored = store.get_session(&sid).await.unwrap();
+    assert_eq!(stored.get_safety_policy(), SafetyPolicy::Autonomous);
+}
+
+// Go TestUpdateSessionPermissionsUsesActiveSession
+// (session_manager_test.go:1138): the permissions land on the live handle,
+// active state wins over the stale store clone, and a later runtime save
+// retains the update.
+//
+// Deviation: Go mutates `perms.Allow[0]` after the call to pin the clone;
+// the ruagent port takes an owned `Option<PermissionsConfig>`, so a caller
+// mutation cannot leak by construction — the ownership is the clone.
+async fn update_session_permissions_uses_active_session(store: Arc<dyn Store>) {
+    let mut stored = Session::new();
+    stored.set_title("stored");
+    stored.permissions = Some(PermissionsConfig {
+        allow: vec!["old".to_string()],
+        ..Default::default()
+    });
+    let sid = stored.id.clone();
+    store.add_session(&stored).await.unwrap();
+
+    // The live handle diverges from the store row (Go shares the *Session
+    // pointer with its in-memory store; ruagent's store hands out clones).
+    let mut live_session = stored.clone();
+    live_session.set_title("live");
+    let live: SharedSession = Arc::new(RwLock::new(live_session));
+
+    let sm = new_test_manager(Arc::clone(&store), None).await;
+    let rs = ActiveRuntimes::new(
+        CommandFakeRuntime::new("root"),
+        None,
+        None,
+        None,
+        Some(Arc::clone(&live)),
+    );
+    sm.runtime_sessions.store(sid.clone(), Arc::clone(&rs));
+
+    let perms = PermissionsConfig {
+        allow: vec!["new".to_string()],
+        deny: vec!["dangerous".to_string()],
+        ..Default::default()
+    };
+    sm.update_session_permissions(&Context::background(), &sid, Some(perms))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        live.read().unwrap().permissions.clone().unwrap().allow,
+        vec!["new".to_string()],
+        "the live handle carries the grant"
+    );
+
+    // Active state must win over the stale store clone.
+    let got = sm.get_session(&Context::background(), &sid).await.unwrap();
+    assert_eq!(got.title_snapshot(), "live");
+    assert_eq!(got.permissions.clone().unwrap().allow, vec!["new".to_string()]);
+
+    // A later runtime save must retain the policy update.
+    {
+        let mut live_guard = live.write().unwrap();
+        live_guard.set_title("saved later");
+    }
+    let snapshot = live.read().unwrap().clone();
+    store.update_session(&snapshot).await.unwrap();
+    let reloaded = store.get_session(&sid).await.unwrap();
+    assert_eq!(reloaded.title_snapshot(), "saved later");
+    assert_eq!(reloaded.permissions.clone().unwrap().allow, vec!["new".to_string()]);
+    assert_eq!(reloaded.permissions.clone().unwrap().deny, vec!["dangerous".to_string()]);
+}
+
+// Go runs TestUpdateSessionPermissionsUsesActiveSession over both the
+// in-memory and sqlite stores. Deviation: ruagent's SqliteSessionStore
+// carries no permissions column yet (Go's `permissions_json` has no Rust
+// counterpart — a runtime-store gap, docs/port/server.md §5), so the port
+// runs the in-memory backend only. The helper keeps the store injected so
+// the sqlite variant is a one-line re-add once the column lands.
+#[tokio::test]
+async fn update_session_permissions_uses_active_session_in_memory() {
+    update_session_permissions_uses_active_session(Arc::new(InMemorySessionStore::new())).await;
+}
+
+// Go TestUpdateSessionPermissionsConcurrentReads
+// (session_manager_test.go:1199): 100 updates race 100 reads without an
+// error. Deviation: Go's reader also calls GetSessionSnapshot (not landed
+// in ruagent yet); the port reads through GetSession.
+#[tokio::test]
+async fn update_session_permissions_concurrent_reads() {
+    let store: Arc<dyn Store> = Arc::new(InMemorySessionStore::new());
+    let session = Session::new();
+    let sid = session.id.clone();
+    store.add_session(&session).await.unwrap();
+    store.update_session(&session).await.unwrap();
+
+    let sm = new_test_manager(Arc::clone(&store), None).await;
+    let live: SharedSession = Arc::new(RwLock::new(session));
+    let rs = ActiveRuntimes::new(
+        CommandFakeRuntime::new("root"),
+        None,
+        None,
+        None,
+        Some(Arc::clone(&live)),
+    );
+    sm.runtime_sessions.store(sid.clone(), Arc::clone(&rs));
+
+    let writer_sm = Arc::clone(&sm);
+    let writer_sid = sid.clone();
+    let writer = tokio::spawn(async move {
+        for i in 0..100 {
+            let perms = PermissionsConfig {
+                allow: vec![i.to_string()],
+                ..Default::default()
+            };
+            if let Err(e) = writer_sm
+                .update_session_permissions(&Context::background(), &writer_sid, Some(perms))
+                .await
+            {
+                return Some(format!("update {i}: {e}"));
+            }
+        }
+        None
+    });
+    let reader_sm = Arc::clone(&sm);
+    let reader = tokio::spawn(async move {
+        for _ in 0..100 {
+            let got = reader_sm.get_session(&Context::background(), &sid).await.unwrap();
+            if let Some(p) = &got.permissions {
+                let _ = &p.allow;
+            }
+        }
+    });
+
+    let (wrote, _) = tokio::join!(writer, reader);
+    assert_eq!(wrote.unwrap(), None, "concurrent update/read must not error");
+}
+
+// Go TestServer_RenamesAttachedSessionBeforeFirstTurn
+// (title_lifecycle_test.go:277): renaming an attached session that has no
+// store row yet creates the row (Go `RenameTitle`) and commits Manual state.
+//
+// Deviation: Go's test sets `done` non-nil (an attached view drops the
+// event); the ruagent port uses an API-owned runtime (done None) so the
+// versioned title event also lands in the replay log — asserted below.
+#[tokio::test]
+async fn update_session_title_renames_attached_session_before_first_turn() {
+    let store: Arc<dyn Store> = Arc::new(InMemorySessionStore::new());
+    let sm = new_test_manager(Arc::clone(&store), None).await;
+    let session = Session::new();
+    let sid = session.id.clone();
+    let live: SharedSession = Arc::new(RwLock::new(session));
+    let rs = ActiveRuntimes::new(
+        CommandFakeRuntime::new("root"),
+        None,
+        None,
+        None,
+        Some(Arc::clone(&live)),
+    );
+    sm.runtime_sessions.store(sid.clone(), Arc::clone(&rs));
+
+    let st = sm
+        .update_session_title_with_state(&Context::background(), &sid, "Named Early")
+        .await
+        .unwrap();
+    assert_eq!(st.title, "Named Early");
+    assert_eq!(st.source, TitleSource::Manual);
+    assert_eq!(st.version, 1);
+
+    let stored = store.get_session(&sid).await.unwrap();
+    assert_eq!(stored.title_state(), st, "the store row was created with the committed state");
+
+    // The live handle carries the merged title.
+    assert_eq!(live.read().unwrap().title_snapshot(), "Named Early");
+
+    // The versioned title event replayed into the log.
+    let (seq, has_log) = sm.last_event_seq(&sid);
+    assert!(has_log);
+    assert_eq!(seq, 1);
+}
+
+// Go TestServer_InactivePatchStaysNonStreamingAndExhaustedEmitsClear
+// (title_lifecycle_test.go:293) — the inactive-PATCH half: renaming a
+// detached session must not create an event log. (Go also reads
+// GetSessionSnapshot for the Streaming flag; ruagent has no snapshot
+// method yet — deviation noted in docs/port/server.md §5.)
+#[tokio::test]
+async fn update_session_title_inactive_rename_creates_no_event_log() {
+    let store: Arc<dyn Store> = Arc::new(InMemorySessionStore::new());
+    let session = Session::new();
+    let sid = session.id.clone();
+    store.add_session(&session).await.unwrap();
+    let sm = new_test_manager(Arc::clone(&store), None).await;
+
+    let st = sm
+        .update_session_title_with_state(&Context::background(), &sid, "Renamed Offline")
+        .await
+        .unwrap();
+    assert_eq!(st.title, "Renamed Offline");
+    assert_eq!(st.source, TitleSource::Manual);
+
+    let (seq, has_log) = sm.last_event_seq(&sid);
+    assert!(!has_log, "an inactive rename must not create a replay log");
+    assert_eq!(seq, 0);
+
+    let stored = store.get_session(&sid).await.unwrap();
+    assert_eq!(stored.title_snapshot(), "Renamed Offline");
+}
+
+// Additive: Go has no direct manager test for these two store pass-throughs
+// (SetSessionStarred appears only as a mux-contention probe in
+// TestSessionManager_AvailableSessionModels_DoesNotHoldMuxDuringRuntimeIO,
+// pending the model-listing slice).
+#[tokio::test]
+async fn session_tokens_and_starred_pass_through_to_store() {
+    let store: Arc<dyn Store> = Arc::new(InMemorySessionStore::new());
+    let session = Session::new();
+    let sid = session.id.clone();
+    store.add_session(&session).await.unwrap();
+    let sm = new_test_manager(Arc::clone(&store), None).await;
+
+    sm.update_session_tokens(&Context::background(), &sid, 10, 20, 1.25)
+        .await
+        .unwrap();
+    sm.set_session_starred(&Context::background(), &sid, true).await.unwrap();
+
+    let stored = store.get_session(&sid).await.unwrap();
+    assert_eq!(stored.input_tokens, 10);
+    assert_eq!(stored.output_tokens, 20);
+    assert_eq!(stored.cost, 1.25);
+    assert!(stored.starred);
+
+    sm.set_session_starred(&Context::background(), &sid, false).await.unwrap();
+    let stored = store.get_session(&sid).await.unwrap();
+    assert!(!stored.starred);
 }
