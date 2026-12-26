@@ -97,7 +97,7 @@ impl EntryPoint {
     /// Go `elicitationEntryPoints`' invoke closures.
     fn invoke(&self, app: &Arc<App>, ctx: &Context) {
         match self {
-            EntryPoint::Run => app.run(ctx, "hello"),
+            EntryPoint::Run => app.run(ctx, "hello", &[]),
             EntryPoint::Retry => app.retry(ctx),
             EntryPoint::RunWithMessage => app.run_with_message(ctx, Message::user("hello")),
         }
@@ -158,7 +158,7 @@ fn run_holds_stream_guard_for_stream_duration() {
         vec![Opt::stream_guard(Arc::clone(&guard))],
     );
 
-    app.run(&ctx, "hello");
+    app.run(&ctx, "hello", &[]);
 
     // Go: synctest.Wait(); require.True(t, isLocked(), "streamGuard should
     // be held while RunStream is active")

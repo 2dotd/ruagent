@@ -1712,14 +1712,10 @@ impl App {
     /// Go `Run`: runs the agent loop with a new user message.
     ///
     /// DEVIATIONS (ledger): Go's `cancel context.CancelFunc` parameter folds
-    /// into `ctx.cancel` (the Rust Context bundles both); the
-    /// `attachments []messages.Attachment` parameter is not ported (messages
-    /// crate, PENDING #6) so only the message-string path exists; and
-    /// `msg.Message.Recall = runtime.IsRecall(ctx)` has no target field yet
-    /// (`chat.Message` lacks `Recall`, PENDING #9). Go's
+    /// into `ctx.cancel` (the Rust Context bundles both). Go's
     /// `a.maybeStartAutoTitle` is a no-op while `titleGen` is unset (the
     /// title flow is not ported), so the call is skipped.
-    pub fn run(self: &Arc<Self>, ctx: &Context, message: &str) {
+    pub fn run(self: &Arc<Self>, ctx: &Context, message: &str, attachments: &[Attachment]) {
         let ctx = self.operation_context(ctx);
         let ctx = self.ensure_event_context(&ctx);
         *self
@@ -1729,6 +1725,7 @@ impl App {
         let sess = self.session();
         let this = Arc::clone(self);
         let message = message.to_string();
+        let attachments: Vec<Attachment> = attachments.to_vec();
         // Go: `go func() { ... }()` — a spawned task per run.
         std::thread::Builder::new()
             .name("app-run".into())
@@ -1741,7 +1738,22 @@ impl App {
                     if ctx.is_cancelled() {
                         return;
                     }
-                    let msg = Message::user(message);
+                    // Go: var multiContent []chat.MessagePart
+                    //     if len(attachments) > 0 {
+                    //         multiContent = a.buildUserMultiContent(ctx, sess, message, attachments)
+                    //     }
+                    // — build_user_multi_content locks the session to add
+                    // attached files, so no session lock is held across it.
+                    let multi_content = if attachments.is_empty() {
+                        Vec::new()
+                    } else {
+                        this.build_user_multi_content(&ctx, &sess, &message, &attachments)
+                    };
+                    // Go: msg := session.UserMessage(message, multiContent...)
+                    //     msg.Message.Recall = runtime.IsRecall(ctx)
+                    let mut msg = Message::user(message);
+                    msg.message.multi_content = multi_content;
+                    msg.message.recall = is_recall(&ctx);
                     sess.write()
                         .expect("session lock poisoned")
                         .add_message(msg);

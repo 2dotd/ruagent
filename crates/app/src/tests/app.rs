@@ -46,6 +46,7 @@ use ruagent_runtime::runtime::message_queue::with_recall;
 use ruagent_runtime::runtime::{ElicitationAction, Event, Runtime};
 use ruagent_runtime::session::store::{InMemorySessionStore, Store};
 use ruagent_runtime::session::{Message, SafetyPolicy, Session};
+use ruagent_tui::messages::Attachment;
 use tokio_util::sync::CancellationToken;
 
 use crate::app::{App, Opt};
@@ -286,7 +287,7 @@ fn run_keeps_work_scoped_case(name: &str, invoke: impl Fn(&Arc<App>, &Context)) 
 #[test]
 fn run_keeps_work_scoped_to_original_session() {
     // Go: {name: "Run", run: app.Run(ctx, cancel, "hello", nil)}
-    run_keeps_work_scoped_case("Run", |app, ctx| app.run(ctx, "hello"));
+    run_keeps_work_scoped_case("Run", |app, ctx| app.run(ctx, "hello", &[]));
     // Go: {name: "RunWithMessage", run: app.RunWithMessage(ctx, cancel,
     // session.UserMessage("hello"))}
     run_keeps_work_scoped_case("RunWithMessage", |app, ctx| {
@@ -671,7 +672,7 @@ fn run_drops_canceled_work_case(name: &str, run: impl Fn(Arc<App>, &Context)) {
 #[test]
 fn run_drops_canceled_work_waiting_for_stream_guard() {
     // Go: {name: "Run", run: app.Run(ctx, cancel, "hello", nil)}
-    run_drops_canceled_work_case("Run", |app, ctx| app.run(ctx, "hello"));
+    run_drops_canceled_work_case("Run", |app, ctx| app.run(ctx, "hello", &[]));
     // Go: {name: "RunWithMessage", run: app.RunWithMessage(ctx, cancel,
     // session.UserMessage("hello"))}
     run_drops_canceled_work_case("RunWithMessage", |app, ctx| {
@@ -789,12 +790,10 @@ fn run_bang_command_streams_output() {
     ctx.cancel.cancel();
 }
 
-/// Partial port of Go `TestApp_WithRecallFlagsUserMessages`
-/// (app_test.go:793): the queue entries carry the recall flag end-to-end
-/// (steer `true`, follow-up `false`). The Run part's session-message
-/// recall assertion is BLOCKED — `ruagent_core::chat::Message` has no
-/// `recall` field (PENDING #9) — so only the Run call and the message
-/// count are ported from it.
+/// Port of Go `TestApp_WithRecallFlagsUserMessages` (app_test.go:793),
+/// fully 1:1: the Run path stamps the recall flag on the session message
+/// (Go `msg.Message.Recall = runtime.IsRecall(ctx)`, app.go:655) and the
+/// queue entries carry it end-to-end (steer `true`, follow-up `false`).
 #[test]
 fn app_with_recall_flags_user_messages() {
     let ctx = Context::background();
@@ -809,7 +808,7 @@ fn app_with_recall_flags_user_messages() {
     // Go: ctx, cancel := context.WithCancel(runtime.WithRecall(t.Context(), true))
     let recall_ctx = with_recall(&ctx, true);
     // Go: app.Run(ctx, cancel, "job finished", nil); synctest.Wait()
-    app.run(&recall_ctx, "job finished");
+    app.run(&recall_ctx, "job finished", &[]);
     wait_until(
         || {
             sess.read()
@@ -821,10 +820,12 @@ fn app_with_recall_flags_user_messages() {
         "the run thread to add the user message",
     );
     // Go: require.Len(t, msgs, 1); assert.True(t, msgs[0].Message.Recall)
-    // — the recall assertion stays blocked (PENDING #9: `chat.Message`
-    // has no `recall` field to stamp).
     let msgs = sess.read().expect("session lock poisoned").get_all_messages();
     assert_eq!(msgs.len(), 1, "Run must add exactly one user message");
+    assert!(
+        msgs[0].message.recall,
+        "Run must stamp the recall flag from the ctx"
+    );
 
     // Go: steered, err := app.QueueSteerMessage(runtime.WithRecall(t.Context(), true), "job finished", nil)
     let steered = app
@@ -842,6 +843,62 @@ fn app_with_recall_flags_user_messages() {
     );
 
     // Go: defer cancel()
+    ctx.cancel.cancel();
+}
+
+/// Edge case (not a Go port): Run with a file attachment resolves the file
+/// into the message's multi_content and records the path on the session —
+/// the same attachment contract as the queue path, driven through the Run
+/// entry point.
+#[test]
+fn run_with_file_attachment_records_path_and_multicontent() {
+    let ctx = Context::background();
+    let sess = test_session();
+    let app = App::new(
+        &ctx,
+        Arc::new(MockRuntime::new()),
+        Arc::clone(&sess),
+        Vec::<Opt>::new(),
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let note = dir.path().join("note.txt");
+    std::fs::write(&note, "attached content").expect("write note.txt");
+    let note_path = note.to_str().expect("UTF-8").to_string();
+    let attachment = Attachment {
+        file_path: note_path.clone(),
+        ..Default::default()
+    };
+    app.run(&ctx, "hello", &[attachment]);
+    wait_until(
+        || {
+            sess.read()
+                .expect("session lock poisoned")
+                .get_all_messages()
+                .len()
+                == 1
+        },
+        "the run thread to add the attached user message",
+    );
+    let msgs = sess.read().expect("session lock poisoned").get_all_messages();
+    assert!(
+        !msgs[0].message.multi_content.is_empty(),
+        "the attached message must carry multi_content"
+    );
+    // The text part carries the message plus the inlined file content
+    // (read_file_for_inline wraps it in an <attached_file> tag).
+    let text = &msgs[0].message.multi_content[0].text;
+    assert!(text.starts_with("hello"), "the text part must start with the message");
+    assert!(
+        text.contains("attached content"),
+        "the text part must carry the inlined file content"
+    );
+    assert_eq!(
+        sess.read()
+            .expect("session lock poisoned")
+            .attached_files_snapshot(),
+        vec![note_path],
+        "Run must record the attached file path on the session"
+    );
     ctx.cancel.cancel();
 }
 
