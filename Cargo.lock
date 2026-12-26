@@ -3204,7 +3204,10 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "ruagent-config",
+ "ruagent-configload",
  "ruagent-core",
+ "ruagent-model",
+ "ruagent-runtime",
  "ruagent-support",
  "ruagent-teamloader",
  "semver",
@@ -3215,6 +3218,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tracing",
  "unicode-width",
  "wiremock",
 ]
