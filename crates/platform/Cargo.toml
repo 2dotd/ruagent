@@ -22,6 +22,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 bytes = "1"
 # ru-platform-b (attachment, desktop, hubauth, telemetry, js, …)
 regex = "1"
+# Go promptattach.go imports image directly for DecodeConfig; same pin and
+# decoder features as ruagent-core (MSRV 1.80).
+image = { version = "0.24", default-features = false, features = ["png", "jpeg", "webp"] }
 # ru-cli (userconfig)
 libc = "0.2"
 base64 = "0.22"

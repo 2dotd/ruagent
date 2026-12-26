@@ -45,7 +45,7 @@ pub mod httpclient;
 // pub mod js;
 pub mod modelinfo;
 pub mod modelsdev;
-// pub mod promptattach;
+pub mod promptattach;
 // pub mod telemetry;
 pub mod upstream;
 pub mod userconfig;

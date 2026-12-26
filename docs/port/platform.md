@@ -14,7 +14,7 @@ module.
 | `pkg/cache` (`cache.go`, `lock_unix.go`, `lock_windows.go`) | `cache` | done |
 | `pkg/upstream` (`headers.go`) | `upstream` | done |
 | `pkg/attachment` (`attachment.go`, `redact.go`) | `attachment` | done |
-| `pkg/promptattach` | pending | |
+| `pkg/promptattach` (`promptattach.go`) | `promptattach` | done; Go stdlib `mime` parse/format hand-ported in `mediatype.rs` |
 | `pkg/hubauth` | pending | |
 | `pkg/telemetry` | pending | |
 | `pkg/desktop` | pending | |
@@ -31,6 +31,7 @@ module.
 | `environment::expand` | 8 | Go `refs_test.go` `TestRefs` (1 func / 7 subcases) → `refs_cases` (same 7 rows); Go `env_files_test.go` `TestExpandAll`, `TestExpandAll_Error`, `TestExpandAll_EmptyValue`, `TestExpand_JSEnvRefAlias` (4 funcs) → `expand_all_os_env`, `expand_all_error`, `expand_all_empty_value`, `expand_js_env_ref_alias`; extra: `os_expand_edge_cases` (stdlib `os.Expand`/`getShellName` rows: lone `$`, `${}`, unterminated `${`, special vars `$1 $@ ${*}`, UTF-8), `normalize_refs`, `to_values_sorted` (Go has no `ToValues` test) |
 | `environment::path_util` | 3 | `validate_path` covers the Go `pkg/path/path_test.go` rows through the local `PathBuf`-returning copy (full 1:1 parity lives in `ruagent_support::path::tests`, audited in `tools.md`); `validate_path_rooted_without_volume_joins_like_go` (Windows-only, Go `filepath.Join` semantics for rooted volume-less paths); `expand_home_passthrough` smoke for the re-export |
 | `attachment` | 20 | All 13 Go test funcs 1:1 with every table subcase kept — `decide_test.go` (2): TestDecide (8 cases) → `decide`, TestDecideExplicitTextIgnoresBinaryMIMECapabilities (4 MIMEs) → `decide_explicit_text_ignores_binary_mime_capabilities`; `envelope_test.go` (8): → `txt_envelope_body_cannot_close_the_envelope`, `txt_envelope_no_delimiter_survives_in_the_body` (14 variants), `txt_envelope_nested_delimiters_leave_no_residue`, `txt_envelope_unrelated_markup_is_preserved` (6 fragments), `txt_envelope_prefix_extending_tag_is_defused`, `txt_envelope_shape`, `txt_envelope_distinct_documents_get_distinct_tags`, `txt_envelope_empty_body`; `redact_test.go` (3): TestRedactPayloads (6 cases + invalid) → `redact_payloads`, TestRedactRequest → `redact_request`, TestRedactPayloadsRegistered (8 cases) → `redact_payloads_registered`. Plus 7 edge tests: `slugify_cases`, `defuse_delimiters_scope_and_stability`, `redact_envelope_cases`, `redact_string_data_uri_cases`, `mentions_and_redacts_arguments`, `redact_payloads_decodes_first_value_only`, `with_plain_text_marks_context_only`. JSON assertions compare parsed `Value`s (testify `JSONEq` semantics); the two tests that MUTATE the global redaction registry hold `crate::test_lock` |
+| `promptattach` | 6 | All 3 Go `promptattach_test.go` test funcs 1:1 with every table subcase kept — TestDecodeDataURI (9 cases) → `decode_data_uri_cases`; TestDecodeDataURIRejects (9 cases; errors must never quote the URI) → `decode_data_uri_rejects`; TestDocumentErrorCategories (4 cases) → `document_error_categories`. Plus 3 tests pinning the hand-rolled `mime` port (Go stdlib owns mime's own tests; semantics verified against Go 1.24 directly via a probe): `parse_media_type_cases` (16 rows), `parse_media_type_rejects` (6 rows), `format_media_type_cases` (10 rows). No global state touched, so no `test_lock` needed |
 | `evaluator` | 4 | All 3 Go `evaluator/usage_test.go` tests 1:1 + 1 bonus (no Go test for `terminal.go`/`ProbabilitySumWithin`); full-name ledger below. `evaluator/provider`'s 52 Go tests are BLOCKED — production not ported |
 
 ### Tests: `evaluator` ledger
@@ -186,6 +187,42 @@ exact checklist:
   latter is slightly wider, Nl/No besides Nd — exotic numerals in file names
   only). Go's `%q` reason formatting → `{:?}` (identical for ASCII MIME
   types).
+- `promptattach`: Go's stdlib `mime` package (`ParseMediaType`,
+  `FormatMediaType`, plus the percent/hex helpers) is hand-ported in
+  `mediatype.rs` rather than using the `mime` crate: Go accepts a bare-token
+  media type (`"text"`), trims surrounding whitespace, and rejects
+  `"image/"`, `"foo="` (empty value) and `"text/plain;;"`, while the crate
+  diverges on several of these — promptattach's error categories depend on
+  Go's exact dispositions (verified against Go 1.24 directly via a probe).
+  Go's `params` is a map (random iteration order); this port keeps insertion
+  order and `format_media_type` sorts names like Go's
+  `slices.Sorted(maps.Keys(param))`, so output is identical. Go's
+  `url.PathUnescape` is hand-ported in `mod.rs` returning `Vec<u8>` — Go
+  strings hold arbitrary bytes and a data-URI payload may be non-UTF-8 after
+  unescaping (precedent: `a2a::gourl`, `server::security::mime`).
+  `PromptAttachError` uses a hand-rolled `Display` (not thiserror) because
+  Go's `fmt.Errorf("%w: …")` wrapping adds context at some sites and not
+  others; an empty context renders the bare sentinel message. Deviations:
+  (1) `DecodeDataURI`'s MIME rejection includes the parse cause via
+  `InvalidMimeType(MediaTypeError)` — Go returns the bare sentinel; the
+  cause is strictly more informative. (2) Go distinguishes nil vs empty
+  `InlineData`; Rust's `Vec<u8>` cannot, so `is_empty()` stands in for
+  `== nil` — observable only for empty-but-non-nil image data, which Go runs
+  through content detection and image decoding while this port treats it as
+  absent. (3) `Document` sets `mime_type` to the parsed essence (lowercased,
+  params stripped) while `DecodeDataURI` returns the header-derived media-
+  type string with params — both mirror Go exactly. (4) `AudioMIME`'s
+  canonical form is deterministic (sorted params) vs Go's random map order;
+  no Go tests cover `AudioMIME`. (5) Go's `!utf8.ValidString(InlineText)`
+  check in `Document` is unreachable in Rust (a `String` is always valid
+  UTF-8) — only the size bound remains. (6) `DecodeDataURI`'s base64 branch
+  gates on `String::from_utf8` before decoding (Go hands arbitrary bytes to
+  the decoder; a non-UTF-8 payload is not valid base64 either way). The core
+  `chat` helpers consumed here (`decode_base64_bounded`,
+  `detect_mime_type_by_content`, `process_attachment_with_metadata`,
+  `format_dimension_note`, `MAX_INLINE_BINARY_SIZE`/`MAX_INLINE_FILE_SIZE`)
+  are not a platform module; they landed with the image/attachment helpers
+  in `b26584e`.
 
 - `evaluator`: core ported 1:1 — Go `Result` → `EvaluatorResult` (serde
   `skip_serializing_if` on `cost`/`confidence`/`probabilities` matches Go's
