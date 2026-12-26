@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 #[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Represents the type of sound to play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,9 +107,7 @@ fn play_linux(event: Event) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 fn look_path(name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    std::env::var_os("PATH")?
-        .iter()
-        .map(Path::new)
+    std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|dir| dir.join(name))
         .find(|path| {
             fs::metadata(path)
