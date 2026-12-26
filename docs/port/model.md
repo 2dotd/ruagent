@@ -7,7 +7,7 @@ Size: ~27k Go source lines, ~50k Go test lines (211 test files). Porting happens
 
 | Go package / file | Rust module | Wave | Status |
 |---|---|---|---|
-| `provider/contracts` (`Config`, `Provider`, `ServingStream`, embedding/rerank ifaces) | `provider::contracts` | 1 | ported (embedding/rerank traits declared; dmr implements all three, openai implements the two embedding traits — openai rerank deferred) |
+| `provider/contracts` (`Config`, `Provider`, `ServingStream`, embedding/rerank ifaces) | `provider::contracts` | 1 | ported (embedding/rerank traits declared; dmr implements all three, openai implements the two embedding traits — openai rerank deferred; qw-b3 round 5: `Config` gained thin `tool_call_support`/`image_output_enabled` delegating to `modelinfo`, + `contracts::tests` (6) porting base_test.go/track_usage_test.go — see `### base Config methods`) |
 | `provider/options` (`ModelOptions`, `Opt`, `With*`, `Apply`, `FromModelOptions`, `Clone`) | `provider::options` | 1 | ported |
 | `provider/base` (`Config` alias, desktop-token message, `opencode.go`) | `provider` (`NO_DESKTOP_TOKEN_ERROR_MESSAGE`); `Config` lives in `provider::contracts`; `provider::base` = OpenCode session header (qw-b2: `is_opencode_provider`, UUIDv5 derivation via `uuid::Uuid::new_v5` — `v5` feature added to the existing uuid dep, `wrap_opencode_session` middleware; wired into `openai::Client::new` after `wrap_transport` — Go client.go:159 — and `web_socket_enabled` — client.go:969 — and into `anthropic::Client::new` — Go anthropic client.go:95-99, direct path only; see `### opencode session header`) | 1 | partial: opencode ported; gateway client pending; gemini wiring deferred to its slice |
 | `provider/catalog` + `providers.json` | `ruagent_platform::catalog` (re-exported as `provider::catalog`) | 1 | ported |
@@ -100,11 +100,9 @@ In the order of the ru-memory-model brief:
 2. Prompt-cache breakpoints, hosted tool search and deferred tools: **done**.
 3. WebSocket transport and pool: **done** (`provider::openai::ws`).
 4. Models gateway (`base/gateway.go`, `pkg/modelsgateway`): **ported** (qw-b4) — `normalize`, the gateway client wrapper (`base/gateway.go`), and `discovery` (`ListModels`); `pkg/modelsgateway/relay` (a `net/http` handler) is **deferred**: it belongs in crates/serve or crates/server once an HTTP server framework and a consumer exist. ChatGPT subscription auth (`pkg/chatgpt`, `chatgpt.go`): pending; typed errors at construction.
-5. OpenCode session and Docker Desktop token: **done** (verified qw-b3 round 4, nothing new to port) — `opencode.go` → `provider::base` (qw-b2; all 5 `opencode_test.go` test fns ported, see `### opencode session header`); desktop-token message (`base.NoDesktopTokenErrorMessage`) + `base/gateway.go` auth → `provider::modelsgateway::gateway` (qw-b4; all 8 `gateway_test.go` test fns ported, exact message strings asserted, see `### modelsgateway`). Deviation: `pkg/desktop` `InvalidateToken` not ported — the cached token is left to expire. Untracked remainder of the base package: `base_test.go` (5 Config-method tests) + `track_usage_test.go` (1 fn) — see "Also pending" below.
+5. OpenCode session and Docker Desktop token: **done** (verified qw-b3 round 4, nothing new to port) — `opencode.go` → `provider::base` (qw-b2; all 5 `opencode_test.go` test fns ported, see `### opencode session header`); desktop-token message (`base.NoDesktopTokenErrorMessage`) + `base/gateway.go` auth → `provider::modelsgateway::gateway` (qw-b4; all 8 `gateway_test.go` test fns ported, exact message strings asserted, see `### modelsgateway`). Deviation: `pkg/desktop` `InvalidateToken` not ported — the cached token is left to expire. The base-package remainder (`base_test.go` + `track_usage_test.go`) ported in qw-b3 round 5 — see `### base Config methods`.
 
-Also pending: Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), rerank on the OpenAI client (embeddings ported in qw-b2; rerank needs `pkg/rag/prompts/rerank.go`, out of model scope), request/response debug logging with redaction (`attachment.RedactRequest`, `response_logging.go`), other providers (gemini, vertexai, dmr; bedrock fully ported in qw-b3), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), and instrument wrapper. `clone.go` ported in round 7 (qw-b4).
-
-Also pending: base-package tests `base_test.go` (5 Config-method tests: `caps_override`, `tool_call_support`, `image_output_enabled`, `native_tool_search_enabled` ×2) and `track_usage_test.go` (`track_usage_enabled`) — untracked until qw-b3 round 4; `tool_call_support`/`image_output_enabled` have no Rust `contracts::Config` method counterpart (the capability lives in `modelinfo` free functions at call sites, e.g. `gemini/request.rs`), the other three methods exist and port 1:1. Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), rerank on the OpenAI client (embeddings ported in qw-b2; rerank needs `pkg/rag/prompts/rerank.go`, out of model scope), request/response debug logging with redaction (`attachment.RedactRequest`, `response_logging.go`), other providers (gemini, vertexai, dmr; bedrock fully ported in qw-b3), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), `clone.go` for the rule-based router, and instrument wrapper.
+Also pending: Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), rerank on the OpenAI client (embeddings ported in qw-b2; rerank needs `pkg/rag/prompts/rerank.go`, out of model scope), request/response debug logging with redaction (`attachment.RedactRequest`, `response_logging.go`), other providers (gemini, vertexai, dmr; bedrock fully ported in qw-b3), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), `clone.go` for the rule-based router, and instrument wrapper.
 
 ## 6. Test ledger
 
@@ -458,6 +456,21 @@ Deviations (gateway wrapper):
 - `X-Cagent-Lang/OS/Arch/Runtime/Runtime-Version` (Go `WithProxiedBaseURL`) not ported — httpclient-layer concern, pending gap.
 - Default-port URLs (`https://host:443`) drop the explicit port (url-crate normalization); identical on the wire.
 - Path suffix is validated (PathUnescape) before joining; Go validates after. Same error text.
+
+### base Config methods (qw-b3, round 5) — `contracts::tests` (6)
+
+Go `base/base_test.go` (5 test fns) + `base/track_usage_test.go` (1 fn) → `provider::contracts::tests` (6 fns, 1:1). Go hosts these on `base.Config` (alias of `contracts.Config`, base.go:8); method bodies live in `contracts/contracts.go:76-119`.
+
+| Go | Rust | Status |
+|---|---|---|
+| track_usage_test.go TestTrackUsageEnabled (3 subcases) | contracts::tests::track_usage_enabled_table | ported (unset→on, explicit true, explicit false) |
+| base_test.go TestConfigCapsOverride (4 subcases) | contracts::tests::config_caps_override | ported (nil / mirrors image+pdf / mirrors audio+video / omitted→false) |
+| base_test.go TestConfigToolCallSupport | contracts::tests::config_tool_call_support | ported + 2 edges (catalogue hit w/o tool_call → Unsupported; store miss / no store → Unknown) |
+| base_test.go TestConfigImageOutputEnabled (3 rows) | contracts::tests::config_image_output_enabled_table | ported + 2 edges (empty block defers to catalogue; unknown model w/o store disabled) |
+| base_test.go TestConfigNativeToolSearchEnabled (10 rows) | contracts::tests::config_native_tool_search_enabled_table | ported (all 10 rows; Go's zero `Config.BaseURL` = RU's `""` resolved-endpoint arg) |
+| base_test.go TestConfigNativeToolSearchEnabled_ResolvedBaseURL | contracts::tests::config_native_tool_search_enabled_resolved_base_url | ported (resolved endpoint counts like base_url) |
+
+New thin methods on `contracts::Config` (coordinator-approved): `tool_call_support()` → `modelinfo::resolve_tool_call_support`, `image_output_enabled()` → `modelinfo::resolve_output_image` (Go contracts.go:91-101; Go threads a ctx for models.dev cancellation, RU's store lookup is synchronous — no ctx). Deviation: Go builds `modelsdev.NewDatabaseStore`; RU uses the in-memory `Store` with the same entries.
 
 ### anthropic/vertex (qw-b4, round 5) — `provider::anthropic::vertex::tests` (10)
 

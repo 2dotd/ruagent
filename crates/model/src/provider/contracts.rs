@@ -109,6 +109,33 @@ impl Config {
         )
     }
 
+    /// Go `contracts.Config.ToolCallSupport` (contracts.go:91; `base.go`
+    /// aliases `base.Config` to it): the model's tool-call capability from
+    /// the models.dev store. Go threads a ctx for lookup cancellation; RU's
+    /// store lookup is synchronous and in-memory.
+    pub fn tool_call_support(&self) -> crate::modelinfo::ToolCallSupport {
+        crate::modelinfo::resolve_tool_call_support(
+            self.model_options.models_dev_store(),
+            &self.id(),
+        )
+    }
+
+    /// Go `contracts.Config.ImageOutputEnabled` (contracts.go:96): an
+    /// explicit `output_capabilities.image` wins; an omitted flag (including
+    /// an empty block) defers to the models.dev catalogue.
+    pub fn image_output_enabled(&self) -> bool {
+        let over = self
+            .model_config
+            .output_capabilities
+            .as_ref()
+            .and_then(|c| c.image);
+        crate::modelinfo::resolve_output_image(
+            self.model_options.models_dev_store(),
+            &self.id(),
+            over,
+        )
+    }
+
     /// `NativeToolSearchEnabled`: opt-in and gated to the default endpoint.
     pub fn native_tool_search_enabled(&self) -> bool {
         if !catalog::is_default_endpoint(&self.model_config.provider, self.endpoint())
@@ -168,3 +195,6 @@ pub trait EmbeddingProvider: ModelProvider {
         text: &str,
     ) -> ruagent_core::Result<EmbeddingResult>;
 }
+
+#[cfg(test)]
+mod tests;
