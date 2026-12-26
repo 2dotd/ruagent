@@ -8,8 +8,8 @@ Deps: core, runtime, teamloader, tools, platform, support, configload + rusqlite
 Landed so far: skeleton (`Cargo.toml`, `lib.rs`), module 1 (`error`, `types`, `jsonrpc`,
 `sse`, `seam`, `ctx`), support module `gourl`, module 2 (`a2astore`), module 3 (`pushsender`),
 module 4 (`approval`), module 5 (`executor_wrapper`), module 6 (`adapter`), module 7
-(`server` — first slice: `routable_addr`). Pending: rest of `server` (a2asrv handler,
-`corsMiddlewareConfig`, `bearerAuthMiddleware`).
+(`server` — slices 1–2: `routable_addr`, `corsMiddlewareConfig`, `bearerAuthMiddleware`).
+Pending: rest of `server` (`newServer` / a2asrv handler wiring).
 
 ## Go → Rust mapping
 
@@ -28,7 +28,7 @@ module 4 (`approval`), module 5 (`executor_wrapper`), module 6 (`adapter`), modu
 | `pkg/a2a/approval*.go` (`approval.go`, `approval_reply.go`, `approval_extension.go`) | `approval.rs` | done (registry, reply validation, extension metadata; hooks invoked by executor_wrapper/adapter when they land) |
 | `pkg/a2a/executor_wrapper.go` | `executor_wrapper` | pending |
 | `pkg/a2a/adapter*.go` | `adapter` | pending |
-| `pkg/a2a/server*.go` + a2asrv handler | `server` | in progress — first slice: `routable_addr` (+ private `split_host_port` mirroring `net.SplitHostPort`); a2asrv handler, `corsMiddlewareConfig`, `bearerAuthMiddleware` pending |
+| `pkg/a2a/server*.go` + a2asrv handler | `server` | in progress — slices 1–2: `routable_addr` (+ private `split_host_port` mirroring `net.SplitHostPort`), `corsMiddlewareConfig` (tower-http `CorsLayer`), `bearerAuthMiddleware` (axum guard over `httpsec::request_authorized`); `newServer`/a2asrv handler wiring pending |
 | testdata YAMLs | `crates/a2a/tests/testdata/*.yaml` | copied byte-identical (md5 verified) |
 
 ## Test ledger (gate rule: Go `func Test` + subcases → matching Rust tests)
@@ -214,9 +214,9 @@ Go subcases (5 + 3 + 4 + 2) kept in-table.
 Validation state: `cargo test -p ruagent-a2a` → **119 passed, 0 failed** (103 prior +
 16 adapter); `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
 
-### Module 7 — `server` (first slice: 10 Rust vs 1 Go func + 8 subcases; 2 extra edge cases)
+### Module 7 — `server` (slices 1–2: 14 Rust vs 3 Go funcs + 8 subcases; 3 extra edge cases)
 
-| Go (`pkg/a2a/server.go`) | Rust (`crates/a2a/src/server.rs`) |
+| Go (`pkg/a2a/server.go`, `server_test.go`) | Rust (`crates/a2a/src/server.rs`) |
 |---|---|
 | `routableAddr` `TestRoutableAddr` `[::]:8080` → `localhost:8080` | `tests::routable_addr_ipv6_wildcard` |
 | `TestRoutableAddr` `0.0.0.0:8080` → `localhost:8080` | `tests::routable_addr_ipv4_wildcard` |
@@ -228,18 +228,35 @@ Validation state: `cargo test -p ruagent-a2a` → **119 passed, 0 failed** (103 
 | `TestRoutableAddr` `not-a-host-port` unchanged (SplitHostPort error) | `tests::routable_addr_no_port_unchanged` |
 | — (no Go counterpart) | extra: `tests::routable_addr_empty_string` (`""` → `""`) |
 | — (no Go counterpart) | extra: `tests::routable_addr_ipv6_loopback_unchanged` (`[::1]:80` — bracketed but not wildcard) |
+| `TestCorsMiddlewareConfigRejectsInvalidOrigin` | `tests::cors_middleware_config_rejects_invalid_origin` |
+| `TestCorsMiddlewareConfigMixedLiteralAndPattern` (2 origins × preflight + actual) | `tests::cors_middleware_config_mixed_literal_and_pattern` (live stub server; preflight status 200 not Go's 204 — deviation below) |
+| `TestServerSecurity` (middleware assertions: 401 + `WWW-Authenticate: Bearer` on both endpoints, 200 with token, OPTIONS preflight + ACAO + Allow-Headers) | `tests::server_security_unauthenticated_and_preflight` (live stub server; full `newServer` harness deferred to the handler slice) |
+| `bearerAuthMiddleware` OPTIONS skip when no CORS middleware configured | extra: `tests::options_skips_auth_without_cors_layer` (OPTIONS reaches routing → 405, not 401) |
 
-Deviation: Go's `net.SplitHostPort` is re-implemented as a private `split_host_port`
+Deviations: Go's `net.SplitHostPort` is re-implemented as a private `split_host_port`
 helper covering the documented shapes (`[ipv6]:port`, `host:port`, `:port`); missing port
 or extra unbracketed colons → `None` → address returned unchanged, same as Go's error path.
-`routable_addr`/`split_host_port` carry `#[allow(dead_code)]` until the a2asrv handler slice
-wires them (same pattern as `adapter.rs`, `a2astore/mod.rs`).
+`routable_addr`/`split_host_port`/`cors_middleware_config`/`bearer_auth_middleware`/
+`bearer_auth_guard` carry `#[allow(dead_code)]` until the a2asrv handler slice wires them
+(same pattern as `adapter.rs`, `a2astore/mod.rs`).
 
-Validation state: `cargo test -p ruagent-a2a` → **129 passed, 0 failed** (119 prior +
-10 server); `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
+Validation state: `cargo test -p ruagent-a2a` → **133 passed, 0 failed** (119 prior +
+10 `routable_addr` + 4 middleware); `cargo clippy -p ruagent-a2a --all-targets --no-deps
+-- -D warnings` → clean.
 
 ## Deviations
 
+- **CORS preflight answers 200, not 204**: tower-http's `CorsLayer` responds to every
+  OPTIONS preflight with `200` + the CORS headers (Echo answers `204`). Both are success
+  statuses for a preflight; the ported tests assert `StatusCode::OK` where Go asserts
+  `http.StatusNoContent`.
+- **`Access-Control-Allow-Headers` is lower-cased**: Go configures `"Authorization"`,
+  `"Content-Type"`, `"Accept"` and `a2a.SvcParamExtensions` (`"A2A-Extensions"`) and Echo
+  echoes them with the configured casing; the `http` crate stores `HeaderName` lower-cased,
+  so tower-http emits `authorization, content-type, accept, a2a-extensions`. Header-name
+  matching is case-insensitive (Fetch / RFC 7230), so browser behavior is equal; the
+  ported test asserts the lower-cased substrings where Go asserts
+  `Contains("Authorization")` / `Contains("A2A-Extensions")`.
 - **No ADK in Rust**: docker-agent's adapter speaks `google/adk-go` events. The Rust
   `adapter`/`executor` abstraction produces A2A events directly from the ruagent runtime
   event stream (pumpEvents mapping: Module 6 ledger + adapter deviations below).
