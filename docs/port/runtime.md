@@ -13,7 +13,7 @@ Deps: core, support, config, hooks, tools. Not yet wired: `crates/tools`, `crate
 | `pkg/session/branch.go` (branch/fork, title suffixes, item/sub-session clone) | `session::branch` | done |
 | `pkg/session/session.go` safety policy, PermissionsConfig, ToggleYolo | `session::safety` | done |
 | `pkg/session/store.go` | `session::store` (trait, InMemory, SQLite) | trait done; schema not yet Go-identical; title provenance + model-state columns, title-merge upsert CASE, `get_session_by_origin`, `update_title_state`, migration 2 (legacy-title freeze) done; SQLite `add_sub_session` = Go `saveSubSessionTx` (deduped parent reference, origin/parent conflict checks, `validateSubSessionItems`) |
-| `pkg/agent` | `agent` (builder `with_*`) | core done; W1 scalar opts landed: `with_safety`, `with_add_prompt_files(_depth)`, `with_commands`, `with_stream_idle_timeout`, `with_cache`, `with_title_model`, `with_compaction_model`, `with_structured_output` (field half), `with_redact_secrets` + getters; evaluators + structured-output tool arming deferred (see Deviations) |
+| `pkg/agent` | `agent` (builder `with_*`) | core done; W1 scalar opts landed: `with_safety`, `with_add_prompt_files(_depth)`, `with_commands`, `with_stream_idle_timeout`, `with_cache`, `with_title_model`, `with_compaction_model`, `with_structured_output` (field half), `with_redact_secrets` + getters; W2 graph refs landed: `with_force_handoff`/`force_handoff()`, `Routing` (pub `allowed_agents`/`default_agent` + `allows()`) + `with_routing`/`routing()`; evaluators + structured-output tool arming deferred (see Deviations) |
 | `pkg/team/team.go` | `team` | done (permissions/evaluators deferred) |
 | `pkg/modelerrors`, `pkg/backoff` | `modelerrors` → adapter over `ruagent_support` (+ core `Error::Status`, `wrap`, `overflow_kind_of`) | done |
 | `pkg/runtime/event.go`, `event_registry.go` | `runtime::event` | done, **frozen** |
@@ -106,7 +106,7 @@ Error texts: `ERR_UNSUPPORTED` "operation not supported by this runtime", "steer
 - Cancellation during a tool batch: like Go, the stream's reason stays the last turn's ("continue") because the loop exits at the next cancellation check.
 - **clippy/fmt**: `cargo clippy -p ruagent-runtime --all-targets` is clean for every file touched by the session-title wave; pre-existing warnings remain in `modelpicker.rs`, `runtime/event.rs`, `runtime/fallback.rs`, `toolexec/permissions.rs`, `testutil.rs` (and one pre-existing `MutexGuard`-across-await in `sessiontitle.rs` tests).
 
-## Test ledger (362 passing)
+## Test ledger (364 passing)
 
 Gate rule (coordinator): for every ported Go `_test.go`, count the `func Test`s
 (and table subcases) and list the matching Rust tests below; a module with
@@ -121,6 +121,7 @@ fewer tests than Go is not done.
 | store_test.go, store_memory_test.go (core cases) | session/store.rs | partial: + title ownership/refinement suite (both stores), migration-034 legacy freeze (+ freeze-once gate), origin roundtrip/`get_session_by_origin`, agent-model-overrides trio; see "Store test parity" below for the `store_*_test.go` audit |
 | team tests | team.rs | ported |
 | agent_test.go `TestSafety`, opts_test.go `TestWithStructuredOutput` (field half) | agent.rs: safety, structured_output_field + edge scalar_opt_defaults, scalar_opt_setters_roundtrip | 1:1 (2/2 Go tests + 2 edge extras). `TestStructuredOutputTool_CompiledOnceAndResetByOpt` deferred with the builtin structuredoutput port (see Deviations); the other 2 opts_test.go funcs cover `StartableToolSet` (tools crate, already ported) |
+| (no dedicated Go test: `WithForceHandoff`/`WithRouting` only exercised by team/workspace_test.go `ForWorkingDir` graph rebind, blocked) | agent.rs: force_handoff_defaults_none_and_roundtrips, routing_allows_and_defaults | extra: pins Go semantics (opts.go:193/200, agent.go:199/204/762; `Routing.Allows` = exact membership, no empty-string match). Deviation: Go's defensive `slices.Clone` in `WithRouting` is unneeded — the Rust by-value move severs the caller's handle; `routing()` borrows where Go returns a detached copy |
 | streaming_test.go, xml_tool_calls_test.go | runtime/streaming/tests.rs | ported, media cases skipped |
 | event_registry_test.go | runtime/event.rs | registry round-trip |
 | fallback_test.go | runtime/fallback/tests.rs: build_model_chain_shapes, effective_retries_and_cooldown, idle_retry_eligibility, fallback_order, non_retryable_skips_straight_to_fallback, fallback_retries_with_backoff, primary_success_never_touches_fallback, rate_limit_with_fallbacks_skips_and_sets_cooldown, rate_limit_without_fallbacks_fails_immediately_by_default, rate_limit_opt_in_retries_same_model, retry_after_is_honoured, all_models_failed_prefix_and_error_code, idle_retry_is_one_extra_immediate_request | ported; budget idle-retry cases skipped (no budgets) |

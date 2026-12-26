@@ -24,6 +24,21 @@ use ruagent_platform::cache::Cache;
 /// Shared, swappable per-session model list (pointer identity is the CAS token).
 type OverrideModels = Arc<Vec<Arc<dyn Provider>>>;
 
+/// Go `agent.Routing` (agent.go:762): the routing targets of an agent's
+/// `before_agent_run` / `after_agent_complete` control hooks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Routing {
+    pub allowed_agents: Vec<String>,
+    pub default_agent: String,
+}
+
+impl Routing {
+    /// Go `Routing.Allows`: exact membership in `AllowedAgents`.
+    pub fn allows(&self, name: &str) -> bool {
+        self.allowed_agents.iter().any(|a| a == name)
+    }
+}
+
 pub struct Agent {
     name: String,
     description: String,
@@ -40,6 +55,8 @@ pub struct Agent {
     model_overrides: RwLock<Option<OverrideModels>>,
     sub_agents: Vec<Arc<Agent>>,
     handoffs: Vec<Arc<Agent>>,
+    force_handoff: Option<Arc<Agent>>,
+    routing: Routing,
     parents: RwLock<Vec<Weak<Agent>>>,
     add_date: bool,
     add_environment_info: bool,
@@ -180,6 +197,15 @@ impl Agent {
     }
     pub fn handoffs(&self) -> &[Arc<Agent>] {
         &self.handoffs
+    }
+    /// Go `ForceHandoff` (agent.go:199).
+    pub fn force_handoff(&self) -> Option<Arc<Agent>> {
+        self.force_handoff.clone()
+    }
+    /// Go `Routing` (agent.go:204). Go returns a detached copy; the Rust
+    /// getter borrows — callers that need ownership clone.
+    pub fn routing(&self) -> &Routing {
+        &self.routing
     }
     pub fn parents(&self) -> Vec<Arc<Agent>> {
         self.parents
@@ -339,6 +365,8 @@ impl AgentBuilder {
                 model_overrides: RwLock::new(None),
                 sub_agents: Vec::new(),
                 handoffs: Vec::new(),
+                force_handoff: None,
+                routing: Routing::default(),
                 parents: RwLock::new(Vec::new()),
                 add_date: false,
                 add_environment_info: false,
@@ -428,6 +456,16 @@ impl AgentBuilder {
     }
     pub fn with_handoffs(mut self, h: impl IntoIterator<Item = Arc<Agent>>) -> Self {
         self.a.handoffs.extend(h);
+        self
+    }
+    pub fn with_force_handoff(mut self, target: Arc<Agent>) -> Self {
+        self.a.force_handoff = Some(target);
+        self
+    }
+    /// Go `WithRouting` (opts.go:200) clones `AllowedAgents` defensively;
+    /// the Rust by-value move already severs the caller's handle.
+    pub fn with_routing(mut self, routing: Routing) -> Self {
+        self.a.routing = routing;
         self
     }
     pub fn with_add_date(mut self, v: bool) -> Self {
@@ -733,5 +771,39 @@ mod tests {
         assert_eq!(a.title_model().unwrap().id().to_string(), "p/title");
         assert_eq!(a.compaction_model().unwrap().id().to_string(), "p/compact");
         assert!(a.cache().is_some());
+    }
+
+    // Go has no dedicated test for WithForceHandoff/WithRouting (only
+    // team/workspace_test.go's ForWorkingDir graph rebind, blocked); these
+    // pin the Go semantics (opts.go:193/200, agent.go:199/204/762).
+    #[test]
+    fn force_handoff_defaults_none_and_roundtrips() {
+        assert!(Agent::new("x", "").force_handoff().is_none());
+        let target = Agent::new("target", "");
+        let a = Agent::builder("x", "").with_force_handoff(target).build();
+        assert_eq!(a.force_handoff().unwrap().name(), "target");
+    }
+
+    #[test]
+    fn routing_allows_and_defaults() {
+        let a = Agent::new("x", "");
+        assert!(a.routing().allowed_agents.is_empty());
+        assert!(a.routing().default_agent.is_empty());
+        assert!(!a.routing().allows("worker"));
+
+        let a = Agent::builder("x", "")
+            .with_routing(Routing {
+                allowed_agents: vec!["worker".into(), "target".into()],
+                default_agent: "worker".into(),
+            })
+            .build();
+        assert!(a.routing().allows("worker"));
+        assert!(a.routing().allows("target"));
+        assert!(!a.routing().allows("other"));
+        assert!(
+            !a.routing().allows(""),
+            "exact membership, no empty-string match"
+        );
+        assert_eq!(a.routing().default_agent, "worker");
     }
 }
