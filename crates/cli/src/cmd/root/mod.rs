@@ -18,6 +18,15 @@ mod run_event_hooks;
 mod run_exec;
 pub mod run_listen;
 mod run_worktree;
+mod run_state;
+#[cfg(test)]
+mod run_config_propagation_test;
+#[cfg(test)]
+mod run_user_config_test;
+#[cfg(test)]
+mod run_user_settings_test;
+#[cfg(test)]
+mod run_working_dir_test;
 pub mod sandbox_cmd;
 pub mod serve;
 pub mod sessions;

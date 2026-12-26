@@ -1,5 +1,6 @@
 //! Port of the local-runtime path of `cmd/root/run.go` (`runOrExec`,
-//! `loadAgentFrom`, `createLocalRuntimeAndSession`, `handleExecMode`).
+//! `loadAgentFrom`, `createLocalRuntimeAndSession`, `handleExecMode`) and
+//! `payload.go` (`createSessionRequest`).
 //!
 //! Staged: the TUI is not ported, so an interactive `run` uses the CLI
 //! runner's prompt loop. Remote runtimes, sandboxes, sessions resume
@@ -18,8 +19,10 @@ use ruagent_configload::config::sources::{resolve, ResolveOptions};
 use ruagent_configload::config::{RunConfig as LoaderConfig, RuntimeConfig as LoaderRuntimeConfig};
 use ruagent_core::Context;
 use ruagent_model::provider::providers::new_default_registry;
+use ruagent_runtime::runtime::payload::CreateSessionRequest;
 use ruagent_runtime::runtime::{Event, LocalRuntime};
 use ruagent_runtime::session::{SafetyPolicy, Session};
+use ruagent_runtime::team::Team;
 use ruagent_teamloader::load::load_with_config;
 use ruagent_teamloader::loader::LoadOptions;
 
@@ -31,10 +34,12 @@ use super::run_worktree::{
     WorktreeFlags,
 };
 use super::run_listen::{start_session_coordinator, CoordinatorWiring, LocalRuntimeServer};
+use super::run_state::{alias_options, effective_new_session_safety, RunFlags};
 use super::Ctx;
 use crate::error::{CliError, Result};
 use crate::runner::printer::Printer;
 use crate::runner::{self, Input, RunError};
+use crate::userconfig;
 
 const APP_NAME: &str = "ruagent";
 
@@ -42,6 +47,23 @@ impl RunCmd {
     /// Go `runOrExec` for a local agent file.
     pub(super) fn exec_local(&self, ctx: &mut Ctx<'_, '_>, rc: &RuntimeConfig) -> Result<()> {
         let f = &self.flags;
+
+        // Go runOrExec (run.go:469): the user config is loaded once and
+        // fails loudly — falling back to defaults here would silently drop
+        // the user's settings (safety, permissions, hooks) and alias
+        // options, and an invalid settings/alias safety value must surface
+        // as a clear validation error, not a quiet reset.
+        let user_cfg = userconfig::load()
+            .map_err(|e| CliError::Runtime(format!("loading user config: {e}")))?;
+        let agent_ref = self.args.first().map(String::as_str).unwrap_or("");
+        let mut flags = RunFlags::from_cli(f, &ctx.changed, &rc.working_dir);
+        // Apply global user settings first (lowest priority); alias options
+        // next, which outrank them (run.go:474-495).
+        flags.apply_user_settings(&user_cfg.get_settings());
+        if let Some(alias) = alias_options(&user_cfg, agent_ref) {
+            flags.apply_alias_options(&alias);
+        }
+
         for (set, name) in [
             (!f.remote.is_empty(), "--remote"),
             (f.sandbox || f.cloud, "--sandbox/--cloud"),
@@ -67,13 +89,15 @@ impl RunCmd {
             .enable_all()
             .build()
             .map_err(CliError::Io)?;
-        tokio_rt.block_on(self.exec_async(ctx, rc, agent_file, &messages))
+        tokio_rt.block_on(self.exec_async(ctx, rc, flags, agent_file, &messages))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn exec_async(
         &self,
         ctx: &mut Ctx<'_, '_>,
         rc: &RuntimeConfig,
+        flags: RunFlags,
         agent_file: &str,
         messages: &[String],
     ) -> Result<()> {
@@ -105,9 +129,9 @@ impl RunCmd {
         // Go run.go :553-591 — create the worktree BEFORE loading the team
         // (toolsets capture the working directory when they are built) and
         // load the team with the worktree as its working directory.
-        let model_overrides = f.model.clone();
+        let model_overrides = flags.model_overrides.clone();
         let prompt_files = f.prompt_file.clone();
-        let (team, _wd, created_worktree) = load_team_in_worktree(
+        let (team, wd, created_worktree) = load_team_in_worktree(
             &gctx,
             &wt_flags,
             &base_dir,
@@ -154,18 +178,28 @@ impl RunCmd {
             dispatch_worktree_create(&gctx, &mut printer, &team, &f.agent, wt).await?;
         }
 
-        let rt = Arc::new(
-            LocalRuntime::builder((*team).clone())
-                .with_current_agent(f.agent.clone())
-                .build()
-                .map_err(|e| CliError::Runtime(format!("creating runtime: {e}")))?,
-        );
+        // Go createSessionRequest(wd): the worktree directory when one was
+        // created, otherwise the configured --working-dir.
+        let session_working_dir = if created_worktree.is_some() {
+            wd.to_string_lossy().into_owned()
+        } else {
+            rc.working_dir.clone()
+        };
 
-        let mut sess = Session::new();
-        let policy = session_safety(f.yolo, &f.safety);
-        if let Some(p) = policy {
-            sess.set_safety_policy(p);
-        }
+        // Go createSessionRequest (payload.go:24): SafetyPolicy carries the
+        // user-owned mode only; author-declared YAML defaults are resolved
+        // when the fresh session is built.
+        let req = CreateSessionRequest {
+            agent_name: f.agent.clone(),
+            tools_approved: flags.auto_approve,
+            safety_policy: flags.user_safety_policy(),
+            hide_tool_results: flags.hide_tool_results,
+            working_dir: session_working_dir,
+            ..Default::default()
+        };
+        let (rt, sess) = create_local_runtime_and_session(&team, &req)?;
+        let rt = Arc::new(rt);
+        let auto_approve = sess.get_safety_policy() == SafetyPolicy::Autonomous;
         let sess = sess.shared();
 
         // Go: `withEventHooks(parseOnEventFlags(f.onEventSpecs))` appended to
@@ -180,7 +214,7 @@ impl RunCmd {
 
         let cfg = runner::Config {
             app_name: APP_NAME.into(),
-            auto_approve: policy == Some(SafetyPolicy::Autonomous),
+            auto_approve,
             hide_tool_calls: f.hide_tool_results,
             output_json: f.json,
         };
@@ -249,16 +283,44 @@ impl RunCmd {
     }
 }
 
-/// `--safety` wins over `--yolo` (Go resolves both into `SafetyPolicy`).
-fn session_safety(yolo: bool, safety: &str) -> Option<SafetyPolicy> {
-    match safety {
-        "strict" => Some(SafetyPolicy::Strict),
-        "balanced" => Some(SafetyPolicy::Balanced),
-        "restricted" => Some(SafetyPolicy::Restricted),
-        "autonomous" => Some(SafetyPolicy::Autonomous),
-        _ if yolo => Some(SafetyPolicy::Autonomous),
-        _ => None,
+/// Go `createLocalRuntimeAndSession` (run.go:1055, fresh-session path) with
+/// `buildSessionOpts` (run.go:1334) and `effectiveNewSessionSafety`
+/// (run.go:1358). Deviation: the session store, the global-permissions
+/// merge, the builtin runtime opts and the resume path are not ported yet;
+/// only the fresh-session branch exists.
+pub(super) fn create_local_runtime_and_session(
+    team: &Team,
+    req: &CreateSessionRequest,
+) -> Result<(LocalRuntime, Session)> {
+    // Go t.AgentOrDefault(req.AgentName).
+    let agt = if req.agent_name.is_empty() {
+        team.default_agent()
+    } else {
+        team.agent(&req.agent_name)
     }
+    .map_err(|e| CliError::Runtime(format!("{e:#}")))?;
+
+    let rt = LocalRuntime::builder(team.clone())
+        .with_current_agent(agt.name().to_string())
+        .build()
+        .map_err(|e| CliError::Runtime(format!("creating runtime: {e}")))?;
+
+    let mut sess = Session::new()
+        .with_max_iterations(agt.max_iterations())
+        .with_max_consecutive_tool_calls(agt.max_consecutive_tool_calls())
+        .with_max_old_tool_call_tokens(agt.max_old_tool_call_tokens())
+        .with_max_tool_result_tokens(agt.max_tool_result_tokens())
+        // WithToolsApproved before the safety policy so a resolved policy
+        // wins over the legacy yolo boolean; a Legacy policy is a no-op and
+        // leaves the yolo-derived state alone.
+        .with_tools_approved(req.tools_approved)
+        .with_hide_tool_results(req.hide_tool_results)
+        .with_working_dir(req.working_dir.clone());
+    let policy = effective_new_session_safety(req, Some(agt.as_ref()), Some(team));
+    if !policy.is_legacy() {
+        sess.set_safety_policy(policy);
+    }
+    Ok((rt, sess))
 }
 
 /// Maps the CLI's runtime flags onto the loader's `config.RuntimeConfig`.

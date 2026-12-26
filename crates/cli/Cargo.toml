@@ -64,3 +64,7 @@ pretty_assertions.workspace = true
 assert_cmd = "2"
 predicates = "3"
 wiremock = "0.6"
+# run_config_propagation_test: async ToolSet/ToolHandler stubs and a static
+# env provider for the loader fixture.
+async-trait.workspace = true
+ruagent-platform.workspace = true
