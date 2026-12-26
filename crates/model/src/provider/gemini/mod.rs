@@ -11,10 +11,10 @@
 //! are private (Go package-private semantics): only the `GeminiClient` and the
 //! `new_client` factory escape.
 //!
-//! INCREMENTAL STATE: the standalone leaf modules plus `request` are wired
+//! INCREMENTAL STATE: the leaf modules, `request` and `stream` are wired
 //! (service_tier, classify, schema, thinking, wrap, diagnostics,
 //! image_output_guard, image_output_instruction, input, attachments,
-//! request). The stream/embed/client layer lands next and will re-add its
+//! request, stream). The embed/client layer lands next and will add its
 //! `mod` lines here.
 
 // TODO(qw-b1): remove once the client/request/stream/embed layer is wired and
@@ -31,5 +31,6 @@ mod input;
 mod request;
 mod schema;
 mod service_tier;
+mod stream;
 mod thinking;
 mod wrap;
