@@ -42,7 +42,7 @@ pub mod environment;
 pub mod evaluator;
 // pub mod harness;
 pub mod httpclient;
-// pub mod hubauth;
+pub mod hubauth;
 // pub mod js;
 pub mod modelinfo;
 pub mod modelsdev;
