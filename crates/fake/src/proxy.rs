@@ -706,6 +706,12 @@ impl Handler {
                 tracing::error!(error = %e, "stream read error");
                 writer.fail(e).await;
             }
+            // End of stream: the copy is done, so release the writer's
+            // monitor task (it holds the channel's last sender until the
+            // receiver drops). Without this `channel_body` never sees EOF
+            // and a client reading the response body would hang forever —
+            // Go's net/http ends the response when the handler returns.
+            writer.cancel_token().cancel();
         });
         builder.body(channel_body(rx)).unwrap_or_else(|_| {
             error_response(&herr(StatusCode::INTERNAL_SERVER_ERROR, "bad response"))
@@ -983,4 +989,5 @@ pub async fn is_stream_response(resp: &mut ProxyResponse) -> bool {
     is_sse
 }
 
-// TODO(ru-qa-e2e): port proxy_test.go / proxy_gateway_test.go into proxy/tests.rs.
+// Ported as integration tests: tests/proxy_test.rs, tests/proxy_gateway_test.rs
+// (parity ledger in docs/port/fake.md).
