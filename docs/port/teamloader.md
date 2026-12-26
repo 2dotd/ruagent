@@ -139,10 +139,24 @@ Owner: qw-a1 (herdr `qw-a1`).
   `registry::tests::create_tool_shell_real_creator` wires it; the remaining
   `DefaultToolsetCreators` modules — a2a, api, agent, file, mcpcatalog,
   modelpicker, openapi, rag, mcp — are still pending.)
-- `skills` (glm-c4): `Skill` type + `LoadWithWarningsFromDir` for
-  `filterSkillsByName`/inline skills. (WIP observed 2026-12-26:
-  `crates/tools/src/skills/` holds expand/frontmatter/http/local modules,
-  uncommitted.)
+- `tools` skillstool (Go `pkg/tools/builtin/skills`): the skills `ToolSet`
+  type — `New`/`SetForkToolSets`/`SetMCPProviders`/`PrepareForkSubSession`
+  + team-owned fork lifecycle. `ruagent-tools`' skills module has the
+  loaders (`load_local_skills*`/`load_remote_skills`) but no toolset type;
+  blocks `agentToolOptions` (teamloader.go:886) and
+  `skills_toolsets_test.go` (4 tests). Also needed by `agentToolOptions`:
+  a `LoadWithWarningsFromDir` warnings-returning variant (Go
+  `pkg/skills/skills.go:105` — the ruagent loaders return only `Vec<Skill>`)
+  and `AgentBuilder::with_owned_tool_sets` (runtime gap above). The
+  error-path cleanup half (`disposeCreatedTools` :1415 + `disposalRegistry`)
+  is unported but small — `tools.Dispose` exists
+  (`crates/tools/src/disposal.rs`).
+- ~~`skills` (glm-c4): `Skill` type + loaders~~ DONE — `ruagent-tools`'
+  skills module ports `Skill`, frontmatter, expand, http, local and remote
+  loaders (`load_local_skills*`/`load_remote_skills`), consumed by
+  `filter_skills_by_name`/`inline_skills`/`override_with_inline_skills`.
+  Remaining gap: the warnings-returning `LoadWithWarningsFromDir` variant
+  (see the skillstool row above).
 
 ## Test ledger
 
@@ -235,6 +249,19 @@ code (`#[cfg(test)]` modules).
 | `teamloader_test.go` `TestAutoModelFallbackError` (:967) | — | deferred (needs `config.AutoModelFallbackError` — `pkg/config/auto.go`, configload crate — plus `testdata/auto-model.yaml` and a docker shim on PATH) |
 | (extra) model-cluster edge cases | `loader::tests::{models_for_agent_unknown_model_bails, models_for_agent_auto_uses_auto_model_fn, models_for_agent_comma_list, fallback_model_invalid_ref_bails, fallback_models_empty_without_config, title_model_invalid_ref_bails}` | adapted (no direct Go tests — unknown/auto/comma primary refs, invalid + empty fallback refs, invalid title ref; error messages match Go 1:1) |
 | `teamloader_test.go` `TestExternalDepthContext` (:1225) + external-agent depth helpers (:1313-1400) | — | deferred (Go `context.WithValue` has no ruagent `Context` equivalent; `loadExternalAgent` needs the full `Load` + source resolver + OCI refs) |
+| `teamloader_test.go` `TestIsThinkingBudgetDisabled` (:998, 9 table cases) | `loader::tests::is_thinking_budget_disabled` | adapted (the Go test lives in the teamloader package but exercises the config crate's method; Go's nil receiver becomes `budget_is_disabled(None)` — the exact `budget == nil \|\| budget.IsDisabled()` call-site pattern `ruagent-model` mirrors) |
+| `teamloader_test.go` Load-wiring core: TestLoadExamples (:107), TestLoadDefaultAgent (:190), TestOverrideModel (:209, 3 subs), TestSessionCompactionKnob (:844, 3 subs), TestLoadHarnessAgentWithoutModel (:898), TestToolsetInstructions (:922), TestInstructionExpansion (:945), TestLoadRetainsAgentConfig (:1406), TestLoadPropagatesMaxToolResultTokens (:1436), TestLoadPropagatesStructuredOutput (:1457), TestLoadRejectsUncompilableToolModeSchema (:1489), TestLoadPreservesModelPolicyDefaults (:1510), TestLoadPropagatesSafetyDefaults (:1584), TestLoadRejectsInvalidSafety (:1624) | — | deferred (all drive the full `Load` + team/agent wiring; the underlying seams are ported and unit-tested where they exist — `apply_model_overrides` via `prepare_applies_model_overrides`; safety propagation needs the runtime `with_safety` gap below) |
+| `teamloader_test.go` Load-level opts/merges: TestLoadWithConfig_CachePathTraversal (:1241), TestLoadWithConfig_WithWorkingDirDoesNotLeak (:1272), TestLoadWithConfigModelOverridePolicyMatrix (:1313), TestWithPromptFiles (:1026), TestWithPromptFilesMergesWithConfig (:1072), TestWithPromptFilesDeduplicates (:1104), TestLoadWithConfig_GlobalProviders (:1668), TestLoadWithConfig_GlobalHooks (:1781), TestLoadWithConfig_MergesAgentGlobalAndCLIHooks (:1807), TestWithModelOptions_TransportWrapperReachesAgentModel (:1930), TestLoadWithConfig_WithWorkingDirIsConcurrencySafe (:1983), TestLoadWithConfig_SharedRuntimeConfigIsConcurrencySafe (:2049), TestLoadCapturesEncryptedConfigFromSource (:2099), TestLoadExplicitEncryptedConfigWins (:2122) | — | deferred (Load-driven; the direct seams are ported + tested: cache traversal via `cache::tests::resolve_cache_path_*`, working-dir override via `prepare_working_dir_override`, provider/hook merges via `prepare_merges_global_providers`, prompt-files opt on the builder (`with_prompt_files`), encrypted-config adoption via `prepare_adopts_encrypted_config_from_source`) |
+| `anthropic_speed_test.go`: TestLoadWithConfig_AppliesUserConfigAnthropicSpeed, TestLoadWithConfig_RejectsInvalidUserConfigAnthropicSpeed | — | deferred (Load + `AutoModelConfig`/`AutoModelFallbackError` (configload gap) + anthropic `provider_opts.speed` handling in the model crate) |
+| `config_versions_test.go` TestConfigVersionsAndExternalInheritance | — | deferred (Load + legacy version register + external-agent inheritance — `resolveAgentRefs`/`loadExternalAgent` gaps) |
+| `context_window_test.go`: TestLoadValidatesEffectiveContextWindows, TestLoadValidatesInlineCompactionContextWindows, TestLoadValidatesEnvironmentModelContextWindowCap, TestLoadContextWindowOptionalCandidates | — | deferred (the first three need `ValidateContextWindows`/`ValidateContextWindowCaps` — configload gap listed below; the fourth needs Load-level first_available candidate expansion — only the selected candidate is constructed) |
+| `context_window_test.go` TestAuxiliaryModelContextWindowValidation (3 kinds × 3 declarations) | — | deferred (drives `getFallbackModelsForAgent`/`getTitleModelForAgent`/`getCompactionModelForAgent` — all ported — but asserts context-window validation errors from `pkg/model/provider/context_window.go`, which `ruagent-model` has not ported; the provider factory builds without that check today) |
+| `evaluators_test.go`: TestLoadEvaluatorsIntegration, TestLoadEvaluatorsStrictBeforeCredentials, TestLoadBindsEmptyEvaluatorScope, TestLoadEvaluatorsInheritedHooksPreflight, TestLoadIgnoresUnusedGlobalProviderAuth, TestLoadValidatesInheritedHooks, TestLoadLayaEvaluatorExample, TestLoadEvaluatorsThroughGateway, TestImportedEvaluatorGatewayScope, TestEvaluatorPreflightEffectiveOptions (10) | — | deferred (Load + runtime evaluators gaps — `with_evaluators`/`WithEvaluators`/preflight wiring; evaluator preflight itself lives in configload/runtime) |
+| `main_test.go` TestMain | — | n/a (harness only: temp-home isolation + fake MCP catalog seeding; no test case) |
+| `routing_evaluators_test.go`: TestLoadRoutedImportKeepsItsOwnEvaluatorBindings, TestLoadRoutingRejectsExternalTargets, TestLoadRejectsRoutedImport | — | deferred (Load + routing evaluators + external-agent gaps) |
+| `skills_toolsets_test.go`: TestForkSkillToolsets_Resolved, TestForkSkillToolsets_AllowedToolsThreaded, TestForkSkillToolsets_ReadonlyAgentFiltersMutatingTools, TestForkSkillToolsetsOwnedUntilTeamShutdown (4) | — | deferred (assert through `skillstool.ToolSet` — Go `pkg/tools/builtin/skills`: `New`/`SetForkToolSets`/`SetMCPProviders`/`PrepareForkSubSession` + team-owned lifecycle; `ruagent-tools`' skills module has the loaders but no toolset type. `fork_skill_tool_sets` itself is ported + covered by the adapted fork test) |
+| `stream_idle_timeout_test.go` TestStreamIdleTimeoutImportedAgentAndWorkspace | — | deferred (Load + imported-agent + runtime `with_stream_idle_timeout` gap) |
+| `workspace_disposal_test.go`: TestWorkspaceDisposesNeverStartedFilesystemAndFork, TestWorkspaceConstructionRollback, TestWorkspaceRejectsPostLoadToolChanges; `workspace_failure_test.go`: TestWorkspaceRejectsForkToolCreationWarnings; `workspace_graph_test.go`: TestWorkspaceLoaderRebindsEveryAgent, TestWorkspaceInitialSkillsDefaultToProcessDirectory; `workspace_recovery_test.go`: TestWorkspaceNestedOwnersRecoverUnhealthyTools; `workspace_test.go`: TestWorkspaceIsolatesShellFilesystemAndReusesModels, TestWorkspacePreservesToolAndSkillFilters, TestWorkspaceRejectsToolCreationWarnings, TestWorkspaceConcurrentFactories (11) | — | deferred (workspace pipeline: full `Load` + `agentToolOptions` assembly + `disposalRegistry` rollback + skills toolset; `tools.Dispose` exists (`crates/tools/src/disposal.rs`) for the disposal half) |
 
 ## Validation
 
@@ -246,13 +273,15 @@ the coordinator/manager, Dec 2026.)
 
 ## Test count
 
-159 unit tests pass (153 from the phase-1 + cache + loader + registry modules,
+160 unit tests pass (154 from the phase-1 + cache + loader + registry modules,
 6 pre-existing servesafety/toolsets-catalog tests), 0 failed, 1 ignored
 doctest. Clippy clean for this crate (`--no-deps -- -D warnings`),
 re-verified 2026-12-26 after the model-factory-cluster slice
 (`agentModelFactory` / `getModelsForAgent` / `getFallbackModelsForAgent` /
 `getTitleModelForAgent` / `getCompactionModelForAgent`;
 `get_models_for_agent` carries a documented `clippy::too_many_arguments`
-allow because its 8 parameters mirror Go's signature exactly).
+allow because its 8 parameters mirror Go's signature exactly) plus
+`TestIsThinkingBudgetDisabled` (9 config-crate cases) and the full
+remaining-inventory ledger expansion.
 (Per-module: cache 14, diff 9, expander 2, filter 16, instructions 3,
-loader 92, model_override 5, readonly 4, registry 8.)
+loader 93, model_override 5, readonly 4, registry 8.)

@@ -3893,4 +3893,88 @@ agents:
         .expect("fallback models");
         assert!(models.is_empty());
     }
+
+    /// Go `TestIsThinkingBudgetDisabled` (teamloader_test.go:998, 9 table
+    /// cases).
+    ///
+    /// Adapted (A): the Go test lives in the teamloader package but
+    /// exercises the config crate's method. Go's nil receiver becomes
+    /// `budget_is_disabled(None)` — the exact `budget == nil ||
+    /// budget.IsDisabled()` call-site pattern `ruagent-model` mirrors.
+    #[test]
+    fn is_thinking_budget_disabled() {
+        use ruagent_config::latest::ThinkingBudget;
+        use ruagent_model::config::budget_is_disabled;
+
+        let cases: Vec<(&str, Option<ThinkingBudget>, bool)> = vec![
+            ("nil budget", None, false),
+            (
+                "Tokens=0 (disabled)",
+                Some(ThinkingBudget {
+                    tokens: 0,
+                    ..Default::default()
+                }),
+                true,
+            ),
+            (
+                "Effort=none (disabled)",
+                Some(ThinkingBudget {
+                    effort: "none".into(),
+                    ..Default::default()
+                }),
+                true,
+            ),
+            (
+                "Tokens=8192 (enabled)",
+                Some(ThinkingBudget {
+                    tokens: 8192,
+                    ..Default::default()
+                }),
+                false,
+            ),
+            (
+                "Effort=medium (enabled)",
+                Some(ThinkingBudget {
+                    effort: "medium".into(),
+                    ..Default::default()
+                }),
+                false,
+            ),
+            (
+                "Effort=high (enabled)",
+                Some(ThinkingBudget {
+                    effort: "high".into(),
+                    ..Default::default()
+                }),
+                false,
+            ),
+            (
+                "Effort=low (enabled)",
+                Some(ThinkingBudget {
+                    effort: "low".into(),
+                    ..Default::default()
+                }),
+                false,
+            ),
+            (
+                "Tokens=-1 (dynamic)",
+                Some(ThinkingBudget {
+                    tokens: -1,
+                    ..Default::default()
+                }),
+                false,
+            ),
+            (
+                "Tokens=0 with Effort=medium",
+                Some(ThinkingBudget {
+                    tokens: 0,
+                    effort: "medium".into(),
+                }),
+                false,
+            ),
+        ];
+        for (name, budget, expected) in cases {
+            assert_eq!(budget_is_disabled(budget.as_ref()), expected, "{name}");
+        }
+    }
 }
