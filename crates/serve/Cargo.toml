@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 ruagent-core.workspace = true
 ruagent-runtime.workspace = true
+ruagent-tools.workspace = true
 ruagent-platform.workspace = true
 ruagent-config.workspace = true
 ruagent-teamloader.workspace = true
@@ -19,7 +20,7 @@ anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

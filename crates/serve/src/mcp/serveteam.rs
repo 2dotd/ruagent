@@ -50,7 +50,32 @@ pub struct LoadedTeam {
     stop: Option<StopFn>,
 }
 
+impl std::fmt::Debug for LoadedTeam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedTeam")
+            .field("agents", &self.team.agent_names())
+            .field("runtime_safety", &self.runtime_safety)
+            .field("agent_safety", &self.agent_safety)
+            .finish_non_exhaustive()
+    }
+}
+
 impl LoadedTeam {
+    /// Build a loaded team with no stop hook (seam callers and the test
+    /// loader, which have no toolsets to stop).
+    pub fn new(
+        team: Arc<Team>,
+        runtime_safety: String,
+        agent_safety: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            team,
+            runtime_safety,
+            agent_safety,
+            stop: None,
+        }
+    }
+
     /// Go `Loaded.Stop(ctx)`.
     pub fn stop(&mut self, ctx: &Context) {
         if let Some(stop) = self.stop.take() {
