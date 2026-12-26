@@ -1,13 +1,8 @@
 //! Port of `dmr/embed.go`: embeddings and rerank against the local runner.
 //!
-//! Lands as free functions because `Client` does not exist yet; `client.rs`
-//! will add the delegating `Client::create_embedding` /
-//! `Client::create_batch_embedding` / `Client::rerank` wrappers (Go is
-//! methods on `*Client`).
-
-// client.rs consumes these in the next slice; Go keeps everything here
-// package-private, and the crate has no package-private.
-#![allow(dead_code)]
+//! Lands as free functions; `client.rs` adds the delegating
+//! `Client::create_embedding` / `Client::create_batch_embedding` /
+//! `Client::rerank` wrappers (Go is methods on `*Client`).
 
 use ruagent_core::provider::{BatchEmbeddingResult, Document, EmbeddingResult};
 use ruagent_core::{Context, Error, Result};

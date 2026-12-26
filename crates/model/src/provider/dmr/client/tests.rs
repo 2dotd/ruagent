@@ -1,30 +1,12 @@
 //! Ports of the dmr client-domain tests that cover construction and Chat
-//! Completions request shaping (Go `client_test.go`). Discovery/availability
-//! constructor tests (docker CLI shim + wiremock) land with the call/stream
-//! slice; see docs/port/model.md.
+//! Completions request shaping (Go `client_test.go`). The remaining
+//! discovery/availability constructor tests and the other client-level test
+//! files land in the next slice; see docs/port/model.md.
 
 use std::sync::Arc;
 
 use super::*;
 use crate::config::ModelConfigExt;
-
-/// Builds a `Client` without going through [`Client::new`]: the construction
-/// path requires a live DMR endpoint (or a docker CLI seam), while these tests
-/// only exercise pure request shaping.
-fn test_client(cfg: ModelConfig, opts: Vec<Opt>) -> Client {
-    let model_options = options::apply(&opts);
-    Client {
-        cfg: Config::new(
-            cfg,
-            model_options,
-            Arc::new(environment::OsEnvProvider),
-            "http://127.0.0.1:1/engines/v1",
-        ),
-        http: HttpClient::new(),
-        engine: String::new(),
-        attachment_caps: modelinfo::caps_with(false, false, false, false),
-    }
-}
 
 /// Port of `TestNewClientWithWrongType` (client_test.go): a config whose
 /// provider is not "dmr" must be rejected at construction.
@@ -103,19 +85,61 @@ async fn new_client_with_explicit_base_url() {
 }
 
 /// Port of `TestNoThinkingSetsChatTemplateKwargsAndBumpsMaxTokens`
-/// (client_test.go). Go drives the full streaming path and inspects the
-/// captured chat/completions body; the RU port asserts the same two fields on
-/// the built request body directly (the stream capture lands with the
-/// call/stream slice).
-#[test]
-fn no_thinking_sets_chat_template_kwargs_and_bumps_max_tokens() {
-    let mut cfg = ModelConfig::new("dmr", "ai/qwen3");
-    cfg.max_tokens = Some(20);
-    let client = test_client(cfg, vec![options::with_no_thinking()]);
+/// (client_test.go): drives the full streaming path against a wiremock
+/// server and asserts the captured chat/completions body. Go's catch-all
+/// handler returns `{"data":[]}` for non-chat paths; RU mocks the configure
+/// endpoint explicitly (it must answer 202, as `configureModel` requires).
+#[tokio::test]
+async fn no_thinking_sets_chat_template_kwargs_and_bumps_max_tokens() {
+    use futures::StreamExt;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    let body = client
-        .build_chat_request(&[Message::user("hi")], &[])
+    let server = MockServer::start().await;
+    // Client::new configures the model before first use.
+    Mock::given(method("POST"))
+        .and(path("/engines/_configure"))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/engines/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
+                ),
+        )
+        .mount(&server)
+        .await;
+
+    let mut cfg = ModelConfig::new("dmr", "ai/qwen3");
+    cfg.base_url = format!("{}/engines/v1/", server.uri());
+    cfg.max_tokens = Some(20);
+    let client = Client::new(
+        &Context::background(),
+        cfg,
+        Arc::new(environment::OsEnvProvider),
+        vec![options::with_no_thinking()],
+    )
+    .await
+    .unwrap();
+
+    let stream = client
+        .create_chat_completion_stream(&Context::background(), &[Message::user("hi")], &[])
+        .await
         .unwrap();
+    // Drain like Go's Recv-until-EOF loop; chunk contents are not asserted
+    // here (the stream adapter is covered by the oaistream/openai tests).
+    let _chunks: Vec<_> = stream.collect().await;
+
+    let reqs = server.received_requests().await.unwrap();
+    let chat_req = reqs
+        .iter()
+        .find(|r| r.url.path().ends_with("/chat/completions"))
+        .expect("chat/completions should have been called");
+    let body: Value = serde_json::from_slice(&chat_req.body).unwrap();
 
     // max_tokens floor (20 -> 256).
     assert_eq!(body["max_tokens"], json!(NO_THINKING_MIN_OUTPUT_TOKENS));

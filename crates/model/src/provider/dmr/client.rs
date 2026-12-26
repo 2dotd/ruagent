@@ -1,11 +1,17 @@
 //! Port of `provider/dmr/client.go`: client construction (endpoint discovery,
-//! availability verification, engine configuration) and Chat Completions
-//! request shaping. The streaming path (`create_chat_stream` + the provider
-//! trait impls) lands in the next slice; see docs/port/model.md.
+//! availability verification, engine configuration), Chat Completions request
+//! shaping and the streaming path, plus the provider/embedding trait impls
+//! (Go `embed.go` methods). See docs/port/model.md.
 
+use std::any::Any;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use ruagent_core::chat::Message;
+use ruagent_core::provider::{
+    BatchEmbeddingProvider, BatchEmbeddingResult, Document, EmbeddingProvider, EmbeddingResult,
+    MessageStream, ModelId, Provider, RerankingProvider,
+};
 use ruagent_core::tools::Tool;
 use ruagent_core::{Context, Error, Result};
 use serde_json::{json, Map, Value};
@@ -18,10 +24,10 @@ use super::configure::{
 use super::pull::pull_docker_model_if_needed;
 use super::schema::convert_parameters_to_schema;
 use crate::config::{environment, ModelConfig};
-use crate::httpclient::HttpClient;
+use crate::httpclient::{HttpClient, RetryPolicy};
 use crate::modelinfo;
 use crate::provider::catalog;
-use crate::provider::contracts::Config;
+use crate::provider::contracts::{Config, ModelProvider};
 use crate::provider::dmr::dmrmodels::{
     docker_model_endpoint_and_engine, err_not_installed, has_docker_connection,
     is_not_installed_error, resolve_base_url,
@@ -30,14 +36,10 @@ use crate::provider::oaistream;
 use crate::provider::options::{self, Opt};
 use crate::provider::providerutil;
 
-/// Go `dmr.Client`. It implements the provider interfaces once the streaming
-/// slice lands; the construction-time state mirrors Go's embedded
+/// Go `dmr.Client`. The construction-time state mirrors Go's embedded
 /// `base.Config` plus the SDK-free HTTP client, engine and attachment caps.
 pub struct Client {
     pub(crate) cfg: Config,
-    /// Used by the streaming path (`create_chat_stream`), which lands in the
-    /// next slice; construction already populates it.
-    #[allow(dead_code)]
     pub(crate) http: HttpClient,
     /// Empty in gateway mode: engine-gated request shaping stays on defaults.
     pub(crate) engine: String,
@@ -370,6 +372,183 @@ impl Client {
         }
 
         Ok(Value::Object(body))
+    }
+
+    /// Go `CreateChatCompletionStream` request path: POSTs the Chat
+    /// Completions body and adapts the SSE response. DMR needs no auth
+    /// (Go `option.WithAPIKey("")`).
+    async fn create_chat_stream(
+        &self,
+        ctx: &Context,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<MessageStream> {
+        let body = self.build_chat_request(messages, tools)?;
+        let req = self.build_post("chat/completions", &body)?;
+        let resp = self.send(ctx, req).await?;
+        let events = oaistream::events_from_response(resp);
+        Ok(oaistream::StreamAdapter::new(events, self.cfg.track_usage_enabled()).into_stream())
+    }
+
+    /// Go `ContextWindow`: resolves the engine context window from the
+    /// runner's per-model configuration.
+    pub async fn context_window(&self, ctx: &Context) -> Result<i64> {
+        super::context::context_window(
+            ctx,
+            &self.http,
+            &self.cfg.base_url,
+            &self.cfg.model_config.model,
+            &self.cfg.model_config.provider_opts,
+            self.cfg.model_options.gateway(),
+        )
+        .await
+    }
+
+    /// Builds a streaming POST against the Chat Completions path.
+    pub(crate) fn build_post(&self, path: &str, body: &Value) -> Result<reqwest::Request> {
+        let url = format!("{}/{}", self.cfg.base_url.trim_end_matches('/'), path);
+        self.http
+            .inner()
+            .post(url)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .header(http::header::ACCEPT, "text/event-stream")
+            .body(serde_json::to_vec(body)?)
+            .build()
+            .map_err(|e| Error::Provider(e.to_string()))
+    }
+
+    /// Sends `req`; a non-2xx response becomes a wrapped status error.
+    pub(crate) async fn send(
+        &self,
+        ctx: &Context,
+        req: reqwest::Request,
+    ) -> Result<reqwest::Response> {
+        let method = req.method().to_string();
+        let url = req.url().to_string();
+        let policy = if self.cfg.model_options.generating_title() {
+            // Disable retries so one-shot title generation stays within its
+            // call budget.
+            RetryPolicy::none()
+        } else {
+            RetryPolicy::default()
+        };
+        let resp = self.http.send(ctx, req, policy).await?;
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            let headers = resp.headers().clone();
+            let body = resp.bytes().await.unwrap_or_default();
+            return Err(oaistream::wrap_http_error(
+                &method, &url, status, &headers, &body,
+            ));
+        }
+        Ok(resp)
+    }
+}
+
+#[async_trait]
+impl Provider for Client {
+    fn id(&self) -> ModelId {
+        self.cfg.id()
+    }
+
+    // Go asserts these interfaces where embeddings/rerank are consumed
+    // (`p.(EmbeddingProvider)` etc.); DMR implements all three natively.
+    fn as_embedding(&self) -> Option<&dyn EmbeddingProvider> {
+        Some(self)
+    }
+    fn as_batch_embedding(&self) -> Option<&dyn BatchEmbeddingProvider> {
+        Some(self)
+    }
+    fn as_reranking(&self) -> Option<&dyn RerankingProvider> {
+        Some(self)
+    }
+
+    async fn create_chat_completion_stream(
+        &self,
+        ctx: &Context,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<MessageStream> {
+        tracing::debug!(
+            model = %self.cfg.model_config.model,
+            message_count = messages.len(),
+            tool_count = tools.len(),
+            base_url = %self.cfg.base_url,
+            "Creating DMR chat completion stream"
+        );
+        self.create_chat_stream(ctx, messages, tools).await
+    }
+}
+
+impl ModelProvider for Client {
+    fn base_config(&self) -> &Config {
+        &self.cfg
+    }
+    fn set_dispatch_config(&mut self, cfg: ModelConfig) {
+        self.cfg.dispatch_config = Some(cfg);
+    }
+    fn set_provider_rebuilder(&mut self, rebuild: crate::provider::contracts::RebuildProviderFn) {
+        self.cfg.rebuild_provider = Some(rebuild);
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Go `embed.go` `CreateEmbedding` (method on `*Client`).
+#[async_trait]
+impl EmbeddingProvider for Client {
+    async fn create_embedding(&self, ctx: &Context, text: &str) -> Result<EmbeddingResult> {
+        super::embed::create_embedding(
+            ctx,
+            &self.http,
+            &self.cfg.base_url,
+            &self.cfg.model_config.model,
+            text,
+        )
+        .await
+    }
+}
+
+/// Go `embed.go` `CreateBatchEmbedding` (method on `*Client`).
+#[async_trait]
+impl BatchEmbeddingProvider for Client {
+    async fn create_batch_embedding(
+        &self,
+        ctx: &Context,
+        texts: &[String],
+    ) -> Result<BatchEmbeddingResult> {
+        super::embed::create_batch_embedding(
+            ctx,
+            &self.http,
+            &self.cfg.base_url,
+            &self.cfg.model_config.model,
+            texts,
+        )
+        .await
+    }
+}
+
+/// Go `embed.go` `Rerank` (method on `*Client`).
+#[async_trait]
+impl RerankingProvider for Client {
+    async fn rerank(
+        &self,
+        ctx: &Context,
+        query: &str,
+        documents: &[Document],
+        criteria: &str,
+    ) -> Result<Vec<f64>> {
+        super::embed::rerank(
+            ctx,
+            &self.http,
+            &self.cfg.base_url,
+            &self.cfg.model_config.model,
+            query,
+            documents,
+            criteria,
+        )
+        .await
     }
 }
 

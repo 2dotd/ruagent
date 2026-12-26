@@ -2,13 +2,8 @@
 //! engine-wide `_configure` listing, falling back to the packaged model
 //! metadata.
 //!
-//! Lands as a free function because `Client` does not exist yet; `client.rs`
-//! will add the delegating `Client::context_window` wrapper (Go is a method
-//! on `*Client`).
-
-// client.rs consumes these in the next slice; Go keeps everything here
-// package-private, and the crate has no package-private.
-#![allow(dead_code)]
+//! Lands as a free function; `client.rs` adds the delegating
+//! `Client::context_window` wrapper (Go is a method on `*Client`).
 
 use std::time::Duration;
 
