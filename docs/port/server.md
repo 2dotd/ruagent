@@ -76,11 +76,13 @@ Under `/api` (auth token + security middleware; `requireJSON` on bodies):
 - `session_release`: Go's `defer recover()` around `rt.Close()` becomes a nested `tokio::spawn` whose JoinError panic branch logs the same way; `Close` runs in `spawn_blocking` (sync and may block on background agents) under `tokio::time::timeout` — on timeout the blocking task is detached and keeps running, exactly like Go's goroutine outliving the select. Tests use the real Tokio clock (Go's `Eventually` is wall-clock too; `spawn_blocking` is not governed by paused clocks).
 - `dispose_team`: Go also walks `t.linkedAgents`, `a.ForceHandoff()` and `a.ownedToolsets` (via `Agent.DisposableToolSets`); ruagent's `Agent`/`Team` do not expose those yet (qw-d1), so only the available agent/sub-agent/handoff graph is disposed. Rust `dispose` stops ALL leaf toolsets regardless of started state, so the Go test's `started == 1` assertion (Rust `Agent::tools()` does not start toolsets) is dropped; `stopped == 1` is still pinned.
 - `seams`: `RuntimeFactory` default fails closed ("not wired") — Go's nil `newRuntime` falls back to `runtime.New`, whose ruagent equivalent needs the teamloader pipeline (qw-a1) and elicitation/recall wiring (qw-d1). `EventMerger` default is identity passthrough (Go `eventmerge` not landed; `DEFAULT_COALESCE_WINDOW = 50ms` matches `eventmerge.DefaultWindow`). `TitlePlanner` default reports no eligible title (Go `sessiontitle.Prepare` → nil). `CommandResolver` default has no commands (Go `LookupSessionCommand` miss). `ServerRuntime::set_recall_handler` takes a future-returning handler (Go's `RecallHandler` is sync; recall delivery persists through the async store before the run starts).
+- `session_manager` `create_session`: `ErrInvalidWorkingDir` rides as `SessionError::InvalidWorkingDir(String)` (Go's `fmt.Errorf("%w: detail", …)` detail after the sentinel text); the enum compares by discriminant only (manual `PartialEq`, mirroring `errors.Is` — a derived compare would demand payload equality). `abs_path`'s `getwd` failure wraps the `io::Error` instead of surfacing Go's verbatim text (unreachable in practice on a running daemon).
+- `session_manager` tests: Go's `t.TempDir()`/`symlinkOrSkip`/`t.Chdir` become `tempfile::TempDir` (drop-cleaned), a `symlink_or_skip` helper returning false on Windows (skip semantics; unix failure is a test error like Go's `t.Fatalf`), and a process-wide `set_current_dir` under a restoring `CwdGuard` (Go's chdir is test-scoped; the single relative-path test is the only cwd consumer, all others use absolute temp paths).
 
 ## 6. Test ledger
 
 `pkg/api` has no Go tests; `api::tests` (12) are new round-trip/omitempty tests built from the Go tags.
-Ported so far (all verified with `cargo test --offline -p ruagent-server`, 86 passing total):
+Ported so far (all verified with `cargo test --offline -p ruagent-server`, 118 passing total):
 
 | Module | Rust tests | Go source |
 |---|---|---|
@@ -89,6 +91,7 @@ Ported so far (all verified with `cargo test --offline -p ruagent-server`, 86 pa
 | `idempotency` | 7 | `idempotency_test.go` (3) + 4 edge cases |
 | `source_loader` | 11 | `source_loader_test.go` (11 of 12; 1 pending teamloader seam) |
 | `session_release` | 8 | `session_release_test.go` (8 of 9; `TestRunSession_RecordsTeamForRelease` pending RunSession, slice 2) |
+| `session_manager` | 32 | `session_workingdir_test.go` (5 top-level tests → 28 Rust incl. all subtests) + `session_models_test.go` CreateSession (`_KeepsModelOverrides`, `_CarriesTitle` → 4) |
 | `security::url` | 11 | `net/url` (no Go tests ported; matrix built from `url_test.go` cases + empirical go1.26.1 cross-checks) |
 | `security::mime` | 11 | `mime` (no Go tests ported; every case cross-verified against real go1.26.1 output) |
 | `security::csrf` | 7 | `net/http/csrf.go` Check logic + `security_test.go` browser-mutation matrix at Check level |

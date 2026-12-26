@@ -1,8 +1,9 @@
 //! Port of `pkg/server/session_manager.go` — slice 1: the manager core,
 //! event-log lifecycle, attach/detach, the delete chain and recall.
-//! `RunSession`/`CreateSession`/`ForkSession` and the model/safety/title
-//! mutators land in slice 2; the seams they need are declared in
-//! [`crate::seams`].
+//! Slice 2a lands [`SessionManager::create_session`] and the working-dir
+//! containment helpers; `RunSession`/`ForkSession` and the remaining
+//! model/safety/title mutators land in later slices. The seams they need are
+//! declared in [`crate::seams`].
 //!
 //! Deviations (docs/port/server.md §5):
 //! - Go's unbuffered `streamChan` becomes an unbounded mpsc in the run path
@@ -23,6 +24,7 @@
 //!   `recall_session`).
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Once, RwLock};
 use std::time::Duration;
@@ -31,9 +33,10 @@ use ruagent_configload::config::{RuntimeConfig, Sources};
 use ruagent_core::{Context, Error, Result};
 use ruagent_runtime::runtime::{Event, QueuedMessage};
 use ruagent_runtime::session::store::Store;
-use ruagent_runtime::session::{Message, Session, SharedSession};
+use ruagent_runtime::session::{Message, SafetyPolicy, Session, SharedSession};
 use ruagent_runtime::sessiontitle::Generator;
 use ruagent_runtime::team::Team;
+use ruagent_support::paths;
 use tokio::sync::Mutex as TokioMutex;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -46,11 +49,11 @@ use crate::seams::{
 use crate::session_release::{RELEASE_STREAM_WAIT, await_stream_idle, release_runtime};
 use crate::source_loader::SourceLoader;
 
-/// Go sentinel errors (session_manager.go:1252-1257 and 2475). Fork/export
-/// sentinels (`ErrForkOutOfRange`, `ErrForkInSubSession`,
-/// `ErrInvalidWorkingDir`, `ErrModelSwitchingNotSupported`) join this enum
-/// in slice 2 with their CreateSession/Fork/model callers.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+/// Go sentinel errors (session_manager.go:1252-1257, 955 and 2475). The
+/// remaining fork/model sentinels (`ErrForkOutOfRange`, `ErrForkInSubSession`,
+/// `ErrModelSwitchingNotSupported`) join this enum with their ForkSession /
+/// model-switch callers in later slices.
+#[derive(Debug, Clone, Eq, thiserror::Error)]
 pub enum SessionError {
     /// Go `ErrSessionBusy`.
     #[error("session is already processing a request")]
@@ -64,10 +67,43 @@ pub enum SessionError {
     /// Go `ErrSessionNotRunning`.
     #[error("session not found or not running")]
     SessionNotRunning,
+    /// Go `ErrInvalidWorkingDir` (session_manager.go:955). The payload is
+    /// the detail Go appends after the `invalid working directory: ` prefix.
+    #[error("invalid working directory: {0}")]
+    InvalidWorkingDir(String),
+}
+
+impl PartialEq for SessionError {
+    fn eq(&self, other: &Self) -> bool {
+        // Go `errors.Is` semantics: sentinel identity only, payload ignored.
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
 }
 
 fn err_session_not_running() -> Error {
     Error::Other(SessionError::SessionNotRunning.into())
+}
+
+/// Go `fmt.Errorf("%w: ...", ErrInvalidWorkingDir, detail)`: the detail
+/// after Go's prefix rides as the [`SessionError::InvalidWorkingDir`]
+/// payload, so `is_session_error` matches any invalid-working-dir failure.
+fn err_invalid_working_dir(detail: impl Into<String>) -> Error {
+    Error::Other(SessionError::InvalidWorkingDir(detail.into()).into())
+}
+
+/// Go `filepath.Abs` (session_manager.go:884): an already-absolute path is
+/// cleaned lexically and returned as-is; a relative path resolves against
+/// the process cwd. Deviation: Go's `getwd` failure surfaces verbatim in the
+/// wrapped error; ruagent wraps the `io::Error` at the call sites instead
+/// (docs/port/server.md §5).
+fn abs_path(path: &str) -> std::result::Result<PathBuf, std::io::Error> {
+    let p = Path::new(path);
+    if p.is_absolute() {
+        Ok(paths::clean(p))
+    } else {
+        let cwd = std::env::current_dir()?;
+        Ok(paths::clean(cwd.join(p)))
+    }
 }
 
 /// Go `errors.Is(err, ErrSessionBusy/ErrAgentNotFound/…)` for the sentinels
@@ -420,8 +456,6 @@ pub struct SessionManager {
     run_config: RuntimeConfig,
 
     /// Go `sessionWorkingDirRoot` (see `with_session_working_dir_root`).
-    /// Consumed by CreateSession (slice 2).
-    #[allow(dead_code)]
     session_working_dir_root: String,
 
     /// Go `newRuntime` (test seam): replaces the runtime constructor in
@@ -472,9 +506,9 @@ pub struct SessionManager {
     session_ready: CancellationToken,
     session_ready_once: Once,
 
-    /// Go `pendingSafetyDefaults` (see session_manager.go:176). Consumed by
-    /// applyAuthorSafetyDefault (slice 2); deletion clears it (slice 1).
-    #[allow(dead_code)]
+    /// Go `pendingSafetyDefaults` (see session_manager.go:176). Seeded by
+    /// [`SessionManager::create_session`]; consumed by
+    /// applyAuthorSafetyDefault (later slice); deletion clears it (slice 1).
     pending_safety_defaults: SyncMap<String, ()>,
 
     /// Go `followUpInjectors` (session_manager.go:178).
@@ -1333,6 +1367,173 @@ impl SessionManager {
         }
         self.session_store.get_session(id).await
     }
+
+    // -----------------------------------------------------------------------
+    // Create (session_manager.go:856-996).
+    // -----------------------------------------------------------------------
+
+    /// Go `CreateSession` (session_manager.go:856): builds a session from a
+    /// caller-supplied template (the POST /api/sessions request body) and
+    /// persists it. Go applies `session.Opt`s to a fresh `session.New()`;
+    /// the ruagent port writes the same fields in the same order (each opt
+    /// is a raw field write or the matching tested setter — see the inline
+    /// notes). `_ctx`: ruagent's `Store` is ctx-free (Go threads ctx into
+    /// the store); kept for API parity.
+    pub async fn create_session(&self, _ctx: &Context, template: &Session) -> Result<Session> {
+        let mut sess = Session::new();
+        // Go opts, in order: WithMaxIterations, WithMaxConsecutiveToolCalls
+        // (a negative value is ignored — the default stands),
+        // WithMaxOldToolCallTokens, WithMaxToolResultTokens, WithToolsApproved.
+        sess.max_iterations = template.max_iterations;
+        if template.max_consecutive_tool_calls >= 0 {
+            sess.max_consecutive_tool_calls = template.max_consecutive_tool_calls;
+        }
+        sess.max_old_tool_call_tokens = template.max_old_tool_call_tokens;
+        sess.max_tool_result_tokens = template.max_tool_result_tokens;
+        // Go WithToolsApproved: sets the flag and upgrades an unset policy
+        // to Autonomous — exactly `set_tools_approved`.
+        sess.set_tools_approved(template.tools_approved);
+        // Go WithSafetyPolicy: Normalize + skip "" (≡ Legacy), syncs
+        // ToolsApproved. `set_safety_policy` also resets the prior-policy
+        // memory, already Legacy on a fresh session — unobservable here.
+        if template.safety_policy != SafetyPolicy::Legacy {
+            sess.set_safety_policy(template.safety_policy);
+        }
+
+        // Carry a caller-supplied title (from the POST /api/sessions request
+        // body) into the new session. When set, RunSession's needsTitle check
+        // skips the LLM title-generation call and re-emits this title instead.
+        let title = template.title.trim();
+        if !title.is_empty() {
+            sess.set_title(title);
+        }
+
+        // A template without a working_dir creates an intentionally
+        // workspace-less session: the API caller is remote and the server
+        // must not guess its own process cwd as the session's workspace
+        // provenance.
+        let wd = template.working_dir.trim();
+        if !wd.is_empty() {
+            // Refuse any raw ".." here in CreateSession, before abs cleans
+            // it away: the traversal rejection is auditable on the raw value
+            // (go/path-injection). Deliberately conservative — even a plain
+            // filename like "foo..bar" is rejected. Absolute, already-clean
+            // paths — what callers actually send — pass through untouched
+            // (#3788).
+            if wd.contains("..") {
+                return Err(err_invalid_working_dir(format!(
+                    "{wd:?} must not contain \"..\""
+                )));
+            }
+            let abs_wd = abs_path(wd).map_err(|e| err_invalid_working_dir(e.to_string()))?;
+            let resolved_wd = self.resolve_within_root(&abs_wd)?;
+            // Without a configured root, resolved_wd is the caller-chosen
+            // directory, untouched: the unrestricted default is intentional
+            // for trusted local daemons, which open sessions on arbitrary
+            // host paths (#3788). Deployments that need containment must
+            // configure WithSessionWorkingDirRoot, enforced by
+            // resolve_within_root above.
+            let info =
+                std::fs::metadata(&resolved_wd).map_err(|e| err_invalid_working_dir(e.to_string()))?;
+            if !info.is_dir() {
+                return Err(err_invalid_working_dir(format!(
+                    "{resolved_wd:?} is not a directory"
+                )));
+            }
+            sess.working_dir = resolved_wd.to_string_lossy().into_owned();
+        }
+
+        // Go WithPermissions: Clone of the template's config.
+        if let Some(perms) = &template.permissions {
+            sess.permissions = Some(perms.clone());
+        }
+        // Go WithAttributes: snapshot, skipped when empty, "" key dropped.
+        let attributes = template.attributes.clone();
+        if !attributes.is_empty() {
+            let mut cloned = attributes;
+            cloned.remove("");
+            sess.attributes = cloned;
+        }
+
+        // Copy model-related fields from the template so callers can pin a
+        // specific model when creating a session over the API. The runtime
+        // will pick these up the first time it is built for the session
+        // (see runtimeForSession). Callers that want a model to also appear
+        // in the picker history should include it in CustomModelsUsed.
+        // The snapshot is an owned clone: later template mutation must not
+        // reach the created session.
+        let (overrides, custom_models) = template.model_state_snapshot();
+        sess.replace_model_state(overrides, custom_models);
+
+        self.session_store.add_session(&sess).await?;
+
+        // The caller expressed no safety choice (no explicit policy, no
+        // legacy tools_approved): the author-declared YAML defaults may seed
+        // the mode, but they are only known once the team is loaded for the
+        // first run. Mark the session so the first runtime build applies
+        // them exactly once (see applyAuthorSafetyDefault); a
+        // template-supplied choice stands as-is. `get_safety_policy` maps
+        // Legacy + tools_approved → Autonomous, mirroring Go's GetSafetyPolicy.
+        if sess.get_safety_policy() == SafetyPolicy::Legacy {
+            self.pending_safety_defaults.store(sess.id.clone(), ());
+        }
+
+        Ok(sess)
+    }
+
+    /// Go `workingDirRoot` (session_manager.go:963): the absolute containment
+    /// root for user-supplied session working directories, or "" when none
+    /// was configured and the API is intentionally unrestricted. A configured
+    /// root that trims to empty (e.g. an unresolved shell variable) is a
+    /// misconfiguration: the operator asked for containment, so it fails
+    /// loudly instead of silently disabling the protection. `run_config`'s
+    /// working_dir is deliberately never consulted: it is a default cwd for
+    /// tools, not a security boundary (#3788).
+    fn working_dir_root(&self) -> Result<PathBuf> {
+        if self.session_working_dir_root.is_empty() {
+            return Ok(PathBuf::new());
+        }
+        let root = self.session_working_dir_root.trim();
+        if root.is_empty() {
+            return Err(Error::Other(anyhow::anyhow!(
+                "session working-dir root is empty after trimming whitespace"
+            )));
+        }
+        abs_path(root).map_err(|e| Error::Other(anyhow::Error::new(e)))
+    }
+
+    /// Go `resolveWithinRoot` (session_manager.go:979): enforces the opt-in
+    /// containment of user-supplied session working directories (go/
+    /// path-injection, CodeQL alert #57). When a root is configured, root and
+    /// candidate are both canonicalised (Go `filepath.EvalSymlinks` ≡
+    /// [`std::fs::canonicalize`]) and inclusion is checked component-wise —
+    /// [`Path::starts_with`] matches Go's `filepath.Rel` + `IsLocal`
+    /// (accepts the root itself and any descendant; rejects "", absolute
+    /// paths and a leading ".." component — never a raw prefix, so siblings
+    /// like `..foo`/`root2` are not misclassified). Without a root, the
+    /// absolute path is returned untouched: arbitrary host directories are
+    /// the intended, backwards-compatible default, and neither the process
+    /// cwd nor --working-dir may serve as an implicit boundary (#3788).
+    ///
+    /// Failures caused by the submitted path wrap
+    /// [`SessionError::InvalidWorkingDir`]; a broken configured root does not
+    /// (it is an operator error, not a bad request).
+    fn resolve_within_root(&self, abs_path: &Path) -> Result<PathBuf> {
+        let root = self.working_dir_root()?;
+        if root.as_os_str().is_empty() {
+            return Ok(abs_path.to_path_buf());
+        }
+        let resolved_path = std::fs::canonicalize(abs_path)
+            .map_err(|e| err_invalid_working_dir(e.to_string()))?;
+        let resolved_root =
+            std::fs::canonicalize(&root).map_err(|e| Error::Other(anyhow::Error::new(e)))?;
+        if !resolved_path.starts_with(&resolved_root) {
+            return Err(err_invalid_working_dir(format!(
+                "{abs_path:?} is outside the permitted root {root:?}"
+            )));
+        }
+        Ok(resolved_path)
+    }
 }
 
 /// Go `RuntimeAttachment` (session_manager.go:554): the handle returned by
@@ -1419,6 +1620,11 @@ impl RuntimeAttachment {
     }
 }
 
-// Slice-2 tests (session_manager_test.go) land in `session_manager/tests.rs`;
-// slice 1's tests all live in `session_release/tests.rs`, mirroring Go's
+// Slice-2a tests (session_workingdir_test.go + the CreateSession tests of
+// session_models_test.go) live in `session_manager/tests.rs`; slice 1's
+// tests all live in `session_release/tests.rs`, mirroring Go's
 // session_release_test.go, which holds every release/delete test.
+
+#[cfg(test)]
+#[path = "session_manager/tests.rs"]
+mod tests;
