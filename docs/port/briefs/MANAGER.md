@@ -1,6 +1,8 @@
 # Team manager brief (mgr-a … mgr-g)
 
-Managers are agy (Gemini) agents again since 2026-12-26 ~17:40 (they were qodercli DeepSeek-Flash from ~11:45).
+**No managers since 2026-12-26 ~22:55:** the user shut down the agy managers; the coordinator gates, commits and pushes directly, and members report via `docs/port/briefs/MEMBER.md`. Active: team A (tab `wR:tN`), team D (`wR:tR`), team B resumed in a new tab (`wR:tS`). This brief applies again if managers come back.
+
+(History: agy managers 17:40–22:55; qodercli DeepSeek-Flash 11:45–17:40.)
 
 You manage one team of 4 Qwen opencode members (`qw-<team>1..4`) porting Go `../docker-agent` (read-only) into this Rust workspace. You assign work, gate it, commit and push it. Members never run git.
 
