@@ -35,6 +35,13 @@ reqwest = { version = "0.13", default-features = false, features = ["cookies"] }
 # Same version rmcp's streamable-HTTP client uses; needed to name the SSE
 # event type in the `StreamableHttpClient` wrapper implementation.
 sse-stream = "0.2"
+# keyringstore: AES-256-GCM token sealing (Go `crypto/aes` + `cipher/gcm`).
+ring = "0.17"
+hex = "0.4"
+# Cross-process advisory lock on the token file (Go flock / LockFileEx);
+# same features as ruagent-platform's cache lock.
+fs4 = { version = "0.13", features = ["sync"] }
+ruagent-support.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true

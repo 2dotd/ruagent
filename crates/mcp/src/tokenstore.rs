@@ -236,14 +236,12 @@ mod tests {
 
     /// Go's package-level tests touch the default store serially; Rust runs
     /// tests in parallel, so every test that touches the process-wide state
-    /// holds this lock for its duration. Lazy default resolution (see
-    /// `RemoteMcpClient::token_store`) keeps every other test in the crate
-    /// off the global store entirely. Tokio mutex (not std): the context
-    /// tests hold it across `.await` points (`await_holding_lock`).
-    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
+    /// holds the crate-wide lock for its duration. Lazy default resolution
+    /// (see `RemoteMcpClient::token_store`) keeps every other test in the
+    /// crate off the global store entirely. Tokio mutex (not std): the
+    /// context tests hold it across `.await` points (`await_holding_lock`).
     async fn test_lock() -> tokio::sync::MutexGuard<'static, ()> {
-        TEST_LOCK.lock().await
+        crate::test_lock::lock().await
     }
 
     fn token(access: &str) -> OAuthToken {

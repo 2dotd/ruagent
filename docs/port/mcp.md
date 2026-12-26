@@ -25,11 +25,11 @@ client features; server feature only for in-process test servers).
 | `creator.go`, `CreateToolSet` | `mcp::creator` (`ensureCommand`/toolinstall and the experimental toggles are not wired) | **done** |
 | `gateway.go` (`docker:` refs) | `mcp::gateway`; catalog lookup goes through the `ServerSpecResolver` seam until `platform-ext::gateway` is wired | **done** (seam) |
 | `builtin/mcpcatalog` | `mcp::tools::builtin::mcpcatalog` | after toolset |
-| `tokenstore.go` | `mcp::tokenstore` | **done** (wave-1b-1; `keyringstore/` deferred — factory seam only, ownership flagged to coordinator) |
+| `tokenstore.go` | `mcp::tokenstore` | **done** (wave-1b-1; `keyringstore/` ported in qw-c3 — see `docs/port/keyringstore.md`) |
 | `oauthflow/types.go` (`OAuthToken`) | `mcp::oauthflow` | **done** (wave-1b-1; rest of oauthflow wave-1b-4) |
 | `oauthflow/types.go` (`AuthorizationServerMetadata`) | `mcp::oauthflow::AuthorizationServerMetadata` (aliased at crate root, as oauth_helpers.go:24) | **done** (wave-1b-2) |
 | `oauth.go` helper surface (RFC 7235 parsing, RFC 9728 PRM fetch, RFC 8414 discovery, scope selection) | `mcp::oauth` | **done** (wave-1b-2; `oauthTransport` + flow drivers wave-1b-3) |
-| `oauth_login.go`, `pending_oauth.go`, rest of `oauthflow/`, `keyringstore/` | `mcp::oauthflow`, `mcp::keyringstore` | deferred (wave-1b-3..4; keyringstore ownership flagged to coordinator) |
+| `oauth_login.go`, `pending_oauth.go`, rest of `oauthflow/` | `mcp::oauthflow` | deferred (wave-1b-3..4; `keyringstore/` done — `docs/port/keyringstore.md`) |
 | `events*.go`, `tasks*.go`, `skills*.go`, `apps.go`, `sse_body.go` (experimental extensions) | — | deferred (off by default in Go) |
 | `session_remote.go`, `NewSessionToolsetCommand` (session-owned connections) | — | deferred |
 | legacy `sse` transport | — | deferred: rmcp 3 has no legacy SSE client |
@@ -150,7 +150,8 @@ Legend: ✅ ported · 🔁 adapted · ⏳ pending (scope in progress) · ⏸ def
 | gateway_test.go (10) | see per-test table below | ✅/🔁 all 10 accounted |
 | tokenstore_factory_test.go (4), tokenstore_context_test.go (3) | see per-test table below | ✅ all 7 accounted (wave-1b-1) |
 | oauth_test.go (15 of 73), protected_resource_metadata_test.go (5 of 7) | see per-test table below | ✅/🔁 all 20 accounted (wave-1b-2) · ⏸ 58 oauth + 2 PRM (wave-1b-3/4) |
-| oauth_login_test.go, pending_oauth_test.go, keyringstore, rest of oauthflow | — | ⏸ OAuth wave-1b-4 + keyringstore |
+| keyringstore/tokenstore_test.go (30) | `keyringstore::tests` (32: 30 ported + 2 security additions) | ✅/🔁 all accounted (qw-c3; per-test table in `docs/port/keyringstore.md`) |
+| oauth_login_test.go, pending_oauth_test.go, rest of oauthflow | — | ⏸ OAuth wave-1b-4 |
 | events*_test.go, tasks_test.go, skills_test.go, sse_body_test.go, standalone_sse_test.go | — | ⏸ experimental extensions |
 | session_remote_test.go, session_stdio_test.go | — | ⏸ session-owned connections |
 

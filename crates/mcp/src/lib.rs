@@ -6,6 +6,7 @@ pub mod client;
 pub mod content;
 pub mod creator;
 pub mod gateway;
+pub mod keyringstore;
 pub mod oauth;
 pub mod oauthflow;
 pub mod prompts;
@@ -23,3 +24,20 @@ pub use client::McpClient;
 pub use oauthflow::AuthorizationServerMetadata;
 pub use oauthflow::OAuthToken;
 pub use toolset::Toolset;
+
+/// Crate-wide lock serializing tests that mutate process-global state
+/// (token-store defaults, config-dir overrides). Shared by `tokenstore`
+/// and `keyringstore` tests so a test touching the default store can't
+/// interleave with one mutating it. Async-only: every holder here is a
+/// `#[tokio::test]`; sync `#[test]`s in these modules don't touch global
+/// state.
+#[cfg(test)]
+pub(crate) mod test_lock {
+    use tokio::sync::{Mutex, MutexGuard};
+
+    static LOCK: Mutex<()> = Mutex::const_new(());
+
+    pub async fn lock() -> MutexGuard<'static, ()> {
+        LOCK.lock().await
+    }
+}
