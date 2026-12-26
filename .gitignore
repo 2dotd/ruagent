@@ -16,3 +16,8 @@ target/
 opencode.json
 
 .DS_Store
+
+# Default folder mounted as /work by compose.yaml
+/workspace/
+# Local agent config mounted by compose.yaml
+/agent.yaml

@@ -13,6 +13,7 @@ The port aims for **fidelity, not a redesign**. It keeps docker-agent's package 
 - [Project status](#project-status)
 - [Requirements](#requirements)
 - [Getting started](#getting-started)
+- [Running in Docker](#running-in-docker)
 - [The `ruagent` command](#the-ruagent-command)
 - [Testing](#testing)
 - [Workspace layout](#workspace-layout)
@@ -80,6 +81,26 @@ research_agent/
 ```
 
 ---
+
+## Running in Docker
+
+You only need one agent config file. [`compose.yaml`](compose.yaml) mounts it into the container and runs it; the image is built once from the [`Dockerfile`](Dockerfile), because ruagent has no published image yet.
+
+```bash
+cp examples/custom-provider.yaml agent.yaml    # your config (git-ignored)
+echo 'MY_GATEWAY_API_KEY=...' > .env           # keys named by token_key in the config
+
+docker compose run --rm ruagent                # build on first use, then run ./agent.yaml
+AGENT=./my-team.yaml docker compose run --rm ruagent   # another config file
+docker compose run --rm ruagent version        # any other ruagent command
+```
+
+- The config is mounted read-only at `/agent.yaml`; `./workspace` (or `WORKSPACE=/path`) is mounted at `/work` for the files the agent may edit.
+- Only the API keys listed under `environment:` in `compose.yaml` reach the container. Add one line for each `token_key` your config uses.
+- Inside the container `localhost` is the container itself. To reach a model server on your machine, use `base_url: http://host.docker.internal:<port>/v1`.
+- The image runs as a non-root user and includes `git` and CA certificates.
+
+> Running agents is not ported yet, so `run` currently stops with `not implemented yet`. The Docker setup is ready for when it lands.
 
 ## The `ruagent` command
 

@@ -1,0 +1,24 @@
+# Run ruagent with one mounted agent config file.
+#
+#   docker compose run --rm ruagent          # runs ./agent.yaml
+#   AGENT=./examples/custom-provider.yaml docker compose run --rm ruagent
+#
+# API keys come from your shell or a `.env` file next to this file.
+
+services:
+  ruagent:
+    build: .                      # no published ruagent image yet; built once from the Dockerfile
+    image: ruagent:local
+    stdin_open: true
+    tty: true
+    volumes:
+      - ${AGENT:-./agent.yaml}:/agent.yaml:ro   # the config file
+      - ${WORKSPACE:-./workspace}:/work         # files the agent may read and edit
+    environment:
+      # Add one line per `token_key` used in your config.
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      MY_GATEWAY_API_KEY: ${MY_GATEWAY_API_KEY:-}
+    extra_hosts:
+      - host.docker.internal:host-gateway       # reach a model server on your machine
+    command: ["run", "/agent.yaml"]
