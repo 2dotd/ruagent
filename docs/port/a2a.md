@@ -6,8 +6,9 @@ Source of truth: `docker-agent/pkg/a2a` + the a2a-go v2.6.0 SDK surface it exerc
 Deps: core, runtime, teamloader, tools, platform, support, configload + rusqlite (bundled), uuid, axum, tower-http, chrono, base64, url, regex, futures.
 
 Landed so far: skeleton (`Cargo.toml`, `lib.rs`), module 1 (`error`, `types`, `jsonrpc`,
-`sse`, `seam`, `ctx`), support module `gourl`, module 2 (`a2astore`). Pending: `pushsender`,
-`approval`, `executor_wrapper`, `adapter`, `server` (commented out in `lib.rs` until written).
+`sse`, `seam`, `ctx`), support module `gourl`, module 2 (`a2astore`), module 3 (`pushsender`),
+module 4 (`approval`). Pending: `executor_wrapper`, `adapter`, `server` (commented out in
+`lib.rs` until written).
 
 ## Go → Rust mapping
 
@@ -23,7 +24,7 @@ Landed so far: skeleton (`Cargo.toml`, `lib.rs`), module 1 (`error`, `types`, `j
 | Go `net/url` semantics used by `a2astore.validateConfig` + `httpsec.validateOrigin` | `gourl.rs` | done — see Deviations |
 | `pkg/a2a/a2astore` (`lock.go`, `lock_unix.go`, `private_unix.go`, `push.go`, `tasks.go`) | `a2astore/` (`mod`, `lock`, `private`, `push`, `tasks`) | done (Unix only) |
 | `pkg/a2a/pushsender/sender.go` | `pushsender` | pending |
-| `pkg/a2a/approval*.go` | `approval` | pending |
+| `pkg/a2a/approval*.go` (`approval.go`, `approval_reply.go`, `approval_extension.go`) | `approval.rs` | done (registry, reply validation, extension metadata; hooks invoked by executor_wrapper/adapter when they land) |
 | `pkg/a2a/executor_wrapper.go` | `executor_wrapper` | pending |
 | `pkg/a2a/adapter*.go` | `adapter` | pending |
 | `pkg/a2a/server*.go` + a2asrv handler | `server` | pending |
@@ -109,6 +110,34 @@ Extra (no Go counterpart): none — every Go test maps 1:1.
 Validation state: `cargo test -p ruagent-a2a` → **87 passed, 0 failed** (72 prior +
 15 pushsender); `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
 
+### Module 4 — `approval` (6 Rust vs 15 Go funcs + subcases; 19 flow tests deferred to server)
+
+Go sources: `pkg/a2a/approval.go` (590L), `approval_reply.go` (131L),
+`approval_extension.go` (64L). Test sources: `approval_test.go` (522L, exactly 15
+`func Test`) + `approval_flow_test.go` (19 `func Test`, all end-to-end
+`TestServer_ToolApproval_*` → server module harness, nothing ported here). All 6 Rust
+tests are inline in `crates/a2a/src/approval.rs` (`mod tests`).
+
+| Go (`pkg/a2a/approval_test.go`) | Rust (`crates/a2a/src/approval.rs` `mod tests`) |
+|---|---|
+| `TestApprovalRegistry_BoundToTaskAndCall` | `tests::approval_registry_bound_to_task_and_call` |
+| `TestApprovalRegistry_RunContextKeepsValuesAndServerLifetime` | `tests::approval_registry_run_context_keeps_server_lifetime` (lifetime assertions only — Rust tokens carry no values, deviation below; + disabled-registry edge assert) |
+| `TestApprovalRegistry_CloseWaitsForRuntimes` | `tests::approval_registry_close_waits_for_runtimes` (50ms negative + 5s positive via one pinned-deadline closer reuse) |
+| `TestApprovalRegistry_ParkAfterCloseAbandons` | `tests::approval_registry_park_after_close_abandons` (`ReasonCollector` handler; reason lands only after `end_handoff`) |
+| `TestValidateReply` (16 `t.Run` subcases) | `tests::validate_reply_cases` (same 16: 15 loop cases + the "null part" subcase pinned at the wire layer — Rust `Part` cannot be null, the codec rejects the message at decode time; well-formed-message parse asserted alongside) |
+| `TestResumeDecision` (3 table + 1 explicit `t.Run` = 4 subcases) | `tests::resume_decision_cases` (same 4; `#[test]`, sync) |
+| `TestDecodeToolArgs` (7 table cases) | covered by reference: `crates/runtime/src/toolapproval.rs` `tests::decode_args_cases` (not duplicated; `""` shares the trim→empty branch its `"  "` case asserts) |
+| `TestInputRequiredEvent`, `TestInputRequiredEvent_MalformedArgsStillSurfacesCall` | deferred → `executor_wrapper` (asserts the executor emits INPUT_REQUIRED with long-running call IDs — wrapper behaviour, not registry) |
+| `TestApprovalInterceptor_ActivatesExtensionOnlyWhenEnabled`, `TestApprovalInterceptor_CancelResult` | deferred → `server` (interceptor wiring) |
+| `TestServer_ToolApproval_{Approve,Reject,Cancel,DisabledDeniesInsteadOfParking}` | deferred → `server` + `adapter` harness (live client↔server round trips) |
+| `approval_flow_test.go` ×19 `TestServer_ToolApproval_*` | deferred → `server` (end-to-end flows: approve/reject/cancel, expiry, shutdown-during-pause, restart, invalid decision, null part, unscopable grant) |
+
+Extra (no Go counterpart): none — every Go test maps 1:1, is covered by reference, or is
+a documented server-dependent deferral above (6 + 1 + 8 = 15).
+
+Validation state: `cargo test -p ruagent-a2a` → **93 passed, 0 failed** (87 prior +
+6 approval); `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
+
 ## Deviations
 
 - **No ADK in Rust**: docker-agent's adapter speaks `google/adk-go` events. The Rust
@@ -170,6 +199,43 @@ Validation state: `cargo test -p ruagent-a2a` → **87 passed, 0 failed** (72 pr
   (`default-features = false`, features `rustls-tls, stream, http2, system-proxy` — the
   platform crate's set minus `json`, plus `system-proxy` for env-proxy parity). Not in the
   module's original approved dependency list; flagged to the manager.
+
+- **approval: `runContext` → `CancellationToken` tree**: Go's `context.WithoutCancel` +
+  `AfterFunc` becomes a token tree (run token = child of the server token), so the run
+  survives the invocation that parked it and dies with the server. Rust tokens carry no
+  context values, so Go's trace/baggage propagation has no counterpart (the test keeps the
+  lifetime assertions).
+- **approval: nil-part guard lives at the wire layer**: a2a-go decodes a JSON `null` part
+  as a nil `*Part` and `validateReply` rejects it; the Rust `Part` codec rejects null parts
+  at decode time, so the subcase is pinned with a wire-layer assertion inside
+  `validate_reply_cases` instead.
+- **approval: direct DataPart inspection instead of the ADK converter**: Go runs every
+  reply part through `adka2a.ToGenAIParts` before searching; this port scans convertibility
+  (`parts_convertible` mirrors the converter's error cases — empty text, undecodable
+  `function_response` payload) and decodes DataParts directly. The converter is a 1:1
+  reshape of `{id, name, response}`. `inputRequiredEvent` (ADK-shaped) is not ported: the
+  adapter produces the INPUT_REQUIRED status update directly (lands with
+  `executor_wrapper`/`adapter`).
+- **approval: resume ticket + task info passed explicitly**: Go plumbs them through context
+  values (`withResume`/`withTaskInfo`); `ResumeTicket` travels as an argument (task info
+  already has its `ctx::Ctxt` slot).
+- **approval: `PausedRun` field set**: keeps Go's `user` as `Option<String>` (task-store
+  owner the abandon handler restores; Go `*a2asrv.User` ≙ `Ctxt::call_user`), omits
+  `spanCtx` (span correlation goes through the tracing subscriber) and `reg` (every registry
+  operation takes the registry explicitly — no back-reference).
+- **approval: `track` relay breaks on send error**: Go's relay writes to an unbuffered
+  channel forever and leaks (plus hangs `close`) if the consumer stops reading; this port's
+  relay task exits when the consumer is gone (dropping its sender), so `close` never waits
+  on a dead consumer.
+- **approval: disabled registry is a valid inert instance**: Go's nil-receiver checks
+  collapse into the `enabled` flag — `track` passes the stream through, `close_runtime`
+  closes inline, `mark_canceling`/`begin_cancel_call` are no-ops, `close` returns at once
+  (`done` pre-cancelled, `live`/`settling` zero). `park` has no Go guard either (callers
+  only park when approval is active).
+- **approval: `validate_reply` returns `Result<(), A2aError>`** with a scoped
+  `clippy::result_large_err` allow: `A2aError` is the crate's standard protocol error and
+  the `server` module will return it from every handler; boxing at the boundary would churn
+  all call sites for no gain.
 
 ## Seams (upstream APIs pending — notices sent)
 

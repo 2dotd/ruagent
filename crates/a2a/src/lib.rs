@@ -21,7 +21,7 @@
 // Modules land in port order; uncomment as each is written.
 pub mod a2astore;
 pub mod ctx;
-// pub mod approval;
+pub mod approval;
 // pub mod adapter;
 pub mod error;
 // pub mod executor_wrapper;
