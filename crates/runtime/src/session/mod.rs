@@ -528,6 +528,44 @@ impl Session {
         self.attached_files.push(abs.into());
     }
 
+    /// Go `RemoveAttachedFile` (`session.go:1620-1631`): removes `abs_path`
+    /// from the session's attached files preserving order, and reports whether
+    /// it was present. Removal only stops the path propagating to future
+    /// sub-agent delegations and skill prompts; file content already inlined
+    /// in past messages is untouched. Empty or absent paths report `false`
+    /// (Go `slices.Index < 0` — `AddAttachedFile` never stores them).
+    pub fn remove_attached_file(&mut self, abs_path: &str) -> bool {
+        match self.attached_files.iter().position(|p| p == abs_path) {
+            Some(i) => {
+                self.attached_files.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Go `AttachedFilesSnapshot` (`session.go:1633-1639`): a copy of the
+    /// session's attached file paths — callers may freely mutate the returned
+    /// vector without affecting the session.
+    pub fn attached_files_snapshot(&self) -> Vec<String> {
+        self.attached_files.clone()
+    }
+
+    /// Go `WithAttachedFiles` Opt (`session.go:2043-2051`): seeds the session
+    /// with absolute paths of files the user attached — used when creating
+    /// sub-sessions so delegated agents inherit the parent's file context.
+    /// Empty, relative and duplicate paths are dropped by
+    /// [`Self::add_attached_file`]; order is preserved.
+    pub fn with_attached_files(
+        mut self,
+        paths: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Self {
+        for path in paths {
+            self.add_attached_file(path.as_ref());
+        }
+        self
+    }
+
     // --- model state ------------------------------------------------------
 
     /// Go `ModelStateSnapshot`: independent copies of the session's model

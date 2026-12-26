@@ -65,10 +65,16 @@ Coordinated via herdr-link `mgr-a` (supersedes `hl-f5d0d5f9`). Each blocks the l
    `available_models`/`supports_model_switching` landed with the model-state slice
    (2026-12-26). Remaining model surfaces (`SwitchAgent`, `AvailableModelConfigs`,
    MCP prompt surfaces) have no App consumer yet — not ported.
-5. **`Session::remove_attached_file` / `AttachedFilesSnapshot`** still absent from
-   `crates/runtime` (`add_attached_file` exists). `drop_attached_file` is implemented
-   in-app against the public `attached_files` field (same logic as Go
-   `Session.RemoveAttachedFile`); should move to the session crate when convenient.
+5. **`Session::remove_attached_file` / `AttachedFilesSnapshot`** — LANDED 2026-12-26
+   (`qw-a2`, base `b5bae1d`): `remove_attached_file` (Go `session.go:1620-1631`),
+   `attached_files_snapshot` (`1633-1639`, independent clone) and
+   `with_attached_files` (Go `WithAttachedFiles` Opt, `2043-2051`) now live in
+   `crates/runtime/src/session/mod.rs` next to `add_attached_file`, with 9 test
+   ports 1:1 from `pkg/session/session_options_test.go` (`session/tests.rs`).
+   `drop_attached_file` in-app still operates on the public `attached_files` field
+   (same logic) — switch it to the session method with the app-side attachment
+   wiring. `TestQueueMessageUsesSessionSnapshot` still waits on that wiring (the
+   queue surface carries no attachments parameter).
 6. **tui `messages` package** (`Attachment`, `SendMsg`, `StartupPromptsMsg`) absent →
    attachment-carrying signatures (`Run`, `SteerMessage`, `QueueSteerMessage*`,
    `QueueFollowUpMessage*`, `build_user_multi_content`, `process_file_attachment`,
@@ -325,7 +331,7 @@ Status reflects the tree as of 2026-12-25: module-internal unit tests exist inli
 | `app_test.go` | `src/tests/run.rs` (run slice) + `src/tests/app.rs` (rest) | **run/forward slice ported (9 tests)** — `TestApp_Run_HoldsStreamGuardForStreamDuration`, `TestApp_AcquireStreamGuard_NoopWhenUnset`, `TestApp_Retry_SuppressesReEmittedUserMessage`, `TestForwardRunStreamEvents_SynthesizesRootStreamStopped` (5 subtests × 3 entry points), `TestElicitationDeliveryAcrossEntryPoints` unmirrored case (3 entry points; mirrored case PENDING #2). **Slice-3b (5 tests, `tests/app.rs`)**: `TestApp_Start_ForwardsBackgroundEvents`, `TestApp_Start_ForwardsElicitationRequests`, `TestApp_SendEvent_DeliversElicitationWithoutDedupe`, `TestApp_ResumeElicitation_ForwardsID`. **NewSession/snapshots slice (8 tests, `tests/app.rs`)**: `TestApp_NewSession_PreservesSafetyPolicy` (strict+balanced subtests), `TestApp_NewSession_PreservesPriorSafetyPolicy`, `TestApp_UndoLastSnapshot`, `TestApp_UndoLastSnapshot_NoSnapshot`, `TestApp_UndoLastSnapshot_NoController`, `TestApp_SnapshotsEnabled_DoesNotRequireSession` + edge case `new_session_reemits_startup_info` (mock counter; not a Go test). `TestApp_NewSession_WithNilSession` skipped (non-nullable session field, DEVIATIONS). **Model-state slice (2026-12-26)**: `app_working_dir_test.go`'s `TestApp_NewSession_PreservesSessionOptions` (AllowedDirectories assertion skipped — PENDING #11). **Agent-surfaces slice (2026-12-26)**: `TestApp_UpdateSessionTitle` (app_test.go:516) **1/3 subtests** — "updates title in session" ported with edge additions (event carries session ID + bumped version + manual source); "returns error when no session" skipped (non-nullable session field, DEVIATIONS); "supersedes in-flight auto title generation" blocked (`startTitleJob`, PENDING #3). **test(app) follow-up (2026-12-26)**: `TestApp_WithRecallFlagsUserMessages` (app_test.go:793) ported PARTIALLY — the queue-entry recall assertions (steer `true` / follow-up `false` via `runtime::message_queue::with_recall`, unblocked by `7321d3e`) land 1:1; the Run part's `msgs[0].Message.Recall` assertion is blocked (PENDING #9 — `chat.Message` has no `recall` field), so the Run call + message count are ported without it. Remaining app_test.go cases (permissions-info command surface beyond `permissions_info`, title, elicitation mocks beyond the Start sink) land with their slices |
 | `session_lifecycle_test.go` | `src/tests/app.rs` (scope + guard-drop cases) | **3/4 ported (2026-12-26)** — `TestAppRunKeepsWorkScopedToOriginalSession` (Run + RunWithMessage), `TestAppRunDropsCanceledWorkWaitingForStreamGuard` (Run + RunWithMessage; `signalingLocker` → condvar `SignalingGuard`), `TestAppBackgroundWorkSnapshotsSessionBeforeReplace` — **2/3 entries**: Start + `reEmitStartupInfo` (the `RunSkillFork` entry is blocked, PENDING #2). Remaining: `TestGenerateTitleKeepsOriginalSession` (title flow, PENDING #3) |
 | `app_working_dir_test.go` | `src/tests/app.rs` | **ported (1/1, 2026-12-26)** — `TestApp_NewSession_PreservesSessionOptions` (`AllowedDirectories` assertion skipped, PENDING #11) |
-| `queue_session_test.go` | `src/tests/queue_session.rs` | **1/2 ported (2026-12-26)** — `TestQueueMessageRejectsCancelledSubmission` (steer + follow-up subtests; the nil-attachments path needs no PENDING #6). `TestQueueMessageUsesSessionSnapshot` still BLOCKED: `messages.Attachment` landed (Step 2 — `tui::messages::Attachment`) but `Session::attached_files_snapshot` (PENDING #5) is still missing |
+| `queue_session_test.go` | `src/tests/queue_session.rs` | **1/2 ported (2026-12-26)** — `TestQueueMessageRejectsCancelledSubmission` (steer + follow-up subtests; the nil-attachments path needs no PENDING #6). `TestQueueMessageUsesSessionSnapshot` still BLOCKED, but only on the app-side attachment wiring now: `messages.Attachment` landed (Step 2) and `Session::attached_files_snapshot` landed (PENDING #5, 2026-12-26) — the queue surface still carries no attachments parameter |
 | `generated_file_test.go` | — | pending (artifacts, PENDING #2) |
 | `model_state_test.go` | `src/tests/model_state.rs` | **ported (3/3, 2026-12-26)** — `TestAppModelStateSwitching`, `TestAppModelStateRejectedSwitch` (plain + `ErrUnsupported` errors), `TestAppModelStateConcurrentReaders` (persistence + model-picker readers) |
 | `skills_fork_test.go` | — | pending (PENDING #2/#6) |
@@ -504,3 +510,23 @@ Gate green 2026-12-26 (`cargo test --offline -p ruagent-app` + `cargo clippy --o
   acknowledged (Attachment = qw-a2; rest of the messages package + consumer
   signatures = `glm-c1`). Ledgers: app.md PENDING #6/#-test-map updated,
   tui.md module map + test ledger + third-round note updated.
+- 2026-12-26: PENDING #5 (`qw-a2` worktree, base `b5bae1d`) — session
+  attached-file methods landed in `crates/runtime/src/session/mod.rs` next to
+  `add_attached_file`: `remove_attached_file` (Go `session.go:1620-1631`,
+  removes preserving order, reports presence; `false` for empty/absent incl.
+  the `slices.Index < 0` case), `attached_files_snapshot` (`1633-1639`,
+  independent clone) and `with_attached_files` (Go `WithAttachedFiles` Opt,
+  `2043-2051`, delegates to `add_attached_file` so empty/relative/dupes drop
+  and order preserves). Tests in `session/tests.rs`: 9 ports 1:1 from
+  `pkg/session/session_options_test.go` — `TestAddAttachedFile` 4/4 subtests,
+  `TestRemoveAttachedFile` 4/4 subtests, `TestWithAttachedFiles` →
+  `with_attached_files_seeds_and_drops_invalid`; former
+  `attached_files_absolute_and_deduped` folded into the 1:1 set (subsumed).
+  Temp-dir absolute paths mirror Go `filepath.Join(t.TempDir(), …)` via a
+  `temp_abs` helper (paths never touched on disk). `session/tests.rs` 43 → 51
+  tests; suite 383 passed / 0 failed; clippy `-D warnings` clean. Docs:
+  app.md PENDING #5 → LANDED + `TestQueueMessageUsesSessionSnapshot`
+  test-map line (now blocked only on app-side attachment wiring — queue
+  surface carries no attachments parameter), runtime.md Session test parity
+  gains the `session_options_test.go` attached-file row (file's other funcs
+  out of slice scope). READY sent to `mgr-a`.

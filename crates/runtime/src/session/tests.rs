@@ -1,5 +1,6 @@
 //! Ports of `pkg/session/{session,truncate,add_message_tool_result_cap,
-//! get_messages_tool_truncation,last_message_content}_test.go`.
+//! get_messages_tool_truncation,last_message_content}_test.go` plus the
+//! attached-file tests of `session_options_test.go`.
 
 use super::*;
 use crate::agent::Agent;
@@ -1231,20 +1232,125 @@ fn session_json_roundtrip_uses_go_keys() {
     assert_eq!(back.title, "t");
 }
 
+// --- attached files: ports of `pkg/session/session_options_test.go`
+// (`TestAddAttachedFile`, `TestRemoveAttachedFile`, `TestWithAttachedFiles`).
+//
+// Go builds its absolute paths with `filepath.Join(t.TempDir(), ...)`;
+// `temp_abs` mirrors that with a real temp dir (the paths are never touched
+// on disk — the session logic only inspects the strings). Subsumes the former
+// `attached_files_absolute_and_deduped` edge test.
+
+fn temp_abs(rel: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(rel);
+    (dir, path.to_str().unwrap().to_string())
+}
+
 #[test]
-fn attached_files_absolute_and_deduped() {
+fn add_attached_file_deduplicates_and_preserves_order() {
+    // Go `TestAddAttachedFile` subtest "deduplicates and preserves order".
+    let (_keep_foo, foo) = temp_abs("abs/foo.go");
+    let (_keep_bar, bar) = temp_abs("abs/bar.go");
     let mut s = Session::new();
-    s.add_attached_file("relative.txt");
+    s.add_attached_file(&foo);
+    s.add_attached_file(&bar);
+    s.add_attached_file(&foo); // duplicate
+    assert_eq!(s.attached_files_snapshot(), vec![foo, bar]);
+}
+
+#[test]
+fn add_attached_file_ignores_empty_paths() {
+    // Go `TestAddAttachedFile` subtest "ignores empty paths".
+    let mut s = Session::new();
     s.add_attached_file("");
-    // filepath.IsAbs semantics differ per OS, as in Go.
-    let abs = if cfg!(windows) {
-        r"C:\abs\a.txt"
-    } else {
-        "/abs/a.txt"
-    };
-    s.add_attached_file(abs);
-    s.add_attached_file(abs);
-    assert_eq!(s.attached_files, vec![abs]);
+    assert!(s.attached_files_snapshot().is_empty());
+}
+
+#[test]
+fn add_attached_file_ignores_non_absolute_paths() {
+    // Go `TestAddAttachedFile` subtest "ignores non-absolute paths" — these
+    // stay non-absolute on every OS (Go `filepath.IsAbs`).
+    let mut s = Session::new();
+    s.add_attached_file("foo.go");
+    s.add_attached_file("./bar.go");
+    s.add_attached_file("../baz.go");
+    assert!(s.attached_files_snapshot().is_empty());
+}
+
+#[test]
+fn add_attached_file_snapshot_is_independent() {
+    // Go `TestAddAttachedFile` subtest "snapshot is independent of session
+    // storage".
+    let (_keep, foo) = temp_abs("abs/foo.go");
+    let mut s = Session::new();
+    s.add_attached_file(&foo);
+    let mut snap = s.attached_files_snapshot();
+    assert_eq!(snap.len(), 1);
+    snap[0] = "mutated".to_string();
+    assert_eq!(s.attached_files_snapshot(), vec![foo]);
+}
+
+#[test]
+fn remove_attached_file_reports_presence() {
+    // Go `TestRemoveAttachedFile` subtest "removes and reports presence".
+    let (_keep_foo, foo) = temp_abs("foo.go");
+    let (_keep_bar, bar) = temp_abs("bar.go");
+    let (_keep_baz, baz) = temp_abs("baz.go");
+    let mut s = Session::new();
+    s.add_attached_file(&foo);
+    s.add_attached_file(&bar);
+    s.add_attached_file(&baz);
+    assert!(s.remove_attached_file(&bar));
+    assert_eq!(s.attached_files_snapshot(), vec![foo, baz]);
+}
+
+#[test]
+fn remove_attached_file_reports_absent_paths() {
+    // Go `TestRemoveAttachedFile` subtest "reports absent paths".
+    let (_keep_foo, foo) = temp_abs("foo.go");
+    let (_keep_other, other) = temp_abs("other.go");
+    let mut s = Session::new();
+    s.add_attached_file(&foo);
+    assert!(!s.remove_attached_file(&other));
+    assert!(!s.remove_attached_file(""));
+    assert_eq!(s.attached_files_snapshot(), vec![foo]);
+}
+
+#[test]
+fn remove_attached_file_no_op_on_empty_list() {
+    // Go `TestRemoveAttachedFile` subtest "no-op on empty list".
+    let (_keep, foo) = temp_abs("foo.go");
+    let mut s = Session::new();
+    assert!(!s.remove_attached_file(&foo));
+    assert!(s.attached_files_snapshot().is_empty());
+}
+
+#[test]
+fn remove_attached_file_can_be_re_attached() {
+    // Go `TestRemoveAttachedFile` subtest "file can be re-attached after
+    // removal".
+    let (_keep, foo) = temp_abs("foo.go");
+    let mut s = Session::new();
+    s.add_attached_file(&foo);
+    assert!(s.remove_attached_file(&foo));
+    s.add_attached_file(&foo);
+    assert_eq!(s.attached_files_snapshot(), vec![foo]);
+}
+
+#[test]
+fn with_attached_files_seeds_and_drops_invalid() {
+    // Go `TestWithAttachedFiles`: `New(WithAttachedFiles([]string{foo, "",
+    // "relative/path.go", bar, foo}))` → `[foo, bar]`.
+    let (_keep_foo, foo) = temp_abs("abs/foo.go");
+    let (_keep_bar, bar) = temp_abs("abs/bar.go");
+    let s = Session::new().with_attached_files([
+        foo.as_str(),
+        "",
+        "relative/path.go",
+        bar.as_str(),
+        foo.as_str(),
+    ]);
+    assert_eq!(s.attached_files_snapshot(), vec![foo, bar]);
 }
 
 // Go covers SetAgentModelOverride / ModelStateSnapshot / ReplaceModelState
