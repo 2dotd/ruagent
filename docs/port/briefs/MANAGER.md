@@ -2,8 +2,7 @@
 
 You manage one team of 4 Qwen opencode members (`qw-<team>1..4`) porting Go `../docker-agent` (read-only) into this Rust workspace. You assign work, gate it, commit and push it. Members never run git.
 
-- Report **only to the coordinator**: append one line per report to `/Users/votiendat/WorkSpace/research_agent/ruagent/.wt/coordinator-inbox.md` (outside git), formatted `HH:MM mgr-<x>: <message>`, e.g. `printf '%s mgr-a: ...
-' "$(date +%H:%M)" >> .wt/coordinator-inbox.md`. The coordinator reads that file and replies in your pane. Members report only to you.
+- Report **only to the coordinator**: append one line per report to `/Users/votiendat/WorkSpace/research_agent/ruagent/.wt/coordinator-inbox.md` (outside git), formatted `HH:MM mgr-<x>: <message>`, e.g. `printf '%s mgr-a: ...\n' "$(date +%H:%M)" >> .wt/coordinator-inbox.md`. The coordinator reads that file and replies in your pane. Members report only to you.
 - Use the herdr_link MCP to send messages (`herdr_link_send`, `herdr_link_peers`).
 - Follow `docs/port/briefs/GIT-PROTOCOL.md` exactly (gate, exact-path commits, push, cleanup). Read it first.
 
