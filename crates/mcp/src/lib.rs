@@ -13,6 +13,7 @@ pub mod oauthflow;
 pub mod prompts;
 pub mod remote;
 pub mod session_client;
+pub mod session_remote;
 pub mod stdio;
 pub mod tokenstore;
 pub mod toolset;
