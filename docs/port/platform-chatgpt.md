@@ -11,16 +11,19 @@ Reference (read-only): `../docker-agent/pkg/chatgpt/`.
 
 | Go file (pkg/chatgpt) | Rust module (`crates/platform/src/chatgpt/`) | Status |
 |---|---|---|
-| `chatgpt.go` | `mod.rs`, `store.rs`, `claims.rs`, `error.rs`, `browser.rs` | production ported; tests pending (see below) |
-| `token.go` | `token.rs` | production ported; tests partial |
+| `chatgpt.go` | `mod.rs`, `store.rs`, `claims.rs`, `error.rs`, `browser.rs` | production ported; tests done (see below) |
+| `token.go` | `token.rs` | production ported; tests done (see below) |
 | `login.go` | `login.rs` | production ported; **all 23 Go tests ported 1:1** |
 | `lock.go`, `lock_unix.go`, `lock_windows.go` | `lock.rs` | production ported (Go `lock_js.go` wasm no-op not applicable) |
 | `seams_test.go` (test seams, 0 test funcs) | `seams.rs`, `test_support.rs` | helpers only |
 
-Slice state (push 1 — login slice): login tests are complete (37 Rust tests
-for the 23 Go `login_test.go` funcs + all their subtests). `chatgpt_test.go`
-(25 funcs) + `lock_process_test.go` (`TestCredentialFileLockAcrossProcesses`)
-are being ported next into the `store`/`token`/`lock` test mods.
+Slice state: login slice complete (37 Rust tests for the 23 Go
+`login_test.go` funcs + all their subtests). The `chatgpt_test.go` slice is
+complete too — all 25 Go funcs ported by team D (qw-d2, batches 1–4) into
+the `store`/`token` test mods; the canonical per-test ledger lives in
+`docs/port/platform.md` (§ "Tests: `chatgpt` ledger"). Still unported from
+this package: `lock_process_test.go`
+(`TestCredentialFileLockAcrossProcesses`).
 
 ## Dependencies
 
@@ -60,31 +63,19 @@ Rust (`chatgpt::login::tests`): 37 `#[test]`.
 | `TestStartLogin_SanitizesAndBoundsUntrustedCallbackError` | `start_login_sanitizes_and_bounds_untrusted_callback_error` |
 | `TestStartLoginSnapshotsAfterCancelledLogoutRollsBack` | `start_login_snapshots_after_cancelled_logout_rolls_back` |
 
-## Test mapping: `chatgpt_test.go` (partial — in progress)
+## Test mapping: `chatgpt_test.go` (complete — all 25 funcs ported)
 
-| Go test | Rust test(s) |
-|---|---|
-| `TestParseClaims` | `claims::tests::parse_claims_extracts_openai_metadata` |
-| `TestAccountIDFromToken` | `claims::tests::account_id_extracted_from_access_token` |
-| `TestCredentialsStoreRoundTrip` | `store::tests::credentials_json_round_trip` |
-| `TestExpiryFromToken` | `token::tests::expiry_from_token_prefers_expires_in` |
-| `TestCredentialsExpired` | `store::tests::credentials_expired_rules` |
-| (no Go counterpart) | `claims::tests::malformed_inputs_yield_zero_claims`, `token::tests::apply_claims_id_token_wins_and_keeps_existing`, `store::tests::fingerprint_matches_rules`, `error::tests::*` (3), `browser::tests::*` (3), `lock::tests::*` (5) |
-
-Remaining Go funcs (25 in `chatgpt_test.go` + `TestCredentialFileLockAcrossProcesses`
-in `lock_process_test.go`) still to port: token refresh/logout/CAS family,
-`TestLoadCorruptFile`, `TestHasCredentialsFile`, `TestLogoutContext_*`,
-`TestLogoutRestoresGenerationWhenRemovalFails`,
-`TestRefreshedLoginGenerationAllowsPreviouslyUnknownIdentity`,
-`TestRefreshDoesNotReplaceNewLogin`, `TestAccessToken_*`,
-`TestCredentialStorageUnavailableUnderTestsWithoutOverride`,
-`TestAcquireStoreFileLock_PlatformBehavior`,
-`TestCredentialFileLockAcrossProcesses`.
+The canonical 1:1 Go→Rust mapping (per-test status, port notes) lives in
+`docs/port/platform.md`, section "Tests: `chatgpt` ledger
+(`chatgpt_test.go`, 25 funcs)". Ported by team D (qw-d2) in 4 batches;
+Rust-side extras with no Go counterpart are listed there too. The only
+remaining unported test in this package is `lock_process_test.go`
+(`TestCredentialFileLockAcrossProcesses`).
 
 ## Verification
 
 ```
-cd .wt/qw-e2
-cargo test -p ruagent-platform                                   # 234 passed, 0 failed (55 chatgpt filter incl. 1 environment::chatgpt)
+cd .wt/qw-d2
+cargo test -p ruagent-platform                                   # 366 passed, 0 failed (82 chatgpt filter incl. 1 environment::chatgpt)
 cargo clippy -p ruagent-platform --all-targets --no-deps -- -D warnings   # exit 0
 ```

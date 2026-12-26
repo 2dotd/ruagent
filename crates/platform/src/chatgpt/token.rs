@@ -560,4 +560,151 @@ mod tests {
         );
         assert!(!has_credentials_file());
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn access_token_cross_process_replacement_during_refresh_does_not_clobber() {
+        // Go TestAccessToken_CrossProcessReplacementDuringRefreshDoesNotClobber:
+        // a second process replaces the file with Account B while this
+        // process's HTTP refresh is in flight; the completed refresh must
+        // not overwrite the replacement.
+        use std::sync::Arc;
+
+        use super::super::claims::{chatgpt_claims, make_jwt};
+        use super::super::seams;
+        use super::super::test_support::{
+            save_with_file_lock_for_tests, Gate, IssuerResponse, IssuerServer, SeamStack, TempCreds,
+        };
+
+        let refreshed_a = make_jwt(&chatgpt_claims("acc_A", "plus"));
+        let gate = Arc::new(Gate::new());
+        let issued = refreshed_a.clone();
+        let handler_gate = Arc::clone(&gate);
+        let server = IssuerServer::start(Arc::new(move |_request, stream| {
+            handler_gate.entered();
+            assert!(handler_gate.wait_release(stream), "gate released");
+            IssuerResponse {
+                status: 200,
+                body: serde_json::json!({
+                    "access_token": issued,
+                    "refresh_token": "refresh-A-2",
+                    "expires_in": 3600,
+                })
+                .to_string(),
+            }
+        }));
+
+        let creds = TempCreds::new().await;
+        let mut stack = SeamStack::default();
+        stack.push(seams::set_auth_base_url_for_tests(&server.uri()));
+
+        creds
+            .write(&Credentials {
+                access_token: "expired-A".into(),
+                refresh_token: "refresh-A-1".into(),
+                account_id: "acc_A".into(),
+                email: "alice@example.com".into(),
+                expires_at: Some(Utc::now() - ChronoDuration::minutes(1)),
+                ..Default::default()
+            })
+            .await;
+
+        let refresh = tokio::spawn(async { access_token(&Context::background()).await });
+        gate.wait_entered();
+
+        // Simulate a second process replacing the file with Account B.
+        save_with_file_lock_for_tests(&Credentials {
+            access_token: "access-B".into(),
+            refresh_token: "refresh-B".into(),
+            account_id: "acc_B".into(),
+            email: "bob@example.com".into(),
+            expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
+            ..Default::default()
+        })
+        .await;
+
+        gate.release();
+        refresh
+            .await
+            .expect("refresh task")
+            .expect("refresh ok");
+
+        let stored = super::super::store::load().await.expect("load stored");
+        assert_eq!(
+            stored.access_token, "access-B",
+            "stale refresh must not overwrite Account B"
+        );
+        assert_eq!(stored.email, "bob@example.com");
+    }
+
+    #[tokio::test]
+    async fn access_token_caller_cancel_after_exchange_still_persists_rotated_refresh_token() {
+        // Go TestAccessToken_CallerCancelAfterExchangeStillPersistsRotatedRefreshToken:
+        // cancelling the caller between the token exchange and the persist
+        // must not discard the server-issued rotated refresh token.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        use super::super::claims::{chatgpt_claims, make_jwt};
+        use super::super::seams;
+        use super::super::test_support::{IssuerResponse, IssuerServer, SeamStack, TempCreds};
+
+        let new_access = make_jwt(&chatgpt_claims("acc_A", "plus"));
+        let issued = new_access.clone();
+        let server = IssuerServer::start(Arc::new(move |_request, _stream| IssuerResponse {
+            status: 200,
+            body: serde_json::json!({
+                "access_token": issued,
+                "refresh_token": "rotated-refresh-2",
+                "expires_in": 3600,
+            })
+            .to_string(),
+        }));
+
+        let creds = TempCreds::new().await;
+        let mut stack = SeamStack::default();
+        stack.push(seams::set_auth_base_url_for_tests(&server.uri()));
+
+        creds
+            .write(&Credentials {
+                access_token: "expired".into(),
+                refresh_token: "old-refresh-1".into(),
+                login_id: "login-gen-1".into(),
+                account_id: "acc_A".into(),
+                email: "alice@example.com".into(),
+                expires_at: Some(Utc::now() - ChronoDuration::minutes(1)),
+                ..Default::default()
+            })
+            .await;
+
+        // Deterministically cancel caller ctx after refreshCredentials
+        // decoded the rotated token and immediately before the persist.
+        let ctx = Context::background();
+        let hook_ctx = ctx.clone();
+        let hook_called = Arc::new(AtomicBool::new(false));
+        let called = Arc::clone(&hook_called);
+        stack.push(seams::set_on_before_persist_refresh(Arc::new(move || {
+            called.store(true, Ordering::SeqCst);
+            hook_ctx.cancel.cancel();
+        })));
+
+        let token = access_token(&ctx)
+            .await
+            .expect("refresh succeeds despite caller cancel");
+        assert!(
+            hook_called.load(Ordering::SeqCst),
+            "test must deterministically cancel between exchange and persist"
+        );
+        assert!(ctx.is_cancelled());
+        assert_eq!(token, new_access);
+
+        let stored = super::super::store::load().await.expect("load stored");
+        assert_eq!(
+            stored.refresh_token, "rotated-refresh-2",
+            "rotated refresh token must be persisted even if caller cancelled after exchange"
+        );
+        assert_eq!(
+            stored.login_id, "login-gen-1",
+            "refresh must preserve LoginID generation"
+        );
+    }
 }

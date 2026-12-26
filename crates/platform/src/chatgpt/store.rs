@@ -1015,4 +1015,553 @@ mod tests {
             "in-flight refresh must not resurrect credentials after logout"
         );
     }
+
+    #[tokio::test]
+    async fn logout_if_matches_rejects_replacement_account() {
+        // Go TestLogoutIfMatchesContext subtest "rejects deleting replacement account".
+        use super::super::error::is_credentials_changed;
+        use super::super::test_support::TempCreds;
+
+        let creds = TempCreds::new().await;
+        creds
+            .write(&Credentials {
+                access_token: "access-A".into(),
+                account_id: "acc_A".into(),
+                email: "alice@example.com".into(),
+                expires_at: Some(Utc::now() + Duration::hours(1)),
+                ..Default::default()
+            })
+            .await;
+
+        let (_, fp_a) = load_snapshot_with_fingerprint().await;
+
+        // Another process signs in as Account B before confirmation executes.
+        creds
+            .write(&Credentials {
+                access_token: "access-B".into(),
+                account_id: "acc_B".into(),
+                email: "bob@example.com".into(),
+                expires_at: Some(Utc::now() + Duration::hours(1)),
+                ..Default::default()
+            })
+            .await;
+
+        let err = logout_if_matches_context(&Context::background(), Some(&fp_a))
+            .await
+            .expect_err("replacement account must be refused");
+        assert!(is_credentials_changed(&err), "{err}");
+
+        let stored = load().await.expect("load");
+        assert_eq!(stored.email, "bob@example.com");
+    }
+
+    #[tokio::test]
+    async fn logout_if_matches_corrupt_confirmation_rules() {
+        // Go TestLogoutIfMatchesContext subtest "removes matching corrupt
+        // file and rejects replacement after corrupt confirmation".
+        use super::super::error::is_credentials_changed;
+        use super::super::test_support::TempCreds;
+
+        let creds = TempCreds::new().await;
+        std::fs::write(&creds.path, b"{corrupt").expect("write corrupt file");
+
+        let (snapshot_err, fp_corrupt) = load_snapshot_with_fingerprint().await;
+        assert!(snapshot_err.is_err(), "corrupt file does not load");
+        assert!(fp_corrupt.exists);
+        assert!(!fp_corrupt.unreadable);
+        assert!(!fp_corrupt.digest.is_empty());
+
+        // Replacing the corrupt file with a valid login must be refused.
+        creds
+            .write(&Credentials {
+                access_token: "fresh-valid".into(),
+                account_id: "acc_B".into(),
+                email: "bob@example.com".into(),
+                expires_at: Some(Utc::now() + Duration::hours(1)),
+                ..Default::default()
+            })
+            .await;
+
+        let err = logout_if_matches_context(&Context::background(), Some(&fp_corrupt))
+            .await
+            .expect_err("replacement after corrupt confirmation must be refused");
+        assert!(is_credentials_changed(&err), "{err}");
+        assert!(logged_in().await);
+
+        // Confirming an unchanged corrupt file removes it cleanly.
+        std::fs::write(&creds.path, b"{corrupt-2").expect("write corrupt file 2");
+        let (_, fp_corrupt2) = load_snapshot_with_fingerprint().await;
+        let removed = logout_if_matches_context(&Context::background(), Some(&fp_corrupt2))
+            .await
+            .expect("unchanged corrupt file removes cleanly");
+        assert!(removed);
+        assert!(!has_credentials_file());
+    }
+
+    #[tokio::test]
+    async fn logout_if_matches_rejects_stale_same_account_relogin() {
+        // Go TestLogoutIfMatchesContext subtest "rejects stale confirmation
+        // after a new login to the same account".
+        use super::super::error::is_credentials_changed;
+        use super::super::test_support::{save_with_file_lock_for_tests, TempCreds};
+
+        let creds = TempCreds::new().await;
+        creds
+            .write(&Credentials {
+                access_token: "old".into(),
+                account_id: "acc_A".into(),
+                email: "alice@example.com".into(),
+                login_id: "first".into(),
+                ..Default::default()
+            })
+            .await;
+        let (_, fingerprint) = load_snapshot_with_fingerprint().await;
+
+        // A fresh login generation for the same account invalidates the
+        // stale confirmation.
+        save_with_file_lock_for_tests(&Credentials {
+            access_token: "new".into(),
+            account_id: "acc_A".into(),
+            email: "alice@example.com".into(),
+            login_id: "second".into(),
+            ..Default::default()
+        })
+        .await;
+
+        let err = logout_if_matches_context(&Context::background(), Some(&fingerprint))
+            .await
+            .expect_err("stale confirmation must be refused");
+        assert!(is_credentials_changed(&err), "{err}");
+        let stored = load().await.expect("load");
+        assert_eq!(stored.login_id, "second");
+    }
+
+    #[tokio::test]
+    async fn logout_if_matches_legacy_change_requires_fresh_confirmation() {
+        // Go TestLogoutIfMatchesContext subtest "requires fresh confirmation
+        // after same-account legacy credentials change".
+        use super::super::error::is_credentials_changed;
+        use super::super::test_support::{save_with_file_lock_for_tests, TempCreds};
+
+        let creds = TempCreds::new().await;
+        creds
+            .write(&Credentials {
+                access_token: "old".into(),
+                account_id: "acc_A".into(),
+                email: "alice@example.com".into(),
+                ..Default::default()
+            })
+            .await;
+        let (_, expected) = load_snapshot_with_fingerprint().await;
+
+        save_with_file_lock_for_tests(&Credentials {
+            access_token: "replacement".into(),
+            account_id: "acc_A".into(),
+            email: "alice@example.com".into(),
+            ..Default::default()
+        })
+        .await;
+        let err = logout_if_matches_context(&Context::background(), Some(&expected))
+            .await
+            .expect_err("legacy credentials changed under the same account");
+        assert!(is_credentials_changed(&err), "{err}");
+
+        let (_, current) = load_snapshot_with_fingerprint().await;
+        let removed = logout_if_matches_context(&Context::background(), Some(&current))
+            .await
+            .expect("fresh confirmation removes");
+        assert!(removed);
+    }
+
+    #[tokio::test]
+    async fn logout_if_matches_allows_same_account_refresh() {
+        // Go TestLogoutIfMatchesContext subtest "allows removal after
+        // same-account token refresh".
+        use super::super::test_support::TempCreds;
+
+        let creds = TempCreds::new().await;
+        creds
+            .write(&Credentials {
+                access_token: "access-A-1".into(),
+                account_id: "acc_A".into(),
+                login_id: "first".into(),
+                email: "alice@example.com".into(),
+                expires_at: Some(Utc::now() + Duration::minutes(1)),
+                ..Default::default()
+            })
+            .await;
+
+        let (_, fp_a) = load_snapshot_with_fingerprint().await;
+
+        // Routine token refresh for the same account updates access token.
+        creds
+            .write(&Credentials {
+                access_token: "access-A-2".into(),
+                account_id: "acc_A".into(),
+                login_id: "first".into(),
+                email: "alice@example.com".into(),
+                expires_at: Some(Utc::now() + Duration::hours(1)),
+                ..Default::default()
+            })
+            .await;
+
+        let removed = logout_if_matches_context(&Context::background(), Some(&fp_a))
+            .await
+            .expect("same-account refresh still removes");
+        assert!(removed);
+        assert!(!logged_in().await);
+    }
+
+    #[tokio::test]
+    async fn logout_if_matches_email_fallback_and_enrichment() {
+        // Go TestLogoutIfMatchesContext subtest "allows same-account refresh
+        // without AccountID via email fallback and enriches missing
+        // AccountID".
+        use super::super::error::is_credentials_changed;
+        use super::super::test_support::TempCreds;
+
+        let creds = TempCreds::new().await;
+        creds
+            .write(&Credentials {
+                access_token: "access-1".into(),
+                login_id: "same-login".into(),
+                email: "Alice@Example.com".into(),
+                expires_at: Some(Utc::now() + Duration::minutes(1)),
+                ..Default::default()
+            })
+            .await;
+
+        let (_, fp_alice) = load_snapshot_with_fingerprint().await;
+        assert!(fp_alice.account_id.is_empty());
+
+        // Different account without AccountID must be refused.
+        creds
+            .write(&Credentials {
+                access_token: "access-bob".into(),
+                login_id: "same-login".into(),
+                email: "bob@example.com".into(),
+                expires_at: Some(Utc::now() + Duration::hours(1)),
+                ..Default::default()
+            })
+            .await;
+        let err = logout_if_matches_context(&Context::background(), Some(&fp_alice))
+            .await
+            .expect_err("different account without AccountID");
+        assert!(is_credentials_changed(&err), "{err}");
+
+        // Different email with a new AccountID must be refused.
+        creds
+            .write(&Credentials {
+                access_token: "access-bob-id".into(),
+                login_id: "same-login".into(),
+                account_id: "acc_bob".into(),
+                email: "bob@example.com".into(),
+                expires_at: Some(Utc::now() + Duration::hours(1)),
+                ..Default::default()
+            })
+            .await;
+        let err = logout_if_matches_context(&Context::background(), Some(&fp_alice))
+            .await
+            .expect_err("different email with AccountID");
+        assert!(is_credentials_changed(&err), "{err}");
+
+        // Refresh that populates a previously missing AccountID for the same
+        // email (case-insensitive) must be allowed.
+        creds
+            .write(&Credentials {
+                access_token: "access-enriched".into(),
+                login_id: "same-login".into(),
+                account_id: "acc_alice".into(),
+                email: "alice@example.com".into(),
+                expires_at: Some(Utc::now() + Duration::hours(1)),
+                ..Default::default()
+            })
+            .await;
+        let removed = logout_if_matches_context(&Context::background(), Some(&fp_alice))
+            .await
+            .expect("enriched same-email refresh allowed");
+        assert!(removed);
+        assert!(!logged_in().await);
+
+        // Same email with a conflicting AccountID or a dropped AccountID
+        // must be refused.
+        creds
+            .write(&Credentials {
+                access_token: "access-id-1".into(),
+                login_id: "same-login".into(),
+                account_id: "acc_workspace_1".into(),
+                email: "alice@example.com".into(),
+                expires_at: Some(Utc::now() + Duration::hours(1)),
+                ..Default::default()
+            })
+            .await;
+        let (_, fp_with_id) = load_snapshot_with_fingerprint().await;
+
+        creds
+            .write(&Credentials {
+                access_token: "access-id-2".into(),
+                login_id: "same-login".into(),
+                account_id: "acc_workspace_2".into(),
+                email: "alice@example.com".into(),
+                expires_at: Some(Utc::now() + Duration::hours(1)),
+                ..Default::default()
+            })
+            .await;
+        let err = logout_if_matches_context(&Context::background(), Some(&fp_with_id))
+            .await
+            .expect_err("conflicting AccountID");
+        assert!(is_credentials_changed(&err), "{err}");
+
+        creds
+            .write(&Credentials {
+                access_token: "access-no-id".into(),
+                login_id: "same-login".into(),
+                email: "alice@example.com".into(),
+                expires_at: Some(Utc::now() + Duration::hours(1)),
+                ..Default::default()
+            })
+            .await;
+        let err = logout_if_matches_context(&Context::background(), Some(&fp_with_id))
+            .await
+            .expect_err("dropped AccountID");
+        assert!(is_credentials_changed(&err), "{err}");
+
+        // Same email (case-insensitive) with empty AccountID on both sides
+        // succeeds.
+        creds
+            .write(&Credentials {
+                access_token: "access-2".into(),
+                login_id: "same-login".into(),
+                email: "alice@example.com".into(),
+                expires_at: Some(Utc::now() + Duration::hours(1)),
+                ..Default::default()
+            })
+            .await;
+        let removed = logout_if_matches_context(&Context::background(), Some(&fp_alice))
+            .await
+            .expect("email fallback removes");
+        assert!(removed);
+        assert!(!logged_in().await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn logout_if_matches_cancels_while_file_lock_held_externally() {
+        // Go TestLogoutIfMatchesContext subtest "cancels promptly while file
+        // lock is held externally".
+        use super::super::error::is_cancelled;
+        use super::super::lock;
+        use super::super::test_support::{os_file_lock_available, TempCreds};
+
+        if !os_file_lock_available() {
+            // Go requireOSFileLock: skip when the OS lock is unavailable.
+            return;
+        }
+
+        let creds = TempCreds::new().await;
+        creds
+            .write(&Credentials {
+                access_token: "access-A".into(),
+                account_id: "acc_A".into(),
+                email: "alice@example.com".into(),
+                expires_at: Some(Utc::now() + Duration::hours(1)),
+                ..Default::default()
+            })
+            .await;
+        let (_, fp_a) = load_snapshot_with_fingerprint().await;
+
+        let external = lock::try_acquire_file_lock(&lock::lock_path_for(&creds.path))
+            .expect("external lock");
+
+        let ctx = Context::background();
+        let task_ctx = ctx.clone();
+        let done = tokio::spawn(async move {
+            logout_if_matches_context(&task_ctx, Some(&fp_a)).await
+        });
+        ctx.cancel.cancel();
+
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), done)
+            .await
+            .expect("LogoutIfMatchesContext must respect cancellation while waiting on file lock")
+            .expect("logout task panicked")
+            .expect_err("cancelled logout");
+        assert!(is_cancelled(&err), "{err}");
+        assert!(logged_in().await, "cancelled logout must leave credentials intact");
+        drop(external);
+    }
+
+    /// Go TestLogoutIfMatchesContext subtest "unreadable file directory and
+    /// symlinks fail closed" (the `unreadable.matches(unreadable)` rules
+    /// check lives in `fingerprint_matches_rules`; this is the file-system
+    /// half, unix-only like Go's `GOOS != "windows"` branch).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn logout_if_matches_unreadable_paths_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::super::error::is_credentials_changed;
+        use super::super::test_support::TempCreds;
+
+        let creds = TempCreds::new().await;
+
+        // Directory at credentials path fails closed on every OS.
+        std::fs::create_dir(&creds.path).expect("mkdir at credentials path");
+        let (snapshot_err, fp_dir) = load_snapshot_with_fingerprint().await;
+        assert!(snapshot_err.is_err());
+        assert!(fp_dir.exists);
+        assert!(fp_dir.unreadable);
+
+        let err = logout_if_matches_context(&Context::background(), Some(&fp_dir))
+            .await
+            .expect_err("directory fingerprint fails closed");
+        assert!(is_credentials_changed(&err), "{err}");
+        assert!(
+            has_credentials_file(),
+            "directory must remain intact when fingerprint fails closed"
+        );
+        std::fs::remove_dir(&creds.path).expect("remove directory");
+
+        // Permission-denied regular file fails closed (skipped as root,
+        // where mode 0o000 would not deny reads).
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::write(&creds.path, b"secret").expect("write secret");
+            std::fs::set_permissions(&creds.path, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+
+            let (snapshot_err, fp_perm) = load_snapshot_with_fingerprint().await;
+            assert!(snapshot_err.is_err());
+            assert!(fp_perm.exists);
+            assert!(fp_perm.unreadable);
+            // Restore readability now (Go registers this as t.Cleanup
+            // before asserting) so a failure cannot strand a 0o000 file.
+            std::fs::set_permissions(&creds.path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 600");
+
+            let err = logout_if_matches_context(&Context::background(), Some(&fp_perm))
+                .await
+                .expect_err("permission-denied file fails closed");
+            assert!(is_credentials_changed(&err), "{err}");
+            assert!(has_credentials_file());
+            std::fs::remove_file(&creds.path).expect("remove secret");
+        }
+
+        // Dangling symlink fails closed.
+        let scratch = tempfile::TempDir::new().expect("scratch dir");
+        let missing = scratch.path().join("missing");
+        std::os::unix::fs::symlink(&missing, &creds.path).expect("dangling symlink");
+        let (snapshot_err, fp_dangling) = load_snapshot_with_fingerprint().await;
+        assert!(snapshot_err.is_err());
+        assert!(fp_dangling.exists);
+        assert!(fp_dangling.unreadable);
+
+        let err = logout_if_matches_context(&Context::background(), Some(&fp_dangling))
+            .await
+            .expect_err("dangling symlink fails closed");
+        assert!(is_credentials_changed(&err), "{err}");
+        assert!(has_credentials_file());
+        std::fs::remove_file(&creds.path).expect("remove symlink");
+
+        // Readable symlink also fails closed instead of following the link.
+        let target = scratch.path().join("real-auth.json");
+        std::fs::write(&target, br#"{"access_token":"tok"}"#).expect("write target");
+        std::os::unix::fs::symlink(&target, &creds.path).expect("readable symlink");
+        let (snapshot_err, fp_link) = load_snapshot_with_fingerprint().await;
+        assert!(snapshot_err.is_err());
+        assert!(fp_link.exists);
+        assert!(fp_link.unreadable);
+
+        let err = logout_if_matches_context(&Context::background(), Some(&fp_link))
+            .await
+            .expect_err("readable symlink fails closed");
+        assert!(is_credentials_changed(&err), "{err}");
+        assert!(has_credentials_file());
+    }
+
+    #[tokio::test]
+    async fn logout_if_matches_cancel_after_generation_write() {
+        // Go TestLogoutIfMatchesContext subtest "cancel after generation
+        // write preserves credentials while post-unlink cancel preserves
+        // removal".
+        use super::super::error::is_cancelled;
+        use super::super::seams;
+        use super::super::test_support::TempCreds;
+
+        let creds = TempCreds::new().await;
+        write_logout_generation(&creds.path, "prior-generation")
+            .await
+            .expect("write generation");
+        creds
+            .write(&Credentials {
+                access_token: "keep-if-cancelled".into(),
+                account_id: "acc_A".into(),
+                email: "alice@example.com".into(),
+                expires_at: Some(Utc::now() + Duration::hours(1)),
+                ..Default::default()
+            })
+            .await;
+        let (_, fp_a) = load_snapshot_with_fingerprint().await;
+
+        // Ordering 1: cancel after the generation write and before the
+        // unlink — credentials and generation must survive.
+        let ctx = Context::background();
+        let hook_token = ctx.cancel.clone();
+        let hook_restore = seams::set_on_before_remove_credentials(std::sync::Arc::new(move || {
+            hook_token.cancel();
+        }));
+
+        let err = logout_if_matches_context(&ctx, Some(&fp_a))
+            .await
+            .expect_err("cancel before unlink must fail");
+        hook_restore(); // Go: onBeforeRemoveCredentials = nil
+        assert!(is_cancelled(&err), "{err}");
+        assert!(
+            logged_in().await,
+            "cancellation before unlink must leave credentials intact"
+        );
+        let generation = read_logout_generation(&creds.path)
+            .await
+            .expect("read generation");
+        assert_eq!(generation, "prior-generation", "generation must roll back");
+
+        // Ordering 2: unlink completes before cancel -> returns Ok(true).
+        let ctx2 = Context::background();
+        let removed = logout_if_matches_context(&ctx2, Some(&fp_a))
+            .await
+            .expect("logout completes before cancel");
+        ctx2.cancel.cancel();
+        assert!(removed);
+        assert!(!logged_in().await);
+    }
+
+    #[tokio::test]
+    async fn logout_restores_generation_when_removal_fails() {
+        // Go TestLogoutRestoresGenerationWhenRemovalFails: a failed unlink
+        // (non-empty directory at the credentials path) must restore the
+        // previous sign-out generation.
+        use super::super::test_support::TempCreds;
+
+        let creds = TempCreds::new().await;
+        write_logout_generation(&creds.path, "prior-generation")
+            .await
+            .expect("write generation");
+
+        // A non-empty directory makes unlink fail.
+        std::fs::create_dir(&creds.path).expect("mkdir at credentials path");
+        std::fs::write(creds.path.join("child"), b"keep").expect("write child");
+
+        let err = logout_context(&Context::background())
+            .await
+            .expect_err("unlink fails on a non-empty directory");
+        assert!(
+            err.to_string().contains("failed to remove ChatGPT credentials"),
+            "{err}"
+        );
+
+        let generation = read_logout_generation(&creds.path)
+            .await
+            .expect("read generation");
+        assert_eq!(
+            generation, "prior-generation",
+            "failed removal must restore the previous generation"
+        );
+    }
 }
