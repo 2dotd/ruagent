@@ -24,7 +24,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | acp-go-sdk `extensions.go` | `sdk::extensions` | done (13 tests) |
 | acp-go-sdk `agent_gen.go` (agent-side dispatch), `client_gen.go` (client side) | `sdk::agent`, `sdk::client` | done (9 + 2 tests) |
 | `agent.go`, `run.go`, `registry.go` | `agent`, `run`, `registry` | todo |
-| `authentication.go`, `commands.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `list.go`, `outcome.go`, `replay.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tracing.go`, `usage.go` | one module per file, same names | todo |
+| `authentication.go`, `commands.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `list.go`, `replay.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tracing.go`, `usage.go` | one module per file, same names | todo |
 | `content.go` (pure resource-link helpers only) | `content` | done (5 tests) — `buildUserContent`/audio/prompt assembly pending |
 | `mcp.go` (pure validation helpers only) | `mcp` | done (9 tests) — MCP process/session lifecycle (`prepareClientMCP`, generations, toolset wiring) pending |
 | `filesystem.go` (pure path functions only) | `filesystem` | done (10 tests) — `FilesystemToolset` agent/session layer + tool wiring pending |
@@ -32,6 +32,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | `message_ids.go` | `message_ids` | done (7 tests) |
 | `pathcase_caseinsensitive.go`, `pathcase_unix.go` | `pathcase` | done (2 tests) |
 | `resume.go` (pure `validateResumeWorkingDir` only) | `resume` | done (11 tests) — session/agent reconnect (`reconnectRegisteredSession`, `reserveReconnect`, `discardClientMCP`) pending |
+| `outcome.go` (pure prompt-outcome helper only) | `outcome` | done (15 tests) — `Prompt` wiring pending |
 
 ## Patterns
 
@@ -771,7 +772,54 @@ Display (`No such file or directory (os error 2)`) — message prefixes are
 exact, OS-error suffixes differ. `os.SameFile` compares volume serial + file
 index on non-unix platforms; canonicalize equality is the portable stand-in.
 
-pkg/acp totals so far: **47 tests** (`tool_name` 3 + `message_ids` 7 +
-`pathcase` 2 + `filesystem` 10 + `content` 5 + `mcp` 9 + `resume` 11), passing under
-`cargo test --offline -p ruagent-acp` (80 SDK + 47 `pkg/acp` = 127);
+### `src/outcome.rs` — `pkg/acp/outcome.go` (pure prompt-outcome helper) — 15 tests (`outcome_tests.rs`)
+
+The `Prompt` wiring (observing runtime events during a prompt and mapping
+`result()` onto the wire response) stays pending with the agent/session layer.
+The whole file ports 1:1:
+
+| Go (outcome.go) | Rust |
+| --- | --- |
+| `sessionNotFound` (12-14) | `session_not_found` — code `-32002`, message "Resource not found", data `{sessionId, error: "session <sid> not found"}` |
+| `promptOutcome` (16-21) | `PromptOutcome` (`session_id`, `finish_reason`, `stream_reason`, `fatal`) + `new` |
+| `observe` (23-50) | `observe` — MessageAdded / StreamStopped / Error / BudgetExceeded, session-scoped |
+| `result` (52-73) | `result` — `Result<StopReason, RequestError>` |
+| `runtimePromptError` (75-77) | `runtime_prompt_error` — `RequestError::internal_error` with `{sessionId, runtimeCode, error}` |
+
+Port notes: Go's `runtime.SessionScoped` interface check becomes a match on
+the four event variants carrying `session_id` (exactly the Go types that
+implement `SessionScoped` and are handled by the switch — Rust `Event` has no
+`SessionScoped` trait); an `Error` event with `session_id == ""` (unscoped
+`runtime.Error`) never matches a real session, mirroring Go's
+`Error` vs `ErrorForSession`. Go `chat.FinishReason` (string type, zero `""`)
+maps to `Option<FinishReason>` (`None` ↔ `""`): MessageAdded assigns
+unconditionally (an assistant message without a finish reason clears the
+previous one), StreamStopped overrides only when `Some`. Fatal error codes:
+the runtime port already carries `model_error`, `rate_limited`,
+`context_exceeded`, `tool_failed`, `hook_blocked`, `loop_detected`
+(`runtime::runtime::event`) plus `request_too_large`, `media_too_large`
+(`runtime::runtime::loop_steps`); `structured_output_failed` and
+`routing_failed` are local constants here (missing from the runtime port).
+Tests: the pure table portions of Go `TestPromptOutcomeFallbackAndFatalCodes`
+port 1:1 (finish-reason fallback table Length/Refusal/empty/future,
+fatal-codes-stay-fatal-after-recoverable table — the 9 codes the Go table
+lists, budget root-fatal vs child-ignored); the other 12 tests are additive
+(stream-reason normal/canceled/max_iterations/error-reasons cases,
+cancellation wins over fatal, fatal vs partial assistant message in both
+orders, StreamStopped finish-reason override vs keep, non-assistant
+MessageAdded ignored, other-session StreamStopped ignored, other-session and
+unscoped Error ignored, named fatal codes incl. `routing_failed`, recoverable
+diagnostics then normal stop → end_turn, `session_not_found` exact). The
+ledger's `outcome_test.go` rows stay pending — they run through Prompt
+integration. Deviations: `result()` returns `Result<StopReason,
+RequestError>` (Go `(StopReason, error)`; the error arm is always the
+`*acp.RequestError` Go returns); StopReason comes from the `types_gen`
+constructor fns (`StopReason::max_tokens()` etc.) vs Go's string constants;
+`ruagent-runtime` added to `crates/acp/Cargo.toml` (internal path dep, no new
+packages).
+
+pkg/acp totals so far: **62 tests** (`tool_name` 3 + `message_ids` 7 +
+`pathcase` 2 + `filesystem` 10 + `content` 5 + `mcp` 9 + `resume` 11 +
+`outcome` 15), passing under
+`cargo test --offline -p ruagent-acp` (80 SDK + 62 `pkg/acp` = 142);
 `cargo clippy --all-targets --no-deps -- -D warnings` clean.

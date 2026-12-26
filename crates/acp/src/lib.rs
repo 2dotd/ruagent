@@ -6,6 +6,7 @@ pub mod content;
 pub mod filesystem;
 pub mod mcp;
 pub mod message_ids;
+pub mod outcome;
 pub mod pathcase;
 pub mod resume;
 pub mod sdk;
