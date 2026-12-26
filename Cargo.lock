@@ -3506,6 +3506,7 @@ dependencies = [
  "fs4",
  "futures",
  "hex",
+ "httpdate",
  "image",
  "libc",
  "opentelemetry",
