@@ -31,7 +31,7 @@ use ruagent_core::{Context, Error, Result};
 
 use crate::config::{environment, ModelConfig};
 use crate::modelsdev::{self, Id};
-use crate::provider::contracts::{Config, ModelProvider};
+use crate::provider::contracts::{Config, ModelProvider, RebuildProviderFn};
 use crate::provider::options::{self, Opt};
 use crate::provider::rulebased::matcher::Matcher;
 
@@ -320,6 +320,12 @@ impl ModelProvider for Client {
     /// Go `BaseConfig`.
     fn base_config(&self) -> &Config {
         &self.config
+    }
+
+    /// Go: the embedded `base.Config` supplies `SetProviderRebuilder`
+    /// (contracts.go), so the router keeps the factory snapshot rebuilder.
+    fn set_provider_rebuilder(&mut self, rebuild: RebuildProviderFn) {
+        self.config.rebuild_provider = Some(rebuild);
     }
 
     fn as_any(&self) -> &dyn Any {

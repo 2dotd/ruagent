@@ -12,7 +12,7 @@ Size: ~27k Go source lines, ~50k Go test lines (211 test files). Porting happens
 | `provider/base` (`Config` alias, desktop-token message) | `provider` (`NO_DESKTOP_TOKEN_ERROR_MESSAGE`); `Config` lives in `provider::contracts` | 1 | partial: no `provider::base` module; gateway/opencode pending |
 | `provider/catalog` + `providers.json` | `ruagent_platform::catalog` (re-exported as `provider::catalog`) | 1 | ported |
 | `provider/providerutil` (`GetProviderOpt*`, sampling keys, `MergeExtraBody`) | `provider::providerutil` | 1 | ported |
-| `provider/factory.go`, `defaults.go`, `provider.go` (`Registry`, `Factory`, `applyProviderDefaults`, `resolveProviderType`) | `provider::factory`, `provider::defaults`, `provider` | 1 | ported (router branch → wave 4) |
+| `provider/factory.go`, `defaults.go`, `provider.go` (`Registry`, `Factory`, `applyProviderDefaults`, `resolveProviderType`) | `provider::factory`, `provider::defaults`, `provider` | 1 | ported (router branch wired in qw-b3: `copyRoutedModels`, `resolveRoutedModel`, bypass propagation, rebuilder snapshot — see "router factory wiring" below; instrument wrapper still pending) |
 | `provider/context_window.go` (`ValidateContextWindow`, `ValidateContextWindowCap`) | `provider::context_window` | 1 | ported (qw-a1): validation only, no mutation. Cap (:45-77) uses `modelsdev::Store` + `modelinfo::vertex_models_dev_provider` (ported to `ruagent_platform::modelinfo::vertex` from `pkg/modelinfo/vertex.go`) + `environment::{expand, refs}`. `provider/context_window_test.go` (5 tests) is factory-construction integration — D until the `Registry::New` pipeline lands (cap validation itself is ported) |
 | `provider/oaistream` (stream adapter, message conversion, merge, error-body middleware, error wrap, reasoning replay) | `provider::oaistream::{types,adapter,messages,middleware,wrap,reasoning_replay}` | 2 | ported (wave 3, ru-memory-model). Document attachments go through the `DocumentConverter` seam; default `DropDocuments` until `pkg/attachment` lands in platform |
 | `provider/openai` Chat Completions path (`client.go`, `headers.go`, `auth.go`, `sampling_opts.go`, `service_tier.go`, `claude_structured_output.go`, `schema.go`) | `provider::openai::{client,headers,schema}` | 2 | ported (wave 3). Gemini-via-OpenAI `reasoning_effort` pending (needs `modelinfo` thinking levels) |
@@ -29,7 +29,7 @@ Size: ~27k Go source lines, ~50k Go test lines (211 test files). Porting happens
 | `provider/providers` (`NewDefaultRegistry`, `DefaultFactories`) | `provider::providers` | 3 | ported for openai/openai_chatcompletions/openai_responses/anthropic/dmr/amazon-bedrock; google added as its client lands |
 | `pkg/chat/provider_message.go` (`VisibleContentHash`, `AttachProviderState`, `ReplayableProviderState`, `HasOwnRawContent`, `ActiveToolLoopStart`) | `provider::provider_state` | 3 | ported here (core is frozen for this agent); see Deviation 20 |
 | `providerutil/prefill.go` (`FinalAssistantPrefill`) | `provider::providerutil::final_assistant_prefill` | 3 | ported |
-| `provider/rulebased` (`matcher.go`, `client.go`) | `provider::rulebased::{matcher,client}` | 4 | ported (qw-b4): BM25 matcher + rule-based router client. Rust-only serving seam: `RoutedStream::serving_model` replaces the Go `contracts.ServingStream` type assertion (core has no stream metadata trait; runtime does not port serving attribution yet — see `runtime/fallback.rs`). Router wiring in `factory.go` still pending (factory returns a typed error for `routing:` today); `clone.go`, `context_window.go`, `instrument.go` not started |
+| `provider/rulebased` (`matcher.go`, `client.go`) | `provider::rulebased::{matcher,client}` | 4 | ported (qw-b4): BM25 matcher + rule-based router client. Rust-only serving seam: `RoutedStream::serving_model` replaces the Go `contracts.ServingStream` type assertion (core has no stream metadata trait; runtime does not port serving attribution yet — see `runtime/fallback.rs`). Factory wiring landed in qw-b3 (see "router factory wiring" below; `rulebased::Client` gained the `set_provider_rebuilder` override Go gets from its embedded `base.Config`); `clone.go`, `context_window.go` (router-level clamp test rows), `instrument.go` not started |
 | `pkg/modelsgateway` (`normalize.go`, `discovery.go`) + `provider/base/gateway.go` | `provider::modelsgateway::{normalize,gateway,discovery}` | 4 | ported (qw-b4): normalize (IDs → provider/model refs, catalog filtering), the gateway client wrapper (auth token, auth-retry middleware, X-Cagent-* request layer, base-URL join) and discovery (`/v1/models` listing). `relay/` deferred (see section 5) |
 | `httpclient` (client builder, SSE filter, SSRF guard, desktop transport, egress, session ID) | `ruagent_platform::httpclient::{sse,session}` | 1 | SSE decoder + middleware chain (with `Context`) + SDK-equivalent retry ported; `ContextWithSessionID`/`SessionIDFromContext` added in wave 3; SSRF/egress/desktop deferred |
 | `modelinfo` (name predicates, attachment caps, support resolution) | `ruagent_platform::modelinfo` | 1 | predicates + `ModelCapabilities`/`resolve_caps`/support resolution ported; `is_claude` (nil-store name form) and `supports_deferred_tools` (OpenAI/ChatGPT branch) added in wave 3. Round 2: `claude.rs` adds `LookupClaude5`, `RejectsTokenThinking`, `RejectsSampling`, `SupportsAdaptiveThinking`, `SupportsFullThinkingDisplay`, the Anthropic branch of `SupportsDeferredTools`, `DefaultAnthropicContextLimit`. Round 3 (qw-d2): `thinking_levels.rs` ports `SupportedThinkingLevels`/`ThinkingLevelMap`/`ProviderFamily`/`AnthropicTopEfforts`/`OpenAITopEfforts`/`GeminiTopEfforts` (+ drops-minimal predicates); `mod.rs` adds `GeminiGeneration`, `UsesThinkingLevel`, `HasGoogleQualifier` and fixes `is_date_only` to Go `time.Parse(time.DateOnly)` fidelity (rejects `2026-02-30`, day 0, leap-aware month lengths) |
@@ -101,7 +101,7 @@ In the order of the ru-memory-model brief:
 4. Models gateway (`base/gateway.go`, `pkg/modelsgateway`): **ported** (qw-b4) — `normalize`, the gateway client wrapper (`base/gateway.go`), and `discovery` (`ListModels`); `pkg/modelsgateway/relay` (a `net/http` handler) is **deferred**: it belongs in crates/serve or crates/server once an HTTP server framework and a consumer exist. ChatGPT subscription auth (`pkg/chatgpt`, `chatgpt.go`): pending; typed errors at construction.
 5. OpenCode session and Docker Desktop token: pending.
 
-Also pending: Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), rerank on the OpenAI client (embeddings ported in qw-b2; rerank needs `pkg/rag/prompts/rerank.go`, out of model scope), request/response debug logging with redaction (`attachment.RedactRequest`, `response_logging.go`), other providers (gemini, vertexai, dmr; bedrock fully ported in qw-b3), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), factory wiring for the rule-based router (module itself ported; the factory returns a typed error for `routing:` today) and instrument wrapper.
+Also pending: Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), rerank on the OpenAI client (embeddings ported in qw-b2; rerank needs `pkg/rag/prompts/rerank.go`, out of model scope), request/response debug logging with redaction (`attachment.RedactRequest`, `response_logging.go`), other providers (gemini, vertexai, dmr; bedrock fully ported in qw-b3), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), `clone.go` for the rule-based router, and instrument wrapper.
 
 ## 6. Test ledger
 
@@ -150,7 +150,7 @@ Counts (round 2): `cargo test -p ruagent-model` ? 346 passed (anthropic 101, pro
 | catalog/catalog_test.go, catalog/providers_test.go, catalog_test.go, catalog_defaults_test.go, canonical_provider_test.go | provider::catalog::tests::* | ported |
 | providerutil/*_test.go (provider_opts, extra_body) | provider::providerutil::tests::* | ported (prefill/rerank deferred) |
 | provider_defaults_test.go, model_defaults_test.go, resolve_test.go, factory_test.go (non-router rows), factory_env_test.go, custom_provider_test.go | provider::defaults::tests::*, provider::factory::tests::* | ported subset; see file headers for row mapping |
-| router_*/clone_*/context_window/instrument/gateway/message_merge_live | — | wave 4 |
+| router_factory_test.go, router_context_window_test.go (wiring rows), factory_test.go routing rows | provider::factory::tests::* | ported in qw-b3 (see "router factory wiring" below); clone_* tests still wave 4 (clone.go pending), context_window wire-clamp rows adapted, instrument/gateway/message_merge_live pending |
 
 ### openai (Chat Completions client) ? `openai::client::tests`, `openai::headers::tests`
 | Go | Rust | Status |
@@ -312,6 +312,54 @@ Deviation: Go prefixes every SDK-call error with `failed to create batch embeddi
 | serving_test.go TestServingModel: inner serving stream / nil stream | — | skipped: the Rust core has no `ServingStream` seam for a leaf to override, and `MessageStream` cannot be nil |
 | client_race_test.go TestServingModel_ConcurrentRoutes (100 concurrent tasks) | client::tests::test_serving_model_concurrent_routes | ported |
 | — | client::tests::test_new_client_propagates_auxiliary_max_tokens | new (Go routeOpts filtering has no direct test) |
+
+### router factory wiring (qw-b3)
+
+`provider/factory.go` routing branch (`NewWithModels` :38-69, `copyRoutedModels` :74-93,
+`createRuleBasedRouter` :95-97, `resolveRoutedModel` :99-115) → `provider::factory`.
+Production: `Registry::new_with_models` routing branch validates declarations
+(`validate_context_window` + `validate_context_window_cap` when a catalogue option is
+present), snapshots referenced definitions (`copy_routed_models`), propagates
+`bypass_models_gateway` to the subtree, builds the router via
+`rulebased::client::new_client` with the `resolve_routed_model` factory, and attaches the
+rebuilder with the snapshot (`attach_rebuilder` now takes
+`Option<HashMap<String, ModelConfig>>`; direct providers keep `None`).
+`rulebased::Client` gained a `set_provider_rebuilder` override — Go gets the setter from
+its embedded `base.Config` (contracts.go:61), the Rust client had only the trait no-op.
+
+| Go | Rust | Status |
+|---|---|---|
+| router_factory_test.go TestResolveRoutedModel_NamedReference | factory::tests::resolve_routed_model_named_reference | ported (leaf factory receives the named config's provider/model; Go asserts the captured `*ModelConfig`, Rust asserts the captured clone) |
+| router_factory_test.go TestResolveRoutedModel_InlineSpec | factory::tests::resolve_routed_model_inline_spec | ported |
+| router_factory_test.go TestResolveRoutedModel_InvalidInlineSpec | factory::tests::resolve_routed_model_invalid_inline_spec | ported (error text `invalid model spec "no-slash-here": expected 'provider/model' format or a model reference` matches Go `fmt.Errorf`) |
+| router_factory_test.go TestResolveRoutedModel_RecursiveRoutingRejected | factory::tests::resolve_routed_model_recursive_routing_rejected | ported (`model "router-as-target" has routing rules and cannot be used as a routing target`) |
+| router_factory_test.go TestResolveRoutedModel_FactoryErrorPropagated_NamedRef | factory::tests::resolve_routed_model_factory_error_propagated_named_ref | ported (Go `errors.Is` sentinel → Rust substring assert on the propagated `Error::Provider`) |
+| router_factory_test.go TestResolveRoutedModel_FactoryErrorPropagated_Inline | factory::tests::resolve_routed_model_factory_error_propagated_inline | ported |
+| router_factory_test.go TestResolveRoutedModel_OptionsForwarded | factory::tests::resolve_routed_model_options_forwarded | ported (captured `ModelOptions.max_tokens() == 2048`) |
+| factory_test.go TestNewWithModels_BypassModelsGatewayRouting (2 subcases) | factory::tests::bypass_models_gateway_routing | ported (both rows in one loop; leaf factory called twice per row — fallback + routed target; gateway `""` when bypass, else the set gateway) |
+| router_context_window_test.go TestRouterContextWindowClampsOnlyFallback (2 subcases: inline/named fallback) | factory::tests::router_context_window_clamps_only_fallback | **adapted, wiring-level**: Go drives the clamped `max_tokens` (window−1024) through a real OpenAI-compatible endpoint and re-runs the 3×3 matrix on `Clone(p)`. Rust asserts the declarations each child is constructed with (fallback 8192/32768, target 16384, same-endpoint None/32768) plus non-mutation of `cfg`/`models`. Skipped: wire-level clamp (openai client behavior, covered by `openai/client/tests.rs`) and the Clone loop (`clone.go` pending) |
+| router_context_window_test.go TestRouterFallbackContextWindowDefaults (3 rows) | factory::tests::router_fallback_context_window_defaults | ported (no declaration → inline fallback + provider-def `context_size` 4096; DMR engine override → injected fallback keeps window 8192 + model `context_size` 8192; catalogue display identity → cap check passes against `dmr/catalogue-name` 8192 and the fallback keeps `display_model`). Go `modelsdev.NewDatabaseStore(Database{…})` → Rust in-memory `Store::new().with_model(…)` |
+| — (extra wiring test, no Go counterpart) | factory::tests::router_rebuild_uses_models_snapshot | new: router rebuilds through the captured models snapshot; caller-state added after construction never leaks into the rebuilder |
+
+Deviations (router factory wiring):
+
+1. **Copy semantics**: Go's `copyModelConfig` round-trips the YAML map and can fail
+   (`copying routed model %q: %w`); Rust `ModelConfig::clone` is already deep, so
+   `copy_routed_models`/`resolve_routed_model` have no copy-error path.
+2. **Environment traits**: Go passes one `environment.Provider` everywhere; the model
+   crate keeps a local mirror trait until ru-config adopts `ruagent_platform::environment`
+   (see `config.rs`). `PlatformEnv` adapts the mirror to the platform trait for the
+   `validate_context_window_cap` call only.
+3. **Error variants**: Go returns `ValidateContextWindow(Cap)` errors unwrapped; Rust maps
+   them to `Error::Config` (message text unchanged). `resolveRoutedModel` errors are
+   `Error::Provider`, then wrapped by `rulebased::new_client` exactly as Go wraps
+   (`creating fallback provider …` / `creating provider for routing rule …`).
+4. **Leaf-boundary validation**: Go's `createDirectProvider` re-validates context windows
+   per leaf (factory.go:124-133); the Rust `create_direct_provider` does not yet (pre-existing
+   gap, unchanged by this slice). Router-boundary validation matches Go.
+5. **Rebuilder storage**: needed the `rulebased::Client::set_provider_rebuilder` override
+   (one method, parity with Go's embedded `base.Config`); without it the trait no-op would
+   silently drop the router's snapshot rebuilder.
 
 ### modelsgateway (qw-b4, round 3)
 
