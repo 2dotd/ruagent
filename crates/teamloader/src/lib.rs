@@ -25,6 +25,7 @@
 pub mod cache;
 pub mod diff;
 pub mod expander;
+mod external;
 pub mod filter;
 pub mod instructions;
 pub mod load;

@@ -72,7 +72,9 @@ async fn cyclic_handoffs_are_rejected_with_a_clear_error() {
 }
 
 #[tokio::test]
-async fn external_agent_reference_is_not_supported_yet() {
+async fn external_agent_reference_without_resolver_is_rejected() {
+    // External refs load on demand (external.rs); without a source resolver
+    // the load fails with the resolver-missing error (teamloader.go:1341).
     let yaml = format!(
         "{PROVIDERS}agents:
   root:
@@ -81,8 +83,12 @@ async fn external_agent_reference_is_not_supported_yet() {
     sub_agents: [docker/some-agent]
 "
     );
-    let err = load_yaml(&yaml).await.err().unwrap().to_string();
-    assert!(err.contains("external agent references are not supported yet"), "{err}");
+    let err = load_yaml(&yaml).await.err().unwrap();
+    let chain = format!("{err:#}");
+    assert!(
+        chain.contains("external agent references need a source resolver"),
+        "{chain}"
+    );
 }
 
 #[tokio::test]

@@ -10,9 +10,10 @@
 //!
 //! Not ported yet: features below fail loudly with `… is not supported yet`
 //! instead of loading a team that silently behaves differently from Go:
-//! evaluators (:424-435), external agent references in `sub_agents`/
-//! `handoffs` (OCI/URL, Go `resolveAgentRefs`), and the skills toolset half
-//! of `agentToolOptions` (:886). Agents are
+//! evaluators (:424-435) and the skills toolset half of `agentToolOptions`
+//! (:886). `harness` agents (:503-508) and external agent references
+//! (OCI/URL in `sub_agents`/`handoffs`/`force_handoff`, Go
+//! `resolveAgentRefs`, see `external.rs`) are ported. Agents are
 //! immutable in Rust, so they are built children-first; a cycle through
 //! `sub_agents`/`handoffs` is rejected (Go wires them after construction).
 
@@ -21,7 +22,9 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context as _};
 use ruagent_config::latest::{AgentConfig, Config, HarnessConfig};
-use ruagent_configload::config::{auto_model_config, DynSource, RuntimeConfig};
+use ruagent_configload::config::{
+    auto_model_config, is_external_reference, DynSource, RuntimeConfig,
+};
 use ruagent_core::provider::Provider;
 use ruagent_core::Context;
 use ruagent_model::provider::factory::Registry;
@@ -30,6 +33,7 @@ use ruagent_runtime::team::Team;
 use ruagent_tools::permissions::Checker;
 
 use crate::cache::build_agent_cache;
+use crate::external::ExternalResolver;
 use crate::loader::{
     compaction_threshold_for_agent, config_name_from_source, get_compaction_model_for_agent,
     get_fallback_models_for_agent, get_models_for_agent, get_title_model_for_agent,
@@ -59,9 +63,37 @@ pub async fn load_with_config(
     let dmr_fallback_selectors =
         resolve_models(ctx, &mut prepared, &load_opts, &auto, None).await?;
 
-    let cfg = prepared.cfg;
+    let mut cfg = prepared.cfg;
     let mut run_config = prepared.run_config;
     reject_unsupported(&cfg)?;
+
+    // Go renames the imported default agent after the load (`agent.WithName`
+    // in resolveAgentRefs, teamloader.go:1300); Rust agents are immutable, so
+    // `external.rs` sets `rename_default_agent` and the rename happens here
+    // at build time. The renamed agent moves to the front of the agent list
+    // so `Team::default_agent` ("root" else first, team.go:116) still
+    // selects it once the original name is gone.
+    let rename_default = load_opts.rename_default_agent.as_deref().map(|target| {
+        let default_name = cfg
+            .agents
+            .0
+            .iter()
+            .find(|a| a.name == "root")
+            .or_else(|| cfg.agents.0.first())
+            .map(|a| a.name.clone())
+            .unwrap_or_default();
+        (default_name, target.to_string())
+    });
+    if let Some((orig, target)) = &rename_default {
+        if !orig.is_empty() && orig != target {
+            if let Some(pos) = cfg.agents.0.iter().position(|a| a.name == *orig) {
+                if pos != 0 {
+                    let agent = cfg.agents.0.remove(pos);
+                    cfg.agents.0.insert(0, agent);
+                }
+            }
+        }
+    }
 
     let registry = load_opts.provider_registry.clone().unwrap_or_else(Registry::empty);
     // Make model definitions available to toolset creators (Go :437-442).
@@ -84,7 +116,15 @@ pub async fn load_with_config(
     let mut builders: BTreeMap<String, AgentBuilder> = BTreeMap::new();
     for agent_cfg in cfg.agents.0.iter() {
         let instruction = expander.expand(ctx, &agent_cfg.instruction, &HashMap::new()).await;
-        let mut b = Agent::builder(&agent_cfg.name, instruction)
+        // The default-agent rename (external imports only) applies to the
+        // built agent; `builders` stays keyed by the configured name so refs
+        // inside the imported config still resolve — Go's pointer-rename
+        // semantics.
+        let built_name = match &rename_default {
+            Some((orig, target)) if orig == &agent_cfg.name => target.clone(),
+            _ => agent_cfg.name.clone(),
+        };
+        let mut b = Agent::builder(&built_name, instruction)
             .with_description(expander.expand(ctx, &agent_cfg.description, &HashMap::new()).await)
             .with_welcome_message(
                 expander.expand(ctx, &agent_cfg.welcome_message, &HashMap::new()).await,
@@ -206,7 +246,17 @@ pub async fn load_with_config(
         builders.insert(agent_cfg.name.clone(), b);
     }
 
-    let agents = link_agents(&cfg, builders)?;
+    // External refs load before the parents are built (Rust agents are
+    // immutable, so a reference must exist first); Go's wiring loop resolves
+    // them in the same file order (teamloader.go:606-656).
+    let mut external = ExternalResolver::default();
+    external
+        .preload(ctx, &cfg, &run_config, &load_opts)
+        .await?;
+    let mut agents = link_agents(&cfg, builders, &external)?;
+    // Go appends external agents to the team's `agents` slice after the
+    // locally-defined ones (teamloader.go:620-648).
+    agents.extend(external.take_appended());
 
     let agent_default_models = cfg
         .agents
@@ -264,9 +314,12 @@ fn reject_unsupported(cfg: &Config) -> anyhow::Result<()> {
         let refs = a.sub_agents.iter().chain(a.handoffs.iter());
         let refs = refs.chain((!a.force_handoff.is_empty()).then_some(&a.force_handoff));
         for r in refs {
-            if !local.contains(r.as_str()) {
+            // External refs (OCI/URL) load on demand — see `external.rs`;
+            // configload validation already rejected unknown non-local refs
+            // and external-name/local collisions.
+            if !local.contains(r.as_str()) && !is_external_reference(r) {
                 bail!(
-                    "agent '{}': '{}' is not an agent in this file; external agent references are not supported yet in ruagent",
+                    "agent '{}': '{}' is not an agent in this file and not an external reference",
                     a.name,
                     r
                 );
@@ -288,10 +341,12 @@ fn reject_unsupported(cfg: &Config) -> anyhow::Result<()> {
 }
 
 /// Builds every agent after the agents it references (Go :606-656 wires them
-/// after construction; Rust agents are immutable once built).
+/// after construction; Rust agents are immutable once built). Externally
+/// loaded agents ([`ExternalResolver`]) are looked up by reference string.
 fn link_agents(
     cfg: &Config,
     mut builders: BTreeMap<String, AgentBuilder>,
+    external: &ExternalResolver,
 ) -> anyhow::Result<Vec<Arc<Agent>>> {
     let by_name: HashMap<&str, &AgentConfig> =
         cfg.agents.0.iter().map(|a| (a.name.as_str(), a)).collect();
@@ -302,6 +357,7 @@ fn link_agents(
         by_name: &HashMap<&str, &AgentConfig>,
         builders: &mut BTreeMap<String, AgentBuilder>,
         built: &mut HashMap<String, Arc<Agent>>,
+        external: &ExternalResolver,
         stack: &mut Vec<String>,
     ) -> anyhow::Result<Arc<Agent>> {
         if let Some(a) = built.get(name) {
@@ -317,14 +373,35 @@ fn link_agents(
         let cfg = by_name[name];
         stack.push(name.to_string());
         let mut resolve = |names: &[String]| -> anyhow::Result<Vec<Arc<Agent>>> {
-            names.iter().map(|n| visit(n, by_name, builders, built, stack)).collect()
+            // Locals build here; external refs were preloaded by
+            // `ExternalResolver::preload` (Go resolves them in its wiring
+            // loop). A ref that is neither is silently skipped like Go
+            // (configload validation rejects those before the load starts).
+            let mut out = Vec::with_capacity(names.len());
+            for n in names {
+                if built.contains_key(n.as_str()) || by_name.contains_key(n.as_str()) {
+                    out.push(visit(n, by_name, builders, built, external, stack)?);
+                } else if let Some(a) = external.lookup(n) {
+                    out.push(a);
+                }
+            }
+            Ok(out)
         };
         let subs = resolve(&cfg.sub_agents)?;
         let handoffs = resolve(&cfg.handoffs)?;
         let force = if cfg.force_handoff.is_empty() {
             None
         } else {
-            resolve(std::slice::from_ref(&cfg.force_handoff))?.pop()
+            // Go errors when the target does not resolve
+            // (teamloader.go:637-640).
+            match resolve(std::slice::from_ref(&cfg.force_handoff))?.pop() {
+                Some(target) => Some(target),
+                None => bail!(
+                    "agent '{}': force_handoff '{}' did not resolve to an agent",
+                    name,
+                    cfg.force_handoff
+                ),
+            }
         };
         stack.pop();
 
@@ -355,7 +432,7 @@ fn link_agents(
     let mut agents = Vec::with_capacity(cfg.agents.0.len());
     for a in cfg.agents.0.iter() {
         let mut stack = Vec::new();
-        agents.push(visit(&a.name, &by_name, &mut builders, &mut built, &mut stack)?);
+        agents.push(visit(&a.name, &by_name, &mut builders, &mut built, external, &mut stack)?);
     }
     Ok(agents)
 }
@@ -383,3 +460,6 @@ mod tests;
 #[cfg(test)]
 #[path = "load_harness_tests.rs"]
 mod harness_tests;
+#[cfg(test)]
+#[path = "load_external_tests.rs"]
+mod load_external_tests;

@@ -240,6 +240,14 @@ pub struct LoadOptions {
     pub(crate) model_opts: Vec<ModelOpt>,
     pub(crate) strict: bool,
     pub(crate) features: Vec<Feature>,
+    /// Internal per-load rename for the external-agent path only: build the
+    /// team's default agent (Go `Team.DefaultAgent`, team.go:116) under this
+    /// name instead of the configured one. Go applies the equivalent rename
+    /// after the load (`agent.WithName` in `resolveAgentRefs`,
+    /// teamloader.go:1300); Rust agents are immutable, so it happens at
+    /// build time. Set only by `external.rs::load_external_agent`; never
+    /// inherited (see [`inherit_options`]).
+    pub(crate) rename_default_agent: Option<String>,
 }
 
 impl LoadOptions {
@@ -265,6 +273,7 @@ impl LoadOptions {
             model_opts: Vec::new(),
             strict: false,
             features: Vec::new(),
+            rename_default_agent: None,
         }
     }
 
@@ -375,9 +384,9 @@ impl LoadOptions {
 /// options, strict mode and features. The caller's working directory, model
 /// overrides and prompt files are deliberately *not* inherited.
 ///
-/// Go keeps this unexported; the `Load` pipeline (same crate) will call it
-/// once the sibling gaps close — tests exercise it until then.
-#[allow(dead_code)]
+/// `rename_default_agent` is also not inherited: each external agent is
+/// renamed to its own reference's parsed name, set fresh by
+/// `external.rs::load_external_agent` on every recursive load.
 pub(crate) fn inherit_options(parent: &LoadOptions) -> LoadOptions {
     LoadOptions {
         working_dir: None,
@@ -394,6 +403,7 @@ pub(crate) fn inherit_options(parent: &LoadOptions) -> LoadOptions {
         model_opts: parent.model_opts.clone(),
         strict: parent.strict,
         features: parent.features.clone(),
+        rename_default_agent: None,
     }
 }
 
@@ -1520,10 +1530,9 @@ pub(crate) async fn dispose_created_tools(
 }
 
 /// Go `maxExternalDepth` (:1315): the maximum nesting depth for loading
-/// external agents. Staged: the consumer is `loadExternalAgent`
-/// (:1313-1356), blocked on the full `Load`.
-#[allow(dead_code)]
-const MAX_EXTERNAL_DEPTH: usize = 10;
+/// external agents. The consumer is `loadExternalAgent`
+/// (`external.rs`, ported from teamloader.go:1313-1356).
+pub(crate) const MAX_EXTERNAL_DEPTH: usize = 10;
 
 /// Go `externalDepthKey` (:1384): the unique context key type tracking
 /// external-agent loading depth. Go separates the key type from the `int`
@@ -1534,16 +1543,14 @@ const MAX_EXTERNAL_DEPTH: usize = 10;
 struct ExternalDepth(usize);
 
 /// Go `externalDepthFromContext` (:1386): the depth, 0 when unset.
-#[allow(dead_code)]
-fn external_depth_from_context(ctx: &Context) -> usize {
+pub(crate) fn external_depth_from_context(ctx: &Context) -> usize {
     ctx.value::<ExternalDepth>().map(|d| d.0).unwrap_or(0)
 }
 
 /// Go `contextWithExternalDepth` (:1393). A later value of the same type
 /// shadows the earlier one — the same key-shadowing `context.WithValue`
 /// gives (see [`Context::with_value`]).
-#[allow(dead_code)]
-fn context_with_external_depth(ctx: &Context, depth: usize) -> Context {
+pub(crate) fn context_with_external_depth(ctx: &Context, depth: usize) -> Context {
     ctx.with_value(ExternalDepth(depth))
 }
 
