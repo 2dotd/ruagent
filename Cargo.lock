@@ -3128,6 +3128,7 @@ dependencies = [
  "async-trait",
  "pretty_assertions",
  "ruagent-core",
+ "ruagent-runtime",
  "serde",
  "serde_json",
  "sha2",
