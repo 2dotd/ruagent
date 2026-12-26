@@ -16,7 +16,11 @@ You manage one team of 4 Qwen opencode members (`qw-<team>1..4`) porting Go `../
 2. **Every ~30 min:**
    - Check every member on disk (§3b, `find <paths> -mmin -30 -type f`) and run the cleanup (§3c).
    - Send the coordinator one short status report.
-3. **Push small and often:** one leaf module plus its Go tests per push. Never let a member pile up 10+ uncommitted files.
+3. **Delete test and build junk right after each gate or push, not just every 30 min.**
+   - Delete stale build output as in GIT-PROTOCOL §3c.
+   - Delete any temp dirs, caches or fixture output your members' tests created, e.g. `/tmp/<crate>-*`, `*.profraw`, or a stray `target/` inside a worktree.
+   - Run `df -h .` and tell the coordinator if free disk drops below 40 GB.
+4. **Push small and often:** one leaf module plus its Go tests per push. Never let a member pile up 10+ uncommitted files.
 
 ## What we learned about Qwen members (important)
 
