@@ -20,3 +20,7 @@ url = "2.5.9"
 [dev-dependencies]
 pretty_assertions.workspace = true
 tempfile.workspace = true
+# Schema-validation tests (port of the Go xeipuuv/gojsonschema tests).
+# 0.33 is the newest release whose MSRV (1.71) fits the workspace's 1.80;
+# 0.34+ requires 1.83/1.85.
+jsonschema = "0.33"
