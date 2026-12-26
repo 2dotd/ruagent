@@ -1450,6 +1450,7 @@ mod tests {
     use async_trait::async_trait;
     use ruagent_config::latest::{Agents, DeferConfig, ModelConfig, Toolset};
     use ruagent_config::types::Commands;
+    use ruagent_configload::config::requirements::UnsupportedError;
     use ruagent_configload::config::{new_bytes_source, EncryptedConfigSource, Source};
     use ruagent_core::tools::Tool;
     use ruagent_core::Context;
@@ -1895,6 +1896,32 @@ mod tests {
     const MINIMAL_YAML: &str =
         "agents:\n  root:\n    model: openai/gpt-4o\n    instruction: hello\n";
 
+    /// Go `strictYAML` (strict_test.go:19): a registered anthropic model, a
+    /// registered `think` toolset, an unregistered `shell` toolset, an
+    /// unregistered openai fallback model and hooks — one item of every kind
+    /// strict mode audits.
+    const STRICT_YAML: &str = r#"
+models:
+  main:
+    provider: anthropic
+    model: claude-sonnet-5-5
+agents:
+  root:
+    model: main
+    instruction: hi
+    toolsets:
+      - type: think
+      - type: shell
+    fallback:
+      models: [openai/gpt-4o]
+    hooks:
+      pre_tool_use:
+        - matcher: shell
+          hooks:
+            - type: command
+              command: echo
+"#;
+
     /// RuntimeConfig with a hermetic (empty) env provider, so `clone_config`
     /// never touches the real environment.
     fn test_runtime_config() -> RuntimeConfig {
@@ -2039,6 +2066,124 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("openai"), "{msg}");
         assert!(msg.contains("models.main"), "{msg}");
+    }
+
+    /// Go `TestLoadStrict_RejectsEverythingUnsupportedAtOnce` (strict_test.go:53).
+    ///
+    /// Adapted (A): Go drives the full `Load`; the `Requires` audit itself
+    /// runs at teamloader.go:347 — inside the ported `prepare_config` front
+    /// half — so the test drives `prepare_config` directly with `strictYAML`
+    /// and the two strict registries. The team build the rest of `Load` does
+    /// stays deferred. Go's `require.ErrorAs` becomes an anyhow downcast to
+    /// [`UnsupportedError`].
+    #[tokio::test]
+    async fn prepare_strict_rejects_everything_unsupported_at_once() {
+        let ctx = Context::background();
+        let source = new_bytes_source("agent.yaml", STRICT_YAML);
+        let opts = LoadOptions::new()
+            .with_strict(std::iter::empty())
+            .with_provider_registry(Some(anthropic_only_registry()))
+            .with_toolset_registry(think_only_toolset_registry());
+        let err = prepare_config(&ctx, &source, &test_runtime_config(), &opts)
+            .await
+            .err()
+            .expect("strict prepare rejects the unsupported items");
+        assert!(
+            err.downcast_ref::<UnsupportedError>().is_some(),
+            "audit error, got: {err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("provider \"openai\" at agents.root.fallback.models[0]"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("toolset type \"shell\" at agents.root.toolsets[1]"),
+            "{msg}"
+        );
+        assert!(msg.contains("feature \"hooks\" at agents.root.hooks"), "{msg}");
+        assert!(!msg.contains("\"anthropic\""), "{msg}");
+        assert!(!msg.contains("\"think\""), "{msg}");
+    }
+
+    /// Go `TestLoadStrict_PassesWhenEverythingIsEnabled` (strict_test.go:68).
+    ///
+    /// Adapted (A): the portable core is the audit passing — every declared
+    /// item is registered or enabled. Go's `team != nil` assertion is team
+    /// construction, which stays with the deferred full `Load`.
+    #[tokio::test]
+    async fn prepare_strict_passes_when_everything_is_enabled() {
+        let ctx = Context::background();
+        let source = new_bytes_source(
+            "agent.yaml",
+            r#"
+models:
+  main:
+    provider: anthropic
+    model: claude-sonnet-5-5
+agents:
+  root:
+    model: main
+    instruction: hi
+    toolsets:
+      - type: think
+    hooks:
+      pre_tool_use:
+        - matcher: shell
+          hooks:
+            - type: command
+              command: echo
+"#,
+        );
+        let opts = LoadOptions::new()
+            .with_strict([Feature::Hooks])
+            .with_provider_registry(Some(anthropic_only_registry()))
+            .with_toolset_registry(think_only_toolset_registry());
+        prepare_config(&ctx, &source, &test_runtime_config(), &opts)
+            .await
+            .expect("everything registered or enabled: audit passes");
+    }
+
+    /// Go `TestLoadStrict_UnsupportedProviderWinsOverMissingCredentials`
+    /// (strict_test.go:199).
+    ///
+    /// Adapted (A): Go's ordering guarantee — the audit (teamloader.go:347)
+    /// runs before `CheckRequiredEnvVars` (:410) — is structural here: the
+    /// audit lives in `prepare_config` and the credential check stays in the
+    /// deferred `Load` back half. Empty env (Go `NewEnvListProvider(nil)`) +
+    /// the anthropic-only registry: openai must surface as an
+    /// `UnsupportedError`, never a credentials error.
+    #[tokio::test]
+    async fn prepare_strict_unsupported_provider_wins_over_missing_credentials() {
+        let ctx = Context::background();
+        let source = new_bytes_source(
+            "agent.yaml",
+            r#"
+models:
+  main:
+    provider: openai
+    model: gpt-4o
+agents:
+  root:
+    model: main
+    instruction: hi
+"#,
+        );
+        let opts = LoadOptions::new()
+            .with_strict(std::iter::empty())
+            .with_provider_registry(Some(anthropic_only_registry()));
+        let err = prepare_config(&ctx, &source, &test_runtime_config(), &opts)
+            .await
+            .err()
+            .expect("strict prepare rejects openai");
+        assert!(
+            err.downcast_ref::<UnsupportedError>().is_some(),
+            "must be the audit error, not a credentials error: {err}"
+        );
+        assert!(
+            err.to_string().contains("provider \"openai\" at models.main"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -2312,6 +2457,53 @@ mod tests {
         assert!(!warnings.is_empty());
         assert!(
             warnings[0].contains("toolset does-not-exist failed"),
+            "{}",
+            warnings[0]
+        );
+    }
+
+    /// Go `TestLoadNonStrict_UnknownToolsetIsOnlyAWarning` (strict_test.go:94).
+    ///
+    /// Adapted (A): Go drives the full `Load` and drains the agent's
+    /// warnings; the message itself comes from the toolset registry
+    /// (`registry.go:51` "unknown toolset type: %s") and
+    /// `getToolsForAgent`'s continue-on-error branch (teamloader.go:975-980)
+    /// surfaces it as a warning — so the test drives `get_tools_for_agent`
+    /// directly with the same think-only registry and non-strict options.
+    #[tokio::test]
+    async fn get_tools_for_agent_unknown_toolset_is_only_a_warning() {
+        let ctx = Context::background();
+        let run_config = hermetic_run_config("");
+        let expander = EnvExpander::new(run_config.env_provider());
+        let agent = AgentConfig {
+            name: "root".into(),
+            model: "main".into(),
+            toolsets: vec![Toolset {
+                r#type: "shell".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let load_opts = LoadOptions::new()
+            .with_provider_registry(Some(anthropic_only_registry()))
+            .with_toolset_registry(think_only_toolset_registry());
+
+        let (got, warnings) = get_tools_for_agent(
+            &ctx,
+            &agent,
+            ".",
+            &run_config,
+            "test-config",
+            &load_opts,
+            &expander,
+        )
+        .await
+        .expect("non-strict load continues past the unknown toolset");
+
+        assert!(got.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("unknown toolset type: shell"),
             "{}",
             warnings[0]
         );
@@ -4182,13 +4374,23 @@ agents:
         )]))
     }
 
+    /// Go `strictTestOpts` (strict_test.go:41) toolset half: a registry with
+    /// only the `think` creator. Go wires the real `think.CreateToolSet`;
+    /// the strict audit only consults `Has`, and the creator never runs in
+    /// these tests, so the test-local stub stands in.
+    fn think_only_toolset_registry() -> Arc<dyn ToolsetRegistry> {
+        new_toolset_registry(HashMap::from([("think".to_string(), stub_creator())]))
+    }
+
     /// Go `TestLoadStrict_ResolvesAutoModelProvider` (strict_test.go:118).
     ///
     /// Adapted (A): Go drives the full `Load` with only OPENAI_API_KEY set so
     /// `auto` lands on openai, which the anthropic-only registry cannot
     /// serve. Here the fn is driven directly with the injected `auto_model`
-    /// closure (Go's own injection seam, teamloader.go:413) standing in for
-    /// `AutoModelConfig`, which configload has not landed yet.
+    /// closure (Go's own injection seam, teamloader.go:413 — Go wraps the
+    /// `AutoModelConfig` call in a `sync.OnceValue`; `auto_model_config` has
+    /// since landed in configload, and the seam stays a plain closure until
+    /// the `Load` call site wires it).
     #[test]
     fn check_resolved_models_rejects_auto_landing_on_unregistered_provider() {
         let cfg = cluster_cfg(
