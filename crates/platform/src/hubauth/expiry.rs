@@ -52,6 +52,29 @@ pub fn expiring_at(expires_at: DateTime<Utc>) -> bool {
     expires_at < now() + leeway
 }
 
+/// How long before its expiry a minted token is replaced, so callers never
+/// receive one that dies mid-request (Go `token.go` `renewBefore`).
+pub(crate) const RENEW_BEFORE: Duration = Duration::from_secs(60);
+
+/// Bounds the reuse of a minted token whose `exp` claim we can't read, instead
+/// of exchanging the PAT on every call (Go `token.go` `unknownExpiryTTL`).
+pub(crate) const UNKNOWN_EXPIRY_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// Returns the time from which `token` must be replaced (Go `expiry.go`
+/// `renewAt`): an unknown `exp` gets `now() + UNKNOWN_EXPIRY_TTL`, otherwise
+/// `exp - RENEW_BEFORE`.
+pub(crate) fn renew_at(token: &str) -> DateTime<Utc> {
+    let renew_before =
+        chrono::Duration::seconds(i64::try_from(RENEW_BEFORE.as_secs()).expect("fits in i64"));
+    let unknown_ttl = chrono::Duration::seconds(
+        i64::try_from(UNKNOWN_EXPIRY_TTL.as_secs()).expect("fits in i64"),
+    );
+    match expiry(token) {
+        Some(exp) => exp - renew_before,
+        None => now() + unknown_ttl,
+    }
+}
+
 /// Reads a JWT's claims without verifying its signature: the token is a bearer
 /// credential we received over TLS from its issuer, and only the issuer can act
 /// on it. Requires exactly three dot-separated parts and a base64url payload
