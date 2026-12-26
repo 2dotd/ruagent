@@ -90,7 +90,11 @@ impl RunUsage {
 
     /// Counts the model call of a hook evaluator, when it reported its usage.
     pub fn add_evaluation(&mut self, e: &Event) {
-        let Event::EvaluationUsage { evaluation: Some(v), .. } = e else {
+        let Event::EvaluationUsage {
+            evaluation: Some(v),
+            ..
+        } = e
+        else {
             return;
         };
         // The evaluation is an opaque JSON value until evaluators are ported
@@ -120,7 +124,10 @@ impl RunUsage {
             self.order.push(key.clone());
             self.totals.insert(key.clone(), UsageTotals::default());
         }
-        let t = self.totals.get_mut(&key).expect("the key was just inserted");
+        let t = self
+            .totals
+            .get_mut(&key)
+            .expect("the key was just inserted");
         t.input += m.input_tokens;
         t.output += m.output_tokens;
         t.cached += m.cached_input_tokens;
@@ -460,9 +467,7 @@ mod tests {
             }),
         ));
         u.add_compaction(&summary("openai/gpt-5", None));
-        u.add_evaluation(
-            &evaluation("eval-model", Some(json!({"input_tokens": 5}))),
-        );
+        u.add_evaluation(&evaluation("eval-model", Some(json!({"input_tokens": 5}))));
         u.add_evaluation(&evaluation("eval-model", Some(json!(null))));
         u.add_evaluation(&Event::EvaluationUsage {
             ctx: AgentContext::new("root"),

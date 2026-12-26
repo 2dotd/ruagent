@@ -3,7 +3,7 @@
 //!
 //! Go source: `docker-agent/pkg/agui/version.go`. The SDK's `RunStartedEvent`
 //! cannot carry the producer's declaration, so the server wraps it (the Go
-//! `runStartedEvent`); that wrapper lands with the run events module. Here is
+//! `runStartedEvent`): [`run_started_event`]. Here is also
 //! [`check_protocol_version`], which `decodeRunInput` (Go `input.go`) calls
 //! with the raw request body before anything else is decoded.
 //!
@@ -22,6 +22,7 @@
 //!   truncation here backs off to a UTF-8 char boundary where Go truncates by
 //!   bytes (identical for ASCII, which the conformance fixtures use).
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The AG-UI version the server speaks.
@@ -63,9 +64,7 @@ pub fn check_protocol_version(raw: &Value) -> Result<Option<String>, String> {
     // before calling, so this mirrors that refusal rather than a decode
     // error's text.
     if !raw.is_object() {
-        return Err(
-            "protocolVersion: the request body must be a RunAgentInput object".to_string(),
-        );
+        return Err("protocolVersion: the request body must be a RunAgentInput object".to_string());
     }
     let Some(declared) = raw.get("protocolVersion") else {
         return Ok(None);
@@ -138,15 +137,21 @@ mod tests {
             )
         );
         // "patch level".
-        let patch = check_protocol_version(&body(json!("1.0.1"))).unwrap().unwrap();
+        let patch = check_protocol_version(&body(json!("1.0.1")))
+            .unwrap()
+            .unwrap();
         assert!(
             patch.contains("protocolVersion is not a MAJOR.MINOR version"),
             "{patch}"
         );
         // "huge minor": a figure too large to read.
-        let huge =
-            check_protocol_version(&body(json!("1.99999999999999999999"))).unwrap().unwrap();
-        assert!(huge.contains("protocolVersion cannot be interpreted"), "{huge}");
+        let huge = check_protocol_version(&body(json!("1.99999999999999999999")))
+            .unwrap()
+            .unwrap();
+        assert!(
+            huge.contains("protocolVersion cannot be interpreted"),
+            "{huge}"
+        );
 
         // Refused: "next major", an earlier major line.
         for version in ["2.0", "0.9"] {
@@ -176,8 +181,9 @@ mod tests {
         assert!(err.len() < 300, "the message stays bounded: {}", err.len());
         assert!(err.contains(&format!("{:?}", "0".repeat(64))), "{err}");
 
-        let warning =
-            check_protocol_version(&body(json!(format!("{zeros}1.7")))).unwrap().unwrap();
+        let warning = check_protocol_version(&body(json!(format!("{zeros}1.7"))))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             warning,
             format!(
@@ -185,5 +191,52 @@ mod tests {
                 "0".repeat(64)
             )
         );
+    }
+}
+
+/// Go `runStartedEvent`: RUN_STARTED with the producer's version
+/// declaration, which the SDK event cannot carry. The wire keeps the SDK
+/// event's fields first, the declaration after (Go's embedded-then-own
+/// field order).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunStartedEvent {
+    #[serde(flatten)]
+    pub event: crate::agui::events::RunStartedEvent,
+    #[serde(rename = "protocolVersion")]
+    pub protocol_version: String,
+}
+
+/// Go `newRunStartedEvent`.
+pub fn run_started_event(
+    thread_id: impl Into<String>,
+    run_id: impl Into<String>,
+) -> RunStartedEvent {
+    RunStartedEvent {
+        event: crate::agui::events::RunStartedEvent::new(thread_id, run_id),
+        protocol_version: PROTOCOL_VERSION.into(),
+    }
+}
+
+#[cfg(test)]
+mod run_started_tests {
+    use super::*;
+
+    #[test]
+    fn run_started_carries_the_declaration() {
+        let evt = run_started_event("t1", "r1");
+        let json = serde_json::to_value(&evt).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "RUN_STARTED",
+                "threadId": "t1",
+                "runId": "r1",
+                "protocolVersion": "1.0",
+            })
+        );
+        // Field order on the wire: the declaration comes last, as Go's
+        // embedded-then-own marshaling writes it.
+        let text = serde_json::to_string(&evt).unwrap();
+        assert!(text.ends_with(r#""protocolVersion":"1.0"}"#), "{text}");
     }
 }

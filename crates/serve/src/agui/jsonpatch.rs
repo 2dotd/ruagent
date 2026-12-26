@@ -172,7 +172,9 @@ fn parse_pointer(p: &str) -> Result<Vec<String>, Error> {
     let rest = match p.strip_prefix('/') {
         Some(rest) => rest,
         None => {
-            return Err(Error::plain("a JSON pointer must be empty or start with \"/\""));
+            return Err(Error::plain(
+                "a JSON pointer must be empty or start with \"/\"",
+            ));
         }
     };
     let raw: Vec<&str> = rest.split('/').collect();
@@ -180,12 +182,15 @@ fn parse_pointer(p: &str) -> Result<Vec<String>, Error> {
     for (i, r) in raw.iter().enumerate() {
         let bytes = r.as_bytes();
         for j in 0..bytes.len() {
-            if bytes[j] == b'~' && (j + 1 == bytes.len() || (bytes[j + 1] != b'0' && bytes[j + 1] != b'1')) {
+            if bytes[j] == b'~'
+                && (j + 1 == bytes.len() || (bytes[j + 1] != b'0' && bytes[j + 1] != b'1'))
+            {
                 return Err(Error::plain("\"~\" must be followed by \"0\" or \"1\""));
             }
         }
         let token = r.replace("~1", "/").replace("~0", "~");
-        if token == "__proto__" || (token == "prototype" && i > 0 && tokens[i - 1] == "constructor") {
+        if token == "__proto__" || (token == "prototype" && i > 0 && tokens[i - 1] == "constructor")
+        {
             return Err(Error::plain(format!("the token {token:?} is not allowed")));
         }
         tokens.push(token);
@@ -197,12 +202,16 @@ fn parse_pointer(p: &str) -> Result<Vec<String>, Error> {
 fn index(tok: &str, limit: i64) -> Result<usize, Error> {
     if tok.is_empty()
         || (tok.len() > 1 && tok.starts_with('0'))
-        || !tok.trim_start_matches(|c: char| c.is_ascii_digit()).is_empty()
+        || !tok
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .is_empty()
     {
         // Never the token: it may come from the state.
         return Err(Error::plain("a token of the path is not an array index"));
     }
-    let i: i64 = tok.parse().map_err(|_| Error::plain("the array index is out of range"))?;
+    let i: i64 = tok
+        .parse()
+        .map_err(|_| Error::plain("the array index is out of range"))?;
     if i > limit {
         return Err(Error::plain("the array index is out of range"));
     }
@@ -351,14 +360,13 @@ fn parse_operation(item: &Value) -> Result<Operation, Error> {
         None => return Err(Error::plain("must be an object")),
     };
     let name = obj.get("op").and_then(Value::as_str).unwrap_or("");
-    let op = match name {
-        "add" | "remove" | "replace" | "move" | "copy" | "test" => name,
-        _ => {
-            return Err(Error::plain(
+    let op =
+        match name {
+            "add" | "remove" | "replace" | "move" | "copy" | "test" => name,
+            _ => return Err(Error::plain(
                 "op must be one of \"add\", \"remove\", \"replace\", \"move\", \"copy\", \"test\"",
-            ))
-        }
-    };
+            )),
+        };
     let path = obj
         .get("path")
         .and_then(Value::as_str)
@@ -426,12 +434,11 @@ fn apply_inner(doc: &Value, ops: &[Operation], limit: i64) -> Result<(Value, i64
                 reason: format!("the document would be larger than {limit} bytes"),
             });
         }
-        apply_one(&mut doc, op)
-            .map_err(|e| Error::Operation {
-                index: i,
-                op: op.op.clone(),
-                reason: e.to_string(),
-            })?;
+        apply_one(&mut doc, op).map_err(|e| Error::Operation {
+            index: i,
+            op: op.op.clone(),
+            reason: e.to_string(),
+        })?;
         cur_size = grown;
         if op.op == "move" {
             // Moving changes at most a key and a separator: measured after.
@@ -515,7 +522,9 @@ fn remove_growth(doc: &Value, path: &[String]) -> i64 {
     let last = path[path.len() - 1].as_str();
     match parent {
         Value::Object(o) => match o.get(last) {
-            Some(old) => -(separator(o.len().saturating_sub(1)) + string_size(last) + 1 + size(old)),
+            Some(old) => {
+                -(separator(o.len().saturating_sub(1)) + string_size(last) + 1 + size(old))
+            }
             None => 0,
         },
         Value::Array(items) => match index(last, items.len() as i64 - 1) {
@@ -583,7 +592,9 @@ fn apply_one(doc: &mut Value, op: &Operation) -> Result<(), Error> {
                 return Ok(());
             }
             if is_prefix(&from, &path) {
-                return Err(Error::plain("a value cannot be moved into one of its children"));
+                return Err(Error::plain(
+                    "a value cannot be moved into one of its children",
+                ));
             }
             remove(doc, &from)?;
             add(doc, &path, v)
@@ -692,12 +703,16 @@ impl<'a> Parser<'a> {
             Some(b'f') => self.literal(b"false", Value::Bool(false)),
             Some(b'n') => self.literal(b"null", Value::Null),
             Some(c) if c == b'-' || c.is_ascii_digit() => self.number(),
-            Some(_) => Err(Error::plain("invalid character looking for beginning of value")),
+            Some(_) => Err(Error::plain(
+                "invalid character looking for beginning of value",
+            )),
         }
     }
 
     fn literal(&mut self, word: &[u8], v: Value) -> Result<Value, Error> {
-        if self.data.len() - self.pos >= word.len() && &self.data[self.pos..self.pos + word.len()] == word {
+        if self.data.len() - self.pos >= word.len()
+            && &self.data[self.pos..self.pos + word.len()] == word
+        {
             self.pos += word.len();
             Ok(v)
         } else {
@@ -861,7 +876,8 @@ impl<'a> Parser<'a> {
                                     self.pos += 2;
                                     match self.hex4() {
                                         Ok(lo) if (0xDC00..=0xDFFF).contains(&lo) => {
-                                            let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                                            let cp =
+                                                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
                                             out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
                                         }
                                         _ => {
@@ -1060,8 +1076,14 @@ mod tests {
                         size as usize,
                         "case {i}: the size tracked as {patch_text} applies"
                     );
-                    let ok = client[i].get("ok").and_then(Value::as_bool).unwrap_or(false);
-                    assert!(ok, "case {i}: the server applies {patch_text}, the client refuses it");
+                    let ok = client[i]
+                        .get("ok")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    assert!(
+                        ok,
+                        "case {i}: the server applies {patch_text}, the client refuses it"
+                    );
                     let state = client[i].get("state").expect("client state");
                     assert!(
                         equal(&out, state),
@@ -1076,7 +1098,10 @@ mod tests {
                 refused = true;
             }
             if refused {
-                let ok = client[i].get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let ok = client[i]
+                    .get("ok")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 if ok {
                     // Stricter than the client: the server sends nothing.
                 }
@@ -1111,8 +1136,16 @@ mod tests {
     #[test]
     fn non_object_documents() {
         for (doc, patch, want) in [
-            (r#"[1,2]"#, r#"[{"op":"add","path":"/-","value":3}]"#, r#"[1,2,3]"#),
-            (r#""text""#, r#"[{"op":"replace","path":"","value":"other"}]"#, r#""other""#),
+            (
+                r#"[1,2]"#,
+                r#"[{"op":"add","path":"/-","value":3}]"#,
+                r#"[1,2,3]"#,
+            ),
+            (
+                r#""text""#,
+                r#"[{"op":"replace","path":"","value":"other"}]"#,
+                r#""other""#,
+            ),
             (
                 "42",
                 r#"[{"op":"test","path":"","value":42.0},{"op":"add","path":"","value":{"a":1}}]"#,
@@ -1133,14 +1166,19 @@ mod tests {
     #[test]
     fn apply_is_atomic() {
         let doc = must_decode(r#"{"a":[1]}"#);
-        let ops = parse(r#"[{"op":"add","path":"/a/-","value":2},{"op":"remove","path":"/missing"}]"#);
+        let ops =
+            parse(r#"[{"op":"add","path":"/a/-","value":2},{"op":"remove","path":"/missing"}]"#);
         let err = apply(&doc, &ops).unwrap_err();
         let Error::Operation { index, op, .. } = &err else {
             panic!("expected an operation error, got {err:?}");
         };
         assert_eq!(*index, 1);
         assert_eq!(op, "remove");
-        assert_eq!(encode_to_string(&doc), r#"{"a":[1]}"#, "the document is never changed");
+        assert_eq!(
+            encode_to_string(&doc),
+            r#"{"a":[1]}"#,
+            "the document is never changed"
+        );
     }
 
     // Go's TestApplyLimit: the budget refuses the operation that would pass
@@ -1160,7 +1198,11 @@ mod tests {
         assert_eq!(*index, 2, "the copy that passes the budget");
         assert_eq!(op, "copy");
         assert!(reason.contains("larger than 5000 bytes"), "{reason}");
-        assert_eq!(encode(&doc).len() as i64, size, "the document is never changed");
+        assert_eq!(
+            encode(&doc).len() as i64,
+            size,
+            "the document is never changed"
+        );
 
         let grow = r#"[{"op":"copy","from":"/a","path":"/b"}]"#;
         let out = apply_limit(&doc, &parse(grow), i64::MAX).unwrap();
@@ -1223,8 +1265,16 @@ mod tests {
     #[test]
     fn apply_errors() {
         for (doc, patch, reason) in [
-            (r#"{}"#, r#"[{"op":"remove","path":"/x"}]"#, "does not exist"),
-            (r#"{}"#, r#"[{"op":"add","path":"/x/y","value":1}]"#, "does not exist"),
+            (
+                r#"{}"#,
+                r#"[{"op":"remove","path":"/x"}]"#,
+                "does not exist",
+            ),
+            (
+                r#"{}"#,
+                r#"[{"op":"add","path":"/x/y","value":1}]"#,
+                "does not exist",
+            ),
             (
                 r#"{"a":[1]}"#,
                 r#"[{"op":"add","path":"/a/2","value":1}]"#,
@@ -1255,7 +1305,11 @@ mod tests {
                 r#"[{"op":"move","from":"","path":"/b"}]"#,
                 "into one of its children",
             ),
-            (r#"{"a":1}"#, r#"[{"op":"remove","path":""}]"#, "whole document"),
+            (
+                r#"{"a":1}"#,
+                r#"[{"op":"remove","path":""}]"#,
+                "whole document",
+            ),
             (
                 r#"{"a":1}"#,
                 r#"[{"op":"test","path":"/a","value":"1"}]"#,
@@ -1280,7 +1334,9 @@ mod tests {
     // Go's TestParseOperations.
     #[test]
     fn parse_operations_test() {
-        let ops = parse(r#"[{"op":"add","path":"/a","value":null,"extra":1},{"op":"copy","from":"/a","path":"/b","value":5}]"#);
+        let ops = parse(
+            r#"[{"op":"add","path":"/a","value":null,"extra":1},{"op":"copy","from":"/a","path":"/b","value":5}]"#,
+        );
         assert_eq!(
             ops,
             vec![
@@ -1358,7 +1414,10 @@ mod tests {
             &must_decode(r#"{"c":"x","a":[1.0,{"b":null}]}"#),
         ));
         assert!(
-            equal(&must_decode("9007199254740993"), &must_decode("9007199254740992")),
+            equal(
+                &must_decode("9007199254740993"),
+                &must_decode("9007199254740992")
+            ),
             "numbers compare as the client's float64"
         );
         assert!(!equal(&must_decode("[1,2]"), &must_decode("[2,1]")));

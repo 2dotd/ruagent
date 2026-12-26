@@ -14,12 +14,41 @@
 //! - [`transforms`]: seam over Go `runtime.MessageTransform`
 //!   (`pkg/runtime/transforms.go`) until the runtime ports the chain.
 //! - [`context`] (`agui/context.go`): RunAgentInput.context.
-//! - content, input, frontend_tools, state, approval, elicitation,
-//!   translator, server: in progress.
+//! - [`elicitationform`] (`pkg/elicitationform`): the flat-form schema check
+//!   of elicitation requests and answers (`agui/elicitation.go` depends on
+//!   it).
+//! - [`elicitation`] (`agui/elicitation.go`): the elicitation interrupts —
+//!   the queue, the pending-elicitation checks and the runner seam; the
+//!   server sinks land with `server.rs`.
+//! - [`approval`] (`agui/approval.go`): the tool-approval interrupts —
+//!   the pause gate, the resume errors and the pending approval; the run
+//!   registry lands with `server.rs`.
+//! - [`input`]: partial — the resume types so far; the full input decoding
+//!   lands with the content port.
+//! - [`translator`] (`agui/translator.go`): the runtime-event to AG-UI-event
+//!   translation of a run — the wire IDs, the paused/abandoned calls and the
+//!   terminal events.
+//! - [`frontend_tools`] (`agui/frontend_tools.go`): the streamed-call records
+//!   and the pending frontend-call matching, at unit level; the server half
+//!   (`matchToolResults`) lands with `input.rs`.
+//! - [`content`] (`agui/content.go`): the validated content parts — decode,
+//!   bound and materialize through `ruagent_platform::promptattach`.
+//! - [`sse`]: the SDK SSE writer (`pkg/encoding/sse`), framing the run
+//!   events; [`server`] lands the run registry and the endpoint.
+//! - server: in progress.
 
-pub mod jsonpatch;
+pub mod approval;
+pub mod content;
+pub mod context;
+pub mod elicitation;
+pub mod elicitationform;
 pub mod events;
+pub mod frontend_tools;
+pub mod input;
+pub mod jsonpatch;
+pub mod sse;
+pub mod state;
+pub mod transforms;
+pub mod translator;
 pub mod usage;
 pub mod version;
-pub mod transforms;
-pub mod context;

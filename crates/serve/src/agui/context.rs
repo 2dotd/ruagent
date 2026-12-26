@@ -55,7 +55,9 @@ pub fn decode_context(raw: &Value) -> Result<Vec<ContextEntry>, String> {
         return Err("context must be an array".to_string());
     };
     if items.len() > MAX_CONTEXT_ENTRIES {
-        return Err(format!("context: at most {MAX_CONTEXT_ENTRIES} entries are accepted"));
+        return Err(format!(
+            "context: at most {MAX_CONTEXT_ENTRIES} entries are accepted"
+        ));
     }
     let mut out = Vec::with_capacity(items.len());
     let mut size = 0usize;
@@ -81,7 +83,9 @@ pub fn decode_context(raw: &Value) -> Result<Vec<ContextEntry>, String> {
         }
         size += encoded.len();
         if size > MAX_CONTEXT_SIZE {
-            return Err(format!("context: the entries are larger than {MAX_CONTEXT_SIZE} bytes"));
+            return Err(format!(
+                "context: the entries are larger than {MAX_CONTEXT_SIZE} bytes"
+            ));
         }
         out.push(entry);
     }
@@ -252,7 +256,10 @@ mod tests {
         assert_eq!(ok.len(), MAX_CONTEXT_ENTRIES);
 
         // A large entry, after an accepted one.
-        let large = vec![entry("d", "ok"), entry("d", &"v".repeat(MAX_CONTEXT_ENTRY_SIZE))];
+        let large = vec![
+            entry("d", "ok"),
+            entry("d", &"v".repeat(MAX_CONTEXT_ENTRY_SIZE)),
+        ];
         let err = decode(json!(large)).unwrap_err();
         assert_eq!(err, "context[1]: the entry is larger than 8192 bytes");
 
@@ -399,7 +406,9 @@ mod tests {
             out[1].content
         );
         assert!(out[1].content.contains("context-secret"));
-        assert!(out[1].content.contains("\\u003c/application_context\\u003e"));
+        assert!(out[1]
+            .content
+            .contains("\\u003c/application_context\\u003e"));
         assert!(out[1].unstored, "never stored");
         assert_eq!(out[1].role, MessageRole::System);
 
