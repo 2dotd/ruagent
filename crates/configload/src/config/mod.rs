@@ -14,6 +14,7 @@ pub mod gather;
 pub mod hooks;
 mod load;
 pub mod max_tokens_warning;
+pub mod model_alias;
 mod mcps;
 pub mod ocisource;
 mod overrides;
@@ -38,6 +39,7 @@ pub use runtime::{Config as RunConfig, RuntimeConfig};
 pub use effective::{effective_compaction_model_ref, effective_title_model_ref};
 pub use first_available::resolve_first_available_models;
 pub use discovery::discovery_available_providers;
+pub use model_alias::resolve_model_aliases;
 pub use auto::{
     auto_embedding_model_configs, auto_model_config, available_providers, cloud_provider_env_vars,
     default_models, pick_dmr_model, prefer_local_dmr_models, preferred_max_tokens,
