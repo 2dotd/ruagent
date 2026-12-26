@@ -25,6 +25,8 @@ pub use common::{
     parse_args, render_friendly_header, render_tool, stable_extractor, with_running_time,
     LONG_RUNNING_THRESHOLD,
 };
+// Crate-internal: shared with the tool wave's API-args JSON fallback.
+pub(crate) use common::sort_json_keys;
 pub use effort_gauge::{
     effort_fill_style, effort_gauge, effort_gauge_empty, thinking_gauge_value, thinking_marker,
     EFFORT_GAUGE_CELLS,

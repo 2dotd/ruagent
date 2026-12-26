@@ -289,7 +289,7 @@ pub fn format_tool_result(content: &str, width: isize) -> String {
 
 /// Recursively sorts object keys so `serde_json` output matches Go's
 /// sorted-map marshalling.
-fn sort_json_keys(value: &mut Value) {
+pub(crate) fn sort_json_keys(value: &mut Value) {
     match value {
         Value::Object(map) => {
             let mut entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();

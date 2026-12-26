@@ -11,6 +11,7 @@ pub mod chroma;
 pub mod components;
 pub mod core;
 pub mod glamour;
+pub mod human_size;
 pub mod image;
 pub mod internal;
 pub mod lipgloss;

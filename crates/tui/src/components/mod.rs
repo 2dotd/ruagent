@@ -4,4 +4,5 @@ pub mod latex;
 pub mod markdown;
 pub mod mermaid;
 pub mod spinner;
+pub mod tool;
 pub mod toolcommon;

@@ -18,7 +18,12 @@ priority order — `types`/`streamcontent` (done), `toolcommon` (done) +
 `components/spinner` — a hard prerequisite of `toolcommon`'s
 `base.go`/`common.go` (`leantui/ui` consumes `ParseArgs`, `RenderTool`,
 `WithRunningTime`, `FormatCostUSD` from it) — ports alongside the service
-wave; `toolcommon` landed in the next increment. `tool` + `defaults` and
+wave; `toolcommon` landed in the next increment. `tool` + `defaults`
+landed in two increments: increment 1 = the factory/`Registry` +
+`api` + `defaulttool` + `inline_images` views with their Go-test ports,
+plus the `go-units` (`human_size`) and image marker-rendering
+prerequisites; increment 2 = the 14 builtin components and
+`defaults` (`defaults.NewRegistry` needs every component).
 `completion`/`elicitform` are the next increments.
 
 Dependencies: `ruagent-support`, `ruagent-core`, `ruagent-runtime`,
@@ -52,7 +57,9 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/components/toolcommon` | `tui::components::toolcommon` (`mod.rs`, `base.rs` = `base.go`, `common.rs` = `common.go`, `effort_gauge.rs` = `effort_gauge.go`, `hyperlink.rs` = `hyperlink.go`, `pluralize.rs`, `runewidth.rs`, `thinking.rs`, `tokencount.rs`, `truncate.rs` = `truncate.go`) |
 | `pkg/tui/service` | `tui::service` (`sessionstate.rs` = `SessionState`/`SessionStateReader`/`PauseState`/`SessionTitleEvent`, `staticsessionstate.rs`, `embeddedsessionstate.rs`; `supervisor`/`tabstate`/`tuistate` land with later waves) |
 | `pkg/tui/streamcontent` | `tui::streamcontent` (`Identity`/`Tracker`/`Streams`) |
-| `pkg/tui/image` (partial) | `tui::image` (only the `Inline` data type for now; loading/rendering land with the image wave) |
+| `pkg/tui/image` (partial) | `tui::image` (`Inline` + `RenderMarkers`/`cellSize`/`rowsFor`/FNV marker registry/`SetRenderingEnabled`; PNG loading and the terminal writer land with the image wave) |
+| `pkg/tui/components/tool` (increment 1) | `tui::components::tool` (`mod.rs` = `factory.go`, `api.rs` = `api/apitool.go`, `defaulttool.rs` = `defaulttool/render.go`, `inline_images.rs` = `inline_images.go`; builtin components + `defaults` land in increment 2) |
+| `github.com/docker/go-units` (`HumanSize`) | `tui::human_size` (decimal base-1000 sizes; every consumer — tool/api, dialog/file_picker, editor — lives in `crates/tui`) |
 
 ## Patterns and mapping
 
@@ -143,9 +150,11 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     the Rust tail start rounds forward to the next `char` boundary (always
     valid UTF-8, same size bound). The unreachable `tailSize <= 0` guard is
     omitted (`MAX_LIVE_TOOL_OUTPUT_SIZE` > label length by construction).
-20. **`tui::image` is a stub for now**: only `Inline` (needed by
-    `types::Message`); `FromToolResult`, probing, rendering and the writer
-    land with the image wave.
+20. **`tui::image` is partial**: `Inline` plus the marker-rendering
+    subset (`RenderMarkers`/`cellSize`/`rowsFor`, the FNV-1a marker
+    registry and `SetRenderingEnabled`) landed with the tool wave as a
+    factory-test prerequisite; `FromToolResult`, probing, PNG loading
+    and the terminal writer land with the image wave.
 21. **Animation `Scheduler` is dyn-compatible**: Go's `scheduler` interface
     methods are non-generic; Rust's `Fn(SystemTime) -> Msg` was boxed into
     `Arc<dyn Fn(SystemTime) -> Msg + Send + Sync>` for `tick`, so
@@ -248,6 +257,53 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     and leaves `n` at the clamped maximum on ERANGE; Rust's
     `parse().unwrap_or(0)` yields 0. Only reachable with a >18-digit
     numeric label (no test coverage either side).
+35. **`tool` builders are `Option`-based**: Go's `Builder` returns a
+    nil-able `layout.Model`; the Rust `Builder` returns
+    `Option<Box<dyn Model>>` — `None` (Go's nil) falls through to the
+    generic renderer *without* trying the next tier, matching Go. The
+    builtin component builders always return `Some`. Go's
+    `(*Registry).New` becomes `Registry::new_view` because
+    `Registry::new` is the constructor mapping to Go's `NewRegistry`;
+    the free fn `tool::new` is Go's `tool.New`.
+36. **`assert.Same` → behavioural equivalence**: Go's factory tests
+    assert pointer identity (`assert.Same(t, selected, inner)`);
+    `Box<dyn Model>` is not pointer-comparable, so the ported tests
+    record the builder label + call log + init counter in shared state
+    and compare the rendered view against the label / the generic
+    renderer's output.
+37. **Theme-race test comparisons**: Go's tests compare raw `View()`
+    strings; the Rust test binary shares the global theme across
+    parallel tests (`styles`/`spinner` tests call `apply_theme`
+    mid-run), so `test_registry_defaults` and `test_registry_dispatch`
+    compare `ansi::strip`-ped text — the renderer selection is the
+    behavioural contract. Marker assertions stay on the raw render
+    (`strip` also removes the APC marker sequences).
+38. **`inline_images` lacks the optional-view dispatch**: Go duck-types
+    an `ExpandedView()` on the inner model and re-dispatches
+    `StopAnimation` through it; no Rust trait exists for either yet, so
+    `InlineImagesModel` carries inherent `expanded_view`/`collapsed_view`
+    methods (`#[allow(dead_code)]`; the expanded form renders the
+    regular view — the inner model has no distinct expanded form yet).
+    The chat wave wires expanded reasoning blocks and teardown.
+39. **`human_size` placement and the `%e` branch**: `units.HumanSize`
+    lands in `tui::human_size` (all go-units consumers are inside
+    `crates/tui`). Only the fixed-notation branch of Go's `%.*g` is
+    implemented — the `%e` branch (exp < -4 or exp >= precision) is
+    unreachable for `len()`-derived sizes and has no Go test coverage.
+    Cross-checked against a real Go binary (e.g. `%.4g` of 12.345 →
+    `12.35`, since the nearest double is 12.3450000000000006…).
+40. **`decode_arguments` streaming + duplicates**: Go's `json.Decoder`
+    token loop accumulates duplicate keys in order and ignores trailing
+    content after the top-level `}`; the port uses a raw
+    `serde_json::Deserializer` with a custom `KvListVisitor` (UFCS
+    `serde::Deserialize::deserialize`, the `programresume` precedent)
+    preserving duplicates and ignoring trailing content.
+    `format_value` mirrors `encoding/json`'s key sorting and `<`/`>`/`&`
+    HTML escaping (serde_json `preserve_order` does neither); Go's
+    `float64(42)` renders as `42`, matching serde_json's preserved
+    integer literal (Deviation 31's exotic-number caveat applies).
+    `renderingDisabled` is global process state, so the toggle is not
+    unit-tested (it would race the parallel marker tests).
 
 ## Verification against Go
 
@@ -448,7 +504,7 @@ usage from `pkg/tui/help.go` and `pkg/tui/core/core.go`.
 | — | matches_single_binding, matches_multiple_bindings, matches_skips_disabled_and_unbound, matches_empty_keys, matches_keystroke_strings, set_keys_and_help_replace, help_defaults | new |
 | bubbles help/help_test.go TestFullHelp | — | S (targets `help.Model`, Deviation 16) |
 
-### types / streamcontent / image stub (`src/types/tests.rs`, `src/streamcontent.rs`, `src/image.rs`; 18 tests)
+### types / streamcontent / image / human_size (`src/types/tests.rs`, `src/streamcontent.rs`, `src/image.rs`, `src/human_size.rs`; 21 tests)
 
 | Go test | Rust | Status |
 |---|---|---|
@@ -456,6 +512,9 @@ usage from `pkg/tui/help.go` and `pkg/tui/core/core.go`.
 | types TestSetToolStatusWithoutExecutionHasNoDuration | types::tests::set_tool_status_without_execution_has_no_duration | P |
 | streamcontent TestStreamsCompleteOnlyWhenTheLastStreamStops | streamcontent::tests::streams_complete_only_when_the_last_stream_stops | P |
 | — | types::tests::* (9 more: tab expansion, constructors, tool_call_message stamps, output cap incl. UTF-8 boundary rounding, AssistantMedia/Message defaults, action labels, monotonic stamps), streamcontent::tests::* (4 more: independent sessions, legacy identity assignment/stability, Finish), image::tests::inline_fields_and_default | new |
+| image `TestCellSizePreservesAspectRatioWhenHeightIsCapped` + `TestCellSizeUsesAvailableWidthForWideImage` (partial) | image::tests::cell_size_and_markers | P-partial (consolidated; incl. the tall-image shrink path. Marker ids are registry-state-dependent, never asserted exactly. The rest of `image_test.go`/`probe_test.go`/`writer_test.go` — loading, kitty, registry bounds — lands with the image wave) |
+| image `TestRenderMarkersDisabledDoesNotReserveRows` (partial) | image::tests::render_markers_guards | P-partial (guards for empty data / non-positive dims / zero width; the disabled-toggle branch is untested — global state races parallel tests, Deviation 40) |
+| go-units TestHumanSize (spot-checked; no docker-agent Go test) | human_size::tests::human_size_matches_go_percent_g | P (cross-checked against a real Go binary) |
 
 ### animation (`src/animation/tests.rs`, 37 tests)
 
@@ -574,6 +633,33 @@ Go source: `pkg/tui/components/toolcommon` (`base_test.go`,
 | TestThinkingMarker | test_thinking_marker | P |
 | TestThinkingGaugeValue | test_thinking_gauge_value | P |
 
+### components/tool, increment 1 (`src/components/tool/tests/`, 14 tests)
+
+Go source: `pkg/tui/components/tool` (`factory_test.go`,
+`defaulttool/render_test.go`). `tests/factory.rs` ports
+`factory_test.go`, `tests/defaulttool.rs` ports
+`defaulttool/render_test.go`. `assert.Same` pointer identity becomes
+behavioural equivalence (Deviation 36); content comparisons strip
+ANSI against the shared-theme race (Deviation 37). Increment 2 (the 14
+builtin components + `defaults`) has no test-port rows yet.
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestRegistryDispatch (13 cases × images on/off) | test_registry_dispatch | P |
+| TestRegistrySkipsEmptyCategory | test_registry_skips_empty_category | P |
+| TestRegistryDefaults (4 subtests) | test_registry_defaults | P |
+| TestRegistryRegistrationIsIndependent | test_registry_registration_is_independent | P |
+| TestRegistryConcurrentRegistrationAndLookup (8 threads × 50 iters) | test_registry_concurrent_registration_and_lookup | P |
+| TestRegistryCacheInvalidatorsAreIndependentAndReentrant | test_registry_cache_invalidators_are_independent_and_reentrant | P |
+| TestFormatValue_String | test_format_value_string | P |
+| TestFormatValue_SingleElementArray | test_format_value_single_element_array | P |
+| TestFormatValue_MultiElementArray | test_format_value_multi_element_array | P |
+| TestFormatValue_EmptyArray | test_format_value_empty_array | P |
+| TestFormatValue_Map | test_format_value_map | P |
+| TestFormatValue_Number | test_format_value_number | P |
+| TestDecodeArgumentsAcceptsPartialStringValue | test_decode_arguments_accepts_partial_string_value | P |
+| TestRendererKeepsLastArgsWhenJSONTemporarilyInvalid | test_renderer_keeps_last_args_when_json_temporarily_invalid | P |
+
 ## Deferred (next round / later waves)
 
 `scrollbar`, `scrollview`, `statusbar`,
@@ -585,13 +671,14 @@ decoding (keypad/mouse escape sequences → `Key` codes), `tea.Every`,
 
 ## Validation status
 
-- `cargo test -p ruagent-tui`: 429 tests, all passing (a parallel-load
+- `cargo test -p ruagent-tui`: 446 tests, all passing (a parallel-load
   run once showed the 2 pre-existing timing-flaky
   `styles::tests::theme_watcher::{concurrent_runs,run_file_changes}`
   failures; they pass in isolation and re-runs). Suite breakdown:
-  toolcommon 28,
+  tool 14, toolcommon 28,
   spinner 6, service 5, animation 37, tea 36, bubbles 12, types 12,
-  streamcontent 5, image 1, ansi + lipgloss gap-fill tests 2; rest as
+  streamcontent 5, image 3, human_size 1, ansi + lipgloss gap-fill tests
+  2; rest as
   before. `cargo test -p ruagent-support --lib mermaid`: 15 passed.
   (`styles::tests::theme_watcher::*` and
   `components::markdown::tests::fast_renderer_a::hash_like_paragraphs_terminate`
