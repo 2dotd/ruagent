@@ -3531,6 +3531,7 @@ dependencies = [
  "ruagent-server",
  "ruagent-support",
  "ruagent-teamloader",
+ "ruagent-tools",
  "serde",
  "serde_json",
  "sha2",
