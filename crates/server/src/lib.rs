@@ -11,3 +11,4 @@ pub mod security;
 pub mod session_manager;
 pub mod session_release;
 pub mod source_loader;
+pub mod wire;
