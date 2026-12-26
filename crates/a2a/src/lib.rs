@@ -16,7 +16,9 @@
 //! Seams (pending upstream APIs; see docs/port/a2a.md):
 //! - [`seam::TeamSource`] — `teamloader::load` is being ported (qw-a1)
 //! - [`seam::SessionStoreExt`] — `Store::get_session_by_origin` (qw-d1)
-//! - [`seam::HttpSec`] — `support::httpsec` (qw-c3)
+//!
+//! Resolved: [`seam::httpsec`] is a re-export of `ruagent_support::httpsec`
+//! (qw-c3, landed); the provisional `FallbackHttpSec` is gone.
 
 // Modules land in port order; uncomment as each is written.
 pub mod a2astore;

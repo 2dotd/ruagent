@@ -19,7 +19,7 @@ module 4 (`approval`). Pending: `executor_wrapper`, `adapter`, `server` (comment
 | a2a-go `a2a/errors.go` + `errordetails/` (ErrorInfo, Typed details, 17 sentinels) | `error.rs` | done |
 | a2a-go `internal/jsonrpc` (envelope, RpcError, IsValidID, decode-error classification) | `jsonrpc.rs` | done |
 | a2a-go `internal/sse` (headers, data frames, keep-alive, event parsing) | `sse.rs` | done |
-| docker-agent `pkg/httpsec` (ParseOrigins, BearerAuth, validateOrigin) — provisional | `seam.rs` (`HttpSec`, `FallbackHttpSec`, `OriginMatcher`) | done; full port lands in `crates/support` (qw-c3), seam collapses to re-export |
+| docker-agent `pkg/httpsec` (ParseOrigins, BearerAuth, validateOrigin) | `seam::httpsec` = re-export of `ruagent_support::httpsec` (qw-c3, `f0fcc87`) | done — provisional `HttpSec`/`FallbackHttpSec`/local `OriginMatcher` removed; server wires the support crate |
 | a2asrv `Ctxt` (typed context subset used by a2a) | `ctx.rs` | done (subset) |
 | Go `net/url` semantics used by `a2astore.validateConfig` + `httpsec.validateOrigin` | `gourl.rs` | done — see Deviations |
 | `pkg/a2a/a2astore` (`lock.go`, `lock_unix.go`, `private_unix.go`, `push.go`, `tasks.go`) | `a2astore/` (`mod`, `lock`, `private`, `push`, `tasks`) | done (Unix only) |
@@ -59,7 +59,7 @@ module 4 (`approval`). Pending: `executor_wrapper`, `adapter`, `server` (comment
 | — (Go `DirFor` untested) | extra: `tests::dir_for_appends_suffix` |
 | — (Go `sqliteFiles` untested) | extra: `private::tests::sqlite_files_lists_sidecars` |
 
-### Module 1 — wire types / errors / jsonrpc / sse / seam / ctx (48 Rust vs 25 Go funcs + subcases)
+### Module 1 — wire types / errors / jsonrpc / sse / seam / ctx (48 Rust vs 25 Go funcs + subcases; 45 after the httpsec seam cleanup)
 
 Go-side sources are the SDK's own tests (the types are hand-rolled serde mirrors of the
 Go struct tags) plus docker-agent `pkg/httpsec` for the seam:
@@ -75,7 +75,7 @@ Go struct tags) plus docker-agent `pkg/httpsec` for the seam:
 | `a2a/metadata_test.go` `TestMetadataCarrierImplementation` | `types::tests::uuid_ids_are_v7_strings` + metadata `Option<Map>` attrs (extra: `service_params_lowercases_keys`) |
 | `internal/jsonrpc` `TestJSONRPCError`, `TestFromJSONRPCError` (+4 subcases) | `jsonrpc::tests::{to_jsonrpc_error_maps_kind_to_code_and_details, to_jsonrpc_error_keeps_extra_details_and_meta, from_jsonrpc_error_round_trip, from_jsonrpc_error_lenient_data_shapes, plain_error_becomes_internal_error, server_request_id_validity, decode_error_classification}` |
 | `internal/sse` `TestSSE_Success`, `TestSSE_LargePayload`, `TestSSE_MultiLineDataFieldsJoined`, `TestSSE_NoSpaceCompatibility` | `sse::tests::{data_frame_shape, parse_single_event, parse_joins_multiline_data, parse_no_space_after_colon, parse_body_sync_helper, parse_flushes_at_eof_without_trailing_blank, parse_no_empty_events, parse_skips_comments_and_id_lines}` |
-| `pkg/httpsec` `TestParseOrigins`, `TestBearerAuth` | `seam::tests::{fallback_parse_origins_literals_and_patterns, fallback_parse_origins_rejects_bad_specs, fallback_bearer_matches}` (full httpsec suite lands with qw-c3's support port) |
+| `pkg/httpsec` `TestParseOrigins` (14 cases), `TestBearerAuth` (5 cases) | covered by `crates/support/src/httpsec` (qw-c3): `origin::tests::go_*` (all 14 Go cases 1:1 + net/url edge tables), `auth::tests::bearer_authorized_table` (all 5 Go subcases 1:1); the 3 provisional `seam::tests::fallback_*` are removed with `FallbackHttpSec` |
 | — | extra: `ctx::tests::{ctxt_builders, user_message_joins_text_parts}`, `gourl::tests::go_url_parse_cases` |
 
 Validation state: `cargo test -p ruagent-a2a` → **72 passed, 0 failed**;
@@ -137,6 +137,9 @@ a documented server-dependent deferral above (6 + 1 + 8 = 15).
 
 Validation state: `cargo test -p ruagent-a2a` → **93 passed, 0 failed** (87 prior +
 6 approval); `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
+
+Post-gate cleanup (httpsec seam switch, after `fbe5019`): provisional seam + 3 tests
+removed → **90 passed, 0 failed**; clippy clean. See Seams below.
 
 ## Deviations
 
@@ -244,5 +247,11 @@ Validation state: `cargo test -p ruagent-a2a` → **93 passed, 0 failed** (87 pr
   empty id → "session ID cannot be empty"; unknown id OR origin mismatch →
   "session not found: <id>". `seam::is_session_not_found` keys off that text; adapter will
   wire the real store when it lands.
-- `seam::HttpSec` — temporary `FallbackHttpSec` until qw-c3 ports `pkg/httpsec` →
-  `crates/support/src/httpsec`.
+- ~~`seam::HttpSec`~~ — **resolved**: qw-c3 landed `ruagent_support::httpsec`
+  (`f0fcc87`). The provisional `HttpSec` trait, `FallbackHttpSec`, local
+  `OriginMatcher`/`validate_origin`/`subtle` are removed from `seam.rs`,
+  replaced by `pub use ruagent_support::httpsec` (one import path for server
+  wiring). The 3 provisional `seam::tests::fallback_*` go with it — Go
+  `TestParseOrigins`/`TestBearerAuth` coverage lives in
+  `crates/support/src/httpsec` (14+5 cases 1:1 + edge tables). `regex` is
+  dropped from `crates/a2a/Cargo.toml` (no remaining users in the crate).

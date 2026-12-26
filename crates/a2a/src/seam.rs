@@ -8,8 +8,9 @@
 //!   servesafety/toolsets).
 //! - [`SessionStoreExt`] — Go `session.Store.GetSessionByOrigin` (qw-d1
 //!   owns the runtime Store trait; will add the method there).
-//! - [`HttpSec`] — Go `pkg/httpsec` (qw-c3 owns the port into
-//!   `ruagent-support::httpsec`).
+//! - [`httpsec`] — Go `pkg/httpsec` (ParseOrigins/OriginMatcher/BearerAuth):
+//!   landed in `ruagent-support` (qw-c3); the provisional seam collapsed to
+//!   a re-export of the support crate below.
 
 use std::sync::Arc;
 
@@ -68,139 +69,12 @@ pub fn is_session_not_found(err: &anyhow::Error) -> bool {
     err.to_string().contains("session not found")
 }
 
-/// Go `httpsec.OriginMatcher`: validated literal origins plus compiled
-/// regex patterns.
-#[derive(Debug, Clone)]
-pub struct OriginMatcher {
-    literals: Vec<String>,
-    patterns: Vec<regex::Regex>,
-}
-
-impl OriginMatcher {
-    /// Go `OriginMatcher.Literals` (Go clones; Rust returns a clone too).
-    pub fn literals(&self) -> Vec<String> {
-        self.literals.clone()
-    }
-
-    /// Go `OriginMatcher.HasPatterns`.
-    pub fn has_patterns(&self) -> bool {
-        !self.patterns.is_empty()
-    }
-
-    /// Go `OriginMatcher.MatchPattern`.
-    pub fn match_pattern(&self, origin: &str) -> bool {
-        self.patterns.iter().any(|re| re.is_match(origin))
-    }
-
-    /// Go `OriginMatcher.Match`: any literal (including `*`), the `*`
-    /// wildcard, or a regex pattern. `match` is a Rust keyword, so the raw
-    /// identifier keeps the Go name (`support::httpsec` will expose the same).
-    pub fn r#match(&self, origin: &str) -> bool {
-        self.literals
-            .iter()
-            .any(|l| l == "*" || l == origin)
-            || self.match_pattern(origin)
-    }
-}
-
-/// Go `pkg/httpsec` surface used by the A2A server.
-pub trait HttpSec: Send + Sync {
-    /// Go `httpsec.ParseOrigins(spec)`.
-    fn parse_origins(&self, spec: &str) -> Result<OriginMatcher, String>;
-
-    /// Go `httpsec.BearerAuth` inner check: constant-time compare of the
-    /// `Authorization: Bearer <token>` header value against `token`.
-    fn bearer_matches(&self, authorization: &str, token: &str) -> bool;
-}
-
-/// Temporary minimal implementation until `ruagent-support::httpsec` lands
-/// (qw-c3). Not a copy of the package: only the two primitives the A2A
-/// server needs, with Go's exact semantics. Server wiring swaps this for
-/// the support crate implementation once available.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct FallbackHttpSec;
-
-impl HttpSec for FallbackHttpSec {
-    fn parse_origins(&self, spec: &str) -> Result<OriginMatcher, String> {
-        let mut literals = Vec::new();
-        let mut patterns = Vec::new();
-        for raw in spec.split(',') {
-            let entry = raw.trim();
-            if entry.is_empty() {
-                continue;
-            }
-            if let Some(pattern) = entry.strip_prefix('~') {
-                let re = regex::Regex::new(pattern)
-                    .map_err(|e| format!("invalid CORS regex {pattern:?}: {e}"))?;
-                patterns.push(re);
-                continue;
-            }
-            validate_origin(entry)?;
-            literals.push(entry.to_string());
-        }
-        if literals.is_empty() && patterns.is_empty() {
-            return Err("no usable CORS origins".into());
-        }
-        Ok(OriginMatcher { literals, patterns })
-    }
-
-    fn bearer_matches(&self, authorization: &str, token: &str) -> bool {
-        use subtle::ConstantTimeEq;
-        let Some(got) = authorization.strip_prefix("Bearer ") else {
-            return false;
-        };
-        got.as_bytes().ct_eq(token.as_bytes()).into()
-    }
-}
-
-/// Go `httpsec.validateOrigin`. Uses the Go-faithful parser in [`crate::gourl`]
-/// because the `url` crate normalizes `https://a.example.com` to path `"/"`,
-/// which would wrongly reject bare origins (and accept `https:///cb`).
-fn validate_origin(origin: &str) -> Result<(), String> {
-    if origin == "*" {
-        return Ok(());
-    }
-    let u = crate::gourl::parse(origin)
-        .map_err(|e| format!("invalid CORS origin {origin:?}: {e}"))?;
-    if u.scheme != "http" && u.scheme != "https" {
-        return Err(format!("invalid CORS origin {origin:?}: scheme must be http or https"));
-    }
-    if u.host.is_empty() {
-        return Err(format!("invalid CORS origin {origin:?}: missing host"));
-    }
-    if !u.path.is_empty() || !u.raw_query.is_empty() || !u.fragment.is_empty() {
-        return Err(format!(
-            "invalid CORS origin {origin:?}: must not include path, query, or fragment"
-        ));
-    }
-    Ok(())
-}
-
-/// Constant-time comparison helper (Go `crypto/subtle.ConstantTimeCompare`).
-mod subtle {
-    pub trait ConstantTimeEq {
-        fn ct_eq(&self, other: &[u8]) -> CtResult;
-    }
-    impl ConstantTimeEq for [u8] {
-        fn ct_eq(&self, other: &[u8]) -> CtResult {
-            // Length differs: not equal, but still run the loop to keep the
-            // timing shape constant for equal-length prefixes.
-            let mut diff: u8 = if self.len() == other.len() { 0 } else { 1 };
-            for (a, b) in self.iter().zip(other.iter()) {
-                diff |= a ^ b;
-            }
-            CtResult { diff }
-        }
-    }
-    pub struct CtResult {
-        diff: u8,
-    }
-    impl CtResult {
-        pub fn into(self) -> bool {
-            self.diff == 0
-        }
-    }
-}
+/// Go `pkg/httpsec` (ParseOrigins/OriginMatcher/BearerAuth/validateOrigin):
+/// landed in `ruagent-support` (qw-c3). The provisional seam (`HttpSec`
+/// trait + `FallbackHttpSec` + local `OriginMatcher`) is gone; the server
+/// wires the support crate directly. Re-exported here so seams and server
+/// wiring share one import path (same pattern as [`resolve_safety`]).
+pub use ruagent_support::httpsec;
 
 /// Resolve a serve safety policy (Go `servesafety.Resolve` re-export so
 /// seams and server wiring share one import path).
@@ -210,42 +84,4 @@ pub fn resolve_safety(
     runtime_yaml: &str,
 ) -> Result<Resolved, String> {
     servesafety::resolve(cli, agent_yaml, runtime_yaml)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fallback_parse_origins_literals_and_patterns() {
-        let m = FallbackHttpSec
-            .parse_origins("https://a.example.com, ~^https://[a-z]+\\.preview\\.example\\.com$")
-            .unwrap();
-        assert_eq!(
-            m.literals(),
-            vec!["https://a.example.com".to_string()]
-        );
-        assert!(m.has_patterns());
-        assert!(m.r#match("https://a.example.com"));
-        assert!(m.r#match("https://staging.preview.example.com"));
-        assert!(!m.r#match("https://evil.example.com"));
-        assert!(m.match_pattern("https://x.preview.example.com"));
-    }
-
-    #[test]
-    fn fallback_parse_origins_rejects_bad_specs() {
-        assert!(FallbackHttpSec.parse_origins("not an origin").is_err());
-        assert!(FallbackHttpSec.parse_origins("").is_err());
-        assert!(FallbackHttpSec.parse_origins("ftp://x").is_err());
-        assert!(FallbackHttpSec.parse_origins("https://a.example.com/path").is_err());
-        assert!(FallbackHttpSec.parse_origins("~(unclosed").is_err());
-    }
-
-    #[test]
-    fn fallback_bearer_matches() {
-        assert!(FallbackHttpSec.bearer_matches("Bearer secret", "secret"));
-        assert!(!FallbackHttpSec.bearer_matches("bearer secret", "secret"));
-        assert!(!FallbackHttpSec.bearer_matches("Bearer other", "secret"));
-        assert!(!FallbackHttpSec.bearer_matches("", "secret"));
-    }
 }
