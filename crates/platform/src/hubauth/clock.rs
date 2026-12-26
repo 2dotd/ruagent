@@ -49,8 +49,21 @@ pub(crate) fn learn_clock_skew(date: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        // The hubauth test lock is a std Mutex held across awaits on purpose:
+        // it serializes cases that mutate process-global state (Go runs a
+        // package's tests sequentially), and each #[tokio::test] runs on its
+        // own thread, so a blocked locker never stalls the holder.
+        clippy::await_holding_lock
+    )]
     use super::*;
+    use crate::hubauth::expiry::expiring;
+    use crate::hubauth::test_helpers::{
+        install_fake_hub, install_secret, long_lived, make_token, TEST_TOKEN,
+    };
     use crate::hubauth::test_lock::lock;
+    use crate::hubauth::token::token;
+    use ruagent_core::Context;
     use std::time::SystemTime;
 
     /// Formats `at` the way Go's `dateHeader` does (HTTP-date, GMT).
@@ -107,5 +120,76 @@ mod tests {
         );
 
         CLOCK_SKEW_NANOS.store(0, Ordering::Relaxed);
+    }
+
+    // Ports Go TestExpiryDecisionsFollowTheIssuersClock: covers the reason
+    // clock skew is tracked — a badly skewed machine would otherwise
+    // consider every fresh token expired.
+    #[test]
+    fn expiry_decisions_follow_the_issuers_clock() {
+        let _guard = lock();
+        let previous = CLOCK_SKEW_NANOS.swap(0, Ordering::Relaxed);
+
+        // Our clock runs an hour ahead of Docker's, so a token just issued
+        // with ten minutes of life looks long dead.
+        let token = make_token(
+            Utc::now() - Duration::from_secs(3600) + Duration::from_secs(600),
+            |_| {},
+        );
+        assert!(expiring(&token));
+
+        let date = http_date(Utc::now() - Duration::from_secs(3600));
+        learn_clock_skew(Some(&date));
+        assert!(!expiring(&token), "once the skew is known, the token is fine");
+
+        CLOCK_SKEW_NANOS.store(previous, Ordering::Relaxed);
+    }
+
+    // Ports Go TestClockSkewIsLearnedFromTokenResponsesOnly (2 subtests):
+    // only a 200 from the exchange endpoint proves we reached Docker, so an
+    // error page — from a TLS-terminating proxy, say — must not move this
+    // process's idea of the time.
+    #[tokio::test]
+    async fn clock_skew_is_learned_from_token_responses_only() {
+        let _guard = lock();
+
+        // learns from a token response
+        {
+            let previous = CLOCK_SKEW_NANOS.swap(0, Ordering::Relaxed);
+            // Long-lived enough to stay valid once our clock is corrected forward.
+            let hub = install_fake_hub(&make_token(
+                Utc::now() + chrono::Duration::hours(3),
+                |_| {},
+            ));
+            install_secret(TEST_TOKEN);
+            let date = http_date(Utc::now() + Duration::from_secs(3600));
+            hub.respond_with(&[("Date", &date)]);
+
+            token(&Context::background()).await.expect("no error");
+            assert!(
+                millis(now(), Utc::now() + Duration::from_secs(3600)) < 5000,
+                "the token response's Date should move our clock"
+            );
+
+            CLOCK_SKEW_NANOS.store(previous, Ordering::Relaxed);
+        }
+
+        // ignores an error response
+        {
+            let previous = CLOCK_SKEW_NANOS.swap(0, Ordering::Relaxed);
+            let hub = install_fake_hub(&long_lived());
+            install_secret(TEST_TOKEN);
+            let date = http_date(Utc::now() + Duration::from_secs(3600));
+            hub.fail(407, &[("Date", &date)]);
+
+            assert!(token(&Context::background()).await.is_err());
+            assert_eq!(
+                CLOCK_SKEW_NANOS.load(Ordering::Relaxed),
+                0,
+                "an error page must not move the clock"
+            );
+
+            CLOCK_SKEW_NANOS.store(previous, Ordering::Relaxed);
+        }
     }
 }

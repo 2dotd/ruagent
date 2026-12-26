@@ -203,7 +203,10 @@ pub fn invalidate(token: &str) {
 }
 
 /// Waits for the in-flight attempt, or gives up when the caller's own context
-/// is canceled.
+/// is canceled. On completion, Go's `await` re-reads the shared state rather
+/// than the attempt's own return value: a usable token from before the attempt
+/// serves the caller even when the attempt itself failed (a failed renewal
+/// must not deny callers the token they already have).
 async fn await_inflight(
     ctx: &Context,
     inflight: &Inflight,
@@ -212,9 +215,15 @@ async fn await_inflight(
     loop {
         // Read the retained result first: a value sent before we subscribed is
         // still visible (Go's closed channel wakes every receiver).
-        let current = rx.borrow_and_update().clone();
-        if let Some(result) = current {
-            return result;
+        if rx.borrow_and_update().is_some() {
+            let state = state();
+            if !state.token.is_empty() {
+                return Ok(state.token.clone());
+            }
+            return Err(state
+                .last_err
+                .clone()
+                .unwrap_or_else(|| HubError::other("unknown error")));
         }
         tokio::select! {
             _ = rx.changed() => {}
@@ -270,9 +279,10 @@ async fn fresh_token(ctx: &Context) -> Outcome {
                 error = %err,
                 "Could not read the Docker credentials"
             );
-            // Go wraps this as errNoCredentials: any token minted earlier no
-            // longer represents the user.
-            return Err(HubError::no_credentials());
+            // Go wraps this as `fmt.Errorf("%w: %w", errNoCredentials, err)`:
+            // the sentinel classification plus the cause for logs. Any token
+            // minted earlier no longer represents the user.
+            return Err(HubError::no_credentials_cause(err.to_string()));
         }
     };
     if username.is_empty() || !is_access_token(&secret) {
@@ -315,4 +325,320 @@ fn rounded_wait(delta: chrono::TimeDelta) -> Duration {
         0
     };
     Duration::from_secs(secs.max(0) as u64)
+}
+
+// --- Test hooks (Go `helpers_test.go` reaches into `state` directly) ---
+
+/// Go `resetState`: fresh in-memory state.
+#[cfg(test)]
+pub(crate) fn reset_state() {
+    *state() = State::new();
+}
+
+/// Go `expireCredentialCheck`: age `credCheckedAt` past the re-check window.
+#[cfg(test)]
+pub(crate) fn expire_credential_check() {
+    let mut guard = state();
+    let aged_by =
+        chrono::Duration::from_std(CRED_CHECK_TTL + Duration::from_secs(1)).expect("ttl fits");
+    guard.cred_checked_at = Some(now() - aged_by);
+}
+
+/// Go `expireRenewal`: mark the cached token due for renewal; the shared file
+/// ages at the same time because it is the very same token.
+#[cfg(test)]
+pub(crate) fn expire_renewal() {
+    cache::forget();
+    let mut guard = state();
+    guard.renew_at = Some(now() - chrono::Duration::seconds(1));
+}
+
+/// Go `time.Until(state.nextAttempt)`: how long until a new attempt may start.
+#[cfg(test)]
+pub(crate) fn next_attempt_in() -> Option<Duration> {
+    let guard = state();
+    let next = guard.next_attempt?;
+    (next - now()).to_std().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        // The hubauth test lock is a std Mutex held across awaits on purpose:
+        // it serializes cases that mutate process-global state (Go runs a
+        // package's tests sequentially), and each #[tokio::test] runs on its
+        // own thread, so a blocked locker never stalls the holder.
+        clippy::await_holding_lock
+    )]
+    use super::*;
+    use crate::hubauth::credentials::TOKEN_PREFIX;
+    use crate::hubauth::test_helpers::{
+        expire_credential_check, expire_renewal, install_fake_hub, install_secret, long_lived,
+        new_server, reset_state, Credentials, HubRequest, HubReply, TEST_TOKEN,
+    };
+    use crate::hubauth::test_lock::lock;
+    use std::sync::mpsc;
+    use std::sync::Arc;
+
+    // Ports Go TestToken (14 subtests). Each section installs its own fake
+    // hub; dropping it resets the state for the next section (Go's per-
+    // subtest `installFakeHub` + `t.Cleanup`).
+    #[tokio::test]
+    async fn token_orchestration() {
+        let _guard = lock();
+
+        // exchanges the stored access token
+        {
+            let hub = install_fake_hub(&long_lived());
+            install_secret(TEST_TOKEN);
+
+            let got = token(&Context::background()).await.expect("no error");
+            assert!(!got.is_empty());
+            assert_eq!(
+                hub.received(),
+                vec![Credentials {
+                    username: "bob".to_string(),
+                    secret: TEST_TOKEN.to_string(),
+                }]
+            );
+        }
+
+        // reuses the minted token until it is about to expire
+        {
+            let hub = install_fake_hub(&long_lived());
+            install_secret(TEST_TOKEN);
+
+            let first = token(&Context::background()).await.expect("no error");
+            let second = token(&Context::background()).await.expect("no error");
+
+            assert_eq!(first, second);
+            assert_eq!(hub.received().len(), 1);
+        }
+
+        // mints again when the token is due for renewal
+        {
+            let hub = install_fake_hub(&long_lived());
+            install_secret(TEST_TOKEN);
+
+            token(&Context::background()).await.expect("no error");
+            expire_renewal();
+
+            token(&Context::background()).await.expect("no error");
+            assert_eq!(hub.received().len(), 2);
+        }
+
+        // credentials are re-checked but not re-exchanged
+        {
+            let hub = install_fake_hub(&long_lived());
+            install_secret(TEST_TOKEN);
+
+            let first = token(&Context::background()).await.expect("no error");
+            expire_credential_check();
+
+            let second = token(&Context::background()).await.expect("no error");
+            assert_eq!(first, second);
+            assert_eq!(hub.received().len(), 1, "same credentials and token still fresh");
+        }
+
+        // a credential change mints a new token
+        {
+            let hub = install_fake_hub(&long_lived());
+            install_secret(TEST_TOKEN);
+
+            token(&Context::background()).await.expect("no error");
+            expire_credential_check();
+            install_secret(&format!("{TOKEN_PREFIX}pat_other"));
+
+            token(&Context::background()).await.expect("no error");
+            assert_eq!(hub.received().len(), 2);
+        }
+
+        // signing out drops the minted token
+        {
+            let _hub = install_fake_hub(&long_lived());
+            install_secret(TEST_TOKEN);
+
+            token(&Context::background()).await.expect("no error");
+            expire_credential_check();
+            install_secret("");
+
+            let err = token(&Context::background()).await.unwrap_err();
+            assert!(err.is_no_credentials(), "{err}");
+        }
+
+        // passwords are never exchanged
+        {
+            let hub = install_fake_hub(&long_lived());
+            install_secret("hunter2");
+
+            let err = token(&Context::background()).await.unwrap_err();
+            assert!(err.is_no_credentials(), "{err}");
+            assert!(hub.received().is_empty());
+        }
+
+        // credential store failure is reported
+        {
+            let _hub = install_fake_hub(&long_lived());
+            let _restore = seams::set_lookup_credentials(|| Err(HubError::other("boom")));
+
+            let err = token(&Context::background()).await.unwrap_err();
+            assert!(err.is_no_credentials(), "{err}");
+            assert!(err.to_string().contains("boom"), "{err}");
+        }
+
+        // a usable token survives a failed renewal
+        {
+            let hub = install_fake_hub(&long_lived());
+            install_secret(TEST_TOKEN);
+
+            let first = token(&Context::background()).await.expect("no error");
+
+            hub.serve("");
+            expire_renewal();
+            let second = token(&Context::background()).await.expect("no error");
+            assert_eq!(first, second);
+
+            // Still served while the failure cooldown holds off new attempts.
+            let third = token(&Context::background()).await.expect("no error");
+            assert_eq!(first, third);
+            assert_eq!(hub.received().len(), 2);
+        }
+
+        // failures are cached to keep callers fast
+        {
+            let hub = install_fake_hub("");
+            install_secret(TEST_TOKEN);
+
+            let err = token(&Context::background()).await.unwrap_err();
+            assert!(err.to_string().contains("no token"), "{err}");
+
+            let err = token(&Context::background()).await.unwrap_err();
+            assert!(err.to_string().contains("before retrying"), "{err}");
+            assert_eq!(hub.received().len(), 1, "no new exchange while cooling down");
+        }
+
+        // a refused access token backs off for longer
+        {
+            let hub = install_fake_hub(&long_lived());
+            install_secret(TEST_TOKEN);
+            hub.fail(401, &[]);
+
+            let err = token(&Context::background()).await.unwrap_err();
+            assert!(err.is_rejected(), "{err}");
+            assert!(err.to_string().contains("docker login"), "{err}");
+
+            let cooldown = next_attempt_in().expect("cooldown set");
+            assert!(
+                cooldown > FAILURE_COOLDOWN,
+                "a revoked token won't fix itself"
+            );
+        }
+
+        // concurrent callers share a single exchange
+        {
+            let hub = install_fake_hub(&long_lived());
+            install_secret(TEST_TOKEN);
+
+            let mut callers = Vec::new();
+            for _ in 0..8 {
+                let ctx = Context::background();
+                callers.push(tokio::spawn(async move { token(&ctx).await }));
+            }
+            for caller in callers {
+                caller
+                    .await
+                    .expect("caller task panicked")
+                    .expect("no error");
+            }
+
+            assert_eq!(hub.received().len(), 1);
+        }
+
+        // a canceled caller neither blocks nor poisons the others
+        {
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+            let _reset = reset_state();
+            let server = {
+                let release_rx = Arc::clone(&release_rx);
+                new_server(move |_req: HubRequest| {
+                    let release_rx = Arc::clone(&release_rx);
+                    // Blocks this connection thread until the test releases
+                    // it, so the mint is still in flight when the caller
+                    // cancels (Go: `<-release`).
+                    if let Some(release) =
+                        release_rx.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        let _ = release.recv();
+                    }
+                    HubReply::token(&long_lived())
+                })
+            };
+            let _restore = seams::set_login_endpoint(server.url.clone());
+            install_secret(TEST_TOKEN);
+
+            let ctx = Context::background().child();
+            ctx.cancel.cancel();
+            let err = token(&ctx).await.unwrap_err();
+            assert!(err.to_string().contains("canceled"), "{err}");
+
+            let _ = release_tx.send(());
+            let got = token(&Context::background())
+                .await
+                .expect("mint completed after release");
+            assert!(!got.is_empty());
+        }
+
+        // the exchange can be turned off
+        {
+            let hub = install_fake_hub(&long_lived());
+            install_secret(TEST_TOKEN);
+            let saved = std::env::var(exchange::ENV_NO_EXCHANGE).ok();
+            std::env::set_var(exchange::ENV_NO_EXCHANGE, "1");
+
+            let err = token(&Context::background()).await.unwrap_err();
+            assert!(
+                err.to_string().contains(exchange::ENV_NO_EXCHANGE),
+                "{err}"
+            );
+            assert!(hub.received().is_empty());
+
+            match saved {
+                Some(value) => std::env::set_var(exchange::ENV_NO_EXCHANGE, value),
+                None => std::env::remove_var(exchange::ENV_NO_EXCHANGE),
+            }
+        }
+    }
+
+    // Ports Go TestInvalidate (2 subtests). Renamed from the Go name because
+    // a test fn called `invalidate` would shadow the fn it tests.
+    #[tokio::test]
+    async fn invalidate_orchestration() {
+        let _guard = lock();
+
+        // drops the token the caller found unusable
+        {
+            let hub = install_fake_hub(&long_lived());
+            install_secret(TEST_TOKEN);
+
+            let got = token(&Context::background()).await.expect("no error");
+
+            invalidate(&got);
+            token(&Context::background()).await.expect("no error");
+            assert_eq!(hub.received().len(), 2);
+        }
+
+        // keeps a token that was already replaced
+        {
+            let hub = install_fake_hub(&long_lived());
+            install_secret(TEST_TOKEN);
+
+            let got = token(&Context::background()).await.expect("no error");
+
+            invalidate("some-other-token");
+            let fresh = token(&Context::background()).await.expect("no error");
+            assert_eq!(got, fresh);
+            assert_eq!(hub.received().len(), 1);
+        }
+    }
 }

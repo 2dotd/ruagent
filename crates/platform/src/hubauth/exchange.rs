@@ -133,6 +133,13 @@ pub(crate) mod seams {
             None => docker_config_credentials(),
         }
     }
+
+    /// Go `resetState`'s captured-and-restore cleanup: return both overrides
+    /// to "unset".
+    pub(crate) fn clear_overrides() {
+        *LOGIN_ENDPOINT.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *LOOKUP_CREDENTIALS.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 #[cfg(not(test))]
@@ -449,8 +456,25 @@ fn client() -> reqwest::Client {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        // The hubauth test lock is a std Mutex held across awaits on purpose:
+        // it serializes cases that mutate process-global state (Go runs a
+        // package's tests sequentially), and each #[tokio::test] runs on its
+        // own thread, so a blocked locker never stalls the holder.
+        clippy::await_holding_lock
+    )]
     use super::*;
+    use crate::hubauth::expiry::EXPIRY_LEEWAY;
+    use crate::hubauth::test_helpers::{
+        install_fake_hub, install_in_memory_hub, install_secret, long_lived, make_token,
+        new_server, reset_state, HubReply, HubRequest, TEST_TOKEN,
+    };
     use crate::hubauth::test_lock::lock;
+    use crate::hubauth::token::token;
+    use chrono::Utc;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::SystemTime;
 
     fn http_date(at: chrono::DateTime<chrono::Utc>) -> String {
@@ -560,5 +584,164 @@ mod tests {
         for (endpoint, want) in cases {
             assert_eq!(is_staging_endpoint(endpoint), want, "endpoint {endpoint}");
         }
+    }
+
+    // Ports Go TestExchangeRejectsUnusableTokens (5 subtests).
+    #[tokio::test]
+    async fn exchange_rejects_unusable_tokens() {
+        let _guard = lock();
+        let later = Utc::now() + chrono::Duration::seconds(3600);
+        let leeway_half = chrono::Duration::seconds(
+            i64::try_from((EXPIRY_LEEWAY / 2).as_secs()).expect("leeway fits in seconds"),
+        );
+        let cases = [
+            ("no token", String::new(), "no token"),
+            ("not a JWT", "not-a-jwt".to_string(), "unreadable"),
+            (
+                "unexpected issuer",
+                make_token(later, |claims| {
+                    claims.insert(
+                        "iss".to_string(),
+                        json!("https://evil.example.com/"),
+                    );
+                }),
+                "unexpected issuer",
+            ),
+            (
+                "unexpected audience",
+                make_token(later, |claims| {
+                    claims.insert(
+                        "aud".to_string(),
+                        json!(["https://evil.example.com"]),
+                    );
+                }),
+                "unexpected audience",
+            ),
+            (
+                "too close to expiry",
+                make_token(Utc::now() + leeway_half, |_| {}),
+                "too close to expiry",
+            ),
+        ];
+        for (name, served, want) in cases {
+            let _hub = install_fake_hub(&served);
+            install_secret(TEST_TOKEN);
+
+            let err = token(&Context::background()).await.unwrap_err();
+            assert!(err.to_string().contains(want), "case {name:?}: {err}");
+        }
+    }
+
+    // Ports Go TestExchangeRetriesTransientFailures (5 subtests).
+    #[tokio::test]
+    async fn exchange_retries_transient_failures() {
+        let _guard = lock();
+
+        // retries a server error
+        {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let minted = long_lived();
+            let _reset = reset_state();
+            let server = {
+                let attempts = Arc::clone(&attempts);
+                let minted_for_handler = minted.clone();
+                new_server(move |_req: HubRequest| {
+                    let attempts = Arc::clone(&attempts);
+                    let minted = minted_for_handler.clone();
+                    if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                        HubReply {
+                            status: 502,
+                            headers: Vec::new(),
+                            body: "boom".to_string(),
+                        }
+                    } else {
+                        HubReply::token(&minted)
+                    }
+                })
+            };
+            let _restore = seams::set_login_endpoint(server.url.clone());
+            install_secret(TEST_TOKEN);
+
+            let got = token(&Context::background()).await.expect("no error");
+            assert_eq!(got, minted);
+            assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        }
+
+        // gives up after maxAttempts
+        {
+            let hub = install_in_memory_hub(&long_lived());
+            install_secret(TEST_TOKEN);
+            hub.fail(500, &[]);
+
+            let err = token(&Context::background()).await.unwrap_err();
+            assert!(err.is_transient(), "{err}");
+            assert_eq!(hub.received().len(), MAX_ATTEMPTS as usize);
+        }
+
+        // does not retry a refusal
+        {
+            let hub = install_in_memory_hub(&long_lived());
+            install_secret(TEST_TOKEN);
+            hub.fail(403, &[]);
+
+            let err = token(&Context::background()).await.unwrap_err();
+            assert!(err.is_rejected(), "{err}");
+            assert_eq!(hub.received().len(), 1);
+        }
+
+        // honours a short Retry-After
+        {
+            let hub = install_in_memory_hub(&long_lived());
+            install_secret(TEST_TOKEN);
+            hub.fail(429, &[("Retry-After", "0")]);
+
+            let err = token(&Context::background()).await.unwrap_err();
+            assert!(err.is_transient(), "{err}");
+            assert_eq!(hub.received().len(), MAX_ATTEMPTS as usize);
+        }
+
+        // gives up on a long Retry-After
+        {
+            let hub = install_in_memory_hub(&long_lived());
+            install_secret(TEST_TOKEN);
+            hub.fail(429, &[("Retry-After", "600")]);
+
+            let err = token(&Context::background()).await.unwrap_err();
+            assert!(err.is_transient(), "{err}");
+            assert_eq!(hub.received().len(), 1, "the server asked us to stay away");
+        }
+    }
+
+    // Ports Go TestExchangeDoesNotFollowRedirects.
+    #[tokio::test]
+    async fn exchange_does_not_follow_redirects() {
+        let _guard = lock();
+        let leaked = Arc::new(AtomicBool::new(false));
+
+        let target = {
+            let leaked = Arc::clone(&leaked);
+            new_server(move |_req: HubRequest| {
+                let leaked = Arc::clone(&leaked);
+                leaked.store(true, Ordering::Relaxed);
+                HubReply::token(&long_lived())
+            })
+        };
+        let login = {
+            let target_url = target.url.clone();
+            new_server(move |_req: HubRequest| HubReply {
+                status: 307,
+                headers: vec![("Location".to_string(), target_url.clone())],
+                body: String::new(),
+            })
+        };
+        let _reset = reset_state();
+        let _restore = seams::set_login_endpoint(login.url.clone());
+        install_secret(TEST_TOKEN);
+
+        let err = token(&Context::background()).await.unwrap_err();
+        assert!(
+            !leaked.load(Ordering::Relaxed),
+            "the access token must not reach the redirect target: {err}"
+        );
     }
 }

@@ -116,13 +116,24 @@ pub(crate) fn forget() {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        // The hubauth test lock is a std Mutex held across awaits on purpose:
+        // it serializes cases that mutate process-global state (Go runs a
+        // package's tests sequentially), and each #[tokio::test] runs on its
+        // own thread, so a blocked locker never stalls the holder.
+        clippy::await_holding_lock
+    )]
     use super::*;
     use crate::hubauth::clock::CLOCK_SKEW_NANOS;
+    use crate::hubauth::credentials::fingerprint;
     use crate::hubauth::expiry::RENEW_BEFORE;
     use crate::hubauth::identity::HUB_CLAIM;
+    use crate::hubauth::test_helpers::{install_fake_hub, install_secret, TEST_TOKEN};
     use crate::hubauth::test_lock::lock;
+    use crate::hubauth::token::{invalidate, token};
     use base64::Engine;
     use chrono::{DateTime, Utc};
+    use ruagent_core::Context;
     use serde_json::{json, Map, Value};
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -269,5 +280,49 @@ mod tests {
         forget();
         assert!(!cache_path().exists(), "forget removed the token");
         forget(); // idempotent
+    }
+
+    // Ports Go TestTokenReusesAnotherProcessesToken.
+    #[tokio::test]
+    async fn token_reuses_another_processes_token() {
+        let _guard = lock();
+        let hub = install_fake_hub(&long_lived());
+        install_secret(TEST_TOKEN);
+
+        let shared = long_lived();
+        store(&fingerprint("bob", TEST_TOKEN), &shared);
+
+        let got = token(&Context::background()).await.expect("no error");
+        assert_eq!(got, shared);
+        assert!(hub.received().is_empty(), "no exchange needed");
+    }
+
+    // Ports Go TestTokenPublishesForOtherProcesses.
+    #[tokio::test]
+    async fn token_publishes_for_other_processes() {
+        let _guard = lock();
+        let _hub = install_fake_hub(&long_lived());
+        install_secret(TEST_TOKEN);
+
+        let got = token(&Context::background()).await.expect("no error");
+
+        let cached = load(&fingerprint("bob", TEST_TOKEN)).expect("published for other processes");
+        assert_eq!(cached, got);
+    }
+
+    // Ports Go TestInvalidateRemovesTheSharedToken.
+    #[tokio::test]
+    async fn invalidate_removes_the_shared_token() {
+        let _guard = lock();
+        let _hub = install_fake_hub(&long_lived());
+        install_secret(TEST_TOKEN);
+
+        let got = token(&Context::background()).await.expect("no error");
+        invalidate(&got);
+
+        assert!(
+            load(&fingerprint("bob", TEST_TOKEN)).is_none(),
+            "other processes must not keep using a rejected token"
+        );
     }
 }

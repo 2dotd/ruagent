@@ -20,6 +20,10 @@ pub mod expiry;
 pub mod identity;
 pub mod token;
 
+/// Fake-hub test harness, ported from `helpers_test.go` (slice 2b).
+#[cfg(test)]
+pub(crate) mod test_helpers;
+
 // Go's exported API (expiry.go: ExpiryLeeway/Expiry/Expiring/ExpiringAt;
 // identity.go: Identity/IdentityFromToken; exchange.go: Staging).
 pub use exchange::staging;
@@ -45,6 +49,11 @@ pub enum HubError {
     /// The credential store holds no access token we can exchange.
     #[error("no Docker access token in the credential store")]
     NoCredentials,
+    /// The credential store failed to read. Go wraps this as
+    /// `fmt.Errorf("%w: %w", errNoCredentials, err)`, so the cause rides along
+    /// for logs and the `ErrorContains` assertions.
+    #[error("no Docker access token in the credential store: {cause}")]
+    NoCredentialsCause { cause: String },
     /// Anything else (an unusable exchange result, a disabled exchange, ...).
     #[error("{0}")]
     Other(String),
@@ -58,7 +67,10 @@ impl HubError {
         matches!(self, HubError::Rejected { .. })
     }
     pub fn is_no_credentials(&self) -> bool {
-        matches!(self, HubError::NoCredentials)
+        matches!(
+            self,
+            HubError::NoCredentials | HubError::NoCredentialsCause { .. }
+        )
     }
 
     pub(crate) fn rejected(status: u16) -> Self {
@@ -74,6 +86,11 @@ impl HubError {
     }
     pub(crate) fn no_credentials() -> Self {
         HubError::NoCredentials
+    }
+    pub(crate) fn no_credentials_cause(cause: impl Into<String>) -> Self {
+        HubError::NoCredentialsCause {
+            cause: cause.into(),
+        }
     }
     pub(crate) fn other(msg: impl Into<String>) -> Self {
         HubError::Other(msg.into())
