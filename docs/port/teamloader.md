@@ -18,6 +18,7 @@ Owner: qw-a1 (herdr `qw-a1`).
 | `cache.go` | `src/cache.rs` | ported (`resolve_cache_path` + `build_agent_cache` against `platform::cache`) |
 | `skill_loading.go` | `src/skill_loading.rs` | ported (const) |
 | `strict.go` `checkResolvedModels` (:17) | `src/loader.rs` `check_resolved_models` | ported (staged: `pub(crate)`; the `Load` call site (teamloader.go:419) stays deferred on the `AutoModelConfig` gap — the fn takes Go's injected `autoModel` closure as a param) |
+| `teamloader.go` `disposalRegistry` (:1399) + `disposeCreatedTools` (:1415) | `src/loader.rs` `DisposalRegistry` / `dispose_created_tools` | ported (staged: `pub(crate)`; only consumer is `agentToolOptions` (:887), waiting on the skillstool gap. Go's `context.WithTimeout(context.WithoutCancel(ctx), 5s)` → `Context::without_cancel` + `tokio::time::timeout`; `Cargo.toml` gains `tokio` (features `time`) as a prod dep for the budget) |
 | `teamloader.go` (pure helpers: `compactionThresholdForAgent` :876, `configUsesCatalogRefs` :1216, `configNameFromSource` :1240; `loadOptions` seam :46-232, `LoadResult` :208, `inheritOptions` :1363; `expander.go` `WithExpander` :29) | `src/loader.rs` | ported (`LoadResult.team` pending pipeline) |
 | `teamloader.go` `LoadWithConfig` front half (:271-379: clone, working-dir, config load, encrypted-config adoption, provider/hook merge, evaluator/hook validation, models.dev store, model overrides, strict audit, skill gate, first-available snapshot) | `src/loader.rs` `prepare_config` / `PreparedConfig` | ported (staged: `pub(crate)` until `Load` calls it) |
 | `teamloader.go` `getToolsForAgent` (:960) + `wrapToolset` (:1158) + `withToon` (:1175) | `src/loader.rs` `get_tools_for_agent` / `wrap_toolset` / `apply_toon` + `AppFilters` trait | ported (staged: `pub(crate)` until `Load` calls it; transfertask/handoff appends omitted, see deviation 6) |
@@ -149,10 +150,11 @@ Owner: qw-a1 (herdr `qw-a1`).
   `skills_toolsets_test.go` (4 tests). Also needed by `agentToolOptions`:
   a `LoadWithWarningsFromDir` warnings-returning variant (Go
   `pkg/skills/skills.go:105` — the ruagent loaders return only `Vec<Skill>`)
-  and `AgentBuilder::with_owned_tool_sets` (runtime gap above). The
+  and `AgentBuilder::with_owned_tool_sets` (runtime gap above). ~~The
   error-path cleanup half (`disposeCreatedTools` :1415 + `disposalRegistry`)
-  is unported but small — `tools.Dispose` exists
-  (`crates/tools/src/disposal.rs`).
+  is unported but small~~ DONE — ported as `dispose_created_tools` /
+  `DisposalRegistry` (staged `pub(crate)`; only consumer is
+  `agentToolOptions`).
 - ~~`skills` (glm-c4): `Skill` type + loaders~~ DONE — `ruagent-tools`'
   skills module ports `Skill`, frontmatter, expand, http, local and remote
   loaders (`load_local_skills*`/`load_remote_skills`), consumed by
@@ -233,6 +235,7 @@ code (`#[cfg(test)]` modules).
 | `strict_test.go` `TestLoadStrict_ResolvesAutoModelProvider` (:118) | `loader::tests::check_resolved_models_rejects_auto_landing_on_unregistered_provider` | adapted (Go drives full `Load` with only OPENAI_API_KEY set so `auto` lands on openai against the anthropic-only registry; the Rust test drives `check_resolved_models` directly with an injected `auto_model` closure — Go's own injection seam, teamloader.go:413 — standing in for the unlanded `AutoModelConfig`) |
 | `strict_test.go` `TestLoadStrict_ChecksResolvedFirstAvailable` (:221, 2 subtests) | `loader::tests::check_resolved_models_checks_resolved_first_available` | adapted (drives the fn directly with the post-resolution model entry — `Load` expands first_available before the check runs; subtest 1 anthropic registered → passes, subtest 2 openai unregistered → rejected with the `models.pick (first_available → …)` location) |
 | — (new edge coverage, no direct Go test) | `loader::tests::check_resolved_models_skips_harness_agents`, `…_skips_providerless_first_available`, `…_records_each_auto_occurrence` | extra (harness agents skip auto resolution strict.go:35; providerless/missing first_available names skip :24-27; each `auto` occurrence in a comma list records its own location :37-45) |
+| `teamloader.go` `disposalRegistry`/`disposeCreatedTools` — no direct Go test (workspace_disposal/failure tests drive them through `Load`, row above) | `loader::tests::disposal_registry_wraps_and_records_owners`, `…_propagates_creation_error`, `dispose_created_tools_closes_every_owner`, `…_empty_is_ok` | extra (owner wrapping + recording + `Has` delegation :1405; inner-failure propagation with nothing recorded :1406; every owner's `Closer` closed exactly once :1415; empty rollback. The 5s budget-exceeded branch is not directly tested — Go has no test for it either and a 5s-hang mock would slow the suite) |
 | `merge_test.go` `TestGetToolsForAgent_MergesSiblingMergeableToolsets` (2 subtests) | `loader::tests::{get_tools_for_agent_single_mergeable_used_as_is, get_tools_for_agent_mergeables_merged_into_one}` | ported (Go fakes `mergeableSet`/`mergedSet`/`plainSet` + registry ported as test-local fakes with `provide_caps`; merge order, single-group-as-is and sibling identity asserted as in Go) |
 | `teamloader_test.go` `TestGetToolsForAgent_ContinuesOnCreateToolError` (:84) | `loader::tests::get_tools_for_agent_continues_on_create_tool_error` | ported (Go's zero `&toolsetRegistry{}` → empty `new_toolset_registry(HashMap::new())`) |
 | `teamloader_test.go` `TestGetToolsForAgent_MultipleLSPToolsetsAreCombined` (:1137), `TestGetToolsForAgent_SingleLSPToolsetNotWrapped` (:1186) | — | deferred (needs the `lsp` creator — `ruagent-tools`' lsp module is name-constants only) |
@@ -266,7 +269,7 @@ code (`#[cfg(test)]` modules).
 | `routing_evaluators_test.go`: TestLoadRoutedImportKeepsItsOwnEvaluatorBindings, TestLoadRoutingRejectsExternalTargets, TestLoadRejectsRoutedImport | — | deferred (Load + routing evaluators + external-agent gaps) |
 | `skills_toolsets_test.go`: TestForkSkillToolsets_Resolved, TestForkSkillToolsets_AllowedToolsThreaded, TestForkSkillToolsets_ReadonlyAgentFiltersMutatingTools, TestForkSkillToolsetsOwnedUntilTeamShutdown (4) | — | deferred (assert through `skillstool.ToolSet` — Go `pkg/tools/builtin/skills`: `New`/`SetForkToolSets`/`SetMCPProviders`/`PrepareForkSubSession` + team-owned lifecycle; `ruagent-tools`' skills module has the loaders but no toolset type. `fork_skill_tool_sets` itself is ported + covered by the adapted fork test) |
 | `stream_idle_timeout_test.go` TestStreamIdleTimeoutImportedAgentAndWorkspace | — | deferred (Load + imported-agent + runtime `with_stream_idle_timeout` gap) |
-| `workspace_disposal_test.go`: TestWorkspaceDisposesNeverStartedFilesystemAndFork, TestWorkspaceConstructionRollback, TestWorkspaceRejectsPostLoadToolChanges; `workspace_failure_test.go`: TestWorkspaceRejectsForkToolCreationWarnings; `workspace_graph_test.go`: TestWorkspaceLoaderRebindsEveryAgent, TestWorkspaceInitialSkillsDefaultToProcessDirectory; `workspace_recovery_test.go`: TestWorkspaceNestedOwnersRecoverUnhealthyTools; `workspace_test.go`: TestWorkspaceIsolatesShellFilesystemAndReusesModels, TestWorkspacePreservesToolAndSkillFilters, TestWorkspaceRejectsToolCreationWarnings, TestWorkspaceConcurrentFactories (11) | — | deferred (workspace pipeline: full `Load` + `agentToolOptions` assembly + `disposalRegistry` rollback + skills toolset; `tools.Dispose` exists (`crates/tools/src/disposal.rs`) for the disposal half) |
+| `workspace_disposal_test.go`: TestWorkspaceDisposesNeverStartedFilesystemAndFork, TestWorkspaceConstructionRollback, TestWorkspaceRejectsPostLoadToolChanges; `workspace_failure_test.go`: TestWorkspaceRejectsForkToolCreationWarnings; `workspace_graph_test.go`: TestWorkspaceLoaderRebindsEveryAgent, TestWorkspaceInitialSkillsDefaultToProcessDirectory; `workspace_recovery_test.go`: TestWorkspaceNestedOwnersRecoverUnhealthyTools; `workspace_test.go`: TestWorkspaceIsolatesShellFilesystemAndReusesModels, TestWorkspacePreservesToolAndSkillFilters, TestWorkspaceRejectsToolCreationWarnings, TestWorkspaceConcurrentFactories (11) | — | deferred (workspace pipeline: full `Load` + `agentToolOptions` assembly + skills toolset; the `disposalRegistry` rollback half is ported as `DisposalRegistry`/`dispose_created_tools`, staged, with extra edge tests — see its row) |
 
 ## Validation
 
@@ -278,7 +281,7 @@ the coordinator/manager, Dec 2026.)
 
 ## Test count
 
-165 unit tests pass (159 from the phase-1 + cache + loader + registry modules,
+169 unit tests pass (163 from the phase-1 + cache + loader + registry modules,
 6 pre-existing servesafety/toolsets-catalog tests), 0 failed, 1 ignored
 doctest. Clippy clean for this crate (`--no-deps -- -D warnings`),
 re-verified 2026-12-26 after the model-factory-cluster slice
@@ -287,7 +290,9 @@ re-verified 2026-12-26 after the model-factory-cluster slice
 `get_models_for_agent` carries a documented `clippy::too_many_arguments`
 allow because its 8 parameters mirror Go's signature exactly) plus
 `TestIsThinkingBudgetDisabled` (9 config-crate cases), the full
-remaining-inventory ledger expansion, and the `checkResolvedModels`
-(strict.go:17) slice — 2 adapted strict tests + 3 edge tests.
+remaining-inventory ledger expansion, the `checkResolvedModels`
+(strict.go:17) slice — 2 adapted strict tests + 3 edge tests — and the
+disposal slice (`disposalRegistry`/`disposeCreatedTools`) — 4 extra edge
+tests.
 (Per-module: cache 14, diff 9, expander 2, filter 16, instructions 3,
-loader 98, model_override 5, readonly 4, registry 8.)
+loader 102, model_override 5, readonly 4, registry 8.)

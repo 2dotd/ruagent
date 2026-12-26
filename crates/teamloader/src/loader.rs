@@ -14,13 +14,15 @@
 //! | `getToolsForAgent` (:960), `wrapToolset` (:1158), `withToon` (:1175) | [`get_tools_for_agent`], `wrap_toolset`, `apply_toon`, [`AppFilters`] |
 //! | `inlineSkills` (:1058), `overrideWithInlineSkills` (:1083), `forkSkillToolSets` (:1104), `filterSkillsByName` (:1189) | [`inline_skills`], [`override_with_inline_skills`], [`fork_skill_tool_sets`], [`filter_skills_by_name`] |
 //! | `checkResolvedModels` (strict.go:17) | [`check_resolved_models`] |
+//! | `disposalRegistry` (:1399) + `disposeCreatedTools` (:1415) | [`DisposalRegistry`], [`dispose_created_tools`] |
 //!
 //! The full `Load` / `LoadWithConfig` pipeline stays blocked on the sibling
 //! crates listed in `docs/port/teamloader.md`; these are the portable parts
 //! of `teamloader.go`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
@@ -41,6 +43,8 @@ use ruagent_configload::config::{
 };
 use ruagent_core::tools::ToolSet;
 use ruagent_core::{Context, Result};
+use ruagent_tools::disposal::dispose;
+use ruagent_tools::errors::deadline_exceeded;
 use ruagent_model::provider::defaults::resolve_type;
 use ruagent_model::provider::factory::Registry;
 use ruagent_model::provider::options::Opt as ModelOpt;
@@ -1319,6 +1323,94 @@ pub(crate) fn check_resolved_models(
     .map_err(|e| anyhow::anyhow!(e))
 }
 
+/// Go `disposalRegistry` (teamloader.go:1399): a [`ToolsetRegistry`] wrapper
+/// that retains canonical owners — [`StartableToolSet`]s built with Go's
+/// `tools.NewStartable` — before any filtering or composite wrapping can
+/// hide a resource from rollback or final workspace cleanup.
+///
+/// Staged: the only consumer is `agentToolOptions` (:887), which waits on
+/// the skillstool gap; wire it when `Load` lands.
+#[allow(dead_code)]
+pub(crate) struct DisposalRegistry {
+    inner: Arc<dyn ToolsetRegistry>,
+    created: Mutex<Vec<Arc<StartableToolSet>>>,
+}
+
+#[allow(dead_code)]
+impl DisposalRegistry {
+    /// Wrap `inner`, recording every toolset it creates as a canonical owner.
+    pub(crate) fn new(inner: Arc<dyn ToolsetRegistry>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            created: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Go `registry.created`: the owners recorded so far, in creation order —
+    /// the input to rollback ([`dispose_created_tools`]) and final cleanup.
+    pub(crate) fn created(&self) -> Vec<Arc<StartableToolSet>> {
+        self.created
+            .lock()
+            .expect("disposal registry mutex poisoned")
+            .clone()
+    }
+}
+
+#[async_trait]
+#[allow(dead_code)] // staged until agentToolOptions/Load wires it
+impl ToolsetRegistry for DisposalRegistry {
+    async fn create_tool(
+        &self,
+        ctx: &Context,
+        toolset: &Toolset,
+        parent_dir: &str,
+        run_config: &RuntimeConfig,
+        agent_name: &str,
+    ) -> Result<Arc<dyn ToolSet>> {
+        let ts = self
+            .inner
+            .create_tool(ctx, toolset, parent_dir, run_config, agent_name)
+            .await?;
+        // Go returns (nil, err) when the inner create fails; a Rust Err
+        // carries no toolset, so there is nothing to record. Go appends the
+        // owner even when the inner call returns a toolset *and* an error —
+        // that combination is not representable in Rust's Result.
+        let owner = StartableToolSet::new(ts, StartableOpts::default());
+        self.created
+            .lock()
+            .expect("disposal registry mutex poisoned")
+            .push(owner.clone());
+        Ok(owner as Arc<dyn ToolSet>)
+    }
+
+    fn has(&self, toolset_type: &str) -> bool {
+        self.inner.has(toolset_type)
+    }
+}
+
+/// Go `disposeCreatedTools` (:1415): dispose the recorded owners under a
+/// 5-second budget on a context detached from the caller's cancellation —
+/// rollback must still run when the load itself is being cancelled. Go's
+/// `context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)` becomes
+/// [`Context::without_cancel`] + `tokio::time::timeout`; the budget-exceeded
+/// branch returns the same `DeadlineExceeded` sentinel the ported startable
+/// code uses (startable.rs:451).
+#[allow(dead_code)]
+pub(crate) async fn dispose_created_tools(
+    ctx: &Context,
+    created: &[Arc<StartableToolSet>],
+) -> Result<()> {
+    let cleanup = ctx.without_cancel();
+    let toolsets: Vec<Arc<dyn ToolSet>> = created
+        .iter()
+        .map(|owner| owner.clone() as Arc<dyn ToolSet>)
+        .collect();
+    match tokio::time::timeout(Duration::from_secs(5), dispose(&cleanup, &toolsets)).await {
+        Ok(result) => result,
+        Err(_elapsed) => Err(deadline_exceeded()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1332,6 +1424,7 @@ mod tests {
     use ruagent_configload::config::{new_bytes_source, EncryptedConfigSource, Source};
     use ruagent_core::tools::Tool;
     use ruagent_core::Context;
+    use ruagent_tools::capabilities::Closer;
     use ruagent_model::provider::providers::new_default_registry;
     use ruagent_model::provider::anthropic;
     use ruagent_model::provider::factory::adapt;
@@ -4223,5 +4316,156 @@ agents:
             .expect_err("expected rejection");
         let loc = "agents.root.model (auto → openai/gpt-4o-mini)";
         assert_eq!(err.to_string().matches(loc).count(), 2, "{err}");
+    }
+
+    // ---- DisposalRegistry / dispose_created_tools ---------------------------
+    //
+    // Go has no direct tests for `disposalRegistry`/`disposeCreatedTools`
+    // (workspace_disposal_test.go and workspace_failure_test.go drive them
+    // through `Load`, ledgered deferred); these are extra edge coverage for
+    // the staged seam.
+
+    /// Inner registry that creates `MockToolSet`s, records agent names, and
+    /// optionally fails.
+    #[derive(Default)]
+    struct RecordingRegistry {
+        calls: Mutex<Vec<String>>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl ToolsetRegistry for RecordingRegistry {
+        async fn create_tool(
+            &self,
+            _ctx: &Context,
+            _toolset: &Toolset,
+            _parent_dir: &str,
+            _run_config: &RuntimeConfig,
+            agent_name: &str,
+        ) -> Result<Arc<dyn ToolSet>> {
+            self.calls.lock().expect("calls mutex").push(agent_name.to_string());
+            if self.fail {
+                return Err(anyhow::anyhow!("creation failed").into());
+            }
+            Ok(Arc::new(MockToolSet::with_tools(Vec::new())))
+        }
+
+        fn has(&self, toolset_type: &str) -> bool {
+            toolset_type == "mock"
+        }
+    }
+
+    /// A `Closer` toolset counting `close` calls (Go's dispose closes
+    /// `Closer` toolsets — disposal.rs:290).
+    #[derive(Default)]
+    struct CountingCloser(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl ToolSet for CountingCloser {
+        async fn tools(&self, _ctx: &Context) -> Result<Vec<Tool>> {
+            Ok(Vec::new())
+        }
+
+        fn provide(self: Arc<Self>, cap: TypeId) -> Option<Box<dyn Any + Send + Sync>> {
+            ruagent_tools::provide_caps!(self, cap, dyn Closer)
+        }
+    }
+
+    #[async_trait]
+    impl Closer for CountingCloser {
+        async fn close(&self) -> Result<()> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn disposal_toolset() -> Toolset {
+        Toolset {
+            r#type: "mock".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// Go `disposalRegistry.CreateTool` (:1405): wraps the created toolset in
+    /// a `NewStartable` owner, records it, returns the owner; `Has` delegates
+    /// to the inner registry.
+    #[tokio::test]
+    async fn disposal_registry_wraps_and_records_owners() {
+        let inner = Arc::new(RecordingRegistry::default());
+        let registry = DisposalRegistry::new(inner.clone());
+
+        let created_tool = registry
+            .create_tool(
+                &Context::background(),
+                &disposal_toolset(),
+                "",
+                &RuntimeConfig::default(),
+                "root",
+            )
+            .await
+            .expect("create");
+        let owner = graph::as_::<StartableToolSet>(&created_tool).expect("owner is startable");
+        let recorded = registry.created();
+        assert_eq!(recorded.len(), 1);
+        assert!(Arc::ptr_eq(&recorded[0], &owner), "returned owner is recorded");
+
+        assert!(registry.has("mock"));
+        assert!(!registry.has("shell"));
+        assert_eq!(
+            inner.calls.lock().expect("calls mutex").as_slice(),
+            ["root"]
+        );
+    }
+
+    /// Go (:1406): an inner creation failure propagates and records nothing.
+    #[tokio::test]
+    async fn disposal_registry_propagates_creation_error() {
+        let registry = DisposalRegistry::new(Arc::new(RecordingRegistry {
+            fail: true,
+            ..Default::default()
+        }));
+
+        match registry
+            .create_tool(
+                &Context::background(),
+                &disposal_toolset(),
+                "",
+                &RuntimeConfig::default(),
+                "root",
+            )
+            .await
+        {
+            Err(e) => assert!(e.to_string().contains("creation failed"), "{e}"),
+            Ok(_) => panic!("expected failure"),
+        }
+        assert!(registry.created().is_empty());
+    }
+
+    /// Go `disposeCreatedTools` (:1415): every recorded owner is disposed —
+    /// each `Closer` toolset behind an owner is closed exactly once.
+    #[tokio::test]
+    async fn dispose_created_tools_closes_every_owner() {
+        let first = Arc::new(CountingCloser::default());
+        let second = Arc::new(CountingCloser::default());
+        let created = vec![
+            StartableToolSet::new(first.clone(), StartableOpts::default()),
+            StartableToolSet::new(second.clone(), StartableOpts::default()),
+        ];
+
+        dispose_created_tools(&Context::background(), &created)
+            .await
+            .expect("dispose");
+        use std::sync::atomic::Ordering;
+        assert_eq!(first.0.load(Ordering::SeqCst), 1);
+        assert_eq!(second.0.load(Ordering::SeqCst), 1);
+    }
+
+    /// Go (:1421): an empty owner list disposes cleanly (rollback with no
+    /// creations recorded).
+    #[tokio::test]
+    async fn dispose_created_tools_empty_is_ok() {
+        dispose_created_tools(&Context::background(), &[])
+            .await
+            .expect("dispose");
     }
 }
