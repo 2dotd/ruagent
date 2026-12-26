@@ -24,6 +24,11 @@ tokio-util.workspace = true
 tracing.workspace = true
 chrono = { version = "0.4.38", default-features = false, features = ["clock", "std", "serde"] }
 
+[target.'cfg(unix)'.dependencies]
+# fd:// adoption probes (SO_TYPE/getsockname) + S_IFSOCK/S_IFLNK + the
+# ECONNREFUSED/ECONNRESET test constants; precedent: eval, sandbox.
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 pretty_assertions.workspace = true
