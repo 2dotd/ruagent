@@ -63,6 +63,11 @@ fn handle_max_iterations_auto_approve(auto_approve: bool, extensions: &mut i32) 
 }
 
 /// Go `cli.Run`.
+///
+/// `event_hooks` is this staged port's stand-in for the App fan-out the Go
+/// `--on-event` hooks subscribe to (`cmd/root/run_event_hooks.go`): it is
+/// called for every event before the runner handles it.
+#[allow(clippy::too_many_arguments)] // Go's 7 + the staged event_hooks observer
 pub async fn run<R: Runtime + ?Sized>(
     ctx: &Context,
     out: &mut Printer<'_>,
@@ -71,6 +76,7 @@ pub async fn run<R: Runtime + ?Sized>(
     sess: SharedSession,
     user_messages: &[String],
     input: Input<'_>,
+    event_hooks: Option<&(dyn Fn(&Event) + '_)>,
 ) -> Result<(), RunError> {
     let ctx = ctx.child();
     sess.write().unwrap().set_title("Running agent");
@@ -89,11 +95,11 @@ pub async fn run<R: Runtime + ?Sized>(
                 r#"no message provided and stdin is not a terminal: pass a message (ruagent run <agent> "<message>"), pipe one on stdin, or run from an interactive terminal"#.into()
             }));
         }
-        return one_loop(&ctx, out, cfg, rt, &sess, &buf, reader).await;
+        return one_loop(&ctx, out, cfg, rt, &sess, &buf, reader, event_hooks).await;
     }
     if !user_messages.is_empty() {
         for msg in user_messages {
-            one_loop(&ctx, out, cfg, rt, &sess, msg, reader).await?;
+            one_loop(&ctx, out, cfg, rt, &sess, msg, reader, event_hooks).await?;
         }
         return Ok(());
     }
@@ -110,11 +116,12 @@ pub async fn run<R: Runtime + ?Sized>(
         let Some(line) = printer::read_line(reader) else {
             return Ok(());
         };
-        one_loop(&ctx, out, cfg, rt, &sess, &line, reader).await?;
+        one_loop(&ctx, out, cfg, rt, &sess, &line, reader, event_hooks).await?;
     }
 }
 
 /// One user turn (Go `oneLoop`).
+#[allow(clippy::too_many_arguments)] // Go's 7 + the staged event_hooks observer
 async fn one_loop<R: Runtime + ?Sized>(
     ctx: &Context,
     out: &mut Printer<'_>,
@@ -123,6 +130,7 @@ async fn one_loop<R: Runtime + ?Sized>(
     sess: &SharedSession,
     text: &str,
     reader: &mut dyn BufRead,
+    event_hooks: Option<&(dyn Fn(&Event) + '_)>,
 ) -> Result<(), RunError> {
     let user_input = text.trim();
     if user_input.is_empty() {
@@ -137,6 +145,11 @@ async fn one_loop<R: Runtime + ?Sized>(
 
     if cfg.output_json {
         while let Some(event) = events.recv().await {
+            // Go: the App fan-out delivers every event to the --on-event
+            // hooks before the UI handles it.
+            if let Some(hooks) = event_hooks {
+                hooks(&event);
+            }
             match &event {
                 // JSON mode has no user at stdin: reject unconditionally.
                 Event::ToolCallConfirmation { .. } => rt.resume(&run_ctx, ResumeRequest::reject("")),
@@ -171,6 +184,11 @@ async fn one_loop<R: Runtime + ?Sized>(
     let mut last_confirmed_id = String::new();
     let mut printing_reasoning = false;
     while let Some(event) = events.recv().await {
+        // Go: the App fan-out delivers every event to the --on-event hooks
+        // before the UI handles it.
+        if let Some(hooks) = event_hooks {
+            hooks(&event);
+        }
         let agent_name = event.agent_name().to_string();
         if !agent_name.is_empty() && (first || last_agent != agent_name) {
             if !first {

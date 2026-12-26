@@ -12,13 +12,14 @@ use ruagent_configload::config::sources::{resolve, ResolveOptions};
 use ruagent_configload::config::{RunConfig as LoaderConfig, RuntimeConfig as LoaderRuntimeConfig};
 use ruagent_core::Context;
 use ruagent_model::provider::providers::new_default_registry;
-use ruagent_runtime::runtime::LocalRuntime;
+use ruagent_runtime::runtime::{Event, LocalRuntime};
 use ruagent_runtime::session::{SafetyPolicy, Session};
 use ruagent_teamloader::load::load_with_config;
 use ruagent_teamloader::loader::LoadOptions;
 
 use super::flags::RuntimeConfig;
-use super::run::RunCmd;
+use super::run::{parse_on_event_flags, RunCmd};
+use super::run_event_hooks::EventHooks;
 use super::Ctx;
 use crate::error::{CliError, Result};
 use crate::runner::printer::Printer;
@@ -94,6 +95,16 @@ impl RunCmd {
         }
         let sess = sess.shared();
 
+        // Go: `withEventHooks(parseOnEventFlags(f.onEventSpecs))` appended to
+        // the App opts (run.go); the runner's loop is the fan-out this
+        // staged port's hooks observe.
+        let event_hooks = EventHooks::new(parse_on_event_flags(&f.on_event)?);
+        let observer = |event: &Event| {
+            if let Some(hooks) = &event_hooks {
+                hooks.dispatch(event);
+            }
+        };
+
         let cfg = runner::Config {
             app_name: APP_NAME.into(),
             auto_approve: policy == Some(SafetyPolicy::Autonomous),
@@ -113,6 +124,7 @@ impl RunCmd {
             sess,
             messages,
             Input { reader: &mut reader, is_tty: stdin_tty },
+            Some(&observer),
         )
         .await;
         printer.println("");

@@ -14,7 +14,7 @@ Owner: `ru-cli`. Build: `CARGO_TARGET_DIR=target/ru-cli cargo test -p ruagent-cl
 | `toolsets` | `cmd/root/toolsets.go`, `pkg/teamloader/toolsets/catalog.go` | `cmd::root::toolsets`, `teamloader::toolsets::catalog` | ported (real) |
 | `sandbox allow/deny/list` | `cmd/root/sandbox_cmd.go` | `cmd::root::sandbox_cmd` | ported (userconfig allowlist) |
 | `run` pre-dispatch validation | `cmd/root/run.go`, `flags.go` | `cmd::root::run`, `cmd::root::flags` | ported: safety, `--last`/`--exec`, `--remote-auth-token`, session-workingdir-root, theme `auto`, gateway/default-model precedence, `--env-from-file`, `--working-dir` chdir, `--on-event` parsing |
-| `run --exec` / TUI | `run.go`, `pkg/cli/runner.go`, `printer.go` | `cmd::root::run_exec`, `runner`, `runner::printer` | **staged**: local agent files run end to end (load → `LocalRuntime` → runner). TUI not ported, so interactive `run` uses the runner's prompt loop. `--remote`, `--sandbox`/`--cloud`, `--session`, `--last`, `--dry-run` return "not ported yet"; `/commands` and `/attach` in input are sent as plain text; confirmations read a line (Go reads a raw key) |
+| `run --exec` / TUI | `run.go`, `pkg/cli/runner.go`, `printer.go` | `cmd::root::run_exec`, `runner`, `runner::printer` | **staged**: local agent files run end to end (load → `LocalRuntime` → runner). TUI not ported, so interactive `run` uses the runner's prompt loop. `--remote`, `--sandbox`/`--cloud`, `--session`, `--last`, `--dry-run` return "not ported yet"; `/commands` and `/attach` in input are sent as plain text; confirmations read a line (Go reads a raw key); `--on-event` hooks fire from the runner's event loop (Go installs them on the TUI App fan-out, a no-op under `--exec` there) |
 | `serve api/a2a/acp/ag-ui/ahp/chat/mcp` | `cmd/root/{api,a2a,…}.go` | `cmd::root::serve` | flags + preflight validation (loopback/auth/safety); servers not implemented yet |
 | `share push/pull`, `new`, `eval`, `models`, `setup`, `doctor`, `debug *`, `plans *`, `sessions diff`, `board`, `getting-started`, `__askpass` | resp. files | resp. modules | flags complete, backends return `not implemented yet` |
 | userconfig | `pkg/userconfig` | `userconfig` | ported: load/save/update with file lock, legacy migration, aliases, sandbox allowlist, settings, safety validation |
@@ -64,6 +64,7 @@ Owner: `ru-cli`. Build: `CARGO_TARGET_DIR=target/ru-cli cargo test -p ruagent-cl
   - Tests serialize on the crate-wide lock wherever process env is observable (std env mutation/iteration is not thread-safe the way Go's runtime env is); Go marks only `t.Setenv` tests non-parallel.
   - wiremock counts asset downloads via `received_requests()` (no mutable responder); Go uses an `atomic.Int64`.
   - `exec_windows.rs` is `cfg(windows)`-only (mirrors Go's build tag) and is not compiled by the macOS CI gates.
+- **`--on-event` event hooks** (`cmd/root/run_event_hooks.go` → `cmd::root::run_event_hooks`; parsing half stays in `cmd::root::run`): Go installs them as an `app.Opt` on the interactive App's event fan-out, so they are a documented no-op under `--exec`. The TUI is not ported; the runner's event loop is the fan-out stand-in, so hooks fire for every event the runner observes — interactive and `--exec` alike. `runner::run`/`one_loop` carry an extra `event_hooks` observer parameter Go's `cli.Run` lacks (`allow(clippy::too_many_arguments)`, repo pattern). Hook subprocesses are detached `std::thread`s (Go goroutines); failures go to `tracing::warn!` (Go `slog.Warn`); the output cap is the same soft cap as Go's, over `ruagent_support::concurrent::Buffer` exactly as Go uses `concurrent.Buffer`; `shellpath.DetectShell` reuses `ruagent_support::shellpath::detect_shell` (already a 1:1 port). `runEventHook`'s `exec.CommandContext(context.Background(), …)` becomes a plain `Command` — Go deliberately detaches hooks from the run context.
 
 ## Test ledger
 
@@ -125,7 +126,9 @@ Owner: `ru-cli`. Build: `CARGO_TARGET_DIR=target/ru-cli cargo test -p ruagent-cl
 | alias_test (4) | `alias::tests::*` | ported |
 | toolsets_cmd_test (4) | `toolsets::tests::*` | ported |
 | catalog_test `TestBuiltinToolsetsHaveSummaries` | `teamloader::toolsets::catalog::tests::have_summaries` | ported; registry-sync test deferred to ru-tools registry; docs-nav test skipped (docs not ported) |
-| run_event_hooks_test `TestParseOnEventFlags`, `_BadFormat` | `run::tests::parse_on_event_*` | ported; `TestBoundedWriter_*` deferred |
+| run_event_hooks_test `TestParseOnEventFlags`, `_BadFormat` | `run::tests::parse_on_event_*` | ported (parsing half lives in `cmd::root::run`) |
+| run_event_hooks_test `TestBoundedWriter_CapsAtMaxHookOutput` | `run_event_hooks::tests::bounded_writer_caps_at_max_hook_output` | ported |
+| — (Rust-only: `*`/typed match rules, nil-for-empty hooks, oversized/empty/concurrent writes, stdin piping, log-only failure, `dispatch` fan-out) | `run_event_hooks::tests::*` | Rust-only edge cases |
 | eval_test (7 flag tests) | `eval::tests::*` | ported |
 | eval_baseline_test `TestEvalCmd_BaselineFlagsAreRegistered`, `TestEvalCmd_RejectsTooLargeTolerance` | `eval::tests::baseline_*` | ported; `TestCheckBaseline_*` deferred (evaluation pkg) |
 | sessions_test `TestSessionsCmd_HasDiffSubcommand`, `TestSessionsDiffCmd_FlagsAreRegistered` | `sessions::tests::*` | ported; replay tests deferred |
