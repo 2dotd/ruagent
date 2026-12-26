@@ -79,7 +79,20 @@ You manage one team of 4 Qwen opencode members (`qw-<team>1..4`) porting Go `../
 - **qw-d3** (`.wt/qw-d3`, platform): `hubauth`. Its last turn wrote nothing for 2h14m, so a write-first instruction was sent.
 - **qw-d4** (shared tree, crates/a2a): `executor_wrapper` landed (`6c5461e`). Now `adapter.rs`.
 
-### Paused teams (closed 2026-12-26 ~12:20; the user reduced the port to 4 tabs)
+### Paused teams B and C (closed 2026-12-26 ~17:45; the user reduced the port to 2 tabs, A and D)
+
+- **B (model providers):** last pushes `4d99d31` (openai wrap_transport tests), model 760 tests. Shared tree clean. Unfinished, left in worktrees:
+  - `qw-b1` (`.wt/qw-b1`): Gemini slice b (`client`, `diagnostics`, `mod`, `stream`, `providers.rs`), 706/707 tests; 1 failure, `create_chat_completion_stream_tool_call_replay` (`stream.rs:801`), then clippy and ledger.
+  - `qw-b2` (`.wt/qw-b2`, clean): next would be `chat_tools_reasoning_tests.rs` (7 Go funcs).
+  - `qw-b3` (`.wt/qw-b3`, clean): next would be `catalog_alias_test.go` (1 Go func).
+  - `qw-b4` (`.wt/qw-b4`, clean): next would be Go `pkg/model/provider/clone.go` -> `crates/model/src/provider/clone.rs` + `clone_test.go`.
+- **C (tui / mcp / tools-skills):** last push `cc3a985` (GitHub skill URL parsing). Unfinished:
+  - `qw-c1`, uncommitted in the SHARED tree (compiles, 479 tui tests pass): `crates/tui/src/components/tool/editfile/{mod,wordiff,lcs,render}.rs`, `shell/{mod,preview}.rs`, `tests/editfile.rs`, `toolcommon/mod.rs`. Left: 9 clippy lints (`lcs.rs`, `render.rs`), 5 `TestDiffWordsForDisplay` + 9 `render_test.go` tests, `docs/port/tui.md`. Don't touch these files.
+  - `qw-c2`: nothing on disk; next would be `crates/mcp/src/oauthflow_server.rs` + 13 `server_test.go` tests.
+  - `qw-c3` (`.wt/qw-c3`): unfinished `client.rs` + `toolset.rs`; left: wire `NewSessionRemoteToolset` / `sessionRemoteClient` + 2 tests.
+  - `qw-c4`: clean; next would be `github.rs` slice 6b (5 tests).
+
+### Paused teams E, F, G (closed 2026-12-26 ~12:20; the user reduced the port to 4 tabs)
 
 Unfinished work stays on disk for later:
 - **E (cli/support/platform-ext):** ChatGPT login slice landed (`ede61c5`). Next would be `chatgpt_test.go` (25 funcs), `protect`, `markdowntransform`, userconfig parity (47/87). No worktrees left.
