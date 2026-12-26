@@ -1,8 +1,12 @@
 //! Subset of docker-agent `pkg/modelsdev`: `ID`, canonical provider IDs and an
-//! in-memory `Store` (the HTTP-fetching catalogue is deferred).
+//! in-memory `Store` with alias resolution (the HTTP-fetching catalogue is
+//! deferred).
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::OnceLock;
+
+use regex::Regex;
 
 pub use ruagent_core::provider::ModelId;
 
@@ -40,6 +44,13 @@ pub fn canonical_provider_id(provider: &str) -> &str {
         "opencode-zen" => "opencode",
         other => other,
     }
+}
+
+/// Go `datePattern` (store.go:539): matches date suffixes like -20251101,
+/// -2024-11-20, etc.
+fn date_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| Regex::new(r"-\d{4}-?\d{2}-?\d{2}$").expect("valid date pattern"))
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -87,6 +98,75 @@ impl Store {
         self.models
             .get(id)
             .ok_or_else(|| format!("model {id} not found"))
+    }
+
+    /// Go `ResolveModelAlias` (pkg/modelsdev/store.go:545): resolves a model
+    /// alias to its pinned version — the model whose display name is the
+    /// alias's display name minus " (latest)" and whose ID carries a date
+    /// suffix. Already-pinned (date-suffixed), unknown and non-alias models
+    /// return the input unchanged.
+    ///
+    /// Deviations: Go's `getProvider` may fetch the catalogue over HTTP
+    /// first; this in-memory store never does, so the provider probe is the
+    /// exact ID followed by the canonical (legacy-mapped) ID, in Go's lookup
+    /// order. (A provider with zero models is indistinguishable from absent
+    /// in this flat store.) Go returns the first random map match when
+    /// several pinned variants share the base display name; the sorted pick
+    /// keeps the result stable.
+    pub fn resolve_model_alias(&self, provider: &str, model: &str) -> String {
+        if provider.is_empty() || model.is_empty() {
+            return model.to_string();
+        }
+
+        // If the model already has a date suffix, it's already pinned.
+        if date_pattern().is_match(model) {
+            return model.to_string();
+        }
+
+        // Go `getProvider`: the exact provider ID, else the canonical one.
+        let canonical = canonical_provider_id(provider);
+        let mut provider_models: Vec<(&Id, &Model)> = self
+            .models
+            .iter()
+            .filter(|(id, _)| id.provider == provider)
+            .collect();
+        if provider_models.is_empty() {
+            provider_models = self
+                .models
+                .iter()
+                .filter(|(id, _)| id.provider == canonical)
+                .collect();
+        }
+
+        // Check if the model exists and is marked as "(latest)".
+        let Some((_, alias)) = provider_models.iter().find(|(id, _)| id.model == model) else {
+            return model.to_string();
+        };
+        if !alias.name.contains("(latest)") {
+            return model.to_string();
+        }
+
+        // Find the pinned version by matching the base display name,
+        // e.g. "Claude Sonnet 4 (latest)" -> "Claude Sonnet 4".
+        let base_display_name = alias
+            .name
+            .strip_suffix(" (latest)")
+            .unwrap_or(alias.name.as_str());
+        let mut pinned: Vec<&str> = provider_models
+            .iter()
+            .filter(|(id, m)| {
+                id.model != model
+                    && !m.name.contains("(latest)")
+                    && m.name == base_display_name
+                    && date_pattern().is_match(&id.model)
+            })
+            .map(|(id, _)| id.model.as_str())
+            .collect();
+        pinned.sort();
+        match pinned.first() {
+            Some(pinned_model) => (*pinned_model).to_string(),
+            None => model.to_string(),
+        }
     }
 }
 
@@ -147,5 +227,183 @@ mod tests {
         );
         assert!(s.get_model(&new_id("", "m")).is_err());
         assert!(s.get_model(&new_id("openai", "x")).is_err());
+    }
+
+    /// Go `TestResolveModelAlias` fixture (store_test.go:324): alias/pinned
+    /// display-name pairs per provider.
+    fn alias_store() -> Store {
+        Store::new()
+            .with_model(
+                new_id("anthropic", "claude-haiku-4-5"),
+                Model {
+                    name: "Claude Haiku 4.5 (latest)".to_string(),
+                    ..Default::default()
+                },
+            )
+            .with_model(
+                new_id("anthropic", "claude-haiku-4-5-20251001"),
+                Model {
+                    name: "Claude Haiku 4.5".to_string(),
+                    ..Default::default()
+                },
+            )
+            .with_model(
+                new_id("anthropic", "claude-sonnet-4-0"),
+                Model {
+                    name: "Claude Sonnet 4 (latest)".to_string(),
+                    ..Default::default()
+                },
+            )
+            .with_model(
+                new_id("anthropic", "claude-sonnet-4-20250514"),
+                Model {
+                    name: "Claude Sonnet 4".to_string(),
+                    ..Default::default()
+                },
+            )
+            .with_model(
+                new_id("anthropic", "claude-3-5-sonnet-latest"),
+                Model {
+                    name: "Claude 3.5 Sonnet (latest)".to_string(),
+                    ..Default::default()
+                },
+            )
+            .with_model(
+                new_id("anthropic", "claude-3-5-sonnet-20241022"),
+                Model {
+                    name: "Claude 3.5 Sonnet".to_string(),
+                    ..Default::default()
+                },
+            )
+            .with_model(
+                new_id("anthropic", "claude-3-opus-20240229"),
+                Model {
+                    name: "Claude 3 Opus".to_string(),
+                    ..Default::default()
+                },
+            )
+            .with_model(
+                new_id("openai", "gpt-4o"),
+                Model {
+                    name: "GPT-4o (latest)".to_string(),
+                    ..Default::default()
+                },
+            )
+            .with_model(
+                new_id("openai", "gpt-4o-2024-11-20"),
+                Model {
+                    name: "GPT-4o".to_string(),
+                    ..Default::default()
+                },
+            )
+    }
+
+    #[test]
+    fn resolve_model_alias_cases() {
+        let store = alias_store();
+        for (name, provider, model, expected) in [
+            (
+                "resolves alias with same prefix",
+                "anthropic",
+                "claude-haiku-4-5",
+                "claude-haiku-4-5-20251001",
+            ),
+            (
+                "resolves alias with -0 suffix",
+                "anthropic",
+                "claude-sonnet-4-0",
+                "claude-sonnet-4-20250514",
+            ),
+            (
+                "resolves alias with -latest suffix",
+                "anthropic",
+                "claude-3-5-sonnet-latest",
+                "claude-3-5-sonnet-20241022",
+            ),
+            (
+                "keeps pinned model unchanged",
+                "anthropic",
+                "claude-haiku-4-5-20251001",
+                "claude-haiku-4-5-20251001",
+            ),
+            (
+                "keeps pinned model without alias unchanged",
+                "anthropic",
+                "claude-3-opus-20240229",
+                "claude-3-opus-20240229",
+            ),
+            ("resolves openai alias", "openai", "gpt-4o", "gpt-4o-2024-11-20"),
+            (
+                "returns original for unknown provider",
+                "unknown",
+                "model",
+                "model",
+            ),
+            (
+                "returns original for unknown model",
+                "anthropic",
+                "unknown-model",
+                "unknown-model",
+            ),
+            ("returns original for empty provider", "", "model", "model"),
+            ("returns original for empty model", "anthropic", "", ""),
+        ] {
+            assert_eq!(store.resolve_model_alias(provider, model), expected, "{name}");
+        }
+    }
+
+    /// Port of Go `TestStore_ResolveModelAlias_LegacyProviders`
+    /// (store_test.go:588): the canonical-provider fallback, and a direct
+    /// entry under the legacy name winning over the canonical one. The Go
+    /// test's trailing `GetModel` assert probes the fetch database and has no
+    /// in-memory equivalent, so it is not ported.
+    #[test]
+    fn resolve_model_alias_legacy_providers() {
+        for (legacy, canonical) in [
+            ("fireworks", "fireworks-ai"),
+            ("together", "togetherai"),
+            ("moonshot", "moonshotai"),
+            ("opencode-zen", "opencode"),
+        ] {
+            let store = Store::new()
+                .with_model(
+                    new_id(canonical, "latest"),
+                    Model {
+                        name: "Model (latest)".to_string(),
+                        ..Default::default()
+                    },
+                )
+                .with_model(
+                    new_id(canonical, "model-20260101"),
+                    Model {
+                        name: "Model".to_string(),
+                        ..Default::default()
+                    },
+                );
+            assert_eq!(
+                store.resolve_model_alias(legacy, "latest"),
+                "model-20260101",
+                "{legacy}"
+            );
+            assert_eq!(
+                store.resolve_model_alias(canonical, "latest"),
+                "model-20260101",
+                "{canonical}"
+            );
+            assert_eq!(store.resolve_model_alias(legacy, "unknown"), "unknown", "{legacy}");
+
+            let store = store.with_model(
+                new_id(legacy, "latest"),
+                Model {
+                    name: "Direct model".to_string(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                store.resolve_model_alias(legacy, "latest"),
+                "latest",
+                "direct provider wins"
+            );
+        }
     }
 }
