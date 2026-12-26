@@ -13,6 +13,7 @@ Push nothing until all of these pass for the crate (inside the member's worktree
 - diff read; every Go `_test.go` case ported 1:1, plus edge cases
 - test count check: for each ported Go file, count `func Test` (and table subcases) in its `_test.go` and list the matching Rust tests in the READY and in `docs/port/<crate>.md`; a module with fewer tests than Go is not done
 - no secrets; never stage `opencode.json`, `.env`, `.mcp.json`, `target*/`, `.wt/`
+- the commit must build on its own: if your code calls something new in another crate (e.g. a `core` method), that change must already be on `main`. The shared tree has other teams' uncommitted edits, so a green gate there can hide a missing dependency (tui called an uncommitted `Tool::display_name` and was broken on `main` for hours). When unsure, list every changed file outside your crate with `git status -s` and get it committed first
 - never commit `Cargo.lock`: the shared tree's copy contains other teams' unfinished deps. After a push that adds or changes dependencies, tell the coordinator; it regenerates `Cargo.lock` from clean `main`
 
 ## 1. Commit only exact paths
