@@ -24,13 +24,14 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | acp-go-sdk `extensions.go` | `sdk::extensions` | done (13 tests) |
 | acp-go-sdk `agent_gen.go` (agent-side dispatch), `client_gen.go` (client side) | `sdk::agent`, `sdk::client` | done (9 + 2 tests) |
 | `agent.go`, `run.go`, `registry.go` | `agent`, `run`, `registry` | todo |
-| `authentication.go`, `commands.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `list.go`, `outcome.go`, `replay.go`, `resume.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tracing.go`, `usage.go` | one module per file, same names | todo |
+| `authentication.go`, `commands.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `list.go`, `outcome.go`, `replay.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tracing.go`, `usage.go` | one module per file, same names | todo |
 | `content.go` (pure resource-link helpers only) | `content` | done (5 tests) — `buildUserContent`/audio/prompt assembly pending |
 | `mcp.go` (pure validation helpers only) | `mcp` | done (9 tests) — MCP process/session lifecycle (`prepareClientMCP`, generations, toolset wiring) pending |
 | `filesystem.go` (pure path functions only) | `filesystem` | done (10 tests) — `FilesystemToolset` agent/session layer + tool wiring pending |
 | `tool_name.go` | `tool_name` | done (3 tests) |
 | `message_ids.go` | `message_ids` | done (7 tests) |
 | `pathcase_caseinsensitive.go`, `pathcase_unix.go` | `pathcase` | done (2 tests) |
+| `resume.go` (pure `validateResumeWorkingDir` only) | `resume` | done (11 tests) — session/agent reconnect (`reconnectRegisteredSession`, `reserveReconnect`, `discardClientMCP`) pending |
 
 ## Patterns
 
@@ -747,7 +748,30 @@ Go `assert.NotContains(err, "secret")` leak check by
 stdlib-only (`go run`, no go.mod); `splice.py` fills the marker tables
 programmatically (NUL as `\0`). No new dependencies (`sha2` already present).
 
-pkg/acp totals so far: **36 tests** (`tool_name` 3 + `message_ids` 7 +
-`pathcase` 2 + `filesystem` 10 + `content` 5 + `mcp` 9), passing under
-`cargo test --offline -p ruagent-acp` (80 SDK + 36 `pkg/acp` = 116);
+### `src/resume.rs` — `pkg/acp/resume.go` (pure `validateResumeWorkingDir` only) — 11 tests (`resume_tests.rs`)
+
+The session/agent reconnect half of `resume.go` (`reconnectRegisteredSession`,
+`reserveReconnect`, `discardClientMCP`) stays pending on the unported
+Agent/session layer. The workspace guard ports 1:1:
+
+| Go (resume.go) | Rust |
+| --- | --- |
+| `validateResumeWorkingDir` (14-39) | `validate_resume_working_dir` — exact error strings; `os.Stat` → `fs::metadata` (symlinks followed); `os.SameFile` → unix `(dev, ino)` compare via `MetadataExt`, canonicalize-equality fallback elsewhere |
+
+Port notes: Go has no direct unit test for this function — the assertions live
+in the integration `resume_test.go` cases (`TestResumeRejectsWorkspaceChange`,
+`TestResumeAcceptsSameDirectoryAliases`, `TestResumeRejectsUnavailableSavedWorkspace`,
+...) that stay pending; the 11 tests in `resume_tests.rs` are additive (both
+empty, empty-saved + requested rejection, missing saved/requested message
+prefixes, saved/requested regular-file rejections, distinct dirs, same dir,
+relative alias, unix symlink alias, saved dir + empty requested). Deviations:
+Go's `fmt.Errorf("...: %w", err)` carries a `*fs.PathError`
+(`stat <path>: no such file or directory`); Rust appends the `io::Error`
+Display (`No such file or directory (os error 2)`) — message prefixes are
+exact, OS-error suffixes differ. `os.SameFile` compares volume serial + file
+index on non-unix platforms; canonicalize equality is the portable stand-in.
+
+pkg/acp totals so far: **47 tests** (`tool_name` 3 + `message_ids` 7 +
+`pathcase` 2 + `filesystem` 10 + `content` 5 + `mcp` 9 + `resume` 11), passing under
+`cargo test --offline -p ruagent-acp` (80 SDK + 47 `pkg/acp` = 127);
 `cargo clippy --all-targets --no-deps -- -D warnings` clean.

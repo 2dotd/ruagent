@@ -7,5 +7,6 @@ pub mod filesystem;
 pub mod mcp;
 pub mod message_ids;
 pub mod pathcase;
+pub mod resume;
 pub mod sdk;
 pub mod tool_name;
