@@ -1554,3 +1554,391 @@ fn clone_and_branch_copy_attributes_independently() {
     assert_eq!(clone.attributes_snapshot()["daw.worktree_id"], "clone");
     assert_eq!(branched.attributes_snapshot()["daw.worktree_id"], "branch");
 }
+
+// Ports of `pkg/session/own_message_count_test.go` (9 `func Test`s). The Go
+// file's BenchmarkOwnMessageCount is a benchmark, not a test — not ported.
+
+// Go `TestOwnMessageCount_Nil` (own_message_count_test.go:23). Adaptation:
+// Go's zero-value `&Session{}` exercises a nil-ish receiver; Rust has no nil
+// sessions, so `Session::new()` is the empty-session equivalent.
+#[test]
+fn own_message_count_nil() {
+    let s = Session::new();
+    assert_eq!(s.own_message_count(), 0);
+    assert_eq!(s.own_messages().len(), s.own_message_count());
+}
+
+// Go `TestOwnMessageCount_EmptyItems` (own_message_count_test.go:30).
+#[test]
+fn own_message_count_empty_items() {
+    let s = Session::new().with_messages(vec![Item::default(); 3]);
+    assert_eq!(s.own_message_count(), 0);
+    assert_eq!(s.own_messages().len(), s.own_message_count());
+}
+
+// Go `TestOwnMessageCount_AllRoles` (own_message_count_test.go:37). The Go
+// `ownCountMsg(role)` helper is the existing `item(role, content)` above.
+#[test]
+fn own_message_count_all_roles() {
+    let s = Session::new().with_messages(vec![
+        item(MessageRole::User, "x"),
+        item(MessageRole::Assistant, "x"),
+        item(MessageRole::Tool, "x"),
+        item(MessageRole::System, "x"), // excluded
+    ]);
+    assert_eq!(
+        s.own_message_count(),
+        3,
+        "system messages must not be counted"
+    );
+    assert_eq!(s.own_messages().len(), s.own_message_count());
+}
+
+// Go `TestOwnMessageCount_SystemExcluded` (own_message_count_test.go:49).
+#[test]
+fn own_message_count_system_excluded() {
+    let s = Session::new().with_messages(vec![
+        item(MessageRole::System, "x"),
+        item(MessageRole::System, "x"),
+    ]);
+    assert_eq!(s.own_message_count(), 0);
+    assert_eq!(s.own_messages().len(), s.own_message_count());
+}
+
+// Go `TestOwnMessageCount_ErrorsAndSummaries` (own_message_count_test.go:59).
+#[test]
+fn own_message_count_errors_and_summaries() {
+    let s = Session::new().with_messages(vec![
+        Item::error(Error {
+            message: "boom".into(),
+            ..Default::default()
+        }),
+        Item::summary("compacted", 1),
+        Item::termination(Termination {
+            reason: TERMINATION_REASON_BUDGET_EXCEEDED.into(),
+            ..Default::default()
+        }),
+        item(MessageRole::User, "x"),
+        item(MessageRole::Assistant, "x"),
+    ]);
+    assert_eq!(s.own_message_count(), 2);
+    assert_eq!(s.own_messages().len(), s.own_message_count());
+}
+
+// Go `TestOwnMessageCount_SubSessionExcluded` (own_message_count_test.go:72).
+#[test]
+fn own_message_count_sub_session_excluded() {
+    let child = Session::new().with_messages(vec![
+        item(MessageRole::Assistant, "x"),
+        item(MessageRole::Assistant, "x"),
+    ]);
+    let s =
+        Session::new().with_messages(vec![item(MessageRole::User, "x"), Item::sub_session(child)]);
+    // Sub-session messages do NOT count — only direct messages in s.
+    assert_eq!(s.own_message_count(), 1);
+    assert_eq!(s.own_messages().len(), s.own_message_count());
+}
+
+// Go `TestOwnMessageCount_Mixed` (own_message_count_test.go:87).
+#[test]
+fn own_message_count_mixed() {
+    let child = Session::new().with_messages(vec![item(MessageRole::Assistant, "x")]);
+    let s = Session::new().with_messages(vec![
+        item(MessageRole::User, "x"),
+        item(MessageRole::Assistant, "x"),
+        item(MessageRole::System, "x"), // excluded
+        Item::error(Error {
+            message: "e".into(),
+            ..Default::default()
+        }),
+        Item::sub_session(child), // sub-session not counted
+        Item::summary("sum", 2),
+        item(MessageRole::Tool, "x"),
+    ]);
+    assert_eq!(s.own_message_count(), 3);
+    assert_eq!(s.own_messages().len(), s.own_message_count());
+}
+
+// Go `TestOwnMessageCount_NotEquivalentToMessageCount`
+// (own_message_count_test.go:105).
+#[test]
+fn own_message_count_not_equivalent_to_message_count() {
+    let s = Session::new().with_messages(vec![
+        item(MessageRole::User, "x"),
+        item(MessageRole::System, "x"),
+        item(MessageRole::Assistant, "x"),
+    ]);
+    assert_eq!(s.message_count(), 3, "MessageCount includes system");
+    assert_eq!(s.own_message_count(), 2, "OwnMessageCount excludes system");
+}
+
+// Go's equivalence tests draw shapes from `rand.NewPCG(seed, 11)` across 3000
+// seeds. The runtime crate has no rand dependency, so the port uses a seeded
+// SplitMix64: same shape (reproducible, varied trees), different stream.
+struct CountRng(u64);
+
+impl CountRng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_below(&mut self, n: u64) -> u64 {
+        self.next_u64() % n
+    }
+}
+
+const OWN_COUNT_ROLES: [MessageRole; 4] = [
+    MessageRole::User,
+    MessageRole::Assistant,
+    MessageRole::Tool,
+    MessageRole::System,
+];
+
+// Go `ownCountRandomSession` (own_message_count_test.go:123-144); the Go
+// version stamps a random ID, which no count below reads.
+fn own_count_random_session(rng: &mut CountRng, depth: i32, max_items: usize) -> Session {
+    let mut s = Session::new();
+    let n = rng.next_below(max_items as u64 + 1) as usize;
+    for _ in 0..n {
+        let k = rng.next_below(8);
+        if k <= 3 {
+            let role = OWN_COUNT_ROLES[rng.next_below(4) as usize];
+            s.messages.push(item(role, "x"));
+        } else if k == 4 {
+            s.messages.push(Item::default());
+        } else if k == 5 {
+            if depth > 0 {
+                let sub = own_count_random_session(rng, depth - 1, max_items);
+                s.messages.push(Item::sub_session(sub));
+            }
+        } else if k == 6 {
+            s.messages.push(Item::error(Error {
+                message: "e".into(),
+                ..Default::default()
+            }));
+        } else {
+            s.messages.push(Item::summary("s", 1));
+        }
+    }
+    s
+}
+
+// Go `TestOwnMessageCount_Equivalence` (own_message_count_test.go:146).
+#[test]
+fn own_message_count_equivalence() {
+    let mut saw_system_divergence = false;
+    for seed in 0..3000u64 {
+        let mut rng = CountRng(seed.wrapping_add(11));
+        let s = own_count_random_session(&mut rng, 2, 16);
+        assert_eq!(s.own_messages().len(), s.own_message_count(), "seed={seed}");
+        if s.message_count() != s.own_message_count() {
+            saw_system_divergence = true;
+        }
+    }
+    // Confirms MessageCount() is not a valid substitute (it includes system messages).
+    assert!(saw_system_divergence);
+}
+
+// Ports of `pkg/session/all_message_count_test.go` (8 `func Test`s). The Go
+// file's BenchmarkAllMessageCount is a benchmark, not a test — not ported.
+
+// Go `TestAllMessageCount_Empty` (all_message_count_test.go:15).
+#[test]
+fn all_message_count_empty() {
+    assert_eq!(Session::new().all_message_count(), 0);
+}
+
+// Go `TestAllMessageCount_SystemMessagesExcluded` (all_message_count_test.go:20).
+#[test]
+fn all_message_count_system_messages_excluded() {
+    let s = Session::new().with_messages(vec![
+        Item::message(Message::system("sys")),
+        Item::message(Message::user("u")),
+    ]);
+    assert_eq!(s.all_message_count(), 1);
+    assert_eq!(s.get_all_messages().len(), s.all_message_count());
+}
+
+// Go `TestAllMessageCount_NonMessageItemsIgnored` (all_message_count_test.go:30).
+#[test]
+fn all_message_count_non_message_items_ignored() {
+    let s = Session::new().with_messages(vec![
+        Item::error(Error {
+            message: "boom".into(),
+            ..Default::default()
+        }),
+        Item::summary("summary", 1),
+        Item::termination(Termination {
+            reason: TERMINATION_REASON_BUDGET_EXCEEDED.into(),
+            ..Default::default()
+        }),
+        Item::message(Message::user("u")),
+    ]);
+    assert_eq!(s.all_message_count(), 1);
+    assert_eq!(s.get_all_messages().len(), s.all_message_count());
+}
+
+// Go `TestAllMessageCount_NestedSessions` (all_message_count_test.go:42).
+#[test]
+fn all_message_count_nested_sessions() {
+    let grandchild = Session::new().with_messages(vec![
+        Item::message(Message::user("gc1")),
+        item(MessageRole::Assistant, "gc2"),
+    ]);
+    let child = Session::new().with_messages(vec![
+        Item::message(Message::user("c1")),
+        Item::sub_session(grandchild),
+    ]);
+    let parent = Session::new().with_messages(vec![
+        Item::message(Message::user("p1")),
+        Item::sub_session(child),
+        Item::message(Message::system("sys")),
+    ]);
+    assert_eq!(parent.get_all_messages().len(), parent.all_message_count());
+    assert_eq!(parent.all_message_count(), 4);
+}
+
+// Go `TestAllMessageCount_MalformedSystemPlusSubSession`
+// (all_message_count_test.go:61). Go asserts the GetAllMessages equivalence
+// only; the explicit count guards against both sides skipping the malformed
+// sub-session (a vacuous 0 == 0 pass). Go recurses here because the message
+// branch requires a non-system role.
+#[test]
+fn all_message_count_malformed_system_plus_sub_session() {
+    let child = Session::new().with_messages(vec![item(MessageRole::Assistant, "child")]);
+    let mut it = Item::message(Message::system("sys"));
+    it.sub_session = Some(Box::new(child));
+    let s = Session::new().with_messages(vec![it]);
+    assert_eq!(s.get_all_messages().len(), s.all_message_count());
+    assert_eq!(s.all_message_count(), 1);
+}
+
+// Go `TestAllMessageCount_MalformedNonSystemPlusSubSession`
+// (all_message_count_test.go:72).
+#[test]
+fn all_message_count_malformed_non_system_plus_sub_session() {
+    let child = Session::new().with_messages(vec![item(MessageRole::Assistant, "child")]);
+    let mut it = Item::message(Message::user("parent"));
+    it.sub_session = Some(Box::new(child));
+    let s = Session::new().with_messages(vec![it]);
+    assert_eq!(s.get_all_messages().len(), s.all_message_count());
+    assert_eq!(s.all_message_count(), 1); // sub-session not recursed
+}
+
+const ALL_COUNT_ROLES: [MessageRole; 4] = [
+    MessageRole::User,
+    MessageRole::Assistant,
+    MessageRole::System,
+    MessageRole::Tool,
+];
+
+// Go `buildTree` (all_message_count_test.go:89-129), including the two
+// malformed shapes (k == 9 system + sub-session, k == 10 non-system +
+// sub-session).
+fn all_count_build_tree(rng: &mut CountRng, depth: i32, max_items: usize) -> Session {
+    let mut s = Session::new();
+    let n = rng.next_below(max_items as u64 + 1) as usize;
+    for _ in 0..n {
+        let k = rng.next_below(11);
+        let it = if k <= 3 {
+            item(ALL_COUNT_ROLES[rng.next_below(4) as usize], "x")
+        } else if k == 4 {
+            Item::default()
+        } else if k == 5 || k == 6 {
+            if depth > 0 {
+                Item::sub_session(all_count_build_tree(rng, depth - 1, max_items))
+            } else {
+                Item::message(Message::user("leaf"))
+            }
+        } else if k == 7 {
+            Item::error(Error {
+                message: "e".into(),
+                ..Default::default()
+            })
+        } else if k == 8 {
+            Item::summary("s", 1)
+        } else if k == 9 {
+            // malformed: system + sub-session
+            let mut m = Item::message(Message::system("sys"));
+            if depth > 0 {
+                m.sub_session = Some(Box::new(all_count_build_tree(rng, depth - 1, max_items)));
+            }
+            m
+        } else {
+            // malformed: non-system + sub-session
+            let mut m = Item::message(Message::user("u"));
+            if depth > 0 {
+                m.sub_session = Some(Box::new(all_count_build_tree(rng, depth - 1, max_items)));
+            }
+            m
+        };
+        s.messages.push(it);
+    }
+    s
+}
+
+// Go `TestAllMessageCount_Equivalence` (all_message_count_test.go:84).
+#[test]
+fn all_message_count_equivalence() {
+    for seed in 0..3000u64 {
+        let mut rng = CountRng(seed.wrapping_add(13));
+        let s = all_count_build_tree(&mut rng, 3, 12);
+        assert_eq!(
+            s.get_all_messages().len(),
+            s.all_message_count(),
+            "seed={seed}"
+        );
+    }
+}
+
+// Go `TestAllMessageCount_Concurrent` (all_message_count_test.go:138).
+// Adaptation: Go's Session guards Messages with an internal RWMutex, so
+// goroutines write while readers count. Rust's Session borrows `&mut` and
+// leaves synchronization to the caller — the port wraps each Session in a
+// Mutex and keeps Go's writer/reader shape. Go's AddSubSession aliases the
+// live child; Rust Sessions are values, so the port embeds an empty
+// sub-session and writes to the parent and a separate child instead. The
+// final equivalence assertion (Go's, on the parent) is made on both.
+#[test]
+fn all_message_count_concurrent() {
+    use std::sync::{Arc, Mutex};
+
+    const ITERATIONS: usize = 500;
+    let parent = Arc::new(Mutex::new(Session::new().with_id("parent")));
+    let child = Arc::new(Mutex::new(Session::new().with_id("child")));
+    {
+        let mut p = parent.lock().unwrap();
+        p.add_sub_session(Session::new().with_id("embedded-child"));
+    }
+
+    let mut handles = Vec::new();
+    for s in [parent.clone(), child.clone()] {
+        let h = std::thread::spawn(move || {
+            let mut sess = s.lock().unwrap();
+            for i in 0..ITERATIONS {
+                sess.add_message(Message::user(format!("msg-{i}")));
+            }
+        });
+        handles.push(h);
+    }
+    for s in [parent.clone(), child.clone()] {
+        let h = std::thread::spawn(move || {
+            for _ in 0..ITERATIONS {
+                let _ = s.lock().unwrap().all_message_count();
+            }
+        });
+        handles.push(h);
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let p = parent.lock().unwrap();
+    assert_eq!(p.get_all_messages().len(), p.all_message_count());
+    let c = child.lock().unwrap();
+    assert_eq!(c.get_all_messages().len(), c.all_message_count());
+}

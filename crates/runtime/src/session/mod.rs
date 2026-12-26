@@ -677,16 +677,20 @@ impl Session {
             .unwrap_or("")
     }
 
-    /// Non-system messages including sub-sessions, in order.
+    /// Non-system messages including sub-sessions, in order. Go
+    /// `getAllMessages` (session.go:1426-1441): the message branch wins only
+    /// for non-system messages, so a malformed item carrying a System message
+    /// plus a sub-session still contributes the sub-session's messages.
     pub fn get_all_messages(&self) -> Vec<Message> {
         let mut out = Vec::new();
         for item in &self.messages {
-            if let Some(m) = &item.message {
-                if m.message.role != MessageRole::System {
-                    out.push(m.clone());
+            match &item.message {
+                Some(m) if m.message.role != MessageRole::System => out.push(m.clone()),
+                _ => {
+                    if let Some(s) = &item.sub_session {
+                        out.extend(s.get_all_messages());
+                    }
                 }
-            } else if let Some(s) = &item.sub_session {
-                out.extend(s.get_all_messages());
             }
         }
         out
@@ -722,6 +726,33 @@ impl Session {
                     .is_some_and(|m| m.message.role != MessageRole::System)
             })
             .count()
+    }
+
+    /// Go `MessageCount` (session.go:2075-2086): every item carrying a
+    /// message, System roles included — `own_message_count` is deliberately
+    /// not a substitute (it excludes System).
+    pub fn message_count(&self) -> usize {
+        self.messages.iter().filter(|i| i.is_message()).count()
+    }
+
+    /// Go `AllMessageCount` (session.go:2088-2102): non-system messages plus
+    /// each sub-session's count, without cloning. First matching case wins,
+    /// so a malformed System-message-plus-sub-session item recurses into the
+    /// sub-session while a non-system message wins over its sub-session —
+    /// mirroring `len(GetAllMessages())`.
+    pub fn all_message_count(&self) -> usize {
+        let mut n = 0;
+        for item in &self.messages {
+            match &item.message {
+                Some(m) if m.message.role != MessageRole::System => n += 1,
+                _ => {
+                    if let Some(sub) = &item.sub_session {
+                        n += sub.all_message_count();
+                    }
+                }
+            }
+        }
+        n
     }
 
     pub fn get_last_assistant_message_content(&self) -> String {
