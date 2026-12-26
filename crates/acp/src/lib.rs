@@ -12,5 +12,6 @@ pub mod outcome;
 pub mod pathcase;
 pub mod resume;
 pub mod sdk;
+pub mod steering;
 pub mod tool_name;
 pub mod usage;

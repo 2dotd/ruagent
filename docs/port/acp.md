@@ -24,7 +24,8 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | acp-go-sdk `extensions.go` | `sdk::extensions` | done (13 tests) |
 | acp-go-sdk `agent_gen.go` (agent-side dispatch), `client_gen.go` (client side) | `sdk::agent`, `sdk::client` | done (9 + 2 tests) |
 | `agent.go`, `run.go`, `registry.go` | `agent`, `run`, `registry` | todo |
-| `authentication.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `replay.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tracing.go` | one module per file, same names | todo |
+| `authentication.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `replay.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tracing.go` | one module per file, same names | todo |
+| `steering.go` (pure wire types, `parseSteerRequest`, `turnSteering` state machine only) | `steering` | done (21 tests) — `Agent.Steer` RPC, `runSteeredTurn`, session lock/ctx wiring pending |
 | `commands.go` (pure `supportedCommand`, `commandInput`, `availableCommands`, `parseSlashCommand` only) | `commands` | done (10 tests: 2 Go tests 1:1 + 8 edge) — `dispatchCommand`/session wiring pending |
 | `content.go` (pure resource-link helpers only) | `content` | done (5 tests) — `buildUserContent`/audio/prompt assembly pending |
 | `mcp.go` (pure validation helpers only) | `mcp` | done (9 tests) — MCP process/session lifecycle (`prepareClientMCP`, generations, toolset wiring) pending |
@@ -493,11 +494,11 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | runtime_config_test.go | TestACPRuntimeConfig_ModelSwitchingIsSessionOwned | | pending |
 | runtime_config_test.go | TestACPRuntimeConfig_DeclaredBudgetsRemainOmittedAcrossTurns | | pending |
 | run_test.go | TestRunMalformedInput | | pending |
-| steering_test.go | TestInitializeAdvertisesSteering | | pending |
-| steering_test.go | TestSteerRejectsInvalidRequests | | pending |
-| steering_test.go | TestSteerInjectsIntoRunningTurn | | pending |
-| steering_test.go | TestSteerWhileIdleStartsTurn | | pending |
-| steering_test.go | TestSteerWhileIdleWithPromptRequired | | pending |
+| steering_test.go | TestInitializeAdvertisesSteering | | pending (Agent `Initialize` wire; `_meta.steering.supported` constants ported) |
+| steering_test.go | TestSteerRejectsInvalidRequests | `steering::steering_tests::parse_steer_request_rejects_missing_session_id` + `parse_steer_request_rejects_empty_prompt` (+ malformed-JSON and idleBehavior tables) | partial (parse half ported; unknown-session `-32002` + slash-command `-32602` pending on session layer) |
+| steering_test.go | TestSteerInjectsIntoRunningTurn | `steering::steering_tests::steer_injects_into_running_turn` | partial (state-machine half; runtime drain wire pending) |
+| steering_test.go | TestSteerWhileIdleStartsTurn | `steering::steering_tests::steer_while_idle_starts_new_turn` + `steer_injects_into_running_turn` (later steer joins the started turn) | partial (state halves; runtime turn-run + history assertions pending) |
+| steering_test.go | TestSteerWhileIdleWithPromptRequired | `steering::steering_tests::steer_while_idle_without_permission_requires_prompt` | partial (decision half; runtime zero-run + empty-history assertions pending) |
 | terminal_cleanup_test.go | TestTerminalRetirementIsSynchronous | | pending |
 | terminal_cleanup_test.go | TestTerminalCleanupRunsBeforeTurnDrainAndAlongsideRuntime | | pending |
 | terminal_cleanup_test.go | TestTerminalCleanupFailureIsCachedBySession | | pending |
@@ -909,8 +910,58 @@ corrupt-store wiring) and the store-error + ctx-cancel half of
 `crates/acp/Cargo.toml` (exact versions already in the workspace lock:
 chrono 0.4.46, base64 0.22.1 — no new packages).
 
-pkg/acp totals so far: **87 tests** (`tool_name` 3 + `message_ids` 7 +
+### `src/steering.rs` — `pkg/acp/steering.go` (pure wire types + turn-steering state machine) — 21 tests (`steering_tests.rs`)
+
+The `Agent.Steer` RPC handler (span, `promptSession`, slash-command
+rejection, `buildUserMessage`, uuid stamping), `runSteeredTurn`, and the
+session lock/ctx plumbing (`reserveTurnLocked`, `admitTurn`, `clearTurn`,
+`queueHeldSteers`) stay pending on the unported Agent/session layer. The
+wire types, request parser, and `turnSteering` transitions port 1:1:
+
+| Go (steering.go / agent.go) | Rust |
+| --- | --- |
+| constants (19-24) | `STEERING_METHOD`, `STEERING_CAPABILITY_KEY`, `IDLE_BEHAVIOR_PROMPT_REQUIRED` |
+| `steerOutcome` (26-32) | `SteerOutcome` — camelCase wire strings `injected`/`startedNewTurn`/`promptRequired` |
+| `steerRequest` (34-38) | `SteerRequest` — `_meta` follows the sdk convention (`Option<HashMap<String, Value>>`, omitted when none/empty); `#[serde(default)]` so a missing `sessionId`/`prompt` reaches the Go error messages |
+| `steerResponse` (40-43) | `SteerResponse` — `reason` omitted when empty (Go `omitempty`) |
+| `parseSteerRequest` (58-80) | `parse_steer_request` — `(SteerRequest, String)`; non-empty `sessionId`/`prompt` validation; `_meta.steering.idleBehavior` probe (non-string reads as `""` → reject, matching Go's failed type assertion) |
+| `turnSteering` (46-56) | `TurnSteering` (`turn`/`live`/`queued`/`held` + accessors) |
+| `steer` (146-165) | `steer` → `SteerDecision::{Injected, PromptRequired, StartNewTurn(msg)}` |
+| `startSteering` (169-176) | `mark_live` — other generations are a no-op |
+| `queueHeldLocked` (186-195) + `queueHeldSteers` (178-182) | `drain(enqueue)` — `false` from `enqueue` (Go `rt.Steer` error) stops the drain, message stays at the head of `held` |
+| `reserveTurnLocked` steering tail (agent.go:242-243) | `start(generation)` — adopts the generation, returns the dropped queued steers for the session layer to withdraw (Go ignores `endSteeringLocked`'s return but its `CancelSteer` side effect fires on exactly these) |
+| `settleSteering` (199-217) + `endSteeringLocked` (221-233) | `finish(generation, finished, cancel_steer, reserve_turn)` → `FinishDecision::{None, StartNewTurn(prompt)}` |
+
+Port notes: Go calls `queueHeldLocked` inside `steer`/`startSteering` under
+the session lock; the port keeps `drain` a separate step — the pending
+session layer calls it immediately after `steer`/`mark_live` under the same
+lock, identical state transitions. Go's `steer` reserves the new turn itself
+before returning `startedNewTurn`; the port splits that: `StartNewTurn`
+leaves the state untouched and the caller adopts the reserved generation
+with `start` in the same lock section, while `finish` keeps Go's combined
+settle-and-reserve shape through its `reserve_turn` seam (Go repopulates
+`held` in the same critical section as the withdrawal, so later steers join
+the following turn; on `StartNewTurn` from `finish` the caller must NOT call
+`start` again — it would wipe `held`). The `cancel_steer` seam models the
+`runtime.PendingMessageCanceler.CancelSteer` probe over `queued`; `None`
+models a runtime without the interface (Go skips the probe — queued steers
+count as read, held ones are still unread). `cancel_steer` is `&mut dyn` so
+`None` stays inferable at call sites. Tests: parse half of Go
+`TestSteerRejectsInvalidRequests` (missing sessionId, empty prompt, plus
+malformed-JSON and idleBehavior `eager`/number/null/array tables); state
+halves of `TestSteerInjectsIntoRunningTurn`, `TestSteerWhileIdleStartsTurn`,
+`TestSteerWhileIdleWithPromptRequired`; additive edge tests (held-until-live,
+drain backpressure ordering, generation mismatches, discard paths,
+reserve failure, wire-string/response serde). Deviations: `serde_json`
+decode errors read differently from `encoding/json` (same `-32602` +
+`{"error": ...}` data shape, different text); `"prompt": null` is a serde
+error in Rust vs Go's no-op-then-reject-empty (both `-32602`, message
+differs); the `s.closed` checks (steering.go:149, 206) belong to the pending
+session layer — `reserve_turn` returning `None` models them. No new
+dependencies (`ruagent-runtime` already present for `QueuedMessage`).
+
+pkg/acp totals so far: **108 tests** (`tool_name` 3 + `message_ids` 7 +
 `pathcase` 2 + `filesystem` 10 + `content` 5 + `mcp` 9 + `resume` 11 +
-`outcome` 15 + `commands` 10 + `usage` 7 + `list` 8), passing under
-`cargo test --offline -p ruagent-acp` (80 SDK + 87 `pkg/acp` = 167);
-`cargo clippy --all-targets --no-deps -- -D warnings` clean.
+`outcome` 15 + `commands` 10 + `usage` 7 + `list` 8 + `steering` 21),
+passing under `cargo test --offline -p ruagent-acp` (80 SDK + 108 `pkg/acp`
+= 188); `cargo clippy --all-targets --no-deps -- -D warnings` clean.
