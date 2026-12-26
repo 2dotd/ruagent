@@ -224,7 +224,7 @@ fn skill_name_re() -> &'static regex::Regex {
 }
 
 /// Go `isValidSkillName`.
-fn is_valid_skill_name(name: &str) -> bool {
+pub(crate) fn is_valid_skill_name(name: &str) -> bool {
     skill_name_re().is_match(name)
 }
 

@@ -23,7 +23,7 @@ Status: **in progress** — slice-by-slice; see "Slice log" at the bottom.
 | `expand.go` | `skills/expand.rs` (✅ wired + real-tree green) |
 | `cache.go` | `skills/cache.rs` (✅ wired + real-tree green) |
 | `remote.go` | `skills/remote.rs` (✅ wired + real-tree green) |
-| `github.go` + `github_archive.go` | `skills/github.rs` (pending) |
+| `github.go` + `github_archive.go` | `skills/github.rs` (parsing slice ✅; download/archive/load pending) |
 | `mcp.go` | `skills/mcp.rs` (pending) |
 | `skillsHTTPClient` package var (`cache.go:31-43`) + no-redirect GitHub copy (`github.go:238-240`) | `skills/http.rs` (✅ wired + real-tree green) |
 
@@ -216,17 +216,29 @@ Port notes:
 - Edge assert beyond Go: "skips invalid file paths" now checks request count == 2 (Go leaves it
   as a comment); the traversal test also checks inside the cache base.
 
-### github.go + github_archive.go — slice 6 ⏳
+### github.go + github_archive.go — slice 6 (parsing slice ✅)
 
-Go tests (github_test.go, 22): `TestGitHubSourceParsing`, `TestGitHubLoadRefsAndWarmCache`,
-`TestGitHubRejectsNonPublicRepositories`, `TestGitHubMutableRefRefresh`,
-`TestGitHubArchiveRootSelection`, `TestGitHubSnapshotFieldsAndFiles`, `TestGitHubRejectsUnsafeArchives`,
-`TestGitHubArchiveLimits`, `TestGitHubInvalidSkillsDoNotPublish`, `TestGitHubDownloadFailureCanRetry`,
+Go tests (github_test.go, 21): `TestGitHubSourceParsing` ported 1:1 in slice 6a; the other 20
+(`TestGitHubLoadRefsAndWarmCache`, `TestGitHubRejectsNonPublicRepositories`,
+`TestGitHubMutableRefRefresh`, `TestGitHubArchiveRootSelection`,
+`TestGitHubSnapshotFieldsAndFiles`, `TestGitHubRejectsUnsafeArchives`, `TestGitHubArchiveLimits`,
+`TestGitHubInvalidSkillsDoNotPublish`, `TestGitHubDownloadFailureCanRetry`,
 `TestGitHubAPIFailuresAndRedirects`, `TestGitHubConcurrentLoads`, `TestGitHubCanceledArchiveWalk`,
 `TestGitHubLoadWithWarningsIntegration`, `TestGitHubInvalidCachedRoots`, `TestGitHubBodyReadFailure`,
 `TestGitHubInvalidResolvedCommit`, `TestGitHubSelectedDirectoriesHaveSeparateSnapshots`,
 `TestGitHubCanceledWaiterDoesNotCancelActiveLoad`, `TestGitHubArchiveChecksum`,
-`TestGitHubArchiveGlobalHeader`.
+`TestGitHubArchiveGlobalHeader`) need the download/archive/load slices.
+
+| Go | Rust |
+|---|---|
+| `TestGitHubSourceParsing` (7 valid + 20 invalid + 3 unrecognized rows) | ✅ `github::tests::test_github_source_parsing` (1:1 rows: valid `GitHubSource` fields, invalid `Err(InvalidGitHubSource)`, unrecognized `Ok(None)`) |
+
+Port notes (slice 6a): Go `(githubSource, bool, error)` → `Result<Option<GitHubSource>,
+InvalidGitHubSource>` (`Ok(None)` = not a GitHub source; `Err` = recognized-but-invalid).
+`url` crate hides default ports (`:443`) and normalizes paths, so the userinfo/explicit-port
+checks read the raw input authority; `url.PathUnescape`/`QueryUnescape` reject invalid UTF-8
+(strictly safer; untested in Go). `is_valid_skill_name` in `remote.rs` made `pub(crate)` and
+reused (no duplicate regex).
 
 ### mcp.go — slice 7 ⏳
 
@@ -303,6 +315,13 @@ No dedicated Go test file (`mcp.go` is covered indirectly); port `FormatMCPSkill
   `TMPDIR=<realpath> cargo test -p ruagent-tools`: **466/466** (461 + 5 remote; 55 `skills::`
   test fns), doctests clean; `cargo clippy -p ruagent-tools --all-targets --no-deps --
   -D warnings` clean.
+- **Slice 6a (github.rs parsing — ✅ wired + real-tree green)**: `parseGitHubSource` +
+  `validGitHubPath` (github.go:42-104, 266-286) + private `path_clean`/`path_unescape`/
+  `query_unescape` helpers; `GitHubSource` + `InvalidGitHubSource`; `remote::is_valid_skill_name`
+  → `pub(crate)`. Test: `test_github_source_parsing` = `TestGitHubSourceParsing` 1:1 (7 valid +
+  20 invalid + 3 unrecognized rows; `githubTestCommit` → `GITHUB_TEST_COMMIT`). Real tree:
+  `cargo test -p ruagent-tools` **467/467** (466 + 1; 56 `skills::` fns);
+  `cargo clippy -p ruagent-tools --all-targets --no-deps -- -D warnings` clean.
 - **Pre-existing, unrelated**: `support::ignore::tests::vcs_matcher_reads_nested_gitignores`
   fails when `TMPDIR` is the `/var/folders/...` symlink (the matcher canonicalizes the root;
   the test passes unresolved paths). Passes with `TMPDIR` set to the realpath. Not caused by
