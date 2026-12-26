@@ -2,6 +2,7 @@
 //! and Responses API over SSE). See docs/port/model.md for what is pending.
 
 pub mod client;
+mod embed;
 pub mod headers;
 pub mod prompt_cache;
 pub mod responses;

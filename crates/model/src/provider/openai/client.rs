@@ -7,7 +7,9 @@ use std::sync::{Arc, Once};
 
 use async_trait::async_trait;
 use ruagent_core::chat::{Message, MessageRole};
-use ruagent_core::provider::{MessageStream, ModelId, Provider};
+use ruagent_core::provider::{
+    BatchEmbeddingProvider, EmbeddingProvider, MessageStream, ModelId, Provider,
+};
 use ruagent_core::tools::Tool;
 use ruagent_core::{Context, Error, Result};
 use serde_json::{json, Map, Value};
@@ -398,6 +400,28 @@ impl Client {
         rb.build().map_err(|e| Error::Provider(e.to_string()))
     }
 
+    /// Same as [`Self::build_post`] but for JSON APIs: the embeddings
+    /// endpoint answers `application/json`, not an SSE stream.
+    pub(crate) fn build_json_post(&self, path: &str, body: &Value) -> Result<reqwest::Request> {
+        let mut rb = self
+            .http
+            .inner()
+            .post(self.endpoint_url(path))
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .header(http::header::ACCEPT, "application/json")
+            .body(serde_json::to_vec(body)?);
+        if let Some(key) = &self.api_key {
+            rb = rb.bearer_auth(key);
+        }
+        for (name, value) in build_header_map(&self.cfg.model_config) {
+            rb = rb.header(name, value);
+        }
+        if !self.query.is_empty() {
+            rb = rb.query(&self.query);
+        }
+        rb.build().map_err(|e| Error::Provider(e.to_string()))
+    }
+
     /// Sends `req`; a non-2xx response becomes a wrapped status error.
     pub(crate) async fn send(
         &self,
@@ -678,6 +702,17 @@ impl Client {
 impl Provider for Client {
     fn id(&self) -> ModelId {
         self.cfg.id()
+    }
+
+    // Go asserts these interfaces where embeddings are consumed
+    // (`p.(EmbeddingProvider)` etc.). Rerank stays None: Go's Rerank routes
+    // through `pkg/rag/prompts/rerank.go`, which is not ported (out of model
+    // scope) — docs/port/model.md.
+    fn as_embedding(&self) -> Option<&dyn EmbeddingProvider> {
+        Some(self)
+    }
+    fn as_batch_embedding(&self) -> Option<&dyn BatchEmbeddingProvider> {
+        Some(self)
     }
 
     async fn create_chat_completion_stream(

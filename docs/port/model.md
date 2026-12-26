@@ -7,7 +7,7 @@ Size: ~27k Go source lines, ~50k Go test lines (211 test files). Porting happens
 
 | Go package / file | Rust module | Wave | Status |
 |---|---|---|---|
-| `provider/contracts` (`Config`, `Provider`, `ServingStream`, embedding/rerank ifaces) | `provider::contracts` | 1 | ported (embedding/rerank traits declared, unimplemented) |
+| `provider/contracts` (`Config`, `Provider`, `ServingStream`, embedding/rerank ifaces) | `provider::contracts` | 1 | ported (embedding/rerank traits declared; dmr implements all three, openai implements the two embedding traits — openai rerank deferred) |
 | `provider/options` (`ModelOptions`, `Opt`, `With*`, `Apply`, `FromModelOptions`, `Clone`) | `provider::options` | 1 | ported |
 | `provider/base` (`Config` alias, desktop-token message) | `provider` (`NO_DESKTOP_TOKEN_ERROR_MESSAGE`); `Config` lives in `provider::contracts` | 1 | partial: no `provider::base` module; gateway/opencode pending |
 | `provider/catalog` + `providers.json` | `ruagent_platform::catalog` (re-exported as `provider::catalog`) | 1 | ported |
@@ -16,6 +16,7 @@ Size: ~27k Go source lines, ~50k Go test lines (211 test files). Porting happens
 | `provider/context_window.go` (`ValidateContextWindow`, `ValidateContextWindowCap`) | `provider::context_window` | 1 | ported (qw-a1): validation only, no mutation. Cap (:45-77) uses `modelsdev::Store` + `modelinfo::vertex_models_dev_provider` (ported to `ruagent_platform::modelinfo::vertex` from `pkg/modelinfo/vertex.go`) + `environment::{expand, refs}`. `provider/context_window_test.go` (5 tests) is factory-construction integration — D until the `Registry::New` pipeline lands (cap validation itself is ported) |
 | `provider/oaistream` (stream adapter, message conversion, merge, error-body middleware, error wrap, reasoning replay) | `provider::oaistream::{types,adapter,messages,middleware,wrap,reasoning_replay}` | 2 | ported (wave 3, ru-memory-model). Document attachments go through the `DocumentConverter` seam; default `DropDocuments` until `pkg/attachment` lands in platform |
 | `provider/openai` Chat Completions path (`client.go`, `headers.go`, `auth.go`, `sampling_opts.go`, `service_tier.go`, `claude_structured_output.go`, `schema.go`) | `provider::openai::{client,headers,schema}` | 2 | ported (wave 3). Gemini-via-OpenAI `reasoning_effort` pending (needs `modelinfo` thinking levels) |
+| `provider/openai` embeddings (`client.go` `CreateEmbedding`/`CreateBatchEmbedding`, client.go:1161-1260) | `provider::openai::embed` | 2 | ported (qw-b2): batch/single-text embedding fns + `EmbeddingProvider`/`BatchEmbeddingProvider` trait impls + `as_embedding`/`as_batch_embedding` dispatch + `Client::build_json_post` (`Accept: application/json`). Rerank (client.go:1262+) deferred: needs `pkg/rag/prompts/rerank.go`, out of model scope — `as_reranking` stays `None` |
 | `provider/openai` Responses API (`response_stream.go`, `response_state.go`) | `provider::openai::responses` | 2b | deferred → returns typed "not ported" error |
 | `provider/openai` prompt cache (`prompt_cache.go`), tool search / deferred tools (`tool_search.go`, `injectDeferredToolLoads`, `filterToolSearchHistory`) | `provider::openai::{prompt_cache,tool_search,state}` | 2c | ported (wave 3) |
 | `provider/openai` WebSocket transport and pool (`ws_pool.go`, `ws_stream.go`, `buildWSHeaderFn`, `webSocketEnabled`) | `provider::openai::ws` (tokio-tungstenite) | 2c | ported (wave 3); dial failures fall back to SSE as in Go |
@@ -100,7 +101,7 @@ In the order of the ru-memory-model brief:
 4. Models gateway (`base/gateway.go`, `pkg/modelsgateway`): **ported** (qw-b4) — `normalize`, the gateway client wrapper (`base/gateway.go`), and `discovery` (`ListModels`); `pkg/modelsgateway/relay` (a `net/http` handler) is **deferred**: it belongs in crates/serve or crates/server once an HTTP server framework and a consumer exist. ChatGPT subscription auth (`pkg/chatgpt`, `chatgpt.go`): pending; typed errors at construction.
 5. OpenCode session and Docker Desktop token: pending.
 
-Also pending: Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), embeddings and rerank on the OpenAI client, request/response debug logging with redaction (`attachment.RedactRequest`, `response_logging.go`), other providers (gemini, vertexai, dmr; bedrock fully ported in qw-b3), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), factory wiring for the rule-based router (module itself ported; the factory returns a typed error for `routing:` today) and instrument wrapper.
+Also pending: Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), rerank on the OpenAI client (embeddings ported in qw-b2; rerank needs `pkg/rag/prompts/rerank.go`, out of model scope), request/response debug logging with redaction (`attachment.RedactRequest`, `response_logging.go`), other providers (gemini, vertexai, dmr; bedrock fully ported in qw-b3), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), factory wiring for the rule-based router (module itself ported; the factory returns a typed error for `routing:` today) and instrument wrapper.
 
 ## 6. Test ledger
 
@@ -176,7 +177,22 @@ Counts (round 2): `cargo test -p ruagent-model` ? 346 passed (anthropic 101, pro
 | canonical_provider_test.go TestCanonicalProviderBehavior | client::tests::canonical_provider_behavior | ported (catalog absence check via `catalog::providers()` keys; canonical mapping via `modelsdev::canonical_provider_id`) |
 | copilot_endpoint_test.go TestCopilotEndpointSelection (4 subcases), TestCopilotExplicitAPITypeWins, TestDirectClientPreservesErrorBody | client::tests::{copilot_endpoint_selection, copilot_explicit_api_type_wins, direct_client_preserves_error_body} | ported; adaptations: wire paths carry the `/v1` prefix the test helper appends to base_url (Go's server saw bare `/responses`), and Rust surfaces the HTTP error when the stream is created whereas Go surfaces it at the first `Recv` — the bare 400 body survives via `ErrorBodyMiddleware` in both |
 | client_test.go TestConvertMessagesToResponseInput_{OrphanedFunctionCall, AssistantTextWithToolCalls, NoOrphans} | responses::tests::convert_messages_to_response_input_{orphaned_function_call, assistant_text_with_tool_calls, no_orphans} | ported (Go counts typed `ResponseInputItem` variants; Rust counts wire-JSON `type`/`call_id` fields — same wire the SDK serializes; orphan-output assertion is exact-order instead of Go's Contains, deterministic by construction) |
-| chat_tools_reasoning_test.go, catalog_alias_test.go, audio_test.go, attachments_test.go, request_logging_test.go, sse_comment_test.go, wrap_transport_test.go, declaration_order_test.go, embed_test.go, opencode_test.go | — | pending (audio_test.go blocked: core lacks Audio; attachments_test.go + embed_test.go: embeddings pending; declaration_order_test.go needs crates/tools schema ordering; remainder not yet reviewed row by row) |
+| chat_tools_reasoning_test.go, catalog_alias_test.go, audio_test.go, attachments_test.go, request_logging_test.go, sse_comment_test.go, wrap_transport_test.go, declaration_order_test.go, opencode_test.go | — | pending (audio_test.go blocked: core lacks Audio; attachments_test.go: embeddings landed in qw-b2, DocumentConverter seam pending; declaration_order_test.go needs crates/tools schema ordering; remainder not yet reviewed row by row) |
+
+### openai embeddings (qw-b2) ? `openai::embed::tests` (9)
+| Go | Rust | Status |
+|---|---|---|
+| embed_test.go TestCreateBatchEmbedding_429SurfacesAsStatusError | create_batch_embedding_429_surfaces_as_status_error | ported: 429 → `Error::Status` (Go `*modelerrors.StatusError`) so the StartableToolSet backoff gate can arm; Go's `ErrorAs(*openaisdk.Error)` reachability cross-check → message-content assertion (no SDK in Rust) |
+| embed_test.go TestCreateBatchEmbedding_5xxSurfacesAsStatusError | create_batch_embedding_5xx_surfaces_as_status_error | ported: 503 → `Error::Status` 503, chain intact |
+| — | create_batch_embedding_wire_shape_order_and_usage | new: POST `{base}/v1/embeddings` with `{"model","input"}`, `Accept: application/json` (not SSE), input order preserved, usage → tokens, cost 0 (strategy-level) |
+| — | create_batch_embedding_empty_input_skips_request | new: empty batch → empty result, no request |
+| — | create_batch_embedding_rejects_oversized_batch | new: 2049 texts → `batch size 2049 exceeds OpenAI limit of 2048` (`Error::Other`, Go untyped `fmt.Errorf`), no request |
+| — | create_batch_embedding_cardinality_mismatch_is_an_error | new: `expected 2 embeddings, got 1` |
+| — | create_batch_embedding_null_and_absent_embeddings_are_empty_vecs | new: null/absent `embedding` → empty vec (Go nil slice), order preserved |
+| — | create_embedding_delegates_to_batch_and_returns_first_vector | new: single-text delegation shape + first vector/tokens/cost. The `no embedding returned from OpenAI` branch is defensive-only (the cardinality check makes it unreachable) — same in Go |
+| — | embedding_trait_dispatch_exposes_embedding_providers | new: `as_embedding`/`as_batch_embedding` Some + dispatch through the trait objects works; `as_reranking` None (rerank deferred: `pkg/rag/prompts/rerank.go` not ported) |
+
+Deviation: Go prefixes every SDK-call error with `failed to create batch embeddings: `; RU drops the prefix on status errors (`Client::send` wraps directly via `oaistream::wrap_http_error`) and keeps the httpclient text on transport failures; response-decode failures keep the prefixed text via `Error::Other`.
 
 ### openai schema ? `openai::schema::tests` (31)
 | Go | Rust | Status |
