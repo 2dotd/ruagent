@@ -24,7 +24,8 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | acp-go-sdk `extensions.go` | `sdk::extensions` | done (13 tests) |
 | acp-go-sdk `agent_gen.go` (agent-side dispatch), `client_gen.go` (client side) | `sdk::agent`, `sdk::client` | done (9 + 2 tests) |
 | `agent.go`, `run.go`, `registry.go` | `agent`, `run`, `registry` | todo |
-| `authentication.go`, `commands.go`, `configuration.go`, `content.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `list.go`, `outcome.go`, `replay.go`, `resume.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tracing.go`, `usage.go` | one module per file, same names | todo |
+| `authentication.go`, `commands.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `list.go`, `outcome.go`, `replay.go`, `resume.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tracing.go`, `usage.go` | one module per file, same names | todo |
+| `content.go` (pure resource-link helpers only) | `content` | done (5 tests) — `buildUserContent`/audio/prompt assembly pending |
 | `mcp.go` (pure validation helpers only) | `mcp` | done (9 tests) — MCP process/session lifecycle (`prepareClientMCP`, generations, toolset wiring) pending |
 | `filesystem.go` (pure path functions only) | `filesystem` | done (10 tests) — `FilesystemToolset` agent/session layer + tool wiring pending |
 | `tool_name.go` | `tool_name` | done (3 tests) |
@@ -207,7 +208,7 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | Go file | Go test | Rust test | Status |
 |---|---|---|---|
 | agent_test.go | TestBuildUserContent_ResourceLinkFallbackDoesNotExposeAbsoluteURI | | pending |
-| agent_test.go | TestResourceLinkNameIsSafeAndBounded | | pending |
+| agent_test.go | TestResourceLinkNameIsSafeAndBounded | `content::content_tests::resource_link_name_is_safe_and_bounded` | ported |
 | agent_test.go | TestBuildUserMessage_ImageContent | | pending |
 | agent_test.go | TestResolveSessionPathUsesSessionRoots | | pending |
 | agent_test.go | TestACPSessionPersistence | | pending |
@@ -272,7 +273,7 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | content_test.go | TestPromptDocumentMIMEDefaultsAndEmptyResources | | pending |
 | content_test.go | TestPromptInvalidResourcesUseSafePlaceholder | | pending |
 | content_test.go | TestPromptImageBoundsAndResize | | pending |
-| content_test.go | TestResourceLinkPathDecodesOnce | | pending |
+| content_test.go | TestResourceLinkPathDecodesOnce | `content::content_tests::resource_link_path_decodes_once` | ported |
 | content_test.go | TestResourceLinkReadsExactClientPathAndPreservesText | | pending |
 | content_test.go | TestResourceLinkUnsafeAndCanceledNeverReads | | pending |
 | content_test.go | TestPromptDocumentsReachProviderRedactedAndPersist | | pending |
@@ -668,6 +669,34 @@ Unicode `strings.EqualFold`. Symlink tests are `cfg(unix)`, mirroring Go's
 `runtime.GOOS == "windows"` skips. `tempfile` added to dev-dependencies
 (already a workspace dep, in the lock).
 
+### `src/content.rs` — `pkg/acp/content.go` (pure resource-link helpers) — 5 tests (`content_tests.rs`)
+
+The document/audio/prompt assembly (`buildUserContent`, prompt document
+handling) stays pending with the session layer. The pure resource-link
+helpers port 1:1:
+
+| Go (content.go / content_test.go / agent_test.go) | Rust |
+| --- | --- |
+| `resourceLinkPath` (169) | `resource_link_path` — `resource_link_path_decodes_once` (Go `TestResourceLinkPathDecodesOnce` table), `resource_link_path_edges` |
+| `resourceLinkName` (151) | `resource_link_name` — `resource_link_name_is_safe_and_bounded` (Go `TestResourceLinkNameIsSafeAndBounded`) |
+| `stringOrDefault` (206) | `string_or_default` — `string_or_default_edges` |
+| `isDriveLetter` (202) | `is_drive_letter` (windows-only branch) |
+| `chat.SanitizeDisplayName` / `TruncateUTF8Bytes` (`pkg/chat/display_name.go`) | private local copy (`MAX_SANITIZED_FIELD_BYTES = 128`) — `sanitize_display_name_edges` |
+
+Port notes: `crates/core`'s chat module does not expose the display-name
+sanitizer yet, so it is copied privately here; move it to core once that
+module ports its sanitizers. URL parsing is a focused `net/url` replica
+covering only the fields these helpers inspect (scheme, opaque, userinfo
+presence, host, decoded path). Deviations: Go's `parseHost` validation is
+skipped — acceptance requires host `""` or `"localhost"`, so any host Go
+rejects also fails these checks; decoded paths must be valid UTF-8 (Go keeps
+arbitrary bytes) and a non-UTF-8 decode takes the parse-error fallback;
+windows `filepath` semantics are approximated (`cfg(windows)`; not exercised
+here); Go's `(string, bool)` return collapses to `Option<String>` (the false
+branch's raw URI is unobservable to every caller/test). The 3 edge tests are
+additive (sanitizer rewrite/truncate boundaries, parser rejection/fallback
+cases, `string_or_default` empty-vs-none).
+
 ### `src/mcp.rs` — `pkg/acp/mcp.go` (pure validation helpers) — 9 tests (`mcp_tests.rs`)
 
 The MCP process/session lifecycle (`clientMCPTools`, `clientMCPGeneration`,
@@ -718,7 +747,7 @@ Go `assert.NotContains(err, "secret")` leak check by
 stdlib-only (`go run`, no go.mod); `splice.py` fills the marker tables
 programmatically (NUL as `\0`). No new dependencies (`sha2` already present).
 
-pkg/acp totals so far: **31 tests** (`tool_name` 3 + `message_ids` 7 +
-`pathcase` 2 + `filesystem` 10 + `mcp` 9), passing under
-`cargo test --offline -p ruagent-acp`; `cargo clippy --all-targets
---no-deps -- -D warnings` clean.
+pkg/acp totals so far: **36 tests** (`tool_name` 3 + `message_ids` 7 +
+`pathcase` 2 + `filesystem` 10 + `content` 5 + `mcp` 9), passing under
+`cargo test --offline -p ruagent-acp` (80 SDK + 36 `pkg/acp` = 116);
+`cargo clippy --all-targets --no-deps -- -D warnings` clean.
