@@ -827,19 +827,29 @@ impl Session {
         users.into_iter().skip(skip).collect()
     }
 
+    /// Go `lastMessageContentByRole` (session.go:1533-1552): newest-first
+    /// walk including sub-sessions; `Some("")` is a blank match that stops
+    /// the search. The message branch wins only for non-system messages, so a
+    /// malformed item carrying a System message plus a sub-session still
+    /// recurses into the sub-session (mirrors [`Self::get_all_messages`]).
     fn last_content_by_role(&self, role: MessageRole) -> Option<String> {
         for item in self.messages.iter().rev() {
-            if let Some(m) = &item.message {
-                let msg = &m.message;
-                if msg.role == MessageRole::System || is_usage_only_message(msg) {
-                    continue;
+            match &item.message {
+                Some(m) if m.message.role != MessageRole::System => {
+                    let msg = &m.message;
+                    if is_usage_only_message(msg) {
+                        continue;
+                    }
+                    if msg.role == role {
+                        return Some(msg.content.trim().to_string());
+                    }
                 }
-                if msg.role == role {
-                    return Some(msg.content.trim().to_string());
-                }
-            } else if let Some(s) = &item.sub_session {
-                if let Some(c) = s.last_content_by_role(role) {
-                    return Some(c);
+                _ => {
+                    if let Some(s) = &item.sub_session {
+                        if let Some(c) = s.last_content_by_role(role) {
+                            return Some(c);
+                        }
+                    }
                 }
             }
         }

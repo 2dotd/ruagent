@@ -7,6 +7,7 @@ use super::*;
 use crate::agent::Agent;
 use pretty_assertions::assert_eq;
 use ruagent_core::chat::{Document, DocumentSource, MessageImageUrl, MessagePart};
+use ruagent_core::tools::FunctionCall;
 
 fn cm(role: MessageRole, content: &str) -> ChatMessage {
     ChatMessage::new(role, content)
@@ -755,6 +756,85 @@ fn get_messages_max_old_tool_call_tokens() {
     assert_eq!(out[4].content, "y".repeat(40));
 }
 
+// Ports of `pkg/session/get_messages_tool_truncation_test.go` (2 `func Test`s).
+// The Go file's `toolResultContent` helper is the module-wide
+// `tool_result_message` below; its `addToolExchange` ports as
+// `add_tool_exchange`.
+
+// Go `addToolExchange` (get_messages_tool_truncation_test.go:45): a user
+// turn, the matching assistant tool_use, and the tool result — built through
+// AddMessage so sanitize_tool_calls retains the exchange (result id matches).
+fn add_tool_exchange(s: &mut Session, tool_call_id: &str, result: &str) {
+    s.add_message(Message::user(format!("run {tool_call_id}")));
+    s.add_message(Message::agent(
+        "test-agent",
+        ChatMessage {
+            role: MessageRole::Assistant,
+            tool_calls: vec![ToolCall::function(
+                tool_call_id,
+                "test_tool",
+                format!("{{\"input\":\"{tool_call_id}\"}}"),
+            )],
+            ..Default::default()
+        },
+    ));
+    s.add_message(Message::agent(
+        "test-agent",
+        ChatMessage {
+            role: MessageRole::Tool,
+            tool_call_id: tool_call_id.into(),
+            content: result.into(),
+            ..Default::default()
+        },
+    ));
+}
+
+// Go `TestGetMessagesMaxOldToolCallTokensDefaultDoesNotTruncate`
+// (get_messages_tool_truncation_test.go:15): without the option, both tool
+// results reach the provider untouched regardless of age or size.
+#[test]
+fn get_messages_max_old_tool_call_tokens_default_does_not_truncate() {
+    let old_result = "old-result-".repeat(15000);
+    let new_result = "new result";
+
+    let mut s = Session::new();
+    add_tool_exchange(&mut s, "old", &old_result);
+    add_tool_exchange(&mut s, "new", new_result);
+
+    let a = Agent::new("test-agent", "test instruction");
+    let messages = s.get_messages(&a);
+
+    assert_eq!(tool_result_message(&messages, "old").content, old_result);
+    assert_eq!(tool_result_message(&messages, "new").content, new_result);
+}
+
+// Go `TestGetMessagesMaxOldToolCallTokensPositiveTruncatesOldContent`
+// (get_messages_tool_truncation_test.go:30): the budget is spent newest-first,
+// so the older result collapses to the exact placeholder while the recent one
+// survives; the stored history is never rewritten.
+#[test]
+fn get_messages_max_old_tool_call_tokens_positive_truncates_old_content() {
+    let old_result = "old-result-".repeat(15000);
+    let new_result = "new result";
+
+    let mut s = Session::new().with_max_old_tool_call_tokens(10);
+    add_tool_exchange(&mut s, "old", &old_result);
+    add_tool_exchange(&mut s, "new", new_result);
+
+    let a = Agent::new("test-agent", "test instruction");
+    let messages = s.get_messages(&a);
+
+    assert_eq!(
+        tool_result_message(&messages, "old").content,
+        TOOL_CONTENT_PLACEHOLDER
+    );
+    assert_eq!(tool_result_message(&messages, "new").content, new_result);
+
+    // Stored history untouched.
+    assert_eq!(stored_tool_message(&s, "old").content, old_result);
+    assert_eq!(stored_tool_message(&s, "new").content, new_result);
+}
+
 fn stored_tool(s: &Session, id: &str) -> String {
     s.messages
         .iter()
@@ -1340,6 +1420,429 @@ fn last_message_content_cases() {
         },
     );
     assert_eq!(s.get_last_assistant_message_content(), "real");
+}
+
+// Ports of `pkg/session/last_message_content_test.go` (11 `func Test`s). The
+// Go file's BenchmarkGetLastAssistantMessageContent is a benchmark, not a
+// test — not ported.
+//
+// Go `TestGetLastMessageContent_Empty` (last_message_content_test.go:18).
+// Go's zero-value `&Session{}` ≈ Rust `Session::new()` for a message-less
+// walk.
+#[test]
+fn get_last_message_content_empty() {
+    let s = Session::new();
+    assert_eq!(s.get_last_assistant_message_content(), "");
+    assert_eq!(s.get_last_user_message_content(), "");
+}
+
+// Go `TestGetLastMessageContent_Simple` (last_message_content_test.go:25).
+#[test]
+fn get_last_message_content_simple() {
+    let s = Session::new().with_messages(vec![
+        item(MessageRole::User, "u1"),
+        item(MessageRole::Assistant, "a1"),
+        item(MessageRole::User, "  u2  "),
+    ]);
+    assert_eq!(s.get_last_user_message_content(), "u2");
+    assert_eq!(s.get_last_assistant_message_content(), "a1");
+}
+
+// Go `TestGetLastMessageContent_SystemFiltered` (last_message_content_test.go:36):
+// system messages never match, not even when asked for their own role.
+#[test]
+fn get_last_message_content_system_filtered() {
+    let s = Session::new().with_messages(vec![Item::message(Message::system("sys"))]);
+    assert_eq!(
+        s.last_content_by_role(MessageRole::System)
+            .unwrap_or_default(),
+        ""
+    );
+}
+
+// Go `TestGetLastMessageContent_BlankStopsSearch` (last_message_content_test.go:44):
+// a blank match terminates the search — it must NOT fall back to an earlier
+// non-blank message of the same role.
+#[test]
+fn get_last_message_content_blank_stops_search() {
+    let s = Session::new().with_messages(vec![
+        item(MessageRole::Assistant, "earlier"),
+        item(MessageRole::User, "q"),
+        item(MessageRole::Assistant, "  \n"),
+    ]);
+    assert_eq!(s.get_last_assistant_message_content(), "");
+}
+
+// Go `TestGetLastMessageContent_BlankStopsSearchInSubSession`
+// (last_message_content_test.go:56): the same blank-stops contract when the
+// blank match is inside a child sub-session.
+#[test]
+fn get_last_message_content_blank_stops_search_in_sub_session() {
+    let child = Session::new().with_messages(vec![item(MessageRole::Assistant, " ")]);
+    let parent = Session::new().with_messages(vec![
+        item(MessageRole::Assistant, "parent"),
+        Item::sub_session(child),
+    ]);
+    assert_eq!(parent.get_last_assistant_message_content(), "");
+}
+
+// Go `TestGetLastMessageContent_NestedSubSession` (last_message_content_test.go:68).
+#[test]
+fn get_last_message_content_nested_sub_session() {
+    let grandchild =
+        Session::new().with_messages(vec![item(MessageRole::Assistant, "from-grandchild")]);
+    let child = Session::new().with_messages(vec![Item::sub_session(grandchild)]);
+    let parent =
+        Session::new().with_messages(vec![item(MessageRole::User, "u"), Item::sub_session(child)]);
+    assert_eq!(
+        parent.get_last_assistant_message_content(),
+        "from-grandchild"
+    );
+}
+
+// Go `TestGetLastMessageContent_MalformedSystemPlusSub`
+// (last_message_content_test.go:86): mirrors GetAllMessages' else-if
+// ordering — a system-message item with a SubSession set causes recursion
+// into the sub-session (the message branch requires a non-system role).
+#[test]
+fn get_last_message_content_malformed_system_plus_sub() {
+    let child = Session::new().with_messages(vec![item(MessageRole::Assistant, "from-child")]);
+    let mut sys_plus_sub = Item::message(Message::system("sys"));
+    sys_plus_sub.sub_session = Some(Box::new(child));
+    let s =
+        Session::new().with_messages(vec![item(MessageRole::Assistant, "parent"), sys_plus_sub]);
+    assert_eq!(s.get_last_assistant_message_content(), "from-child");
+}
+
+// Go `TestGetLastMessageContent_MalformedNonSystemPlusSub`
+// (last_message_content_test.go:102): the mirror case — a non-system message
+// item with a SubSession set does NOT recurse.
+#[test]
+fn get_last_message_content_malformed_non_system_plus_sub() {
+    let child = Session::new().with_messages(vec![item(MessageRole::Assistant, "from-child")]);
+    let mut user_plus_sub = Item::message(Message::user("u"));
+    user_plus_sub.sub_session = Some(Box::new(child));
+    let s =
+        Session::new().with_messages(vec![item(MessageRole::Assistant, "parent"), user_plus_sub]);
+    assert_eq!(s.get_last_assistant_message_content(), "parent");
+}
+
+// Go `TestGetLastMessageContent_Concurrent` (last_message_content_test.go:118):
+// no data races or deadlocks under concurrent reads and writes on a
+// parent->child->grandchild tree. Adaptation (same as
+// `all_message_count_concurrent`): Go's Session guards Messages with an
+// internal RWMutex; Rust's Session borrows `&mut` and leaves synchronization
+// to the caller, so the port wraps each Session in a Mutex and keeps Go's
+// writer/reader shape. Go's AddSubSession aliases the live child; Rust
+// Sessions are values, so the port embeds placeholder sub-sessions.
+#[test]
+fn get_last_message_content_concurrent() {
+    use std::sync::{Arc, Mutex};
+
+    const ITERATIONS: usize = 500;
+    let grandchild = Arc::new(Mutex::new(Session::new().with_id("gc")));
+    let child = Arc::new(Mutex::new(Session::new().with_id("child")));
+    let parent = Arc::new(Mutex::new(Session::new().with_id("parent")));
+    {
+        child
+            .lock()
+            .unwrap()
+            .add_sub_session(Session::new().with_id("embedded-gc"));
+        parent
+            .lock()
+            .unwrap()
+            .add_sub_session(Session::new().with_id("embedded-child"));
+    }
+
+    let mut handles = Vec::new();
+    for s in [grandchild.clone(), child.clone(), parent.clone()] {
+        for role in [MessageRole::User, MessageRole::Assistant] {
+            let w = s.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut sess = w.lock().unwrap();
+                for i in 0..ITERATIONS {
+                    let role_name = if role == MessageRole::User {
+                        "user"
+                    } else {
+                        "assistant"
+                    };
+                    sess.add_message(Message {
+                        message: ChatMessage {
+                            role,
+                            content: format!("{role_name}-{i}"),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                    if i % 17 == 0 {
+                        sess.apply_compaction(1, 1, Item::summary("compact", 0));
+                    }
+                }
+            }));
+        }
+        let r = s.clone();
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..ITERATIONS {
+                let sess = r.lock().unwrap();
+                let _ = sess.get_last_assistant_message_content();
+                let _ = sess.get_last_user_message_content();
+            }
+        }));
+        // Go also runs a parent-only reader alongside every session's pair.
+        let rp = parent.clone();
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..ITERATIONS {
+                let sess = rp.lock().unwrap();
+                let _ = sess.get_last_assistant_message_content();
+                let _ = sess.get_last_user_message_content();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+}
+
+// Go `lmcRng` (last_message_content_test.go:197-207): the same LCG the Go
+// file uses; `CountRng` above is a different generator.
+struct LmcRng(i64);
+
+impl LmcRng {
+    // Go `newLmcRng` (last_message_content_test.go:199).
+    fn new(seed: i64) -> Self {
+        Self(
+            seed.wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407),
+        )
+    }
+
+    fn next(&mut self) -> i64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0
+    }
+
+    // Go `intn`: int(uint64(next())>>1) % n.
+    fn intn(&mut self, n: usize) -> usize {
+        ((self.next() as u64) >> 1) as usize % n
+    }
+}
+
+// Go `lmcRoles` (last_message_content_test.go:210).
+const LMC_ROLES: [MessageRole; 4] = [
+    MessageRole::User,
+    MessageRole::Assistant,
+    MessageRole::System,
+    MessageRole::Tool,
+];
+
+// Go `lmcMsg` (last_message_content_test.go:214): random role/content from
+// the fixed vocabulary; a quarter of messages carry a bare tool call.
+fn lmc_msg(rng: &mut LmcRng, role: MessageRole) -> Message {
+    let contents = ["", " ", "\n\t ", "hello", "  padded  ", "multi\nline", "x"];
+    let mut m = Message {
+        agent_name: "a".into(),
+        message: ChatMessage {
+            role,
+            content: contents[rng.intn(contents.len())].into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    if rng.intn(4) == 0 {
+        m.message.tool_calls = vec![ToolCall {
+            id: "tc".into(),
+            ..Default::default()
+        }];
+    }
+    m
+}
+
+// Go `lmcBuildTree` (last_message_content_test.go:228), including the two
+// malformed shapes (k == 10 system + sub-session, k == 11 non-system +
+// sub-session) and the message+Error shape (k == 12).
+fn lmc_build_tree(rng: &mut LmcRng, depth: i32, max_items: usize) -> Session {
+    let mut s = Session::new();
+    let n = rng.intn(max_items + 1);
+    for _ in 0..n {
+        let k = rng.intn(13);
+        let it = if k <= 3 {
+            let role = LMC_ROLES[rng.intn(LMC_ROLES.len())];
+            Item::message(lmc_msg(rng, role))
+        } else if k == 4 {
+            Item::default()
+        } else if k == 5 || k == 6 {
+            if depth > 0 {
+                Item::sub_session(lmc_build_tree(rng, depth - 1, max_items))
+            } else {
+                Item::message(lmc_msg(rng, MessageRole::Assistant))
+            }
+        } else if k == 7 {
+            Item::error(Error {
+                message: "boom".into(),
+                ..Default::default()
+            })
+        } else if k == 8 {
+            Item::summary("summary", 1)
+        } else if k == 9 {
+            Item::termination(Termination {
+                reason: TERMINATION_REASON_BUDGET_EXCEEDED.into(),
+                ..Default::default()
+            })
+        } else if k == 10 {
+            let mut m = Item::message(lmc_msg(rng, MessageRole::System));
+            if depth > 0 {
+                m.sub_session = Some(Box::new(lmc_build_tree(rng, depth - 1, max_items)));
+            }
+            m
+        } else if k == 11 {
+            let role = LMC_ROLES[rng.intn(2)];
+            let mut m = Item::message(lmc_msg(rng, role));
+            if depth > 0 {
+                m.sub_session = Some(Box::new(lmc_build_tree(rng, depth - 1, max_items)));
+            }
+            m
+        } else {
+            let mut m = Item::message(lmc_msg(rng, MessageRole::User));
+            m.error = Some(Error {
+                message: "e".into(),
+                ..Default::default()
+            });
+            m
+        };
+        s.messages.push(it);
+    }
+    s
+}
+
+// Go `lmcBaseline` (last_message_content_test.go:183): the GetAllMessages-
+// based reference walk.
+fn lmc_baseline(messages: &[Message], role: MessageRole) -> String {
+    messages
+        .iter()
+        .rev()
+        .find(|m| m.message.role == role)
+        .map(|m| m.message.content.trim().to_string())
+        .unwrap_or_default()
+}
+
+// Go `TestGetLastMessageContent_Equivalence` (last_message_content_test.go:166):
+// the reverse walk must agree with the GetAllMessages baseline on 3000 random
+// session trees. Deviation: Go's role list includes a "bogus" string role;
+// Rust's MessageRole is a closed enum, so an unmatched role is
+// unrepresentable and the case is dropped.
+#[test]
+fn get_last_message_content_equivalence() {
+    let roles = [
+        MessageRole::User,
+        MessageRole::Assistant,
+        MessageRole::System,
+        MessageRole::Tool,
+    ];
+    for seed in 0..3000i64 {
+        let mut rng = LmcRng::new(seed);
+        let s = lmc_build_tree(&mut rng, 3, 12);
+        let messages = s.get_all_messages();
+        for &role in &roles {
+            assert_eq!(
+                lmc_baseline(&messages, role),
+                s.last_content_by_role(role).unwrap_or_default(),
+                "seed={seed} role={role:?}"
+            );
+        }
+    }
+}
+
+// Go `TestGetLastMessageContent_UsageOnly` (last_message_content_test.go:326):
+// usage-only assistant records (empty content + Usage, no parts/calls) never
+// mask an earlier real message — but a record that carries a tool call,
+// function call, or media part is NOT usage-only and matches on its own (blank
+// content included). Each case is also verified through a parent sub-session.
+#[test]
+fn get_last_message_content_usage_only() {
+    let doc_part = MessagePart {
+        kind: Some(MessagePartType::Document),
+        text: String::new(),
+        image_url: None,
+        file: None,
+        document: None,
+    };
+    let cases: Vec<(&str, ChatMessage, &str)> = vec![
+        (
+            "empty",
+            ChatMessage {
+                role: MessageRole::Assistant,
+                usage: Some(Usage::default()),
+                ..Default::default()
+            },
+            "earlier",
+        ),
+        (
+            "reasoning",
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: " \n".into(),
+                reasoning_content: "thinking".into(),
+                usage: Some(Usage::default()),
+                ..Default::default()
+            },
+            "earlier",
+        ),
+        (
+            "tool call",
+            ChatMessage {
+                role: MessageRole::Assistant,
+                usage: Some(Usage::default()),
+                tool_calls: vec![ToolCall {
+                    id: "call".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            "",
+        ),
+        (
+            "function call",
+            ChatMessage {
+                role: MessageRole::Assistant,
+                usage: Some(Usage::default()),
+                function_call: Some(FunctionCall {
+                    name: "tool".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            "",
+        ),
+        (
+            "media",
+            ChatMessage {
+                role: MessageRole::Assistant,
+                usage: Some(Usage::default()),
+                multi_content: vec![doc_part],
+                ..Default::default()
+            },
+            "",
+        ),
+    ];
+    for (name, msg, want) in cases {
+        let s = Session::new().with_messages(vec![
+            item(MessageRole::Assistant, "earlier"),
+            Item::message(Message {
+                message: msg,
+                ..Default::default()
+            }),
+        ]);
+        assert_eq!(s.get_last_assistant_message_content(), want, "{name}");
+        let parent = Session::new().with_messages(vec![Item::sub_session(s)]);
+        assert_eq!(
+            parent.get_last_assistant_message_content(),
+            want,
+            "{name} (via sub-session)"
+        );
+    }
 }
 
 #[test]
