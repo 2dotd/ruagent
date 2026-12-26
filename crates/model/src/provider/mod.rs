@@ -18,6 +18,7 @@ pub mod provider_state;
 pub mod providers;
 pub mod providerutil;
 pub mod rulebased;
+pub mod vertexai;
 
 /// `pkg/model/provider/catalog`, hosted in `ruagent-platform` (modelinfo imports it).
 pub use ruagent_platform::catalog;
