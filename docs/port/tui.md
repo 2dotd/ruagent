@@ -58,7 +58,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/service` | `tui::service` (`sessionstate.rs` = `SessionState`/`SessionStateReader`/`PauseState`/`SessionTitleEvent`, `staticsessionstate.rs`, `embeddedsessionstate.rs`; `supervisor`/`tabstate`/`tuistate` land with later waves) |
 | `pkg/tui/streamcontent` | `tui::streamcontent` (`Identity`/`Tracker`/`Streams`) |
 | `pkg/tui/image` (partial) | `tui::image` (`Inline` + `RenderMarkers`/`cellSize`/`rowsFor`/FNV marker registry/`SetRenderingEnabled`; PNG loading and the terminal writer land with the image wave) |
-| `pkg/tui/components/tool` (increment 1) | `tui::components::tool` (`mod.rs` = `factory.go`, `api.rs` = `api/apitool.go`, `defaulttool.rs` = `defaulttool/render.go`, `inline_images.rs` = `inline_images.go`; builtin components + `defaults` land in increment 2) |
+| `pkg/tui/components/tool` (increment 2, in progress) | `tui::components::tool` (`mod.rs` = `factory.go`, `api.rs` = `api/apitool.go`, `defaulttool.rs` = `defaulttool/render.go`, `inline_images.rs` = `inline_images.go`; batch A landed: `handoff.rs`, `codemode.rs`, `readfile.rs`, `writefile.rs`, `directorytree.rs`, `listdirectory.rs`; remaining: searchfilescontent, plantool, transfertask, readmultiplefiles, todotool, shell, editfile + the `defaults` bundle) |
 | `github.com/docker/go-units` (`HumanSize`) | `tui::human_size` (decimal base-1000 sizes; every consumer — tool/api, dialog/file_picker, editor — lives in `crates/tui`) |
 
 ## Patterns and mapping
@@ -304,6 +304,19 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     integer literal (Deviation 31's exotic-number caveat applies).
     `renderingDisabled` is global process state, so the toggle is not
     unit-tested (it would race the parallel marker tests).
+41. **`handoff.Args` is a local mirror**: the `ruagent-tools` handoff
+    module carries only the tool-name constant, and `crates/tools` is
+    outside this wave's file scope, so `handoff.rs` defines a
+    wire-compatible `#[derive(Deserialize)] struct HandoffArgs { agent }`
+    (Go `handoff/types.Args`). Go's `sessionState != nil` guard in
+    `handoff.render` is dropped — the `Arc` receiver is never nil
+    (Deviation 24 precedent).
+42. **Codemode's `ExpandedView` assertion is structural**: Go's test
+    asserts `View() == ExpandedView()` via an interface type-assertion;
+    `Base::expanded_view` is an inherent method unreachable through
+    `Box<dyn Model>` (no dyn upcasting), and codemode does not override
+    expansion — Go's `Base.ExpandedView` also just returns the regular
+    view — so the port drops the runtime assertion.
 
 ## Verification against Go
 
@@ -640,8 +653,7 @@ Go source: `pkg/tui/components/tool` (`factory_test.go`,
 `factory_test.go`, `tests/defaulttool.rs` ports
 `defaulttool/render_test.go`. `assert.Same` pointer identity becomes
 behavioural equivalence (Deviation 36); content comparisons strip
-ANSI against the shared-theme race (Deviation 37). Increment 2 (the 14
-builtin components + `defaults`) has no test-port rows yet.
+ANSI against the shared-theme race (Deviation 37).
 
 | Go test | Rust | Status |
 |---|---|---|
@@ -660,6 +672,25 @@ builtin components + `defaults`) has no test-port rows yet.
 | TestDecodeArgumentsAcceptsPartialStringValue | test_decode_arguments_accepts_partial_string_value | P |
 | TestRendererKeepsLastArgsWhenJSONTemporarilyInvalid | test_renderer_keeps_last_args_when_json_temporarily_invalid | P |
 
+### components/tool, increment 2 batch A (`src/components/tool/tests/`, 7 tests + 1 skip)
+
+Go source: `pkg/tui/components/tool` (`handoff/handoff_test.go`,
+`codemode/codemode_test.go`, `listdirectory/listdirectory_test.go`,
+`writefile/writefile_test.go`). `readfile` and `directorytree` have no
+Go tests; their `extract_result` helpers are `pub(super)` for the later
+batches' coverage.
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestHandoffFallsBackToToolHeaderWhenArgumentsCannotParse | handoff::test_handoff_falls_back_to_tool_header_when_arguments_cannot_parse | P |
+| TestRenderJavascript (4 status subtests) | codemode::test_render_javascript | P (the `View() == ExpandedView()` assertion is structural — Deviation 42) |
+| TestRenderJavascriptMalformedArguments | codemode::test_render_javascript_malformed_arguments | P (no SetSize in Go; Rust `Base` defaults to width 80 vs Go's 0 — assertions width-independent) |
+| TestRenderJavascriptWrapsScript | codemode::test_render_javascript_wraps_script | P |
+| TestExtractResult (8 cases) | listdirectory::test_extract_result | P |
+| TestExtractResult_NilOrForeignMeta | listdirectory::test_extract_result_nil_or_foreign_meta | P |
+| TestExtractResultRedactedMetadata | — | S (hooks-executor redaction transform — cross-crate hooks-wave integration; Go's raw/decoded `any` meta duality collapses to one `Value` in Rust) |
+| TestStreamingArgumentsKeepLastPathWhenJSONTemporarilyInvalid | writefile::test_streaming_arguments_keep_last_path_when_json_temporarily_invalid | P |
+
 ## Deferred (next round / later waves)
 
 `scrollbar`, `scrollview`, `statusbar`,
@@ -671,11 +702,11 @@ decoding (keypad/mouse escape sequences → `Key` codes), `tea.Every`,
 
 ## Validation status
 
-- `cargo test -p ruagent-tui`: 446 tests, all passing (a parallel-load
+- `cargo test -p ruagent-tui`: 453 tests, all passing (a parallel-load
   run once showed the 2 pre-existing timing-flaky
   `styles::tests::theme_watcher::{concurrent_runs,run_file_changes}`
   failures; they pass in isolation and re-runs). Suite breakdown:
-  tool 14, toolcommon 28,
+  tool 21, toolcommon 28,
   spinner 6, service 5, animation 37, tea 36, bubbles 12, types 12,
   streamcontent 5, image 3, human_size 1, ansi + lipgloss gap-fill tests
   2; rest as

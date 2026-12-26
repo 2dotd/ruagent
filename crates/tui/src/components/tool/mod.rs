@@ -1,10 +1,10 @@
 //! Port of `pkg/tui/components/tool` (`factory.go` and friends):
 //! instance-scoped tool renderer selection and the generic/API views.
 //!
-//! The builtin renderer bundle (`defaults.go`) and the per-tool
-//! components (editfile, shell, plantool, …) land in the next
-//! increment; this module carries the registry, the factory dispatch,
-//! the API and generic renderers and the inline-image wrapper.
+//! The builtin renderer bundle (`defaults.go`) lands once every
+//! component is ported; increment 2 so far carries the first six
+//! simple components (codemode, directorytree, handoff, listdirectory,
+//! readfile, writefile).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -17,6 +17,15 @@ use crate::types::Message;
 pub mod api;
 mod inline_images;
 pub mod defaulttool;
+
+// Increment 2 builtin components (the `defaults` bundle that registers
+// them lands once every component is ported).
+pub mod codemode;
+pub mod directorytree;
+pub mod handoff;
+pub mod listdirectory;
+pub mod readfile;
+pub mod writefile;
 
 #[cfg(test)]
 mod tests;
