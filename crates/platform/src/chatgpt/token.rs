@@ -493,4 +493,71 @@ mod tests {
         let stored = super::super::store::load().await.expect("load stored");
         assert_eq!(stored.access_token, "replacement");
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn access_token_cross_process_unlink_during_refresh_does_not_resurrect() {
+        // Go TestAccessToken_CrossProcessUnlinkDuringRefreshDoesNotResurrect:
+        // a second process signs out while this process's HTTP refresh is in
+        // flight; the completed refresh must NOT recreate the unlinked file.
+        use std::sync::Arc;
+
+        use super::super::claims::{chatgpt_claims, make_jwt};
+        use super::super::seams;
+        use super::super::store::{has_credentials_file, remove_credentials_file};
+        use super::super::test_support::{Gate, IssuerResponse, IssuerServer, SeamStack, TempCreds};
+
+        let new_access = make_jwt(&chatgpt_claims("acc_A", "plus"));
+        let gate = Arc::new(Gate::new());
+        let issued = new_access.clone();
+        let handler_gate = Arc::clone(&gate);
+        let server = IssuerServer::start(Arc::new(move |_request, stream| {
+            handler_gate.entered();
+            assert!(handler_gate.wait_release(stream), "gate released");
+            IssuerResponse {
+                status: 200,
+                body: serde_json::json!({
+                    "access_token": issued,
+                    "refresh_token": "refresh-2",
+                    "expires_in": 3600,
+                })
+                .to_string(),
+            }
+        }));
+
+        let creds = TempCreds::new().await;
+        let mut stack = SeamStack::default();
+        stack.push(seams::set_auth_base_url_for_tests(&server.uri()));
+
+        creds
+            .write(&Credentials {
+                access_token: "expired".into(),
+                refresh_token: "refresh-1".into(),
+                account_id: "acc_A".into(),
+                email: "alice@example.com".into(),
+                expires_at: Some(Utc::now() - ChronoDuration::minutes(1)),
+                ..Default::default()
+            })
+            .await;
+
+        let refresh = tokio::spawn(async { access_token(&Context::background()).await });
+        gate.wait_entered();
+
+        // Simulate a second process signing out while Process A's HTTP
+        // refresh is in flight (bypasses the in-process storeMu, uses the
+        // cross-process file lock).
+        let removed = remove_credentials_file(Some(&Context::background()), None)
+            .await
+            .expect("cross-process unlink");
+        assert!(removed);
+
+        gate.release();
+        let token = refresh.await.expect("refresh task").expect("refresh ok");
+        assert_eq!(token, new_access);
+
+        assert!(
+            !creds.path.exists(),
+            "the completed refresh must not recreate the unlinked file"
+        );
+        assert!(!has_credentials_file());
+    }
 }

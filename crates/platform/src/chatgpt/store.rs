@@ -837,4 +837,182 @@ mod tests {
         );
         assert!(!has_credentials_file());
     }
+
+    #[tokio::test]
+    async fn logout_context_removes_corrupt_file() {
+        // Go TestLogoutContext_RemovesCorruptFile.
+        use super::super::test_support::TempCreds;
+
+        let creds = TempCreds::new().await;
+        std::fs::write(&creds.path, b"{not json").expect("write corrupt file");
+
+        assert!(
+            logout_context(&Context::background())
+                .await
+                .expect("logout removes the corrupt file"),
+            "removed"
+        );
+        assert!(!has_credentials_file());
+    }
+
+    #[tokio::test]
+    async fn logout_context_pre_canceled_leaves_credentials_intact() {
+        // Go TestLogoutContext_PreCanceledLeavesCredentialsIntact.
+        use super::super::error::is_cancelled;
+        use super::super::test_support::TempCreds;
+
+        let creds = TempCreds::new().await;
+        creds
+            .write(&Credentials {
+                access_token: "keep-me".into(),
+                expires_at: Some(Utc::now() + Duration::hours(1)),
+                ..Default::default()
+            })
+            .await;
+
+        let ctx = Context::background();
+        ctx.cancel.cancel();
+
+        let err = logout_context(&ctx)
+            .await
+            .expect_err("pre-cancelled logout must fail");
+        assert!(is_cancelled(&err), "{err}");
+
+        let stored = load().await.expect("credentials intact");
+        assert_eq!(stored.access_token, "keep-me");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn logout_context_cancels_while_refresh_holds_store_lock() {
+        // Go TestLogoutContext_CancelsWhileRefreshHoldsStoreLock:
+        // interactive sign-out must respect cancellation instead of blocking
+        // behind the storeMu that an in-flight network refresh holds.
+        use std::sync::Arc;
+
+        use super::super::claims::{chatgpt_claims, make_jwt};
+        use super::super::error::is_cancelled;
+        use super::super::seams;
+        use super::super::test_support::{Gate, IssuerResponse, IssuerServer, SeamStack, TempCreds};
+        use super::super::token::access_token;
+
+        let new_access = make_jwt(&chatgpt_claims("acc_refreshed", "plus"));
+        let gate = Arc::new(Gate::new());
+        let issued = new_access.clone();
+        let handler_gate = Arc::clone(&gate);
+        let server = IssuerServer::start(Arc::new(move |_request, stream| {
+            // Go: close(refreshStarted); <-releaseRefresh; encode tokens.
+            handler_gate.entered();
+            assert!(handler_gate.wait_release(stream), "gate released");
+            IssuerResponse {
+                status: 200,
+                body: serde_json::json!({
+                    "access_token": issued,
+                    "refresh_token": "refresh-2",
+                    "expires_in": 3600,
+                })
+                .to_string(),
+            }
+        }));
+
+        let creds = TempCreds::new().await;
+        let mut stack = SeamStack::default();
+        stack.push(seams::set_auth_base_url_for_tests(&server.uri()));
+
+        creds
+            .write(&Credentials {
+                access_token: "expired".into(),
+                refresh_token: "refresh-1".into(),
+                expires_at: Some(Utc::now() - Duration::minutes(1)),
+                ..Default::default()
+            })
+            .await;
+
+        let refresh = tokio::spawn(async { access_token(&Context::background()).await });
+        gate.wait_entered();
+
+        let logout_ctx = Context::background();
+        let task_ctx = logout_ctx.clone();
+        let logout = tokio::spawn(async move { logout_context(&task_ctx).await });
+        // Cancel logout while AccessToken still holds storeMu across the HTTP call.
+        logout_ctx.cancel.cancel();
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), logout)
+            .await
+            .expect("LogoutContext must respect cancellation instead of blocking on storeMu")
+            .expect("logout task panicked");
+        let err = res.expect_err("cancelled logout");
+        assert!(is_cancelled(&err), "{err}");
+
+        gate.release();
+        let token = refresh.await.expect("refresh task").expect("refresh ok");
+        assert_eq!(token, new_access);
+
+        // Because logout was cancelled before acquiring storeMu, credentials remain intact.
+        let stored = load().await.expect("load");
+        assert_eq!(stored.access_token, new_access);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn logout_context_serialized_after_refresh_prevents_resurrection() {
+        // Go TestLogoutContext_SerializedAfterRefreshPreventsResurrection:
+        // logout queues behind the in-flight refresh on storeMu, then removes
+        // the credentials the refresh persisted — the refresh must not
+        // resurrect a removed login.
+        use std::sync::Arc;
+
+        use super::super::claims::{chatgpt_claims, make_jwt};
+        use super::super::seams;
+        use super::super::test_support::{Gate, IssuerResponse, IssuerServer, SeamStack, TempCreds};
+        use super::super::token::access_token;
+
+        let new_access = make_jwt(&chatgpt_claims("acc_refreshed", "plus"));
+        let gate = Arc::new(Gate::new());
+        let issued = new_access.clone();
+        let handler_gate = Arc::clone(&gate);
+        let server = IssuerServer::start(Arc::new(move |_request, stream| {
+            handler_gate.entered();
+            assert!(handler_gate.wait_release(stream), "gate released");
+            IssuerResponse {
+                status: 200,
+                body: serde_json::json!({
+                    "access_token": issued,
+                    "refresh_token": "refresh-2",
+                    "expires_in": 3600,
+                })
+                .to_string(),
+            }
+        }));
+
+        let creds = TempCreds::new().await;
+        let mut stack = SeamStack::default();
+        stack.push(seams::set_auth_base_url_for_tests(&server.uri()));
+
+        creds
+            .write(&Credentials {
+                access_token: "expired".into(),
+                refresh_token: "refresh-1".into(),
+                expires_at: Some(Utc::now() - Duration::minutes(1)),
+                ..Default::default()
+            })
+            .await;
+
+        let refresh = tokio::spawn(async { access_token(&Context::background()).await });
+        gate.wait_entered();
+
+        let logout = tokio::spawn(async { logout_context(&Context::background()).await });
+
+        gate.release();
+        let token = refresh.await.expect("refresh task").expect("refresh ok");
+        assert_eq!(token, new_access);
+
+        let removed = logout
+            .await
+            .expect("logout task")
+            .expect("logout ok");
+        assert!(removed, "logout removes the refreshed credentials");
+        assert!(
+            !logged_in().await,
+            "in-flight refresh must not resurrect credentials after logout"
+        );
+    }
 }
