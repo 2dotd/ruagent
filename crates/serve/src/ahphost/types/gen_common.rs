@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::*;
 
 /// Port of `ahptypes.PartialChatSummary` (`common.go`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PartialChatSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<URI>,
@@ -18,12 +18,12 @@ pub struct PartialChatSummary {
     pub status: Option<SessionStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
-    #[serde(rename = "modifiedAt", default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "modifiedAt", skip_serializing_if = "Option::is_none")]
     pub modified_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<ChangesSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<ChatOrigin>,
-    #[serde(rename = "workingDirectories", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, rename = "workingDirectories", skip_serializing_if = "Vec::is_empty")]
     pub working_directories: Vec<URI>,
 }

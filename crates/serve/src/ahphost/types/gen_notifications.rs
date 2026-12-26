@@ -8,16 +8,28 @@ use serde::{Deserialize, Serialize};
 // `types/mod.rs` re-exports them all.
 use super::*;
 
-/// Port of `ahptypes.SessionSummaryChangedParams` (`notifications.generated.go`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionSummaryChangedParams {
+/// Port of `ahptypes.ChannelCreditParams` (`notifications.generated.go`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ChannelCreditParams {
+    #[serde(default)]
     pub channel: URI,
-    pub session: URI,
-    pub changes: PartialSessionSummary,
+    #[serde(default, rename = "consumedBytes")]
+    pub consumed_bytes: i64,
+}
+
+/// Port of `ahptypes.ChannelFrameParams` (`notifications.generated.go`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ChannelFrameParams {
+    #[serde(default)]
+    pub channel: URI,
+    #[serde(default)]
+    pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#final: Option<bool>,
 }
 
 /// Port of `ahptypes.PartialSessionSummary` (`notifications.generated.go`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PartialSessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
@@ -31,36 +43,74 @@ pub struct PartialSessionSummary {
     pub origin: Option<SessionOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<ProjectInfo>,
-    #[serde(rename = "workingDirectories", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, rename = "workingDirectories", skip_serializing_if = "Vec::is_empty")]
     pub working_directories: Vec<URI>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations: Option<AnnotationsSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<URI>,
-    #[serde(rename = "createdAt", default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "createdAt", skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
-    #[serde(rename = "modifiedAt", default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "modifiedAt", skip_serializing_if = "Option::is_none")]
     pub modified_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<ChangesSummary>,
-    #[serde(rename = "_meta", default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, rename = "_meta", skip_serializing_if = "BTreeMap::is_empty")]
     pub meta: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chats: Vec<SessionChatSummary>,
-    #[serde(rename = "defaultChat", default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "defaultChat", skip_serializing_if = "Option::is_none")]
     pub default_chat: Option<URI>,
 }
 
-/// Port of `ahptypes.SessionRemovedParams` (`notifications.generated.go`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionRemovedParams {
+/// Port of `ahptypes.SessionAddedParams` (`notifications.generated.go`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionAddedParams {
+    #[serde(default)]
     pub channel: URI,
+    #[serde(default)]
+    pub summary: SessionSummary,
+}
+
+/// Port of `ahptypes.SessionRemovedParams` (`notifications.generated.go`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionRemovedParams {
+    #[serde(default)]
+    pub channel: URI,
+    #[serde(default)]
     pub session: URI,
 }
 
-/// Port of `ahptypes.SessionAddedParams` (`notifications.generated.go`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionAddedParams {
+/// Port of `ahptypes.SessionSummaryChangedParams` (`notifications.generated.go`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionSummaryChangedParams {
+    #[serde(default)]
     pub channel: URI,
-    pub summary: SessionSummary,
+    #[serde(default)]
+    pub session: URI,
+    #[serde(default)]
+    pub changes: PartialSessionSummary,
+}
+
+/// Port of `ahptypes.TcpDataParams` (`notifications.generated.go`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TcpDataParams {
+    #[serde(default)]
+    pub channel: URI,
+    #[serde(default)]
+    pub data: String,
+}
+
+/// Port of `ahptypes.TcpEofParams` (`notifications.generated.go`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TcpEofParams {
+    #[serde(default)]
+    pub channel: URI,
+}
+
+/// Port of `ahptypes.TcpResetParams` (`notifications.generated.go`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TcpResetParams {
+    #[serde(default)]
+    pub channel: URI,
 }
