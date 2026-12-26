@@ -59,7 +59,7 @@ impl Ctxt {
 }
 
 /// Go `contentToMessage`: join non-empty text parts with "\n".
-fn join_text_parts(msg: &Message) -> String {
+pub(crate) fn join_text_parts(msg: &Message) -> String {
     let mut out = String::new();
     for part in &msg.parts {
         if let crate::types::PartContent::Text(t) = &part.content {

@@ -177,11 +177,47 @@ Validation state: `cargo test -p ruagent-a2a` → **103 passed, 0 failed** (90 p
 13 executor_wrapper); `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings`
 → clean.
 
+### Module 6 — `adapter` (16 Rust vs 18 Go funcs + 14 subcases; 1 N/A, 1 deferred)
+
+Go sources: `pkg/a2a/adapter.go` + `adapter_test.go` (3 `func Test`),
+`adapter_run_test.go` (13) and `adapter_drain_test.go` (2). All 16 Rust tests are inline
+in `crates/a2a/src/adapter.rs` (`mod tests`). Go asserts ADK `*adksession.Event` values;
+the Rust port asserts the A2A **wire** events the merged adapter emits (module doc pins the
+sequence: WORKING → partials → final → partial reset → terminal), so event counts differ
+where the ADK loop and the wire lifecycle diverge (deviations below).
+
+| Go (`pkg/a2a/*_test.go`) | Rust (`crates/a2a/src/adapter.rs` `mod tests`) |
+|---|---|
+| `adapter_test.go` `TestNewDockerAgentAdapter` | `tests::new_docker_agent_adapter` (team built manually — `teamloader::load` pending, see Seams) |
+| `adapter_test.go` `TestNewCAgentAdapter_NonExistent` | `tests::new_cagent_adapter_non_existent` |
+| `adapter_test.go` `TestContentToMessage` (5 subtests) | `tests::content_to_message` (same 5 cases via `ctx::join_text_parts`) |
+| `adapter_run_test.go` `TestFakeInvocationContext_WithICDelta` | N/A — Rust has no ADK `InvocationContext` interface to fake; `ExecutorContext` is a plain struct the tests build directly (no delta-copy harness to guard) |
+| `adapter_run_test.go` `TestRunDockerAgent_StreamsPartialAndFinalEvents` | `tests::run_docker_agent_streams_partial_and_final_events` (Go: 3 ADK events; wire: 5 — 2 partials + final + reset + COMPLETED; Go's Author/Content.Role/FinishReason asserts have no wire counterpart) |
+| `adapter_run_test.go` `TestRunDockerAgent_ErrorEventStopsIteration` | `tests::run_docker_agent_error_event_stops_iteration` (Go: `(nil, err)` yield; wire: FAILED status w/ `agent run failed:` + `adk_is_error_message` part, then the bare-cause `Err` item) |
+| `adapter_run_test.go` `TestRunDockerAgent_EmptyStreamEmitsNoFinalEvent` | `tests::run_docker_agent_empty_stream_emits_no_final_event` (stop-without-content emits no artifact; COMPLETED still finalizes) |
+| `adapter_run_test.go` `TestRunDockerAgent_ConsumerStopsEarly` | `tests::run_docker_agent_consumer_stops_early` (emit `false` after first partial → only that partial, no terminal status) |
+| `adapter_run_test.go` `TestRunDockerAgent_EndedInvocationStopsIteration` | `tests::run_docker_agent_ended_invocation_stops_iteration` (cancel the invocation token mid-stream → second chunk never emitted; cancellation finalizes COMPLETED, deviation below) |
+| `adapter_run_test.go` `TestRunDockerAgent_NewSessionUsesA2ASettings` | `tests::run_docker_agent_new_session_uses_a2a_settings` (stored-session asserts replace Go's recording store; fixed workspace root instead of cwd) |
+| `adapter_run_test.go` `TestRunDockerAgent_RejectsNonA2ASessionCollision` (3 subtests: `run`, `""`, `acp`) | `tests::run_docker_agent_rejects_non_a2a_session_collision` (same 3 origins × 2 runs; unchanged stored session is the Rust proof of Go's "no UpdateSession") |
+| `adapter_run_test.go` `TestRunDockerAgent_ExplicitSafety` (4 subtests) | `tests::run_docker_agent_explicit_safety` (same 4 policies; `tools_approved == (policy == Autonomous)`) |
+| `adapter_run_test.go` `TestRunDockerAgent_ResumedSessionDoesNotExceedServerSafety` | `tests::run_docker_agent_resumed_session_does_not_exceed_server_safety` (existing Autonomous + server Balanced → Balanced) |
+| `adapter_run_test.go` `TestRunDockerAgent_ResumedSaferSessionIsPreserved` | `tests::run_docker_agent_resumed_safer_session_is_preserved` (existing Strict + server Autonomous → Strict) |
+| `adapter_run_test.go` `TestRunDockerAgent_ResumesExistingSession` | `tests::run_docker_agent_resumes_existing_session` (Go `assert.Same` pointer identity → kept title "Existing Title") |
+| `adapter_run_test.go` `TestRunDockerAgent_RuntimeCreationError` | `tests::run_docker_agent_runtime_creation_error` (Go fails on the empty team; the merged port resolves the agent first, so a model-less agent reproduces the same `failed to create runtime` prefix) |
+| `adapter_drain_test.go` `TestRunDockerAgent_EarlyStopCancelsAndDrainsRuntime` (2 subtests: consumer breaks, invocation ended) | `tests::run_docker_agent_early_stop_cancels_and_drains_runtime` (same 2 subcases via a real `StallingProvider`; Go's `stream.closed` ≙ Drop-set flag that `cancel_and_drain` awaits) |
+| `adapter_drain_test.go` `TestRunDockerAgent_StopsBackgroundAgentsWhenTheRunEnds` | deferred — needs the builtin agent toolset (`run_background_agent`), not ported |
+
+Extra (no Go counterpart): none — 16 mapped + 1 N/A + 1 deferred = 18 Go funcs; all 14
+Go subcases (5 + 3 + 4 + 2) kept in-table.
+
+Validation state: `cargo test -p ruagent-a2a` → **119 passed, 0 failed** (103 prior +
+16 adapter); `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
+
 ## Deviations
 
 - **No ADK in Rust**: docker-agent's adapter speaks `google/adk-go` events. The Rust
   `adapter`/`executor` abstraction produces A2A events directly from the ruagent runtime
-  event stream (pumpEvents mapping documented when `adapter` lands).
+  event stream (pumpEvents mapping: Module 6 ledger + adapter deviations below).
 - **`gourl.rs` instead of the `url` crate for validation**: the `url` crate is WHATWG-based
   and diverges from Go `net/url` on inputs the ported validators must classify identically:
   `https:///cb` (crate host `cb`, Go `""` → missing-host error), `https://a.example.com`
@@ -303,6 +339,44 @@ Validation state: `cargo test -p ruagent-a2a` → **103 passed, 0 failed** (90 p
   signalling skips the unused-ticket drain (Go's defer never runs either when the goroutine
   is killed); the registry's expiry sweep (`ApprovalRegistry::evict_expired`) is the safety
   net.
+
+- **adapter: emits the full A2A wire lifecycle itself** — Go splits the work: `adapter.go`
+  pumps ADK events and `adka2a` converts them to wire events. Rust has no ADK, so
+  `DockerAgentAdapter::run_docker_agent` emits the whole sequence from the runtime event
+  stream: WORKING → per-chunk partial artifact updates (ephemeral id, `append=false`,
+  `adk_partial=true` on event+artifact+part) → final text on a separate response id →
+  partial reset (empty DataPart, `last_chunk=true`) before every terminal status →
+  COMPLETED / FAILED / INPUT_REQUIRED. Consequence: the same run yields more wire events
+  than Go's ADK loop (a 2-chunk run = 5 wire events vs 3 ADK events); the tests pin the
+  wire sequence, not the ADK one.
+- **adapter: invocation metadata omitted on the wire** — Go's `adka2a` stamps invocation
+  metadata (invocation id etc.) onto every event; the merged port's `ExecutorContext` has
+  no invocation-id slot (the server slice owns the wire envelope), so events carry only
+  task/context ids.
+- **adapter: cancellation finalizes COMPLETED** — Go's ADK pump simply stops when the
+  invocation ends (no terminal event from the adapter itself). The merged port keeps
+  finalization: after cancel-and-drain it emits the partial reset + COMPLETED (pinned by
+  the `ended_invocation` test and the drain subcases).
+- **adapter: INPUT_REQUIRED handoff deferred** — the adapter emits the INPUT_REQUIRED
+  status update when the approval registry parks a run, but the park/resume-ticket flow
+  (Go's `HandleInputRequired` path) is verified end-to-end in the server slice.
+- **adapter: stored-session asserts replace the recording store** — Go's `recordingStore`
+  counted `UpdateSession` calls because Go's in-memory store skipped `NonInteractive`; the
+  Rust `InMemorySessionStore` persists `non_interactive`/`tools_approved`/`working_dir`/
+  `safety_policy` via serde, so tests assert the stored session after the run. Go's
+  `assert.Same` (resumed, not recreated) ≙ the kept title.
+- **adapter: runtime-creation error reproduced with a model-less agent** — Go leaves the
+  agent out of the team so `runtime.New` fails on the empty team; the merged port resolves
+  the agent from the team first, so the test uses an agent without a model
+  (`LocalRuntime::build` → "agent root has no valid model") behind the identical
+  `failed to create runtime` prefix.
+- **adapter: drain tests use a real `Provider`** — Go's `stallingProvider` hands out a
+  stream parked on `ctx.Done()`; the Rust `StallingProvider` implements the crate's
+  `Provider` trait and parks on the model-call context's cancellation token. Go's
+  `stream.closed` ≙ a Drop-set flag that `cancel_and_drain` awaits before the adapter
+  returns.
+- **adapter: team built manually** — `teamloader::load` is pending (seam: `TeamSource`,
+  qw-a1); tests construct `Team::new(vec![agent])` directly.
 
 ## Seams (upstream APIs pending — notices sent)
 
