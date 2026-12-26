@@ -8,6 +8,7 @@ pub mod idempotency;
 pub mod listen;
 pub mod mcp_apps;
 pub mod remote;
+pub mod routes;
 pub mod seams;
 pub mod security;
 pub mod session_manager;

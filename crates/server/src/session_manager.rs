@@ -49,7 +49,7 @@ use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use crate::api::Message as ApiMessage;
+use crate::api::{Message as ApiMessage, SessionsResponse};
 use crate::eventlog::{EventLog, SeqEvent, DEFAULT_EVENT_LOG_CAPACITY};
 use crate::idempotency::IdempotencyCache;
 use crate::seams::{
@@ -200,7 +200,6 @@ impl<K: Send + Eq + std::hash::Hash + Clone, V: Send + Clone> SyncMap<K, V> {
         (v, false)
     }
     /// Go `Map.Range`: stop when `f` returns false.
-    #[allow(dead_code)] // consumed by slice 2/3 (GetActiveSessions / routes)
     pub(crate) fn range(&self, mut f: impl FnMut(&K, &V) -> bool) {
         let snapshot: Vec<(K, V)> = self
             .map
@@ -1858,6 +1857,65 @@ impl SessionManager {
             }
         }
         self.session_store.get_session(id).await
+    }
+
+    /// Go `GetSessions` (session_manager.go:1104): every persisted session.
+    /// ruagent's `Store` is ctx-free, so `_ctx` is kept for API parity only
+    /// (docs/port/server.md §5).
+    pub async fn get_sessions(&self, _ctx: &Context) -> Result<Vec<Session>> {
+        self.session_store.get_sessions().await
+    }
+
+    /// Go `GetActiveSessions` (session_manager.go:711): one lightweight
+    /// entry per attached runtime that holds a session. The streaming probe
+    /// mirrors Go exactly: `TryLock` decides `streaming`; a probe that
+    /// ACQUIRES the guard releases it through [`unlock_stream`](Self::
+    /// unlock_stream) — the release is what completes a pending detach
+    /// (#4909), never a plain unlock.
+    ///
+    /// Deviation (docs/port/server.md §5): Go probes inside the map `Range`
+    /// callback; the Rust [`SyncMap::range`] callback is sync while
+    /// `unlock_stream` awaits the manager mux, so entries are collected
+    /// first and probed after. Same decisions, and no map lock is held
+    /// across a probe.
+    pub async fn get_active_sessions(&self) -> Vec<SessionsResponse> {
+        let mut entries = Vec::new();
+        self.runtime_sessions.range(|session_id, rs| {
+            entries.push((session_id.clone(), Arc::clone(rs)));
+            true
+        });
+
+        let mut sessions = Vec::new();
+        let mut released = Vec::new();
+        for (session_id, rs) in entries {
+            // Go: `rs.session == nil` → skip the entry.
+            let Some(sess) = rs.session_handle() else {
+                continue;
+            };
+            let acquired = rs.streaming.try_lock();
+            let streaming = !acquired;
+            if acquired {
+                released.push((session_id, rs));
+            }
+            let sess = sess.read().unwrap_or_else(|e| e.into_inner());
+            let (input_tokens, output_tokens) = sess.usage();
+            sessions.push(SessionsResponse {
+                id: sess.id.clone(),
+                title: sess.title_snapshot(),
+                created_at: sess.created_at.to_rfc3339(),
+                // Go leaves NumMessages zero in the active list (only the
+                // store-backed list handler fills it).
+                num_messages: 0,
+                input_tokens,
+                output_tokens,
+                working_dir: sess.working_dir.clone(),
+                streaming,
+            });
+        }
+        for (session_id, rs) in released {
+            self.unlock_stream(&session_id, &rs).await;
+        }
+        sessions
     }
 
     // -----------------------------------------------------------------------
