@@ -3,9 +3,12 @@
 //! decoding.
 //!
 //! The media-type parsing/formatting Go gets from the stdlib `mime` package
-//! is ported in [`mediatype`] (private; only [`MediaTypeError`] is exported).
+//! is ported in [`mediatype`], which is public so sibling crates porting Go
+//! `mime.ParseMediaType`/`mime.FormatMediaType` call sites (e.g.
+//! `agui::content`) share one Go-faithful implementation instead of the
+//! divergent `mime` crate. [`MediaTypeError`] is re-exported here.
 
-mod mediatype;
+pub mod mediatype;
 #[cfg(test)]
 mod tests;
 
