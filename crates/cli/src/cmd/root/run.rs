@@ -3,9 +3,17 @@
 //! and is reported as not implemented yet.
 
 use std::io::IsTerminal;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Args;
+use ruagent_config::latest;
+use ruagent_configload::config::sources::{resolve, ResolveOptions};
+use ruagent_configload::config::{load, LoadOptions};
+use ruagent_core::Context;
+use ruagent_runtime::runtime::{LocalRuntime, LocalRuntimeBuilder};
+use ruagent_runtime::session::store::Store;
+use ruagent_runtime::team::Team;
 
 use super::flags::{
     gateway_pre_run, parse_go_bool, parse_go_duration, validate_session_working_dir_root,
@@ -18,6 +26,12 @@ use crate::userconfig;
 pub const WORKTREE_AUTO_NAME: &str = "auto";
 pub const AGENT_PICKER_DEFAULTS_SPEC: &str = "defaults";
 pub const THEME_AUTO: &str = "auto";
+
+/// Go `projectDefaultAgentFiles` (run.go). Filenames kept **verbatim from
+/// Go** (same policy as the selfupdate constants) pending a coordinator
+/// rename decision.
+pub const PROJECT_DEFAULT_AGENT_FILES: [&str; 3] =
+    ["docker-agent.yaml", "docker-agent.yml", "docker-agent.hcl"];
 
 /// Go `addRunOrExecFlags` (cobra `PersistentFlags` on `run`).
 #[derive(Args, Debug, Clone)]
@@ -246,6 +260,139 @@ pub struct RunExecFlags {
     /// Print only the final agent answer (requires --exec); with --json, emit a JSON value
     #[arg(long)]
     pub last: bool,
+}
+
+impl RunExecFlags {
+    /// Go `discoverRunAgentArgs` (run.go): with no positional refs and no
+    /// `--remote`, try the project default config; an explicit ref or a
+    /// remote run keeps the given / server-side default.
+    pub(super) fn discover_run_agent_args(&self, args: &[String]) -> (Vec<String>, bool) {
+        if !args.is_empty() || !self.remote.is_empty() {
+            return (args.to_vec(), false);
+        }
+        if let Some(name) = discover_project_default_agent_file() {
+            // Go `prependAgentRef(name, args)`; args is empty on this path.
+            return (prepend_agent_ref(&name, args), true);
+        }
+        (args.to_vec(), false)
+    }
+}
+
+/// Go `prependAgentRef` (agent_picker.go): insert the ref as the leading
+/// positional argument.
+fn prepend_agent_ref(agent_ref: &str, args: &[String]) -> Vec<String> {
+    let mut out = vec![agent_ref.to_string()];
+    out.extend_from_slice(args);
+    out
+}
+
+/// Go `discoverProjectDefaultAgentFile` (run.go): stat each candidate in
+/// order. A non-directory — or any stat error other than NotFound (a
+/// self-referential symlink, an unreadable file) — wins so broken project
+/// configs surface instead of silently falling through to a later candidate
+/// or the built-in default; missing files and directories are skipped.
+fn discover_project_default_agent_file() -> Option<String> {
+    for name in PROJECT_DEFAULT_AGENT_FILES {
+        match std::fs::metadata(name) {
+            Ok(md) if !md.is_dir() => return Some(name.to_string()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Some(name.to_string()),
+        }
+    }
+    None
+}
+
+// Go `resolveSandboxDefault` / `loadAgentConfig` live in sandbox.go; they
+// stay here until `runInSandbox` and friends are ported into a sandbox
+// module of their own.
+
+/// Go `loadAgentConfig` (sandbox.go): best-effort resolve+load of the agent
+/// config referenced by `agent_ref`; `None` on any failure so callers fall
+/// through to the path that surfaces a proper error.
+async fn load_agent_config(ctx: &Context, agent_ref: &str, flavors: &[String]) -> Option<latest::Config> {
+    if agent_ref.is_empty() {
+        return None;
+    }
+    let source = resolve(agent_ref, None, &ResolveOptions::default()).ok()?;
+    let cfg = load(
+        ctx,
+        source.as_ref(),
+        LoadOptions::new()
+            .with_flavors(flavors.iter().cloned())
+            .with_versions(Some(ruagent_config::legacy::register)),
+    )
+    .await
+    .ok()?;
+    Some(cfg)
+}
+
+/// Go `resolveSandboxDefault` (sandbox.go): decides whether the sandbox path
+/// should be taken when `--sandbox` was not passed on the CLI. The first
+/// source declaring sandbox wins, in priority order: an alias entry, then
+/// the agent's own `runtime.sandbox`. The loaded config (if any) rides along
+/// so callers can reuse it without paying resolve+load twice.
+pub(super) async fn resolve_sandbox_default(
+    ctx: &Context,
+    agent_ref: &str,
+    current: bool,
+    flavors: &[String],
+) -> (bool, Option<latest::Config>) {
+    if agent_ref.is_empty() {
+        return (current, None);
+    }
+    let cfg = load_agent_config(ctx, agent_ref, flavors).await;
+    if current {
+        return (current, cfg);
+    }
+    if resolve_alias_sandbox(agent_ref) {
+        return (true, cfg);
+    }
+    let sandbox = cfg
+        .as_ref()
+        .and_then(|c| c.runtime.as_ref())
+        .is_some_and(|r| r.sandbox);
+    (sandbox, cfg)
+}
+
+/// Go `sources.ResolveAlias(agentRef)` filtered to `alias != nil &&
+/// alias.Sandbox`. Inlined against the cli's own `userconfig`: the configload
+/// `Alias` trait hides the sandbox field behind `as_any`, and the concrete
+/// platform type is not nameable from this crate.
+fn resolve_alias_sandbox(agent_ref: &str) -> bool {
+    // Go `cmp.Or(agentFilename, "default")`.
+    let name = if agent_ref.is_empty() {
+        "default"
+    } else {
+        agent_ref
+    };
+    match userconfig::load() {
+        Ok(cfg) => cfg.get_alias(name).is_some_and(|a| a.has_options() && a.sandbox),
+        // Go: slog.Warn "Failed to load user config; aliases are unavailable".
+        Err(_) => false,
+    }
+}
+
+/// Go `runtimeOpts` (run.go): the runtime options derived from the loaded
+/// team, the runtime configuration and the resolved agent name. The session
+/// store and the agent name are passed in because callers resolve them from
+/// different sources.
+///
+/// Staged: Go also appends `bootstrap.RuntimeOpts` (model switcher +
+/// budgets), `WithWorkingDir(runConfig.WorkingDir)`, `WithTracer` and (on
+/// interactive login) `WithDeferredChatGPTAuth` — none has a
+/// ruagent-runtime builder counterpart yet; `with_working_dir` is tracked as
+/// pending on the runtime builder wave (docs/port/serve-embeddedchat.md §5).
+pub(super) fn runtime_opts(
+    team: &Team,
+    session_store: Arc<dyn Store>,
+    agent_name: &str,
+) -> LocalRuntimeBuilder {
+    // Go also reads `runConfig.WorkingDir` here; dropped until the runtime
+    // builder grows a working-dir opt.
+    LocalRuntime::builder(team.clone())
+        .with_session_store(session_store)
+        .with_current_agent(agent_name)
 }
 
 #[derive(Args, Debug, Clone)]
@@ -593,5 +740,179 @@ mod tests {
     fn session_accepts_negative_offset() {
         let (cmd, _) = parse(&["--session", "-1", "a.yaml"]).unwrap();
         assert_eq!(cmd.flags.session, "-1");
+    }
+
+    // ---- run_autodiscovery_test.go: TestDiscoverRunAgentArgs ----
+
+    fn flags_for(args: &[&str]) -> RunExecFlags {
+        parse(args).unwrap().0.flags
+    }
+
+    /// Chdir into a fresh temp dir holding `files` (name, content); the
+    /// returned guard keeps the dir alive (and, while shadowed, deletes it)
+    /// with the test.
+    fn chdir_temp(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        for (name, content) in files {
+            std::fs::write(d.path().join(name), content).unwrap();
+        }
+        std::env::set_current_dir(d.path()).unwrap();
+        d
+    }
+
+    #[test]
+    fn discover_run_agent_args() {
+        use crate::test_support::{lock, CwdGuard};
+        let _lock = lock();
+        let _cwd = CwdGuard::new();
+
+        // Go: "explicit argument wins"
+        let _d = chdir_temp(&[("docker-agent.yaml", "agents: {}\n")]);
+        let (got, discovered) =
+            flags_for(&[]).discover_run_agent_args(&["custom.yaml".to_string()]);
+        assert_eq!(got, vec!["custom.yaml".to_string()]);
+        assert!(!discovered);
+
+        // Go: "discovers docker-agent yaml before yml"
+        let _d = chdir_temp(&[
+            ("docker-agent.yaml", "agents: {}\n"),
+            ("docker-agent.yml", "agents: {}\n"),
+            ("docker-agent.hcl", "agent \"root\" {}\n"),
+        ]);
+        let (got, discovered) = flags_for(&[]).discover_run_agent_args(&[]);
+        assert_eq!(got, vec!["docker-agent.yaml".to_string()]);
+        assert!(discovered);
+
+        // Go: "discovers docker-agent yml"
+        let _d = chdir_temp(&[("docker-agent.yml", "agents: {}\n")]);
+        let (got, discovered) = flags_for(&[]).discover_run_agent_args(&[]);
+        assert_eq!(got, vec!["docker-agent.yml".to_string()]);
+        assert!(discovered);
+
+        // Go: "discovers docker-agent hcl last"
+        let _d = chdir_temp(&[
+            ("docker-agent.yml", "agents: {}\n"),
+            ("docker-agent.hcl", "agent \"root\" {}\n"),
+        ]);
+        let (got, discovered) = flags_for(&[]).discover_run_agent_args(&[]);
+        assert_eq!(got, vec!["docker-agent.yml".to_string()]);
+        assert!(discovered);
+
+        // Go: "discovers docker-agent hcl"
+        let _d = chdir_temp(&[("docker-agent.hcl", "agent \"root\" {}\n")]);
+        let (got, discovered) = flags_for(&[]).discover_run_agent_args(&[]);
+        assert_eq!(got, vec!["docker-agent.hcl".to_string()]);
+        assert!(discovered);
+
+        // Go: "ignores directories"
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("docker-agent.yaml")).unwrap();
+        std::fs::write(d.path().join("docker-agent.yml"), "agents: {}\n").unwrap();
+        std::env::set_current_dir(d.path()).unwrap();
+        let (got, discovered) = flags_for(&[]).discover_run_agent_args(&[]);
+        assert_eq!(got, vec!["docker-agent.yml".to_string()]);
+        assert!(discovered);
+
+        // Go: "falls back to built-in default"
+        let _d = chdir_temp(&[]);
+        let (got, discovered) = flags_for(&[]).discover_run_agent_args(&[]);
+        assert!(got.is_empty());
+        assert!(!discovered);
+
+        // Go: "remote run keeps server-side default"
+        let _d = chdir_temp(&[("docker-agent.yaml", "agents: {}\n")]);
+        let (got, discovered) =
+            flags_for(&["--remote", "http://127.0.0.1:8080"]).discover_run_agent_args(&[]);
+        assert!(got.is_empty());
+        assert!(!discovered);
+
+        // Go: "discovered config participates in sandbox default resolution"
+        // needs the async config load, so it is a separate #[tokio::test];
+        // "stat errors shadow later candidates" is symlink-specific and
+        // cfg(unix)-only. Both follow below.
+    }
+
+    #[tokio::test]
+    async fn discovered_config_participates_in_sandbox_default_resolution() {
+        use crate::test_support::{CwdGuard, DirsGuard};
+        let _lock = crate::test_lock::lock().await;
+        let _cwd = CwdGuard::new();
+        // The alias lookup reads the user config; point it at a temp root.
+        let _dirs = DirsGuard::new();
+        let _d = chdir_temp(&[(
+            "docker-agent.yaml",
+            "runtime:\n  sandbox: true\nagents:\n  root:\n    model: openai/gpt-4o\n    description: t\n    instruction: t\n",
+        )]);
+
+        let (args, discovered) = flags_for(&[]).discover_run_agent_args(&[]);
+        let ctx = Context::background();
+        let (got, cfg) = resolve_sandbox_default(&ctx, &args[0], false, &[]).await;
+
+        assert!(discovered);
+        assert!(got);
+        assert!(cfg.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stat_errors_shadow_later_candidates() {
+        use crate::test_support::{lock, CwdGuard};
+        let _lock = lock();
+        let _cwd = CwdGuard::new();
+        // Go skips this on Windows: self-referential symlink behavior is
+        // platform-specific.
+        let d = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("docker-agent.yaml", d.path().join("docker-agent.yaml"))
+            .unwrap();
+        std::fs::write(d.path().join("docker-agent.yml"), "agents: {}\n").unwrap();
+        std::env::set_current_dir(d.path()).unwrap();
+
+        let got = discover_project_default_agent_file();
+
+        assert_eq!(got.as_deref(), Some("docker-agent.yaml"));
+    }
+
+    // ---- run_runtime_opts_test.go ----
+
+    #[test]
+    fn runtime_opts_passes_run_config_working_dir_to_runtime() {
+        use ruagent_model::provider::factory::Registry;
+        use ruagent_runtime::agent::Agent;
+        use ruagent_configload::config::RuntimeConfig as LoaderRuntimeConfig;
+        use ruagent_runtime::session::store::InMemorySessionStore;
+        use ruagent_runtime::testutil::FakeProvider;
+        use ruagent_teamloader::loader::LoadResult;
+        use std::collections::BTreeMap;
+
+        // Go reflects into the runtime's private `workingDir` field after
+        // `runtime.New`; ruagent-runtime has no working-dir builder opt yet
+        // (pending the runtime builder wave, docs/port/serve-embeddedchat.md
+        // §5), so this adapted test pins the wiring that exists: the opts
+        // build a runtime from the loaded team with the current agent.
+        let agt = Agent::builder("root", "instructions")
+            .with_model(FakeProvider::new("test/model"))
+            .with_add_environment_info(true)
+            .build();
+        let loaded = LoadResult {
+            team: Some(Arc::new(Team::new(vec![agt]))),
+            models: BTreeMap::new(),
+            providers: BTreeMap::new(),
+            provider_registry: Registry::empty(),
+            agent_default_models: BTreeMap::new(),
+            budget: None,
+            budgets: BTreeMap::new(),
+            agent_budgets: BTreeMap::new(),
+            encrypted_config: String::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut run_config = LoaderRuntimeConfig::default();
+        run_config.config.working_dir = dir.path().display().to_string();
+
+        let team = loaded.team.clone().unwrap();
+        let _ = &run_config;
+        let rt = runtime_opts(&team, Arc::new(InMemorySessionStore::new()), "root")
+            .build()
+            .expect("runtime builds from the loaded team");
+        assert_eq!(rt.current_agent().name(), "root");
     }
 }

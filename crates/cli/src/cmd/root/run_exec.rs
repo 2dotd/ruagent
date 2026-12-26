@@ -21,13 +21,14 @@ use ruagent_core::Context;
 use ruagent_model::provider::providers::new_default_registry;
 use ruagent_runtime::runtime::payload::CreateSessionRequest;
 use ruagent_runtime::runtime::{Event, LocalRuntime};
+use ruagent_runtime::session::store::InMemorySessionStore;
 use ruagent_runtime::session::{SafetyPolicy, Session};
 use ruagent_runtime::team::Team;
 use ruagent_teamloader::load::load_with_config;
 use ruagent_teamloader::loader::LoadOptions;
 
-use super::flags::RuntimeConfig;
-use super::run::{parse_on_event_flags, RunCmd};
+use super::flags::{first_arg, RuntimeConfig};
+use super::run::{parse_on_event_flags, resolve_sandbox_default, runtime_opts, RunCmd};
 use super::run_event_hooks::EventHooks;
 use super::run_worktree::{
     cleanup_worktree, dispatch_worktree_create, load_team_in_worktree, print_worktree_status,
@@ -78,18 +79,30 @@ impl RunCmd {
                 ));
             }
         }
-        let Some(agent_file) = self.args.first() else {
-            return Err(CliError::usage(
-                "missing agent file: ruagent run <agent-file> [message]...",
-            ));
-        };
-        let messages: Vec<String> = self.args.iter().skip(1).cloned().collect();
+        // Go runRunCommand: with no positional ref, discover the project
+        // default config and announce it; an empty ref then falls through
+        // to the built-in default agent (this staged port used to raise
+        // "missing agent file" instead).
+        let (args, discovered) = f.discover_run_agent_args(&self.args);
+        if discovered {
+            let line = format!("Using project config: {}", first_arg(&args));
+            // Go prints via the CLI printer, or to stderr under --last.
+            if f.last {
+                writeln!(ctx.io.stderr, "{line}")?;
+            } else {
+                let mut printer =
+                    Printer::new(&mut *ctx.io.stdout, std::io::stdout().is_terminal());
+                printer.println(&line);
+            }
+        }
+        let agent_file = first_arg(&args).to_string();
+        let messages: Vec<String> = args.iter().skip(1).cloned().collect();
 
         let tokio_rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .map_err(CliError::Io)?;
-        tokio_rt.block_on(self.exec_async(ctx, rc, flags, agent_file, &messages))
+        tokio_rt.block_on(self.exec_async(ctx, rc, flags, &agent_file, &messages))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -103,6 +116,22 @@ impl RunCmd {
     ) -> Result<()> {
         let f = &self.flags;
         let gctx = Context::background();
+
+        // Go runRunCommand resolves the sandbox default (alias /
+        // runtime-declared opt-in) before dispatch when --sandbox was not
+        // passed. The sandbox path is not ported, so a config-declared
+        // opt-in surfaces as not-implemented instead of being silently
+        // dropped.
+        if !ctx.changed.get("sandbox") {
+            let (sandbox, _cfg) =
+                resolve_sandbox_default(&gctx, agent_file, f.sandbox, &rc.flavors).await;
+            if sandbox && !f.sandbox {
+                return Err(CliError::not_implemented(
+                    "run --sandbox",
+                    "the agent config declares runtime.sandbox; sandboxed runs are not ported yet",
+                ));
+            }
+        }
 
         let source = resolve(agent_file, None, &ResolveOptions::default())
             .map_err(|e| CliError::Runtime(e.to_string()))?;
@@ -300,8 +329,7 @@ pub(super) fn create_local_runtime_and_session(
     }
     .map_err(|e| CliError::Runtime(format!("{e:#}")))?;
 
-    let rt = LocalRuntime::builder(team.clone())
-        .with_current_agent(agt.name().to_string())
+    let rt = runtime_opts(team, Arc::new(InMemorySessionStore::new()), agt.name())
         .build()
         .map_err(|e| CliError::Runtime(format!("creating runtime: {e}")))?;
 
