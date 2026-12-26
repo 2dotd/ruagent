@@ -95,9 +95,20 @@ impl Store {
         if id.provider.is_empty() || id.model.is_empty() {
             return Err(format!("invalid model ID: {:?}", id_string(id)));
         }
-        self.models
-            .get(id)
-            .ok_or_else(|| format!("model {id} not found"))
+        if let Some(m) = self.models.get(id) {
+            return Ok(m);
+        }
+        // Go `Store.GetModel` (store.go:329): a legacy alias provider falls
+        // back to its canonical models.dev ID (fireworks -> fireworks-ai, …).
+        // Deviation: Go also probes google-vertex and tracks `exists` for the
+        // error text; this flat store keeps the single error message.
+        let canonical = canonical_provider_id(&id.provider);
+        if canonical != id.provider {
+            if let Some(m) = self.models.get(&new_id(canonical, &id.model)) {
+                return Ok(m);
+            }
+        }
+        Err(format!("model {id} not found"))
     }
 
     /// Go `ResolveModelAlias` (pkg/modelsdev/store.go:545): resolves a model
