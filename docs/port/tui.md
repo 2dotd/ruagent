@@ -779,6 +779,18 @@ covered indirectly through `renderShell`'s result path.
 | TestRenderShellScript | shell::test_render_shell_script | P (`EmbeddedSessionState` hide-results path included) |
 | TestShellSpinnerDotsRefreshOnThemeChange | shell::test_shell_spinner_dots_refresh_on_theme_change | P (no `ThemeChangedMsg` in the tree — themes applied directly, RAII restore — Deviation 47) |
 
+### components/tool, increment 2 batch D slice 1 (word-diff tokenizer, 2 tests)
+
+Go source: `pkg/tui/components/tool/editfile` (`wordiff_test.go`,
+`wordiff_invalid_utf8_test.go`). `wordiff.go`'s tokenizer half
+(`tokenizeForWordDiff` / `runeKind`, lines 31-84) is ported; the diff engine
+and component view land in later slices.
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestTokenizeForWordDiff (6 cases) | editfile::test_tokenize_for_word_diff | P |
+| TestTokenizeForWordDiffPreservesInvalidUTF8Bytes | editfile::test_tokenize_for_word_diff_preserves_every_source_byte | P (Deviation 48: Go feeds raw `0xff`; Rust `&str` is UTF-8, so U+FFFD — what Go's decoder yields — stands in; concat==input invariant kept) |
+
 ### messages (`src/messages/session.rs`, 2 tests)
 
 Attachment Step-2 edge tests — Go has **no** Attachment tests in
@@ -798,8 +810,8 @@ decoding (keypad/mouse escape sequences → `Key` codes), `tea.Every`,
 
 ## Validation status
 
-- `cargo test -p ruagent-tui`: 472 tests, all passing (batch C adds the 6
-  shell tests; 7 consecutive clean runs after them. Earlier parallel-load
+- `cargo test -p ruagent-tui`: 474 tests, all passing (batch C added the 6
+  shell tests; batch D slice 1 adds 2 word-diff tokenizer tests; 7 consecutive clean runs after batch C, plus a flaky-under-load failure of `hash_like_paragraphs_terminate` that passed on isolation and re-run. Earlier parallel-load
   runs showed the pre-existing timing-flaky
   `styles::tests::theme_watcher::{concurrent_runs,run_file_changes}` and
   one `markdown::tests::fences::source_copy_trusted_sgr_display_safety`

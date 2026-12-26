@@ -6,7 +6,8 @@
 //! components (batch A: codemode, directorytree, handoff, listdirectory,
 //! readfile, writefile; batch B: plantool, readmultiplefiles,
 //! searchfilescontent, todotool, transfertask; batch C: shell).
-//! Remaining: editfile.
+//! Remaining: the editfile component view (batch D lands its `wordiff`
+//! tokenizer first).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -24,6 +25,7 @@ pub mod defaulttool;
 // them lands once every component is ported).
 pub mod codemode;
 pub mod directorytree;
+pub mod editfile;
 pub mod handoff;
 pub mod listdirectory;
 pub mod plantool;
