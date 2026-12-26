@@ -2,8 +2,9 @@
 //! event-log lifecycle, attach/detach, the delete chain and recall.
 //! Slice 2a landed [`SessionManager::create_session`] and the working-dir
 //! containment helpers; slice 2b lands [`SessionManager::fork_session`] and
-//! the ordinal-translation helper. `RunSession` and the remaining
-//! model/safety/title mutators land in later slices. The seams they need are
+//! the ordinal-translation helper; slice 2d-4 lands the title job
+//! ([`SessionManager::start_auto_title`]). `RunSession` and the remaining
+//! model/safety mutators land in later slices. The seams they need are
 //! declared in [`crate::seams`].
 //!
 //! Deviations (docs/port/server.md §5):
@@ -32,15 +33,19 @@ use std::time::Duration;
 use ruagent_configload::config::{RuntimeConfig, Sources};
 use ruagent_core::chat::MessageRole;
 use ruagent_core::{Context, Error, Result};
+use ruagent_runtime::runtime::event::AgentContext;
 use ruagent_runtime::runtime::{Event, QueuedMessage};
 use ruagent_runtime::session::branch;
 use ruagent_runtime::session::store::Store;
-use ruagent_runtime::session::{Message, SafetyPolicy, Session, SharedSession};
+use ruagent_runtime::session::title::{merge_title_state, normalize_title_source};
+use ruagent_runtime::session::{
+    Message, SafetyPolicy, Session, SharedSession, TitleSource, TitleState,
+};
 use ruagent_runtime::sessiontitle::Generator;
 use ruagent_runtime::team::Team;
 use ruagent_support::paths;
 use tokio::sync::Mutex as TokioMutex;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -49,7 +54,7 @@ use crate::eventlog::{EventLog, SeqEvent, DEFAULT_EVENT_LOG_CAPACITY};
 use crate::idempotency::IdempotencyCache;
 use crate::seams::{
     self, DEFAULT_COALESCE_WINDOW, CommandResolver, EventMerger, IdentityEventMerger,
-    NoCommandResolver, RuntimeFactory, ServerRuntime,
+    NoCommandResolver, NoTitlePlanner, RuntimeFactory, ServerRuntime, TitleAttempt, TitlePlanner,
 };
 use crate::session_release::{RELEASE_STREAM_WAIT, await_stream_idle, release_runtime};
 use crate::source_loader::SourceLoader;
@@ -277,7 +282,6 @@ pub(crate) struct ActiveRuntimes {
     /// StdMutex for the same reason as `cancel`.
     pub(crate) session: StdMutex<Option<SharedSession>>,
     /// Go `titleGen`: title generator (includes fallback models).
-    #[allow(dead_code)] // consumed by RunSession/title jobs (slice 2)
     pub(crate) title_gen: Option<Generator>,
 
     /// Go `snapshotBoundary`: separates idle snapshot ownership from live
@@ -366,7 +370,6 @@ impl ActiveRuntimes {
     }
 
     /// Go `activeRuntimes.startTitleJob`.
-    #[allow(dead_code)] // RunSession (slice 2)
     fn start_title_job(&self, parent_ctx: &Context, is_initial: bool) -> Option<(Context, u64)> {
         let mut st = self.title_state.lock().unwrap_or_else(|e| e.into_inner());
         if st.cancel.is_some() {
@@ -382,7 +385,6 @@ impl ActiveRuntimes {
     }
 
     /// Go `activeRuntimes.finishTitleJob`.
-    #[allow(dead_code)] // RunSession (slice 2)
     fn finish_title_job(&self, job_id: u64) {
         let mut st = self.title_state.lock().unwrap_or_else(|e| e.into_inner());
         if st.id == job_id {
@@ -460,6 +462,16 @@ pub fn with_command_resolver(resolver: Arc<dyn CommandResolver>) -> SessionManag
     })
 }
 
+/// Inject the [`TitlePlanner`] behind Go's package-level
+/// `sessiontitle.Prepare`. Go has no equivalent opt — the manager calls the
+/// package function directly — so tests (and the future RunSession slice's
+/// real generator wiring) inject through this seam (docs/port/server.md §5).
+pub fn with_title_planner(planner: Arc<dyn TitlePlanner>) -> SessionManagerOpt {
+    Box::new(move |sm: &mut SessionManager| {
+        sm.title_planner = planner;
+    })
+}
+
 /// Go `pumpedEventLog` (session_manager.go:278): couples an event log with
 /// the pump that feeds it from a registered [`EventSource`]. `cancel` stops
 /// the pump (registered sources) or closes the log (lazy logs); the log keeps
@@ -527,6 +539,12 @@ pub struct SessionManager {
     /// Seam for Go's package-level `eventmerge.Coalesce` (not landed);
     /// identity passthrough until it is (see [`crate::seams`]).
     event_merger: Arc<dyn EventMerger>,
+
+    /// Seam for Go's package-level `sessiontitle.Prepare` (not landed in
+    /// ruagent's server-facing surface yet): the auto-title eligibility +
+    /// generation decision point. Default reports no eligible title, exactly
+    /// like Go's `Prepare` returning nil.
+    title_planner: Arc<dyn TitlePlanner>,
 
     mux: TokioMutex<()>,
 
@@ -601,6 +619,7 @@ pub async fn new_session_manager(
         refresh_interval,
         stream_coalesce_window: DEFAULT_COALESCE_WINDOW,
         event_merger: Arc::new(IdentityEventMerger),
+        title_planner: Arc::new(NoTitlePlanner),
         mux: TokioMutex::new(()),
         event_logs_mu: StdMutex::new(()),
         deleted_event_logs: StdMutex::new(HashSet::new()),
@@ -818,7 +837,6 @@ impl SessionManager {
     /// Go `appendTitleEvent` (session_manager.go:421): only API-owned
     /// runtimes may create a replay log; attached views own their log's
     /// lifetime.
-    #[allow(dead_code)] // RunSession/title jobs (slice 2)
     pub(crate) fn append_title_event(&self, rs: &ActiveRuntimes, id: &str, event: Event) {
         if rs.done.is_none() {
             self.append_session_event(id, event);
@@ -1397,6 +1415,227 @@ impl SessionManager {
     }
 
     // -----------------------------------------------------------------------
+    // Automatic titles (session_manager.go:1888-1963).
+    // -----------------------------------------------------------------------
+
+    /// Go `startAutoTitle` (session_manager.go:1895): starts an eligible
+    /// title job. API-owned sessions get their replay log now so clients can
+    /// tail /events while the job runs. Returns false when no title is
+    /// eligible (the planner reports no attempt, like Go's
+    /// `sessiontitle.Prepare` → nil) or a title job is already running for
+    /// the session.
+    ///
+    /// `root_started` is Go's `rootStarted <-chan struct{}` (closed when the
+    /// root stream starts; the nil channel is [`None`] — the initial-job wait
+    /// then only ends on ctx cancellation). `events` is Go's
+    /// `events chan<- runtime.Event`: the buffered title side channel;
+    /// [`None`] drops the live copy (the replay log still gets it).
+    #[allow(dead_code)] // consumed by RunSession (slice 2e)
+    pub(crate) fn start_auto_title(
+        self: &Arc<Self>,
+        ctx: &Context,
+        rs: &Arc<ActiveRuntimes>,
+        sess: &SharedSession,
+        root_started: Option<oneshot::Receiver<()>>,
+        events: Option<mpsc::Sender<Event>>,
+    ) -> bool {
+        let Some(attempt) = self.title_planner.prepare(sess, rs.title_gen.as_ref()) else {
+            return false;
+        };
+        let initial = attempt.start.source == TitleSource::Unset;
+        // Go: rs.startTitleJob(context.WithoutCancel(ctx), initial)
+        let Some((job_ctx, job_id)) = rs.start_title_job(&ctx.without_cancel(), initial) else {
+            return false;
+        };
+        if rs.done.is_none() {
+            let session_id = sess.read().unwrap_or_else(|e| e.into_inner()).id.clone();
+            self.ensure_event_log(&session_id);
+        }
+        let sm = Arc::clone(self);
+        let rs = Arc::clone(rs);
+        let sess = sess.clone();
+        // Go: go sm.runAutoTitle(jobCtx, rs, sess, attempt, jobID, rootStarted, events)
+        tokio::spawn(async move {
+            sm.run_auto_title(job_ctx, rs, sess, attempt, job_id, root_started, events).await;
+        });
+        true
+    }
+
+    /// Go `runAutoTitle` (session_manager.go:1911): the title-job body —
+    /// generate, persist under the model-switch lock, publish the versioned
+    /// title event, and (initial jobs only) clear the title once the root
+    /// stream starts.
+    #[allow(dead_code)] // consumed by RunSession (slice 2e)
+    #[allow(clippy::too_many_arguments)]
+    async fn run_auto_title(
+        self: &Arc<Self>,
+        ctx: Context,
+        rs: Arc<ActiveRuntimes>,
+        sess: SharedSession,
+        attempt: TitleAttempt,
+        job_id: u64,
+        root_started: Option<oneshot::Receiver<()>>,
+        events: Option<mpsc::Sender<Event>>,
+    ) {
+        // Go: defer rs.finishTitleJob(jobID) — every exit path.
+        struct FinishTitleJob(Arc<ActiveRuntimes>, u64);
+        impl Drop for FinishTitleJob {
+            fn drop(&mut self) {
+                self.0.finish_title_job(self.1);
+            }
+        }
+        let _finish = FinishTitleJob(Arc::clone(&rs), job_id);
+
+        let session_id = sess.read().unwrap_or_else(|e| e.into_inner()).id.clone();
+        // Go's publish: retire the job FIRST (a turn starting after the
+        // event must not see it running), append to the replay log, then a
+        // non-blocking side-channel send — Go's `select { case events <-
+        // event; default: }` drops the event when no turn stream is left to
+        // read it (the replay log has it). Owned captures keep the closure
+        // Send across the awaits below.
+        let publish = {
+            let sm = Arc::clone(self);
+            let rs_pub = Arc::clone(&rs);
+            let sid = session_id.clone();
+            let events = events.clone();
+            move |event: Event| {
+                rs_pub.finish_title_job(job_id);
+                sm.append_title_event(&rs_pub, &sid, event.clone());
+                if let Some(tx) = &events {
+                    let _ = tx.try_send(event);
+                }
+            }
+        };
+
+        // Go: claim, title := attempt.Generate(ctx, sess, sm.sessionStore).
+        // Deviation: the seam's generate returns Result; Go's
+        // `Attempt.Generate` swallows provider errors into (claim, ""). An
+        // Err here is a generation failure with no claim to keep — the
+        // closest reachable outcome is the default state + empty title
+        // (the store transaction then rejects the save, exactly like a
+        // failed generate leaving nothing to persist).
+        let (claim, title) =
+            match (attempt.generate)(&ctx, &sess, Arc::clone(&self.session_store)).await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::error!(
+                        session_id = %session_id,
+                        error = %e,
+                        "Failed to generate session title"
+                    );
+                    (TitleState::default(), String::new())
+                }
+            };
+        if let Some(hook) = &self.before_persist_active_session {
+            hook();
+        }
+
+        let model_switch = rs.model_switch.lock().await;
+        if ctx.is_cancelled() || !self.runtime_active(&session_id, &rs) || !rs.session_is(&sess) {
+            drop(model_switch);
+            return;
+        }
+        if !title.trim().is_empty() {
+            // Go: state, applied, err := sess.SaveAutoTitle(ctx,
+            // sm.sessionStore, claim, title).
+            //
+            // Deviation (docs/port/server.md §5): Go runs the store
+            // transaction on the live session and merges the committed
+            // state back under sess.mu. ruagent's SharedSession guard is a
+            // std RwLock guard — not Send across the await — so the store
+            // transaction runs on a snapshot clone (identical content: the
+            // model-switch lock is held here, so no other title writer can
+            // interleave), and the committed state is merged back into the
+            // live session under a short write guard.
+            let saved = {
+                let mut snapshot = sess.read().unwrap_or_else(|e| e.into_inner()).clone();
+                let saved = snapshot
+                    .save_auto_title(Some(self.session_store.as_ref()), claim.clone(), &title)
+                    .await;
+                (snapshot.title_state(), saved)
+            };
+            match saved.1 {
+                Ok((state, applied)) => {
+                    // Go: updateTitle merges the committed state into the
+                    // session ("a newer commit may already have reached
+                    // this handle").
+                    {
+                        let mut live = sess.write().unwrap_or_else(|e| e.into_inner());
+                        let merged = merge_title_state(&live.title_state(), &saved.0);
+                        // Mirrors Session::set_title_state (pub(super) in
+                        // ruagent-runtime): the same five fields with the
+                        // same source normalization.
+                        live.title_source = normalize_title_source(&merged.title, merged.source);
+                        live.title = merged.title;
+                        live.title_version = merged.version;
+                        live.title_auto_attempts = merged.auto_attempts;
+                        live.title_refined = merged.refined;
+                    }
+                    if applied && state.version > claim.version {
+                        publish(session_title_event(
+                            &session_id,
+                            &state.title,
+                            state.version,
+                            state.source.as_str(),
+                        ));
+                        drop(model_switch);
+                        // The refinement turn may have arrived while this
+                        // job ran.
+                        self.start_auto_title(&ctx, &rs, &sess, root_started, events);
+                        return;
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(
+                        session_id = %session_id,
+                        error = %e,
+                        "Failed to persist session title"
+                    );
+                }
+            }
+        }
+        drop(model_switch);
+
+        if attempt.start.source != TitleSource::Unset {
+            return;
+        }
+        // A clear sent before the root stream starts would leave its spinner
+        // running. Go: select { case <-rootStarted: case <-ctx.Done():
+        // return }.
+        match root_started {
+            Some(rx) => tokio::select! {
+                // tokio's oneshot Receiver is itself the future.
+                _ = rx => {}
+                _ = ctx.cancelled() => return,
+            },
+            // Go's nil channel never fires: only ctx ends the wait.
+            None => {
+                ctx.cancelled().await;
+                return;
+            }
+        }
+        let _model_switch = rs.model_switch.lock().await;
+        // The session read stays synchronous and scoped: the guard must not
+        // outlive the check (it is not Send, and Go reads the snapshot
+        // under modelSwitch with no await in between).
+        let title_empty = {
+            sess.read()
+                .unwrap_or_else(|e| e.into_inner())
+                .title_snapshot()
+                .is_empty()
+        };
+        if !ctx.is_cancelled()
+            && self.runtime_active(&session_id, &rs)
+            && rs.session_is(&sess)
+            && title_empty
+        {
+            // Go: runtime.SessionTitle(sess.ID, "") — version 0 / empty
+            // source are the helper's zero values.
+            publish(session_title_event(&session_id, "", 0, ""));
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Read path (session_manager.go:672-677).
     // -----------------------------------------------------------------------
 
@@ -1903,6 +2142,22 @@ impl StreamRecv {
 #[allow(dead_code)] // consumed by the title job (slice 2d-4)
 pub(crate) fn title_event_channel() -> (mpsc::Sender<Event>, mpsc::Receiver<Event>) {
     mpsc::channel(2)
+}
+
+/// Go `runtime.SessionTitleVersioned(sessionID, title, version, source)`
+/// (event.go:587) / `runtime.SessionTitle(sessionID, title)` (event.go:579,
+/// the zero version/source). Deviation: Go embeds a zero `AgentContext`;
+/// ruagent's requires a timestamp, so the helper fills an empty agent name
+/// and the current time (docs/port/server.md §5).
+#[allow(dead_code)] // consumed by RunSession (slice 2e)
+fn session_title_event(session_id: &str, title: &str, version: i64, source: &str) -> Event {
+    Event::SessionTitle {
+        ctx: AgentContext::new(""),
+        session_id: session_id.to_string(),
+        title: title.to_string(),
+        version,
+        source: source.to_string(),
+    }
 }
 
 /// Go `sendStreamEvent` (session_manager.go:1499): forwards one event into

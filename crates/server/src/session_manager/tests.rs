@@ -34,17 +34,20 @@ use ruagent_runtime::runtime::{
     CurrentAgentInfo, ElicitationAction, Event, EventSink, QueuedMessage, ResumeRequest, Runtime,
 };
 use ruagent_runtime::session::store::{InMemorySessionStore, Store};
-use ruagent_runtime::session::{Item, Message, Session, SharedSession};
-use tokio::sync::mpsc;
+use ruagent_runtime::session::{Item, Message, Session, SharedSession, TitleSource, TitleState};
+use ruagent_runtime::sessiontitle::Generator;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::api::Message as ApiMessage;
-use crate::seams::{CommandMatch, CommandResolver, ServerRuntime};
+use crate::seams::{
+    CommandMatch, CommandResolver, ServerRuntime, TitleAttempt, TitleGenerateFn, TitlePlanner,
+};
 
 use super::{
     abs_path, apply_run_model_override, apply_stored_overrides, event_stream, is_session_error,
-    new_session_manager, send_stream_event, user_message_ordinal_to_item_index,
-    with_command_resolver, with_session_working_dir_root, ActiveRuntimes, SessionError,
-    SessionManager, SessionManagerOpt,
+    new_session_manager, send_stream_event, title_event_channel, user_message_ordinal_to_item_index,
+    with_command_resolver, with_session_working_dir_root, with_title_planner, ActiveRuntimes,
+    SessionError, SessionManager, SessionManagerOpt,
 };
 
 // ---------------------------------------------------------------------------
@@ -1953,4 +1956,409 @@ async fn recall_session_stamps_recall_marker_on_message() {
     }
     let stored = store.get_session(&sid).await.unwrap();
     assert_eq!(stored.id, sid);
+}
+
+// ---------------------------------------------------------------------------
+// Automatic title jobs — Go `startAutoTitle` / `runAutoTitle`
+// (session_manager.go:1894-1964). Go pins these through RunSession + the
+// sessiontitle package; the ruagent port tests them directly through the
+// [`TitlePlanner`] seam (docs/port/server.md §5).
+// ---------------------------------------------------------------------------
+
+/// Go `sessiontitle.Prepare` stand-in: hands out a fixed attempt while the
+/// budget lasts. Go's `Prepare` re-evaluates eligibility on every call (nil
+/// once the session is titled or refined), so the budget models "no longer
+/// eligible" on later calls — including the recursion after a published
+/// title in `runAutoTitle`.
+struct BudgetPlanner {
+    start: TitleState,
+    generate: TitleGenerateFn,
+    budget: StdMutex<usize>,
+}
+
+impl BudgetPlanner {
+    fn new(start: TitleState, generate: TitleGenerateFn, budget: usize) -> Arc<Self> {
+        Arc::new(Self {
+            start,
+            generate,
+            budget: StdMutex::new(budget),
+        })
+    }
+}
+
+impl TitlePlanner for BudgetPlanner {
+    fn prepare(
+        &self,
+        _sess: &SharedSession,
+        _title_gen: Option<&Generator>,
+    ) -> Option<TitleAttempt> {
+        let mut budget = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        Some(TitleAttempt {
+            start: self.start.clone(),
+            generate: Arc::clone(&self.generate),
+        })
+    }
+}
+
+/// Go `Attempt.Generate`: spends one claim through the store
+/// (`ClaimAutoTitle(start)`) first, then returns the generated title. The
+/// claim rides as the `TitleState` (ruagent's claim type).
+fn claiming_gen(title: String) -> TitleGenerateFn {
+    Arc::new(move |_ctx: &Context, sess: &SharedSession, store: Arc<dyn Store>| {
+        // The async block must be 'static: own the session handle.
+        let sess = Arc::clone(sess);
+        let title = title.clone();
+        Box::pin(async move {
+            let start = { sess.read().unwrap_or_else(|e| e.into_inner()).title_state() };
+            let mut probe = sess.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let (claim, applied) = probe
+                .claim_auto_title(Some(store.as_ref()), start)
+                .await
+                .map_err(|e| Error::Other(anyhow::anyhow!(e)))?;
+            if !applied {
+                // Go's Generate swallows a rejected claim into ("", ...).
+                return Ok((TitleState::default(), String::new()));
+            }
+            Ok((claim, title))
+        })
+    })
+}
+
+/// Shared fixture: a stored session with one user message, a manager built
+/// with the given planner, and an active runtime holding the live session —
+/// the shape `runAutoTitle` finds when RunSession starts the initial job.
+struct TitleFixture {
+    sm: Arc<SessionManager>,
+    rs: Arc<ActiveRuntimes>,
+    sess: SharedSession,
+    sid: String,
+    store: Arc<dyn Store>,
+}
+
+async fn title_fixture(planner: Option<Arc<dyn TitlePlanner>>) -> TitleFixture {
+    let store: Arc<dyn Store> = Arc::new(InMemorySessionStore::new());
+    let session = Session::new().with_user_message("hello");
+    let sid = session.id.clone();
+    store.add_session(&session).await.unwrap();
+
+    let mut opts: Vec<SessionManagerOpt> = Vec::new();
+    if let Some(planner) = planner {
+        opts.push(with_title_planner(planner));
+    }
+    let sm = new_session_manager(
+        &Context::background(),
+        Sources::new(),
+        Arc::clone(&store),
+        Duration::from_secs(0),
+        RuntimeConfig::default(),
+        opts,
+    )
+    .await;
+
+    let sess: SharedSession = Arc::new(RwLock::new(session));
+    let rs = ActiveRuntimes::new(
+        CommandFakeRuntime::new("root"),
+        None,
+        None,
+        None,
+        Some(Arc::clone(&sess)),
+    );
+    sm.runtime_sessions.store(sid.clone(), Arc::clone(&rs));
+    TitleFixture {
+        sm,
+        rs,
+        sess,
+        sid,
+        store,
+    }
+}
+
+/// Bounded poll (1ms steps, 5s cap): the Rust stand-in for Go's synctest-
+/// driven waits. Avoids fixed sleeps while staying deterministic under
+/// `wait_for`'s success condition.
+async fn wait_for(cond: impl Fn() -> bool) {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        async {
+            loop {
+                if cond() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        },
+    )
+    .await
+    .expect("condition never became true within 5s");
+}
+
+fn expect_no_event(rx: &mut mpsc::Receiver<Event>, what: &str) {
+    // Empty = the job may still hold the sender; Disconnected = the job
+    // ended without publishing. Both mean "no event".
+    match rx.try_recv() {
+        Err(mpsc::error::TryRecvError::Empty) | Err(mpsc::error::TryRecvError::Disconnected) => {}
+        Ok(event) => panic!("{what}: no title event may be published, got {event:?}"),
+    }
+}
+
+// Go TestStartAutoTitle_NoEligibleTitle (prepare → nil): the default planner
+// reports no eligible title, so no job starts.
+#[tokio::test]
+async fn start_auto_title_default_planner_reports_ineligible() {
+    let fx = title_fixture(None).await;
+    let (tx, mut rx) = title_event_channel();
+
+    let started = fx
+        .sm
+        .start_auto_title(&Context::background(), &fx.rs, &fx.sess, None, Some(tx));
+    assert!(
+        !started,
+        "the default planner (Go Prepare → nil) must report ineligible"
+    );
+    assert!(!fx.rs.has_initial_title_job(), "no title job may run");
+    expect_no_event(&mut rx, "ineligible start");
+}
+
+// Go runAutoTitle publish path: a successful initial job bumps the version,
+// stamps source "auto", retires the job before the event, and replays it in
+// the session log (rs.done is None → API-owned).
+#[tokio::test]
+async fn start_auto_title_publishes_versioned_event() {
+    let gen = claiming_gen("Test Session".to_string());
+    // Budget 1: the recursion after publish finds nothing eligible.
+    let planner = BudgetPlanner::new(TitleState::default(), gen, 1);
+    let fx = title_fixture(Some(planner)).await;
+    let (tx, mut rx) = title_event_channel();
+    let (root_tx, root_rx) = oneshot::channel::<()>();
+
+    let started = fx.sm.start_auto_title(
+        &Context::background(),
+        &fx.rs,
+        &fx.sess,
+        Some(root_rx),
+        Some(tx),
+    );
+    assert!(started);
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("title event timed out")
+        .expect("title event channel closed");
+    match event {
+        Event::SessionTitle {
+            session_id,
+            title,
+            version,
+            source,
+            ..
+        } => {
+            assert_eq!(session_id, fx.sid);
+            assert_eq!(title, "Test Session");
+            assert_eq!(version, 1, "the committed state bumps the version");
+            assert_eq!(source, TitleSource::Auto.as_str());
+        }
+        other => panic!("expected SessionTitle, got {other:?}"),
+    }
+
+    // Publish retires the job BEFORE the event lands (Go's ordering).
+    assert!(!fx.rs.has_initial_title_job(), "the job must be retired");
+
+    // The live session and the store carry the committed state.
+    {
+        let live = fx.sess.read().unwrap();
+        assert_eq!(live.title, "Test Session");
+        assert_eq!(live.title_source, TitleSource::Auto);
+        assert_eq!(live.title_version, 1);
+        assert_eq!(live.title_auto_attempts, 1);
+    }
+    let stored = fx.store.get_session(&fx.sid).await.unwrap();
+    assert_eq!(stored.title, "Test Session");
+    assert_eq!(stored.title_source, TitleSource::Auto);
+    assert_eq!(stored.title_version, 1);
+
+    // The replay log got the event (startAutoTitle ensured the log).
+    let (seq, has_log) = fx.sm.last_event_seq(&fx.sid);
+    assert!(has_log, "API-owned session gets a replay log");
+    assert_eq!(seq, 1);
+    let _ = root_tx;
+}
+
+// Go's supersession guard (`state != claim` → skip): a manual rename landing
+// while the job generates makes the claim stale — nothing publishes, no
+// panic, and the clear path finds a non-empty title.
+#[tokio::test]
+async fn start_auto_title_manual_supersession_publishes_nothing() {
+    let gen: TitleGenerateFn = Arc::new(
+        |_ctx: &Context, sess: &SharedSession, store: Arc<dyn Store>| {
+            // The async block must be 'static: own the session handle.
+            let sess = Arc::clone(sess);
+            Box::pin(async move {
+                let start = { sess.read().unwrap_or_else(|e| e.into_inner()).title_state() };
+                let mut probe = sess.read().unwrap_or_else(|e| e.into_inner()).clone();
+                let (claim, applied) = probe
+                    .claim_auto_title(Some(store.as_ref()), start)
+                    .await
+                    .map_err(|e| Error::Other(anyhow::anyhow!(e)))?;
+                assert!(applied, "the claim must apply on a fresh session");
+                // The concurrent manual rename (Go: SaveManualTitle) lands
+                // in the store and on the live handle while we generate.
+                let (_, _) = probe
+                    .save_manual_title(Some(store.as_ref()), "Manual", -1)
+                    .await
+                    .map_err(|e| Error::Other(anyhow::anyhow!(e)))?;
+                {
+                    let mut live = sess.write().unwrap_or_else(|e| e.into_inner());
+                    live.title = "Manual".to_string();
+                    live.title_source = TitleSource::Manual;
+                    live.title_version = 1;
+                }
+                Ok((claim, "Auto Title".to_string()))
+            })
+        },
+    );
+    let planner = BudgetPlanner::new(TitleState::default(), gen, 1);
+    let fx = title_fixture(Some(planner)).await;
+    let (tx, mut rx) = title_event_channel();
+    let (root_tx, root_rx) = oneshot::channel::<()>();
+
+    assert!(fx
+        .sm
+        .start_auto_title(&Context::background(), &fx.rs, &fx.sess, Some(root_rx), Some(tx)));
+
+    // Fire the root-stream signal so the initial job's clear-wait ends.
+    root_tx.send(()).unwrap();
+    wait_for(|| !fx.rs.has_initial_title_job()).await;
+
+    // The stale claim was rejected (no versioned event) and the clear path
+    // found a non-empty title (no clear event either).
+    expect_no_event(&mut rx, "manual supersession");
+    {
+        let live = fx.sess.read().unwrap();
+        assert_eq!(live.title, "Manual", "the manual title survives");
+        assert_eq!(live.title_source, TitleSource::Manual);
+    }
+    let stored = fx.store.get_session(&fx.sid).await.unwrap();
+    assert_eq!(stored.title, "Manual");
+    assert_eq!(stored.title_source, TitleSource::Manual);
+}
+
+// Go's clear path: an empty generated title publishes the zero-value clear
+// event (version 0, source "") only AFTER the root stream starts.
+#[tokio::test]
+async fn start_auto_title_empty_title_clears_after_root_started() {
+    let gen = claiming_gen(String::new());
+    let planner = BudgetPlanner::new(TitleState::default(), gen, 1);
+    let fx = title_fixture(Some(planner)).await;
+    let (tx, mut rx) = title_event_channel();
+    let (root_tx, root_rx) = oneshot::channel::<()>();
+
+    assert!(fx
+        .sm
+        .start_auto_title(&Context::background(), &fx.rs, &fx.sess, Some(root_rx), Some(tx)));
+
+    // Before the root stream starts the job must not publish the clear.
+    expect_no_event(&mut rx, "before root stream start");
+    root_tx.send(()).unwrap();
+    wait_for(|| !fx.rs.has_initial_title_job()).await;
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("clear event timed out")
+        .expect("title event channel closed");
+    match event {
+        Event::SessionTitle {
+            session_id,
+            title,
+            version,
+            source,
+            ..
+        } => {
+            assert_eq!(session_id, fx.sid);
+            assert_eq!(title, "", "the clear event carries the empty title");
+            assert_eq!(version, 0, "Go SessionTitle's zero version");
+            assert_eq!(source, "", "Go SessionTitle's zero source");
+        }
+        other => panic!("expected SessionTitle, got {other:?}"),
+    }
+    // The session was never titled.
+    let live = fx.sess.read().unwrap();
+    assert!(live.title_snapshot().is_empty());
+}
+
+// Go's cancelled-wait path: with a nil rootStarted channel only ctx ends
+// the wait; cancelling the title job (cancelTitleJob) retires it without
+// publishing.
+#[tokio::test]
+async fn start_auto_title_cancelled_job_skips_clear() {
+    let gen = claiming_gen(String::new());
+    let planner = BudgetPlanner::new(TitleState::default(), gen, 1);
+    let fx = title_fixture(Some(planner)).await;
+    let (tx, mut rx) = title_event_channel();
+
+    // root_started is None: Go's nil channel — only ctx ends the wait.
+    assert!(fx
+        .sm
+        .start_auto_title(&Context::background(), &fx.rs, &fx.sess, None, Some(tx)));
+
+    // Cancelling the title job ends the wait without publishing (the job
+    // parks on ctx; the cancel fires either before or during the wait).
+    fx.rs.cancel_title_job();
+    wait_for(|| !fx.rs.has_initial_title_job()).await;
+    expect_no_event(&mut rx, "cancelled title job");
+}
+
+// Go's single-job guard: a second start while a job is active returns false
+// (startTitleJob → !ok), and cancelTitleJob clears the job state.
+#[tokio::test]
+async fn start_auto_title_while_active_returns_false() {
+    // Generate parks on a release signal so the first job is still active
+    // when the second start arrives.
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let release = Arc::new(StdMutex::new(Some(release_rx)));
+    let gen: TitleGenerateFn = Arc::new(
+        move |_ctx: &Context, _sess: &SharedSession, _store: Arc<dyn Store>| {
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                // Scope the guard: it must not be held across the await
+                // (std guards are not Send).
+                let mut receiver = release
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(rx) = receiver.as_mut() {
+                    let _ = rx.await;
+                }
+                Ok((TitleState::default(), String::new()))
+            })
+        },
+    );
+    let planner = BudgetPlanner::new(TitleState::default(), gen, 2);
+    let fx = title_fixture(Some(planner)).await;
+    let (tx, mut rx) = title_event_channel();
+
+    assert!(fx
+        .sm
+        .start_auto_title(&Context::background(), &fx.rs, &fx.sess, None, Some(tx.clone())));
+    // The first job is still generating: a second start must refuse.
+    assert!(
+        !fx
+            .sm
+            .start_auto_title(&Context::background(), &fx.rs, &fx.sess, None, Some(tx)),
+        "a running title job refuses a second start"
+    );
+    assert!(
+        fx.rs.has_initial_title_job(),
+        "the active job stays registered"
+    );
+
+    // Release the generator and cancel: cancellation clears the job state
+    // (Go cancelTitleJob takes the cancel token; finishTitleJob retires).
+    release_tx.send(()).unwrap();
+    fx.rs.cancel_title_job();
+    wait_for(|| !fx.rs.has_initial_title_job()).await;
+    expect_no_event(&mut rx, "active-job refusal");
 }
