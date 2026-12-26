@@ -86,4 +86,7 @@ Unfinished work stays on disk for later:
   - `crates/serve/src/ahphost/{files,reduce,telemetry,trust}/`
   - `crates/serve/testdata/ahphost/reducers/`
   These are not declared in `ahphost/mod.rs`, so they don't affect the build. Don't touch them.
-- **G (config):** `httprelay` and `hcl` were assigned but not started. No worktrees left.
+- **G (config):**
+  - `qw-g3` finished `crates/config/src/httprelay.rs` (production module + 4 in-module tests, 369 lines). It is saved outside git at `.wt/paused/qw-g3-httprelay.rs`; resume notes are in `.wt/paused/qw-g3-STATUS.md`.
+  - Still to do for it: the `Cargo.toml` deps (`http`, `reqwest` — use the workspace's reqwest 0.13, not the 0.12 its notes mention; dev-deps `wiremock`), `pub mod httprelay;`, and the ledger rows.
+  - `hcl` was not started. No worktrees left.
