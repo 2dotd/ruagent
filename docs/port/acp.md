@@ -22,7 +22,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | acp-go-sdk `helpers.go`, `helpers_gen.go` | `sdk::helpers` | done (22 tests) |
 | SDK `testdata/json_golden/` (33 files) + `json_parity_test.go` | `sdk::types_tests` + `testdata/json_golden/` | done (5 tests) |
 | acp-go-sdk `extensions.go` | `sdk::extensions` | done (13 tests) |
-| acp-go-sdk `agent_gen.go` (agent-side dispatch), `client_gen.go` (client side) | `sdk::agent`, `sdk::client` | todo |
+| acp-go-sdk `agent_gen.go` (agent-side dispatch), `client_gen.go` (client side) | `sdk::agent`, `sdk::client` | done (9 + 2 tests) |
 | `agent.go`, `run.go`, `registry.go` | `agent`, `run`, `registry` | todo |
 | `authentication.go`, `commands.go`, `configuration.go`, `content.go`, `delete.go`, `elicitation*.go`, `filesystem.go`, `lifecycle.go`, `list.go`, `mcp.go`, `message_ids.go`, `outcome.go`, `replay.go`, `resume.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tool_name.go`, `tracing.go`, `usage.go`, `pathcase_*.go` | one module per file, same names | todo |
 
@@ -64,6 +64,14 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 - **Notification queue**: Go's bounded worker + watermark barrier is
   `tokio::spawn` + bounded `mpsc` (1024, overflow closes the connection with
   close-cause `notification queue overflow`), per the Patterns section.
+- **Optional Go interfaces** (`AgentLoader`, `AgentExperimental`,
+  `ExtensionMethodHandler`, `ClientExperimental`): Rust trait default methods
+  returning `method_not_found(<METHOD_CONST>)` — an agent/client that does not
+  override them behaves exactly like Go's "interface not implemented"
+  type-assertion failure path.
+- **`SetLogger` not ported**: the Rust SDK layer has no logging sink; Go
+  slog-buffer assertions (e.g. `TestExtensionMethods_UnknownNotification_DoesNotLog`)
+  are replaced by handler-invocation assertions.
 
 ## Test ledger
 
@@ -98,22 +106,22 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | acp_test.go | TestConnectionDoesNotCancelInboundContextBeforeDrainingNotificationsOnDisconnect | `sdk::connection::tests::shutdown_drains_notifications_before_cancelling_inbound_context` + `cancels_request_handlers_on_disconnect_even_with_notification_backlog` | ported |
 | acp_test.go | TestConnectionCancelsRequestHandlersOnDisconnectEvenWithNotificationBacklog | `sdk::connection::tests::cancels_request_handlers_on_disconnect_even_with_notification_backlog` | ported |
 | acp_test.go | TestConnectionFailsFastOnNotificationQueueOverflow | `sdk::connection::tests::fails_fast_on_notification_queue_overflow` | ported |
-| acp_test.go | TestConnectionHandlesInitialize |  | pending (`sdk::agent`) |
-| acp_test.go | TestPromptCancellationSendsCancelAndAllowsNewSession |  | pending (`sdk::agent`) |
-| acp_test.go | TestPromptWaitsForSessionUpdatesComplete |  | pending (`sdk::agent`) |
+| acp_test.go | TestConnectionHandlesInitialize | `sdk::agent::tests::connection_handles_initialize` | ported |
+| acp_test.go | TestPromptCancellationSendsCancelAndAllowsNewSession | `sdk::agent::tests::prompt_cancellation_sends_cancel_and_allows_new_session` | ported |
+| acp_test.go | TestPromptWaitsForSessionUpdatesComplete | `sdk::agent::tests::prompt_waits_for_session_updates_complete` | ported |
 | acp_test.go | TestRequestHandlerCanMakeNestedRequest | `sdk::connection::tests::request_handler_can_make_nested_request` | ported |
-| acp_test.go | TestExtensionMethods_ClientToAgentRequest |  | pending (`sdk::agent` + `sdk::client`; dispatch semantics covered by `sdk::extensions` tests) |
-| acp_test.go | TestExtensionMethods_UnknownRequest_ReturnsMethodNotFound | `sdk::connection::tests::unknown_method_without_handler_returns_method_not_found` | ported |
-| acp_test.go | TestExtensionMethods_UnknownNotification_DoesNotLog |  | pending (`sdk::agent` + `sdk::client`; wire-silence covered by `sdk::extensions::tests::unknown_extension_notification_sends_no_response`) |
-| acp_test.go | TestExtensionMethods_AgentToClientRequest |  | pending (`sdk::agent` + `sdk::client`; dispatch semantics covered by `sdk::extensions` tests) |
-| acp_test.go | TestAgentDispatch_AllowsPartialUnstableMethodImplementation |  | pending (`sdk::agent`) |
+| acp_test.go | TestExtensionMethods_ClientToAgentRequest | `sdk::agent::tests::extension_methods_client_to_agent_request` | ported |
+| acp_test.go | TestExtensionMethods_UnknownRequest_ReturnsMethodNotFound | `sdk::connection::tests::unknown_method_without_handler_returns_method_not_found` + `sdk::agent::tests::extension_methods_unknown_request_returns_method_not_found` | ported (connection-level + full-stack) |
+| acp_test.go | TestExtensionMethods_UnknownNotification_DoesNotLog | `sdk::agent::tests::extension_methods_unknown_notification_handler_is_invoked` | ported (slog log-buffer assertion dropped, `SetLogger` not ported; handler invocation + Ok return asserted) |
+| acp_test.go | TestExtensionMethods_AgentToClientRequest | `sdk::agent::tests::extension_methods_agent_to_client_request` | ported |
+| acp_test.go | TestAgentDispatch_AllowsPartialUnstableMethodImplementation | `sdk::agent::tests::agent_dispatch_allows_partial_unstable_method_implementation` | ported |
 | json_parity_test.go | TestJSONGolden_ContentBlocks | `sdk::types_tests::json_golden_content_blocks` | ported |
 | json_parity_test.go | TestJSONGolden_ToolCallContent | `sdk::types_tests::json_golden_tool_call_content` | ported |
 | json_parity_test.go | TestJSONGolden_RequestPermissionOutcome | `sdk::types_tests::json_golden_request_permission_outcome` | ported |
 | json_parity_test.go | TestJSONGolden_SessionUpdates | `sdk::types_tests::json_golden_session_updates` | ported |
 | json_parity_test.go | TestJSONGolden_MethodPayloads | `sdk::types_tests::json_golden_method_payloads` | ported |
 
-Additional Rust tests beyond the Go ledger (error/edge paths, per the full-test-cases addendum): `sdk::connection::tests::null_result_and_missing_result`, `malformed_and_blank_lines_are_skipped`, `notification_after_cancelled_context_errors`.
+Additional Rust tests beyond the Go ledger (error/edge paths, per the full-test-cases addendum): `sdk::connection::tests::null_result_and_missing_result`, `malformed_and_blank_lines_are_skipped`, `notification_after_cancelled_context_errors`; wire sweeps `sdk::agent::tests::typed_agent_calls_emit_expected_methods` and `sdk::client::tests::typed_client_calls_emit_expected_methods` (every typed agent/client call asserted on the wire); `sdk::client::tests::prompt_cancel_on_cancelled_ctx_sends_session_cancel` (Go `Prompt` cancel compensation).
 
 ### `src/sdk/extensions.rs` — SDK `extensions.go` — 13 tests (`extensions_tests.rs`)
 
@@ -145,9 +153,49 @@ wrapper the agent/client connections will compose) + free `call_extension` /
 `CallExtension` returns `Value` instead of `json.RawMessage` (missing result →
 `Value::Null`, matching Go's nil `RawMessage`).
 
-SDK transport/type layer totals: **69 tests** (2 errors + 27 connection + 22
-helpers + 5 golden + 13 extensions), all passing under `cargo test --offline
--p ruagent-acp`; `cargo clippy -p ruagent-acp --all-targets` clean.
+### `src/sdk/agent.rs` — SDK `agent_gen.go` — 9 tests (`agent_tests.rs`)
+
+| Go (acp_test.go line / agent_gen.go) | Rust test |
+| --- | --- |
+| `TestConnectionHandlesInitialize` (885) | `connection_handles_initialize` |
+| `TestPromptCancellationSendsCancelAndAllowsNewSession` (958) | `prompt_cancellation_sends_cancel_and_allows_new_session` |
+| `TestPromptWaitsForSessionUpdatesComplete` (1059) | `prompt_waits_for_session_updates_complete` |
+| `TestAgentDispatch_AllowsPartialUnstableMethodImplementation` (407) | `agent_dispatch_allows_partial_unstable_method_implementation` |
+| `TestExtensionMethods_ClientToAgentRequest` (1291) | `extension_methods_client_to_agent_request` |
+| `TestExtensionMethods_UnknownRequest_ReturnsMethodNotFound` (1330) | `extension_methods_unknown_request_returns_method_not_found` |
+| `TestExtensionMethods_UnknownNotification_DoesNotLog` (1353) | `extension_methods_unknown_notification_handler_is_invoked` (slog log-buffer assertion dropped; handler invocation + Ok return asserted) |
+| `TestExtensionMethods_AgentToClientRequest` (1390) | `extension_methods_agent_to_client_request` |
+| typed agent calls (agent_gen.go:471-519) | `typed_agent_calls_emit_expected_methods` (wire sweep) |
+
+Port notes: the `Agent` trait = the 11 Go-required core methods; the optional
+Go interfaces (`AgentLoader::LoadSession`, the 15 `AgentExperimental` unstable
+methods, `ExtensionMethodHandler`) are Rust trait **default methods** returning
+`method_not_found(<METHOD>)`, mirroring Go's type-assertion dispatch.
+`AgentSideConnection::new` composes
+`ExtensionsDispatcher(AgentExtensionBridge, AgentDispatcher)`. Go
+`sessionCancels` maps to a `Mutex<HashMap<String, CancellationToken>>`: a
+re-prompt on the same session cancels the previous prompt's child context;
+the token is removed unconditionally after the prompt call returns (Go removes
+on both paths). 14 typed client calls plus `call_extension` /
+`notify_extension` wrappers.
+
+### `src/sdk/client.rs` — SDK `client_gen.go` — 2 tests (`client_tests.rs`)
+
+| Go (client_gen.go) | Rust test |
+| --- | --- |
+| typed client calls (client_gen.go:207-311) | `typed_client_calls_emit_expected_methods` (wire sweep) |
+| `Prompt` cancel compensation (client_gen.go) | `prompt_cancel_on_cancelled_ctx_sends_session_cancel` |
+
+Port notes: the `Client` trait = 9 required methods + `ClientExperimental`
+(4 unstable methods as default methods) + the extension hook.
+`ClientSideConnection::prompt` mirrors Go: on an error with an already
+cancelled context it fires a best-effort `session/cancel` notification on a
+background context, ignoring errors. 27 typed agent calls.
+
+SDK transport/type layer totals: **80 tests** (2 errors + 27 connection + 22
+helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
+`cargo test --offline -p ruagent-acp`; `cargo clippy --all-targets --no-deps
+-- -D warnings` clean.
 
 ### docker-agent `pkg/acp` (361 test funcs)
 
