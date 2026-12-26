@@ -306,3 +306,6 @@ impl ToolCallTracker {
 #[cfg(test)]
 #[path = "tool_lifecycle_tests.rs"]
 mod tool_lifecycle_tests;
+#[cfg(test)]
+#[path = "tool_lifecycle_wire_tests.rs"]
+mod tool_lifecycle_wire_tests;

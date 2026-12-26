@@ -24,9 +24,10 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | acp-go-sdk `extensions.go` | `sdk::extensions` | done (13 tests) |
 | acp-go-sdk `agent_gen.go` (agent-side dispatch), `client_gen.go` (client side) | `sdk::agent`, `sdk::client` | done (9 + 2 tests) |
 | `agent.go`, `run.go`, `registry.go` | `agent`, `run`, `registry` | todo |
-| `authentication.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `replay.go`, `terminal*.go`, `toolcall.go`, `tracing.go` | one module per file, same names | todo |
+| `authentication.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `replay.go`, `terminal*.go`, `tracing.go` | one module per file, same names | todo |
+| `toolcall.go` (pure wire content builders: start/complete/update payloads, title+detail, tool kind, locations, argument parsing, todo plan-update trio) | `toolcall` | done (19 tests) — `*fileChange` diff branch of `buildToolCallComplete` pending with filesystem.go |
 | `steering.go` (pure wire types, `parseSteerRequest`, `turnSteering` state machine only) | `steering` | done (21 tests) — `Agent.Steer` RPC, `runSteeredTurn`, session lock/ctx wiring pending |
-| `tool_lifecycle.go` (pure state/helpers of the `toolCallTracker` only) | `tool_lifecycle` | done (15 tests) — wire builders (toolcall.go), `sendUpdate` + 2s completion budget, permission flows pending |
+| `tool_lifecycle.go` (pure state/helpers of the `toolCallTracker`) | `tool_lifecycle` | done (15 state tests) — wire builders landed in `toolcall`; a test-only wire harness (`tool_lifecycle_wire_tests.rs`) ports the 6 wire-side lifecycle Go tests 1:1; permission flows + `Prompt`/`promptOutcome` stop reasons pending |
 | `commands.go` (pure `supportedCommand`, `commandInput`, `availableCommands`, `parseSlashCommand` only) | `commands` | done (10 tests: 2 Go tests 1:1 + 8 edge) — `dispatchCommand`/session wiring pending |
 | `content.go` (pure resource-link helpers only) | `content` | done (5 tests) — `buildUserContent`/audio/prompt assembly pending |
 | `mcp.go` (pure validation helpers only) | `mcp` | done (9 tests) — MCP process/session lifecycle (`prepareClientMCP`, generations, toolset wiring) pending |
@@ -539,12 +540,12 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | tool_lifecycle_test.go | TestToolLifecycleSuppressesRejectedSyntheticStart | `tool_lifecycle::tool_lifecycle_tests::rejected_state_suppresses_synthetic_start` | partial (state half; permission round-trip, resume requests, failed-close update pending) |
 | tool_lifecycle_test.go | TestToolLifecycleScopesAndReusesRuntimeIDs | `tool_lifecycle::tool_lifecycle_tests::scopes_and_reuses_runtime_ids` | partial (state half; `sessionUpdates` wire-ID assertions pending) |
 | tool_lifecycle_test.go | TestToolLifecycleRuntimeRejectAndPolicyDeny | | pending (runtime reject + policy-deny flows on the Agent/permission layer) |
-| tool_lifecycle_test.go | TestCanceledPromptPreservesLateToolResultAfterSlowDrain | `tool_lifecycle::tool_lifecycle_tests::retain_result_matches_key_only` + `interrupt_orders_actions_and_drains` | partial (state halves; canceled ctx + slow-drain timing pending) |
-| tool_lifecycle_test.go | TestToolCompletionSurvivesCancellationBeforeSend | `tool_lifecycle::tool_lifecycle_tests::completion_maps_ids_and_empties_tracker` | partial (state half; canceled ctx + 2s detached send budget pending) |
-| tool_lifecycle_test.go | TestToolCompletionWriteFailureIsNotRetried | `tool_lifecycle::tool_lifecycle_tests::failed_terminal_write_is_not_retried` | partial (state half; failing captureWriter pending) |
-| tool_lifecycle_test.go | TestInterruptedToolWithoutResultClosesAfterDrain | `tool_lifecycle::tool_lifecycle_tests::interrupted_tool_without_result_fails_call` + `empty_ids_are_rejected` | partial (state half; `INTERRUPTED_BEFORE_RESULT` content assembly + drain ordering pending) |
-| tool_lifecycle_test.go | TestToolLifecycleDoesNotExposePartialArgumentsOrOutput | | pending (wire content assertions — toolcall.go builders) |
-| tool_lifecycle_test.go | TestToolLifecycleRepeatedStartUpdatesExistingCall | `tool_lifecycle::tool_lifecycle_tests::repeated_start_updates_existing_call` | partial (state half; InProgress/Completed wire updates + raw-output redaction assertions pending) |
+| tool_lifecycle_test.go | TestCanceledPromptPreservesLateToolResultAfterSlowDrain | `tool_lifecycle::tool_lifecycle_wire_tests::canceled_prompt_preserves_late_tool_result_after_slow_drain` | ported |
+| tool_lifecycle_test.go | TestToolCompletionSurvivesCancellationBeforeSend | `tool_lifecycle::tool_lifecycle_wire_tests::tool_completion_survives_cancellation_before_send` | ported |
+| tool_lifecycle_test.go | TestToolCompletionWriteFailureIsNotRetried | `tool_lifecycle::tool_lifecycle_wire_tests::tool_completion_write_failure_is_not_retried` | ported |
+| tool_lifecycle_test.go | TestInterruptedToolWithoutResultClosesAfterDrain | `tool_lifecycle::tool_lifecycle_wire_tests::interrupted_tool_without_result_closes_after_drain` | ported |
+| tool_lifecycle_test.go | TestToolLifecycleDoesNotExposePartialArgumentsOrOutput | `tool_lifecycle::tool_lifecycle_wire_tests::tool_lifecycle_does_not_expose_partial_arguments_or_output` | ported |
+| tool_lifecycle_test.go | TestToolLifecycleRepeatedStartUpdatesExistingCall | `tool_lifecycle::tool_lifecycle_wire_tests::tool_lifecycle_repeated_start_updates_existing_call` | ported |
 | tracing_test.go | TestACPTraceMetadata | | pending |
 | tracing_test.go | TestACPTracePromptIsolationWire | | pending |
 | tracing_test.go | TestACPTraceOutboundBoundaries | | pending |
@@ -961,15 +962,18 @@ differs); the `s.closed` checks (steering.go:149, 206) belong to the pending
 session layer — `reserve_turn` returning `None` models them. No new
 dependencies (`ruagent-runtime` already present for `QueuedMessage`).
 
-### `src/tool_lifecycle.rs` — `pkg/acp/tool_lifecycle.go` (pure state/helpers of the `toolCallTracker`) — 15 tests (`tool_lifecycle_tests.rs`)
+### `src/tool_lifecycle.rs` — `pkg/acp/tool_lifecycle.go` (pure state/helpers of the `toolCallTracker`) — 15 tests (`tool_lifecycle_tests.rs`) + 6 wire tests (`tool_lifecycle_wire_tests.rs`)
 
 Go's `report`/`complete`/`interrupt` build wire payloads via
 `buildToolCallUpdate`/`buildToolCallStart`/`buildToolCallComplete`/
-`determineToolKind` (toolcall.go, pending) and send them through
+`determineToolKind` (toolcall.go, done) and send them through
 `Agent.sendUpdate` with the session workspace snapshot and a 2s detached
-completion budget; the port keeps only the state decisions and returns
-everything the pending wire layer needs. Wire-pending halves are noted per
-test in `tool_lifecycle_tests.rs`.
+completion budget; the production port keeps only the state decisions and
+returns everything the wire layer needs. A `#[cfg(test)]` child module
+(`tool_lifecycle_wire_tests.rs`) mirrors the wire half — `report`/
+`complete`/`interrupt` payload assembly, `sendUpdate`, a mini `runAgent`
+loop with the teardown drain, and `runPrompt`'s cancel mapping — and
+ports the 6 wire-side lifecycle Go tests 1:1 (see ledger rows below).
 
 | Go (tool_lifecycle.go / agent.go) | Rust |
 | --- | --- |
@@ -989,21 +993,46 @@ error; `runAgent` calls it once during teardown, so the port removes every
 entry up front and returns a deterministic action list (Go's map iteration
 order is random and unobserved by its tests). Constants `TOOL_CALL_ID_
 REQUIRED` and `INTERRUPTED_BEFORE_RESULT` are ported; the content-block
-assembly around the latter belongs to the pending wire layer.
+assembly around the latter lives in the wire harness (`tool_lifecycle_
+wire_tests.rs`, which mirrors Go entry-by-entry: retained results re-enter
+`complete` as UPDATEs, Fail entries delete only after a successful send).
 `InterruptAction::Complete` is boxed (`Event` is 700+ bytes,
-`clippy::large_enum_variant`). Tests: pure halves of 8 Go tests (2 stay
-pending — `TestToolLifecycleRuntimeRejectAndPolicyDeny` and
-`TestToolLifecycleDoesNotExposePartialArgumentsOrOutput` are wire/permission
-flows); additive edge tests (commit-after-send, title fallback chain,
+`clippy::large_enum_variant`). Tests: pure halves of 8 Go tests plus the
+6 wire-side tests ported 1:1 by the harness; additive edge tests
+(commit-after-send, title fallback chain,
 tracked-name override, retain key matching, deterministic interrupt order,
-empty-ID rejection, unknown-key no-ops). Deviations: `ToolCallState`/
+empty-ID rejection, unknown-key no-ops). `TestToolLifecycleRuntimeReject
+AndPolicyDeny` stays pending (permission flow on the Agent layer).
+Deviations: `ToolCallState`/
 `Report`/`InterruptAction` carry no `PartialEq` (runtime `Event` has none)
 — tests assert fields/patterns instead. No new dependencies (`uuid` v4
-already present).
+already present; `tokio-util` `CancellationToken` already in the workspace
+for the harness's turn/run tokens).
 
-pkg/acp totals so far: **123 tests** (`tool_name` 3 + `message_ids` 7 +
+### `src/toolcall.rs` — `pkg/acp/toolcall.go` (pure wire content builders) — 19 tests (`toolcall_tests.rs`)
+
+| Go (toolcall.go) | Rust |
+| --- | --- |
+| `determineToolKind` (131-178) | `determine_tool_kind` — name-prefix map, then the `read_only_hint` annotation fallback, else `other` |
+| `parseToolCallArguments` (241-248) | `parse_tool_call_arguments` → `Option<Map>`: `None` ↔ Go's nil map (JSON `null`, `rawInput` omitted); `Some` ↔ the decoded object or the `{"raw": json}` fallback; `tracing::warn` on failure |
+| `toolCallTitle` (88-95), `toolCallDetail` (97-129) | `tool_call_title` (annotation title → call name, detail appended after `": "`), `tool_call_detail` (first string arg key, whitespace-collapsed, 80-rune ellipsis) |
+| `buildToolCallComplete` (49-70) | `build_tool_call_complete` — success/error `ToolCallResult` mapping (`output`, `content[0].content`, `meta`); the `*fileChange` diff branch (55-61) stays pending (untyped `serde_json::Value` meta cannot type-assert; no target test asserts it) |
+| `buildToolCallStart` (23-47) | `build_tool_call_start` + `ToolCallStartOpt` closures — meta, kind, status, content, rawOutput; `rawInput` only for `Some` args; locations closure applied only when non-empty (Go's plain `Locations` field, NOT the SDK's `with_start_locations` which injects `rawInput.path`) |
+| `buildToolCallUpdate` (72-86) | `build_tool_call_update` — struct literal carrying meta, toolCallId, title, kind, status, rawInput, locations |
+| `extractLocations` (180-216), `toolLocationPath` (218-239) | `extract_locations` + `tool_location_path` — `crate::filesystem::{clean, join_paths, is_abs}` + newly-public `volume_name`; local `expand_home_dir`/`has_url_scheme` (Go's `url.Parse` error path approximated by a scheme scan) |
+| `isTodoTool` (250-258), `buildPlanUpdateFromTodos` (260-277), `mapTodoStatusToACP` (279-292) | `is_todo_tool` (hardcoded names — `ruagent-tools` is not a dep), `build_plan_update_from_todos` (JSON-decode path only; Go's typed-assert fast path unrepresentable; null/decode-fail → `None`), `map_todo_status_to_acp` |
+
+`toolNameMeta` reuses `crate::tool_name::tool_name_meta` (no second port).
+Deviations: an empty-map `rawInput` serializes as `{}` here vs Go's
+`omitempty` omission — unasserted by any Go test; `serde_json` keeps
+integer precision where Go's `float64` would round beyond 2^53. Tests are
+additive coverage derived from the Go source (the 10 `toolcall_test.go`
+ledger rows stay pending until a 1:1 pass); no new dependencies.
+
+pkg/acp totals so far: **148 tests** (`tool_name` 3 + `message_ids` 7 +
 `pathcase` 2 + `filesystem` 10 + `content` 5 + `mcp` 9 + `resume` 11 +
 `outcome` 15 + `commands` 10 + `usage` 7 + `list` 8 + `steering` 21 +
-`tool_lifecycle` 15), passing under `cargo test --offline -p ruagent-acp`
-(80 SDK + 123 `pkg/acp` = 203); `cargo clippy --all-targets --no-deps
+`tool_lifecycle` 15 + 6 wire + `toolcall` 19), passing under
+`cargo test -p ruagent-acp`
+(80 SDK + 148 `pkg/acp` = 228); `cargo clippy -p ruagent-acp --all-targets
 -- -D warnings` clean.

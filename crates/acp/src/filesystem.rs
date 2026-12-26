@@ -79,7 +79,7 @@ fn from_slash(path: &str) -> String {
 }
 
 /// Go `filepathlite.VolumeName`.
-fn volume_name(path: &str) -> String {
+pub fn volume_name(path: &str) -> String {
     from_slash(&path[..volume_name_len(path)])
 }
 
