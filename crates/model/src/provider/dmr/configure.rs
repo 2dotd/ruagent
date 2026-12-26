@@ -6,10 +6,6 @@
 //! HTTP plumbing errors use `Error::Provider` (internal — Go only debug-logs
 //! `configureModel` failures).
 
-// client.rs / context.rs consume these in the following slices; Go keeps
-// everything here package-private, and the crate has no package-private.
-#![allow(dead_code)]
-
 use std::time::Duration;
 
 use ruagent_core::{Context, Error, Result};
@@ -23,7 +19,7 @@ use crate::httpclient::{HttpClient, RetryPolicy};
 const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const ENGINE_LLAMA_CPP: &str = "llama.cpp";
-const ENGINE_VLLM: &str = "vllm";
+pub(crate) const ENGINE_VLLM: &str = "vllm";
 
 /// Go `noThinkingMinOutputTokens`: the floor enforced for NoThinking requests
 /// that also supply a small MaxTokens cap (e.g. session title generation sets

@@ -10,10 +10,6 @@
 //! - `term.IsTerminal` + `input.ReadLine` become the context-injectable
 //!   [`PullPrompt`] seam (default: real stdin), like `DockerCli`.
 
-// client.rs / setup flows consume these in the following slices; Go keeps
-// everything here package-private, and the crate has no package-private.
-#![allow(dead_code)]
-
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 
@@ -110,6 +106,9 @@ pub(crate) async fn pull_docker_model_if_needed(ctx: &Context, model: &str) -> R
 /// callers that already obtained consent (e.g. the setup wizard) can invoke
 /// it directly. It skips the pull when the model is already available
 /// locally and returns a [`PullFailedError`] on failure.
+///
+/// The RU setup flow (the only Go consumer) is not ported yet.
+#[allow(dead_code)]
 pub(crate) async fn pull(ctx: &Context, model: &str) -> Result<()> {
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
@@ -117,6 +116,9 @@ pub(crate) async fn pull(ctx: &Context, model: &str) -> Result<()> {
 }
 
 /// Go `PullTo`: `pull` with caller-controlled output streams.
+///
+/// The RU setup flow (the only Go consumer) is not ported yet.
+#[allow(dead_code)]
 pub(crate) async fn pull_to(
     ctx: &Context,
     model: &str,

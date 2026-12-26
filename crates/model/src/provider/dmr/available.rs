@@ -28,9 +28,6 @@ impl ModelNotAvailableError {
 /// is pulled locally. It is the fallback used when `docker model status`
 /// fails (missing or broken CLI plugin) and the CLI-based inspect/pull flow
 /// is therefore unusable.
-// Go keeps this package-private; the consumer (`client.rs`) lands in the
-// next slice, so the dead-code allow is temporary.
-#[allow(dead_code)]
 pub(crate) async fn check_model_available(
     ctx: &Context,
     http: &HttpClient,
@@ -60,7 +57,6 @@ pub(crate) async fn check_model_available(
 /// available IDs. An untagged model (e.g. "ai/qwen3") matches any tag of the
 /// same repository, mirroring how `docker model` resolves references; a model
 /// with an explicit tag requires an exact match.
-#[allow(dead_code)] // see check_model_available
 pub(crate) fn model_available(available: &[String], model: &str) -> bool {
     if available.iter().any(|id| id == model) {
         return true;
@@ -75,7 +71,6 @@ pub(crate) fn model_available(available: &[String], model: &str) -> bool {
 /// a trailing ":<tag>" suffix. A trailing colon is only treated as a tag
 /// separator when the suffix has no slash, so a registry host:port like
 /// "registry:5000/ai/x" is preserved.
-#[allow(dead_code)] // see check_model_available
 fn model_repo(id: &str) -> &str {
     match id.rfind(':') {
         Some(i) if !id[i + 1..].contains('/') => &id[..i],
