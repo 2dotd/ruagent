@@ -15,9 +15,15 @@ priority order — `types`/`streamcontent` (done), `toolcommon` + `tool` +
 `defaults`, `completion`/`elicitform`, `animation`/`spinner` (done), `ansi`
 helpers, `messages`/`banner`/`service` (done)/`image`.
 
-Dependencies: `ruagent-support` only (plus crates.io: `regex`,
-`unicode-width` 0.1.14, `unicode-segmentation`, `serde_yaml`, `tokio`,
-`tokio-util`, `notify`, `syntect`). `ratatui`/`crossterm`/`pulldown-cmark`
+`components/spinner` — a hard prerequisite of `toolcommon`'s
+`base.go`/`common.go` (`leantui/ui` consumes `ParseArgs`, `RenderTool`,
+`WithRunningTime`, `FormatCostUSD` from it) — ports alongside the service
+wave; `toolcommon` itself is the next increment.
+
+Dependencies: `ruagent-support`, `ruagent-core`, `ruagent-runtime` (plus
+crates.io: `regex`, `unicode-width` 0.1.14, `unicode-segmentation`,
+`serde_yaml`, `tokio`, `tokio-util`, `notify`, `rand` 0.8, `syntect`).
+`ratatui`/`crossterm`/`pulldown-cmark`
 are not needed yet: the Go renderers emit ANSI strings and the markdown
 renderer is hand-written (no AST library), so they arrive with the widgets.
 
@@ -30,15 +36,16 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/components/latex` | `tui::components::latex` |
 | `pkg/tui/components/markdown` | `tui::components::markdown` (`mod.rs` = block parser of `fast_renderer.go`, `inline.rs`, `codeblock.rs` (+`codeblock.go`), `sgr.rs`, `sanitize.rs`, `incremental.rs`) |
 | `pkg/tui/styles` | `tui::styles` (`mod.rs` = `styles.go`, `theme.rs`, `colorutil.rs`, `agent_colors.rs`, `auto_theme.rs`, `composite.rs`, `fade.rs`, `hooks.rs`, `theme_watcher.rs`) |
-| `charmbracelet/x/ansi` (subset) | `tui::ansi`: `strip`, `string_width`, `grapheme_width`, `first_grapheme_cluster`, `truncate` |
+| `charmbracelet/x/ansi` (subset) | `tui::ansi`: `strip`, `string_width`, `grapheme_width`, `first_grapheme_cluster`, `truncate`, `truncate_left`, `set_hyperlink`/`reset_hyperlink` (OSC 8, `hyperlink.go`) |
 | `mattn/go-runewidth` | `tui::ansi::string_width` (grapheme) and `markdown::rune_width` (per rune) |
-| `charm.land/lipgloss/v2` (subset) | `tui::lipgloss`: `Color`/`color()`, `Style` (attrs, colors, padding, margins, borders, width/height, align, inline, max width/height, `inherit`, `unset_*`, getters), `wrap` (`ansi.Wrap`), named borders |
+| `charm.land/lipgloss/v2` (subset) | `tui::lipgloss`: `Color`/`color()`, `Style` (attrs, colors, padding, margins, borders, width/height, align, inline, max width/height, `inherit`, `unset_*`, getters), `wrap` (`ansi.Wrap`), `width` (`size.go`), named borders |
 | `charm.land/glamour/v2/ansi` style types | `tui::glamour` (only fields docker-agent sets) |
 | `alecthomas/chroma/v2` styles | `tui::chroma` (`TokenType` hierarchy, `StyleEntry`, `parse_style_entry`, `Style::get` inheritance) |
 | `charm.land/bubbletea/v2` (subset) | `tui::tea` (`key.rs` = ultraviolet `Key`/`KeyMod`/`keyTypeString`, `mod.rs` = `Cmd`/`Msg`/`Model`/`View`/messages/`batch`/`sequence`/`tick`/`raw`/`ProgressBar`, `program.rs` = headless `Program`) |
 | `charm.land/bubbles/v2/{key,help}` (subset) | `tui::bubbles` (`key.rs` = `Binding`/`Help`/`Matches`, `help.rs` = `KeyMap` trait) |
 | `pkg/tui/types` | `tui::types` (`Message`/`MessageType`/`ToolStatus`/`AssistantMedia` + constructors; `tools.*` from `ruagent-core`) |
 | `pkg/tui/animation` | `tui::animation` (`mod.rs`, `coordinator.rs` = `Runtime`/`Scheduler`/legacy facade, `subscription.rs`, `transition.rs`, `hover.rs`, `spinners.rs`, `stopper.rs`, `durations.rs`, `animationtest.rs` = `Clock`) |
+| `pkg/tui/components/spinner` | `tui::components::spinner` (`mod.rs` = `spinner.go`, `tests.rs` = `spinner_test.go` + `theme_refresh_test.go`) |
 | `pkg/tui/service` | `tui::service` (`sessionstate.rs` = `SessionState`/`SessionStateReader`/`PauseState`/`SessionTitleEvent`, `staticsessionstate.rs`, `embeddedsessionstate.rs`; `supervisor`/`tabstate`/`tuistate` land with later waves) |
 | `pkg/tui/streamcontent` | `tui::streamcontent` (`Identity`/`Tracker`/`Streams`) |
 | `pkg/tui/image` (partial) | `tui::image` (only the `Inline` data type for now; loading/rendering land with the image wave) |
@@ -169,6 +176,27 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     hook; defaults `split_diff_view: true`, `expand_thinking: false` match
     Go's getters). `PreviousMessage`/`SetPreviousMessage` take owned
     `Option<Message>` (Go `*types.Message`, Deviation 18 precedent).
+25. **Spinner copy/palette/nextafter mechanics**: Go copies a
+    `*spinner` by pointer, so every copy shares one
+    `animation.Subscription`; the Rust port shares it through
+    `Arc<Mutex<Subscription>>` so `Clone` behaves identically (stopping
+    any copy stops the shared subscription —
+    `TestSpinnerCopyDoesNotLeakAnimationSubscription`). Go's `View`
+    compares `frameTheme` by pointer; the port compares palette
+    *values* (the styled frames depend only on values, so the output is
+    identical). `math.Nextafter(x, math.Inf(1))` becomes `next_up`
+    (bit-pattern +1 for finite non-negative f64 — exact for the light
+    sweep's inputs); Go's `%` on `time.Duration` has no std `Rem`
+    counterpart, so the phase reduces in nanos. `newSpinner`'s nil
+    runtime panic is unreachable (`Arc`-bound runtime; same treatment as
+    `animation::Subscription`). Default-message choice uses `rand` 0.8
+    (new dep; Go `math/rand/v2` `rand.IntN`). The theme-mutating tests
+    serialize on a `tokio::sync::Mutex` (Deviation 23 precedent — the
+    dots-cache test holds the lock across await points).
+26. **Additive `Frames::get`**: `animation::Frames` (merged earlier)
+    gains a `get(index) -> Option<&str>` accessor so `spinner` can
+    pre-render its styled-frame cache and the tests can walk the chat
+    frame set. Additive only; no behaviour change.
 
 ## Verification against Go
 
@@ -324,8 +352,11 @@ module `tests` directory.
 ### ansi / lipgloss subsets
 
 `ansi/tests.rs` (rows of `x/ansi` `method_test.go` GraphemeWidth column plus
-strip/truncate cases) and `lipgloss/tests.rs` (29 lipgloss-generated
-`Render` outputs, color parsing, frame sizes).
+strip/truncate cases, and `hyperlink_sequences_match_x_ansi` pinning the OSC 8
+format of x/ansi v0.12.0 `hyperlink.go`) and `lipgloss/tests.rs` (29
+lipgloss-generated `Render` outputs, color parsing, frame sizes, and
+`width_is_max_ansi_stripped_line_width` pinning lipgloss v2.1.1 `size.go`
+`Width`). The hyperlink and `width` helpers are `toolcommon` gap-fills.
 
 ### tea (`src/tea/tests/*.rs`, 36 tests)
 
@@ -436,9 +467,24 @@ Go source: `pkg/tui/service` (`sessionstate_test.go`).
 | TestSessionStateRestoredEvaluatorCosts (evaluation_usage_test.go) | — | S (Deviation 24: `session.Evaluation` deferred in `ruagent-runtime`) |
 | TestMain (main_test.go, temp-home wrapper) | — | S (no global home dependence in these tests) |
 
+### components/spinner (`src/components/spinner/tests.rs`, 6 tests)
+
+Go source: `pkg/tui/components/spinner` (`spinner_test.go`,
+`theme_refresh_test.go`).
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestSpinnerCopyDoesNotLeakAnimationSubscription | test_spinner_copy_does_not_leak_animation_subscription | P |
+| TestLightSweepSamplesElapsedPositionAndDwell | test_light_sweep_samples_elapsed_position_and_dwell | P |
+| TestUpdateTickReportsFrameBoundaryOnly | test_update_tick_reports_frame_boundary_only | P |
+| TestSpinnerLabelFollowsThemeChange | test_spinner_label_follows_theme_change | P |
+| TestSpinnerDotsCacheFollowsThemeChanges | test_spinner_dots_cache_follows_theme_changes | P |
+| TestFixedSpinnerDotsKeepExplicitStyleAcrossThemeChanges | test_fixed_spinner_dots_keep_explicit_style_across_theme_changes | P |
+| BenchmarkSpinner_ModeSpinnerOnly / BenchmarkSpinner_ModeBoth | — | S (benchmarks; no Rust counterpart harness this wave) |
+
 ## Deferred (next round / later waves)
 
-`components/spinner`, `scrollbar`, `scrollview`, `statusbar`,
+`scrollbar`, `scrollview`, `statusbar`,
 `internal/*` (ansiline, editorname, resizegrip, termfeatures); everything in
 `ru-tui-core` beyond the renderers. From the `tui` subset: terminal input
 decoding (keypad/mouse escape sequences → `Key` codes), `tea.Every`,
@@ -447,14 +493,15 @@ decoding (keypad/mouse escape sequences → `Key` codes), `tea.Every`,
 
 ## Validation status
 
-- `cargo test -p ruagent-tui`: 393 passed (service 5, animation 37, tea 36,
-  bubbles 12, types 12, streamcontent 5, image 1; rest as before).
+- `cargo test -p ruagent-tui`: 401 passed (spinner 6, service 5,
+  animation 37, tea 36, bubbles 12, types 12, streamcontent 5, image 1,
+  ansi + lipgloss gap-fill tests 2; rest as before).
   `cargo test -p ruagent-support --lib mermaid`: 15 passed.
   (`styles::tests::theme_watcher::*` and
   `components::markdown::tests::fast_renderer_a::hash_like_paragraphs_terminate`
   are timing-flaky under parallel load; pre-existing, pass in isolation.)
 - `cargo clippy -p ruagent-tui --all-targets --no-deps -- -D warnings`:
-  clean (exit 0), including `service`/`animation`. No warnings in
+  clean (exit 0), including `spinner`/`service`/`animation`. No warnings in
   `tea`/`bubbles`/`types`/`streamcontent`/`image` (remaining crate warnings
   are pre-existing, in `ansi`, `components`, `lipgloss`, `styles`).
 - Build is warning-free.

@@ -49,3 +49,16 @@ fn first_cluster_keeps_emoji_sequence() {
     assert_eq!(w, 2);
     assert_eq!(first_grapheme_cluster(""), ("", 0));
 }
+
+#[test]
+fn hyperlink_sequences_match_x_ansi() {
+    // x/ansi v0.12.0 hyperlink.go: "\x1b]8;" + strings.Join(params, ":") + ";" + uri + "\x07"
+    assert_eq!(set_hyperlink("https://example.com", &[]), "\x1b]8;;https://example.com\x07");
+    assert_eq!(
+        set_hyperlink("https://example.com", &["id=1", "anchor"]),
+        "\x1b]8;id=1:anchor;https://example.com\x07"
+    );
+    // ResetHyperlink == SetHyperlink("", params...).
+    assert_eq!(reset_hyperlink(&[]), "\x1b]8;;\x07");
+    assert_eq!(reset_hyperlink(&["id=1"]), "\x1b]8;id=1;\x07");
+}

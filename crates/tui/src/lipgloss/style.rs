@@ -278,6 +278,11 @@ impl Style {
         self.margin.map(|v| v.unwrap_or(0))
     }
 
+    /// `Style.GetMarginLeft`.
+    pub fn get_margin_left(&self) -> usize {
+        self.get_margin()[3]
+    }
+
     /// `Border(b, sides...)`: without sides every side is enabled.
     pub fn border(mut self, b: super::Border, s: &[bool]) -> Self {
         self.border_style = Some(b);

@@ -226,5 +226,21 @@ pub fn truncate_left(s: &str, n: usize, prefix: &str) -> String {
     out
 }
 
+/// `ansi.SetHyperlink`: an OSC 8 opening sequence. Go's variadic `params`
+/// are joined with `":"` and empty when none are given.
+pub fn set_hyperlink(uri: &str, params: &[&str]) -> String {
+    let p = if params.is_empty() {
+        String::new()
+    } else {
+        params.join(":")
+    };
+    format!("\x1b]8;{p};{uri}\x07")
+}
+
+/// `ansi.ResetHyperlink`: equivalent to `SetHyperlink("", params...)`.
+pub fn reset_hyperlink(params: &[&str]) -> String {
+    set_hyperlink("", params)
+}
+
 #[cfg(test)]
 mod tests;

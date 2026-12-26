@@ -46,5 +46,15 @@ pub fn hidden_border() -> Border {
     Border::new(" ", " ", " ", " ", " ", " ", " ", " ")
 }
 
+/// `lipgloss.Width`: the cell width of the string — the maximum per-line
+/// `ansi.StringWidth` over `\n`-split lines (ANSI sequences are ignored and
+/// wide glyphs measure 2 cells).
+pub fn width(s: &str) -> usize {
+    s.split('\n')
+        .map(crate::ansi::string_width)
+        .max()
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests;

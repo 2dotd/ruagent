@@ -42,6 +42,13 @@ impl Frames {
         }
         timed_step(elapsed, frame_duration) % self.0.len()
     }
+
+    /// Element access for consumers that pre-render frames (the
+    /// `spinner` component's styled-frame cache). Go slices `Frames`
+    /// internally; this exposes the same indexing.
+    pub fn get(&self, index: usize) -> Option<&str> {
+        self.0.get(index).map(String::as_str)
+    }
 }
 
 impl From<Vec<String>> for Frames {

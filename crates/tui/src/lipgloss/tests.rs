@@ -136,3 +136,14 @@ fn frame_sizes() {
     assert_eq!(s.get_horizontal_frame_size(), 8);
     assert_eq!(new_style().get_horizontal_border_size(), 0);
 }
+
+#[test]
+fn width_is_max_ansi_stripped_line_width() {
+    // lipgloss v2.1.1 size.go: max per-line ansi.StringWidth over \n splits.
+    assert_eq!(width(""), 0);
+    assert_eq!(width("hello"), 5);
+    assert_eq!(width("\x1b[31mred\x1b[0m"), 3);
+    assert_eq!(width("ab\ncdef\nx"), 4);
+    assert_eq!(width("コンニチハ"), 10);
+    assert_eq!(width("a\n😀"), 2);
+}
