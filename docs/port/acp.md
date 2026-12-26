@@ -24,7 +24,8 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | acp-go-sdk `extensions.go` | `sdk::extensions` | done (13 tests) |
 | acp-go-sdk `agent_gen.go` (agent-side dispatch), `client_gen.go` (client side) | `sdk::agent`, `sdk::client` | done (9 + 2 tests) |
 | `agent.go`, `run.go`, `registry.go` | `agent`, `run`, `registry` | todo |
-| `authentication.go`, `commands.go`, `configuration.go`, `content.go`, `delete.go`, `elicitation*.go`, `filesystem.go`, `lifecycle.go`, `list.go`, `mcp.go`, `message_ids.go`, `outcome.go`, `replay.go`, `resume.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tool_name.go`, `tracing.go`, `usage.go`, `pathcase_*.go` | one module per file, same names | todo |
+| `authentication.go`, `commands.go`, `configuration.go`, `content.go`, `delete.go`, `elicitation*.go`, `filesystem.go`, `lifecycle.go`, `list.go`, `mcp.go`, `message_ids.go`, `outcome.go`, `replay.go`, `resume.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tracing.go`, `usage.go`, `pathcase_*.go` | one module per file, same names | todo |
+| `tool_name.go` | `tool_name` | done (3 tests) |
 
 ## Patterns
 
@@ -428,8 +429,8 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | message_ids_test.go | TestMessageIDsLivePersistenceAndReplay | | pending |
 | message_ids_test.go | TestMessageIDsLegacyNestedAndRichReplay | | pending |
 | message_ids_test.go | TestMessageIDsCacheHitsAreVisibleAndDistinct | | pending |
-| message_ids_test.go | TestToolNameWriterBoundaries | | pending |
-| message_ids_test.go | TestToolNamesLiveReplayAndPermissionWire | | pending |
+| message_ids_test.go | TestToolNameWriterBoundaries | `tool_name::tool_name_tests::tool_name_writer_boundaries` | ported |
+| message_ids_test.go | TestToolNamesLiveReplayAndPermissionWire | `tool_name::tool_name_tests::tool_name_meta_boundaries` (tail boundary asserts) | partial (live/replay wire cases pending on agent + session layer) |
 | outcome_test.go | TestPromptOutcomeUsesOnlyRootSession | | pending |
 | outcome_test.go | TestPromptModelFinishReasons | | pending |
 | outcome_test.go | TestPromptOutcomeWaitsForDrainAndCancellationWins | | pending |
@@ -562,3 +563,29 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | workspace_test.go | TestNewSessionCleansUpAfterRuntimeFailure | | pending |
 | workspace_test.go | TestSessionCleanupClosesRuntimeBeforeToolsets | | pending |
 | workspace_test.go | TestSessionTeamLoadsAreSerialized | | pending |
+
+### `src/tool_name.rs` — `pkg/acp/tool_name.go` — 3 tests (`tool_name_tests.rs`)
+
+| Go (message_ids_test.go line) | Rust test |
+| --- | --- |
+| `TestToolNameWriterBoundaries` (187) | `tool_name_writer_boundaries` |
+| `TestToolNamesLiveReplayAndPermissionWire` tail (276-278) | `tool_name_meta_boundaries` |
+| (no Go counterpart — error/edge-path addendum) | `tool_name_writer_error_paths` |
+
+Port notes: `toolNameMeta` → `tool_name_meta` returning
+`Option<HashMap<String, Value>>`; Go's `!utf8.ValidString` guard is
+unrepresentable (Rust `str` is always valid UTF-8) and is documented as a
+deviation. `toolNameWriter` → `ToolNameWriter<W: io::Write>` promoting the
+`docker-agent/internal-acp-tool-name` `_meta` carrier into the protocol
+`name` field at the `session/update` + `session/request_permission`
+boundaries; a sink accepting one byte less surfaces
+`io::ErrorKind::WriteZero` (Go `io.ErrShortWrite`). Re-encoding goes through
+`RawValue` so precision-sensitive numbers (e.g. `9007199254740993`) and
+untouched nested `_meta` payloads inside `rawInput` survive byte-exact;
+`Map` is a `BTreeMap` (Go map marshaling is key-sorted). The live/replay
+half of `TestToolNamesLiveReplayAndPermissionWire` stays pending with the
+agent + session layer.
+
+pkg/acp totals so far: **3 tests** (`tool_name`), passing under
+`cargo test --offline -p ruagent-acp`; `cargo clippy --all-targets --no-deps
+-- -D warnings` clean.
