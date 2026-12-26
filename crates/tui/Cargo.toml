@@ -9,8 +9,10 @@ rust-version.workspace = true
 ruagent-core.workspace = true
 ruagent-runtime.workspace = true
 ruagent-support.workspace = true
+ruagent-tools.workspace = true
 thiserror.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 serde_yaml.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -24,6 +26,5 @@ syntect = { version = "5.2", default-features = false, features = ["default-synt
 
 [dev-dependencies]
 pretty_assertions.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

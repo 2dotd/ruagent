@@ -11,17 +11,20 @@ headless `Program`) and `tui::bubbles::{key,help}` (docker-agent's only two
 bubbles imports), with full test suites ported 1:1 from the Go tests.
 
 Third round (in progress): the `ui/` sub-packages `leantui` needs, in
-priority order — `types`/`streamcontent` (done), `toolcommon` + `tool` +
-`defaults`, `completion`/`elicitform`, `animation`/`spinner` (done), `ansi`
-helpers, `messages`/`banner`/`service` (done)/`image`.
+priority order — `types`/`streamcontent` (done), `toolcommon` (done) +
+`tool` + `defaults`, `completion`/`elicitform`, `animation`/`spinner`
+(done), `ansi` helpers, `messages`/`banner`/`service` (done)/`image`.
 
 `components/spinner` — a hard prerequisite of `toolcommon`'s
 `base.go`/`common.go` (`leantui/ui` consumes `ParseArgs`, `RenderTool`,
 `WithRunningTime`, `FormatCostUSD` from it) — ports alongside the service
-wave; `toolcommon` itself is the next increment.
+wave; `toolcommon` landed in the next increment. `tool` + `defaults` and
+`completion`/`elicitform` are the next increments.
 
-Dependencies: `ruagent-support`, `ruagent-core`, `ruagent-runtime` (plus
-crates.io: `regex`, `unicode-width` 0.1.14, `unicode-segmentation`,
+Dependencies: `ruagent-support`, `ruagent-core`, `ruagent-runtime`,
+`ruagent-tools` (toolcommon's friendly-header `extract_description`),
+`serde`/`serde_json` (plus crates.io: `regex`, `unicode-width` 0.1.14,
+`unicode-segmentation`,
 `serde_yaml`, `tokio`, `tokio-util`, `notify`, `rand` 0.8, `syntect`).
 `ratatui`/`crossterm`/`pulldown-cmark`
 are not needed yet: the Go renderers emit ANSI strings and the markdown
@@ -46,6 +49,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/types` | `tui::types` (`Message`/`MessageType`/`ToolStatus`/`AssistantMedia` + constructors; `tools.*` from `ruagent-core`) |
 | `pkg/tui/animation` | `tui::animation` (`mod.rs`, `coordinator.rs` = `Runtime`/`Scheduler`/legacy facade, `subscription.rs`, `transition.rs`, `hover.rs`, `spinners.rs`, `stopper.rs`, `durations.rs`, `animationtest.rs` = `Clock`) |
 | `pkg/tui/components/spinner` | `tui::components::spinner` (`mod.rs` = `spinner.go`, `tests.rs` = `spinner_test.go` + `theme_refresh_test.go`) |
+| `pkg/tui/components/toolcommon` | `tui::components::toolcommon` (`mod.rs`, `base.rs` = `base.go`, `common.rs` = `common.go`, `effort_gauge.rs` = `effort_gauge.go`, `hyperlink.rs` = `hyperlink.go`, `pluralize.rs`, `runewidth.rs`, `thinking.rs`, `tokencount.rs`, `truncate.rs` = `truncate.go`) |
 | `pkg/tui/service` | `tui::service` (`sessionstate.rs` = `SessionState`/`SessionStateReader`/`PauseState`/`SessionTitleEvent`, `staticsessionstate.rs`, `embeddedsessionstate.rs`; `supervisor`/`tabstate`/`tuistate` land with later waves) |
 | `pkg/tui/streamcontent` | `tui::streamcontent` (`Identity`/`Tracker`/`Streams`) |
 | `pkg/tui/image` (partial) | `tui::image` (only the `Inline` data type for now; loading/rendering land with the image wave) |
@@ -197,6 +201,53 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     gains a `get(index) -> Option<&str>` accessor so `spinner` can
     pre-render its styled-frame cache and the tests can walk the chat
     frame set. Additive only; no behaviour change.
+27. **`toolcommon::Base` message sharing**: Go's `Base` holds a
+    `*types.Message` and callers mutate it after construction (base_test
+    reassigns `StartedAt` through the alias). Rust shares the message
+    behind `Arc<Mutex<Message>>`; critical sections are short and
+    synchronous (Deviation 24 precedent). Tests reassign fields through
+    the lock.
+28. **`toolcommon` widths**: `isize` mirrors Go's `int` inside functions
+    (renderers compute negative intermediate widths; the ported tests
+    pass negative widths). `Base`/public `Sizeable` surface keep
+    `usize`, converted after Go's `<= 0` guards. Go's lipgloss stores
+    `Width` values as-is and ignores non-positive widths at render; the
+    Rust builder takes `usize`, so `render_tool` applies `.width()` only
+    when `width > 0`.
+29. **`Renderer`/`CollapsedRenderer` are boxed closures**: Go's bare
+    func types become `Arc<dyn Fn(&Message, &mut Spinner, &dyn
+    SessionStateReader, isize, isize) -> String + Send + Sync>`. The
+    `&mut Spinner` is required because `Spinner::view(&mut self)` mutates
+    the theme cache. `Base::collapsed_view` is an inherent `&mut self`
+    method rather than a `CollapsedViewer` trait impl — the trait takes
+    `&self` but Go's `CollapsedView` mutates the render cache, and no
+    Rust consumer of the trait exists yet.
+30. **`parse_args` returns `Result`**: Go's `ParseArgs` returns the zero
+    value of `T` alongside the error; Rust's `Result` only carries `T`
+    on success. Callers check the error first, so behaviour matches.
+    Ported test structs need `#[serde(default)]` fields (Go structs
+    tolerate missing fields via zero values).
+31. **`format_tool_result` JSON round-trip**: Go unmarshals into
+    `map[string]any` and re-marshals with sorted keys and 2-space
+    indent; workspace `serde_json` uses `preserve_order` and does not
+    HTML-escape, so the port sorts keys recursively and escapes
+    `<`/`>`/`&` as `\u003c`/`\u003e`/`\u0026` to match `encoding/json`.
+    Go's `float64` round-trip can re-render exotic numbers differently
+    than serde_json's number preservation.
+32. **`render_tool` shared tail factored out**: Go duplicates the
+    args/result/warning tail in the friendly-header and normal branches;
+    the Rust port factors it out (`render_friendly_header` returns
+    `Option<String>` in place of Go's `(string, bool)`). Go's
+    `TrimSuffix(rendered, "\n")` removes ONE trailing newline →
+    `strip_suffix('\n')`, not `trim_end_matches`.
+33. **`rune_width` fast path**: Go optimizes ASCII/control/Latin ranges
+    before falling back to `displaywidth`; the Rust port mirrors it with
+    `unicode_width::UnicodeWidthChar` (dep already present). For a lone
+    rune the per-character width equals Go's grapheme measurement.
+34. **`ThinkingDescription` overflow**: Go's `ParseInt` ignores the error
+    and leaves `n` at the clamped maximum on ERANGE; Rust's
+    `parse().unwrap_or(0)` yields 0. Only reachable with a >18-digit
+    numeric label (no test coverage either side).
 
 ## Verification against Go
 
@@ -482,6 +533,47 @@ Go source: `pkg/tui/components/spinner` (`spinner_test.go`,
 | TestFixedSpinnerDotsKeepExplicitStyleAcrossThemeChanges | test_fixed_spinner_dots_keep_explicit_style_across_theme_changes | P |
 | BenchmarkSpinner_ModeSpinnerOnly / BenchmarkSpinner_ModeBoth | — | S (benchmarks; no Rust counterpart harness this wave) |
 
+### components/toolcommon (`src/components/toolcommon/tests/`, 28 tests)
+
+Go source: `pkg/tui/components/toolcommon` (`base_test.go`,
+`common_test.go`, `effort_gauge_test.go`, `hyperlink_test.go`,
+`pluralize_test.go`, `thinking_test.go`, `tokencount_test.go`,
+`truncate_test.go`). The
+`TruncateText` table lives in `common_test.go` (ported in
+`tests/common.rs`); `tests/truncate.rs` covers `TruncateTextLeft` only.
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestBaseRunningTimeFooter | test_base_running_time_footer | P |
+| TestHiddenToolProgressUsesNeutralIcon | test_hidden_tool_progress_uses_neutral_icon | P |
+| TestWithRunningTime | test_with_running_time | P |
+| TestTryFixPartialJSON | test_try_fix_partial_json | P |
+| TestExtractFieldKeepsLastValueWhenFragmentCannotParse | test_extract_field_keeps_last_value_when_fragment_cannot_parse | P |
+| TestStableExtractorKeepsLastNonEmptyValue | test_stable_extractor_keeps_last_non_empty_value | P |
+| TestParsePartialArgs | test_parse_partial_args | P |
+| TestWrapLines | test_wrap_lines | P |
+| TestWrapLinesWords | test_wrap_lines_words | P |
+| TestTruncateText | test_truncate_text | P |
+| TestRuneWidth | test_rune_width | P |
+| TestFormatDuration | test_format_duration | P |
+| TestLongRunningWarning | test_long_running_warning | P |
+| TestFindURLRuneSpans | test_find_url_rune_spans | P |
+| TestWrapTextWithIndentHyperlinksWrappedURL | test_wrap_text_with_indent_hyperlinks_wrapped_url | P |
+| TestWrapTextWithIndentWrappedFetchArgs | test_wrap_text_with_indent_wrapped_fetch_args | P |
+| TestWrapTextWithIndentNoWrapNoHyperlinks | test_wrap_text_with_indent_no_wrap_no_hyperlinks | P |
+| TestPluralize | test_pluralize | P |
+| TestThinkingDescription | test_thinking_description | P |
+| TestFormatCostUSD | test_format_cost_usd | P |
+| TestTruncateTextLeft | test_truncate_text_left | P |
+| TestTruncateTextLeft_NeverExceedsWidth | test_truncate_text_left_never_exceeds_width | P |
+| TestTruncateTextLeft_PreservesANSI | test_truncate_text_left_preserves_ansi | P |
+| BenchmarkWrapLines / BenchmarkTruncateText / BenchmarkRuneWidth | — | S (benchmarks; no Rust counterpart harness this wave) |
+| TestEffortGaugeLosslessMapping | test_effort_gauge_lossless_mapping | P |
+| TestEffortGaugeConstantWidth | test_effort_gauge_constant_width | P |
+| TestEffortGaugeEmpty | test_effort_gauge_empty | P |
+| TestThinkingMarker | test_thinking_marker | P |
+| TestThinkingGaugeValue | test_thinking_gauge_value | P |
+
 ## Deferred (next round / later waves)
 
 `scrollbar`, `scrollview`, `statusbar`,
@@ -493,15 +585,20 @@ decoding (keypad/mouse escape sequences → `Key` codes), `tea.Every`,
 
 ## Validation status
 
-- `cargo test -p ruagent-tui`: 401 passed (spinner 6, service 5,
-  animation 37, tea 36, bubbles 12, types 12, streamcontent 5, image 1,
-  ansi + lipgloss gap-fill tests 2; rest as before).
-  `cargo test -p ruagent-support --lib mermaid`: 15 passed.
+- `cargo test -p ruagent-tui`: 429 tests, all passing (a parallel-load
+  run once showed the 2 pre-existing timing-flaky
+  `styles::tests::theme_watcher::{concurrent_runs,run_file_changes}`
+  failures; they pass in isolation and re-runs). Suite breakdown:
+  toolcommon 28,
+  spinner 6, service 5, animation 37, tea 36, bubbles 12, types 12,
+  streamcontent 5, image 1, ansi + lipgloss gap-fill tests 2; rest as
+  before. `cargo test -p ruagent-support --lib mermaid`: 15 passed.
   (`styles::tests::theme_watcher::*` and
   `components::markdown::tests::fast_renderer_a::hash_like_paragraphs_terminate`
   are timing-flaky under parallel load; pre-existing, pass in isolation.)
 - `cargo clippy -p ruagent-tui --all-targets --no-deps -- -D warnings`:
-  clean (exit 0), including `spinner`/`service`/`animation`. No warnings in
-  `tea`/`bubbles`/`types`/`streamcontent`/`image` (remaining crate warnings
-  are pre-existing, in `ansi`, `components`, `lipgloss`, `styles`).
+  clean (exit 0), including `toolcommon`/`spinner`/`service`/`animation`.
+  No warnings in `tea`/`bubbles`/`types`/`streamcontent`/`image`
+  (remaining crate warnings are pre-existing, in `ansi`, `components`,
+  `lipgloss`, `styles`).
 - Build is warning-free.
