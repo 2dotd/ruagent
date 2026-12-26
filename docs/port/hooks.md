@@ -73,53 +73,55 @@ default features and with `--no-default-features`.
 
 ## Test ledger
 
-Status: P = ported, A = adapted, S = skipped. Rust paths are relative to `crates/hooks/src`.
+Status: `ported` / `adapted` / `skipped` — literal words (parity.py counts only
+`ported`/`adapted` as covered; `skipped` rows keep the gap visible). Rust paths are
+relative to `crates/hooks/src`.
 
 ### pkg/hooks
 
 | Go test | Rust test | Status |
 |---|---|---|
-| hooks_test.go: TestHookGetTimeout, TestConfigIsEmpty, TestInputToJSON, TestOutputShouldContinue, TestOutputIsBlocked, TestNewExecutor, TestExecutorNilConfig, TestCompiledMatcherMatchTool | `tests::hooks_test::{hook_get_timeout, config_is_empty, input_to_json, output_should_continue, output_is_blocked, new_executor, executor_nil_config, compiled_matcher_match_tool}` | P |
-| hooks_test.go: TestExecutePreToolUse{WithEchoCommand,BlockingExitCode,NoMatchingHooks,WithJSONOutput,FailsClosedOnNonzeroExit}, TestExecute{PostToolUse,SessionStart,SessionEnd,OnUserInput,Stop,Notification} | same names in snake_case | P |
-| hooks_test.go: TestExecuteStopReceivesResponseContent, TestExecuteNotificationReceivesLevel | `execute_stop_receives_response_content`, `execute_notification_receives_level` | P (return early without jq on unix) |
-| hooks_test.go: TestExecuteHooksWithContextCancellation, TestExecutePostToolUseDoesNotFailClosedOnError | same | A: parent cancelled by a task after 100ms instead of `WithTimeout` |
-| hooks_test.go: TestPlainStdoutBecomesAdditionalContext, TestExecuteBeforeCompaction{AllowedByDefault,BlocksWithExitCode2,SurfacesSummary}, TestExecuteAfterCompactionIsObservational, TestInputCompactionFieldsSerialize | same | P |
-| hooks_test.go: TestExecuteBeforeCompactionFirstSummaryWins | same | P (asserts "first": aggregation is in config order) |
-| aggregate_test.go (6 tests) | `tests::aggregate_test::*` | P |
-| builtin_test.go: TestRegisterBuiltinValidation | `register_builtin_validation` | A: nil-function case not representable |
-| builtin_test.go: 8 remaining tests | `tests::builtin_test::*` | P |
-| contracts_test.go: TestEventContractsMatchConfigurationAndSchema | `event_contracts_match_configuration_and_schema` | A: fills every event via `add_hooks` instead of reflection; reads `../docker-agent/agent-schema.json`, skips if absent |
-| contracts_test.go: TestStrictOutputContractCapabilities, TestEventContractsDoNotSurfaceUnusedContext | same | P |
-| contract_widening_test.go (10 tests) | `tests::contract_widening_test::*` | P |
-| dedup_test.go: TestHookIdentityIncludesEveryField | same | A: exhaustive destructure replaces reflection |
-| dedup_test.go: 6 remaining tests | `tests::dedup_test::*` | P |
-| dispatch_test.go: TestExecutorHasIsGeneric | `executor_has_is_generic` | P |
-| failure_test.go: TestHookFailurePolicyMatrix, TestStrictHookOutputProtocol, TestStrictHookRejectsWrongEventAndUnsupportedOutput, TestUnsupportedBlockOutputsWarn, TestOutputEventNameIsCompatibilityMetadata | same | P |
-| failure_test.go: TestHiddenToolInputWithholdsHookErrors | same | A: tracing capture subscriber replaces slog capture |
-| failure_test.go: TestHiddenToolInputKeepsHookTextOffTheSpan | same | A: visible-input half not ported (no hook text on spans, deviation 7) |
-| failure_test.go: TestInvalidDispatchInput | `invalid_dispatch_input` | A: nil input not representable; unknown event ported |
-| handler_test.go: TestExecutorHandlerErrorPreservesStderr | same | A: handler returns `Ok` with stderr + exit -1 (deviation 6) |
-| handler_test.go: 9 remaining tests | `tests::handler_test::*` | P |
-| evaluator_handler_test.go: TestEvaluatorHandlerRejectsMissingEvaluator, TestEvaluatorHandlerRejectsInvalidResults, TestEvaluatorHandlerForwardsOnlyToolStateAndContext, TestEvaluatorHandlerPropagatesCancellation, TestEvaluatorHookExecutorFailsClosed | same | A: Option lookup, nil result via `evaluator_outcome(None)`, error-text checks |
-| evaluator_handler_test.go: 7 remaining tests | `tests::evaluator_handler_test::*` | P |
-| model_handler_test.go: TestRegisterResponseShapeRejectsBadInput | same | A: nil shape not representable |
-| model_handler_test.go: 13 remaining tests | `tests::model_handler_test::*` | P (`TestPreToolUseDecisionShape` renamed `pre_tool_use_decision_shape_table` to avoid shadowing the imported fn) |
-| model_prompt_off_test.go: TestModelHookTemplatesDisabled | `model_hook_templates_disabled` | P (`--no-default-features`) |
-| pipeline_test.go: TestPipelineFailuresKeepPriorRewriteAndRunRemainingHooks | same | A: JSON includes `"role"` (deviation 10) |
-| pipeline_test.go: TestPipelineInvalidRewritePreservesDenyAndInput | — | S: needs an unserializable value (deviation 5) |
-| pipeline_test.go: 10 remaining tests | `tests::pipeline_test::*` | P (timing tests use paused time) |
-| prompt_file_guard_test.go (3 tests) | `tests::prompt_file_guard_test::*` | P |
-| result_meta_test.go: TestPipelineResultMetadataComposesIndependentlyOfText | same | P |
-| result_meta_null_test.go: TestParseStdoutJSONMetadataPresence | same | A: null clears to `None` (deviation 2) |
-| routing_test.go: TestRoutingEvaluatorDecision, TestToolGuardEvaluatorBehaviorUnchangedByRoutingSupport, TestIdenticalRoutingHooksDeduplicate | same | A: nil-result row via `decide`; `is_err` for exit -1; derived `PartialEq` for `sameHook` |
-| routing_test.go: 9 remaining tests | `tests::routing_test::*` | P |
-| routing_gemini_test.go: TestRoutingWithGeminiEvaluatorAcceptsRoundedProbabilities | same | A: fake Gemini-like evaluator (provider unported) |
-| skill_guard_test.go: TestContentGuardCommandRejectsAmbiguousJSON | same | A: last lenient check differs (deviation 4) |
-| skill_guard_test.go: 5 remaining tests | `tests::skill_guard_test::*` | P |
-| tool_documents_json_test.go (1 test) | `tool_documents_json_round_trip_distinguishes_nil_from_empty` | P |
-| tool_phases_test.go: TestDispatchSerializationFailureBlocksPreApprovalEvents | — | S: unreachable (deviation 5) |
-| tool_phases_test.go: 4 remaining tests | `tests::tool_phases_test::*` | P |
-| helpers_*_test.go, main_test.go | `tests::helpers` | P (helpers; no shell warm-up needed) |
+| hooks_test.go: TestHookGetTimeout, TestConfigIsEmpty, TestInputToJSON, TestOutputShouldContinue, TestOutputIsBlocked, TestNewExecutor, TestExecutorNilConfig, TestCompiledMatcherMatchTool | `tests::hooks_test::{hook_get_timeout, config_is_empty, input_to_json, output_should_continue, output_is_blocked, new_executor, executor_nil_config, compiled_matcher_match_tool}` | ported |
+| hooks_test.go: TestExecutePreToolUseWithEchoCommand, TestExecutePreToolUseBlockingExitCode, TestExecutePreToolUseNoMatchingHooks, TestExecutePreToolUseWithJSONOutput, TestExecutePreToolUseFailsClosedOnNonzeroExit, TestExecutePostToolUse, TestExecuteSessionStart, TestExecuteSessionEnd, TestExecuteOnUserInput, TestExecuteStop, TestExecuteNotification | same names in snake_case | ported |
+| hooks_test.go: TestExecuteStopReceivesResponseContent, TestExecuteNotificationReceivesLevel | `execute_stop_receives_response_content`, `execute_notification_receives_level` | ported (return early without jq on unix) |
+| hooks_test.go: TestExecuteHooksWithContextCancellation, TestExecutePostToolUseDoesNotFailClosedOnError | same | adapted: parent cancelled by a task after 100ms instead of `WithTimeout` |
+| hooks_test.go: TestPlainStdoutBecomesAdditionalContext, TestExecuteBeforeCompactionAllowedByDefault, TestExecuteBeforeCompactionBlocksWithExitCode2, TestExecuteBeforeCompactionSurfacesSummary, TestExecuteAfterCompactionIsObservational, TestInputCompactionFieldsSerialize | same | ported |
+| hooks_test.go: TestExecuteBeforeCompactionFirstSummaryWins | same | ported (asserts "first": aggregation is in config order) |
+| aggregate_test.go: TestAggregateTracksMostRestrictiveDecision, TestAggregateDecisionEmptyForNonPreToolUse, TestAggregateMergesPermissionRequestMetadata, TestAggregateIgnoresMetadataForUnrelatedEvent, TestAggregatePreToolUsePreYolo_MergesMetadata, TestAggregatePreToolUseDefault_IgnoresMetadata | `tests::aggregate_test::*` | ported |
+| builtin_test.go: TestRegisterBuiltinValidation | `register_builtin_validation` | adapted: nil-function case not representable |
+| builtin_test.go: TestExecutorDispatchesBuiltinHook, TestBuiltinHookUnknownNameIsRejected, TestBuiltinHookEmptyNameIsRejected, TestBuiltinHookHonorsWorkingDir, TestBuiltinHookWithoutWorkingDirKeepsInputCwd, TestBuiltinHookHonorsEnv, TestBuiltinHookWithoutEnvInheritsProcess, TestBuiltinHookErrorFailsClosed | `tests::builtin_test::*` | ported |
+| contracts_test.go: TestEventContractsMatchConfigurationAndSchema | `event_contracts_match_configuration_and_schema` | adapted: fills every event via `add_hooks` instead of reflection; reads `../docker-agent/agent-schema.json`, skips if absent |
+| contracts_test.go: TestStrictOutputContractCapabilities, TestEventContractsDoNotSurfaceUnusedContext | same | ported |
+| contract_widening_test.go: TestPostToolUseBlockProducesDenyResult, TestBeforeLLMCallBlockProducesDenyResult, TestPostToolUseContinueFalseProducesDenyResult, TestUserPromptSubmitBlockProducesDenyResult, TestUserSteeringMessagesSubmitBlockProducesDenyResult, TestUserFollowupSubmitBlockProducesDenyResult, TestPreCompactBlockProducesDenyResult, TestSubagentStopReceivesAgentName, TestPermissionRequestAllowProducesPermissionAllowed, TestPermissionRequestDenyProducesDenyResult | `tests::contract_widening_test::*` | ported |
+| dedup_test.go: TestHookIdentityIncludesEveryField | same | adapted: exhaustive destructure replaces reflection |
+| dedup_test.go: TestExecutorDedupsIdenticalDefinitions, TestHookIdentityCollectionsAndBoundaries, TestExecutorDedupIsPerDispatchAndKeepsFirstMatch, TestExecutorRunsDistinctCommandEnvironments, TestExecutorRunsDistinctBuiltinEnvironments, TestExecutorRunsDistinctModelHooks | `tests::dedup_test::*` | ported |
+| dispatch_test.go: TestExecutorHasIsGeneric | `executor_has_is_generic` | ported |
+| failure_test.go: TestHookFailurePolicyMatrix, TestStrictHookOutputProtocol, TestStrictHookRejectsWrongEventAndUnsupportedOutput, TestUnsupportedBlockOutputsWarn, TestOutputEventNameIsCompatibilityMetadata | same | ported |
+| failure_test.go: TestHiddenToolInputWithholdsHookErrors | same | adapted: tracing capture subscriber replaces slog capture |
+| failure_test.go: TestHiddenToolInputKeepsHookTextOffTheSpan | same | adapted: visible-input half not ported (no hook text on spans, deviation 7) |
+| failure_test.go: TestInvalidDispatchInput | `invalid_dispatch_input` | adapted: nil input not representable; unknown event ported |
+| handler_test.go: TestExecutorHandlerErrorPreservesStderr | same | adapted: handler returns `Ok` with stderr + exit -1 (deviation 6) |
+| handler_test.go: TestExecutorDispatchesToCustomHandler, TestExecutorUnregisteredTypeIsRejected, TestExecutorHandlerErrorDeniesPreToolUse, TestCommandHookUsesPerHookEnvAndWorkingDir, TestCommandHookExpandsEnvRefs, TestCommandHookDefaultsToExecutorWorkingDir, TestHookOnErrorBlockCanDenyNonFailClosedEvent, TestRegistryClone, TestRegistryClonePreservesBuiltinFactoryOverride | `tests::handler_test::*` | ported |
+| evaluator_handler_test.go: TestEvaluatorHandlerRejectsMissingEvaluator, TestEvaluatorHandlerRejectsInvalidResults, TestEvaluatorHandlerForwardsOnlyToolStateAndContext, TestEvaluatorHandlerPropagatesCancellation, TestEvaluatorHookExecutorFailsClosed | same | adapted: Option lookup, nil result via `evaluator_outcome(None)`, error-text checks |
+| evaluator_handler_test.go: TestNewEvaluatorFactoryRejectsInvalidConfig, TestNewEvaluatorFactoryRejectsMissingLookup, TestEvaluatorFactoryResolvesAgentScopeAtRun, TestEvaluatorHandlerPolicy, TestEvaluatorHandlerRejectsNonGuardInput, TestEvaluatorFactorySnapshotsPolicy, TestEvaluatorHookExecutorAllowIsAdvisory | `tests::evaluator_handler_test::*` | ported |
+| model_handler_test.go: TestRegisterResponseShapeRejectsBadInput | same | adapted: nil shape not representable |
+| model_handler_test.go: TestNewModelFactoryRejectsMissingFields, TestNewModelFactoryRejectsBadTemplate, TestNewModelFactoryRejectsUnknownSchema, TestModelHandlerRendersPromptAndForwardsContext, TestModelHandlerForwardsStructuredOutputSchema, TestModelHandlerPropagatesClientErrors, TestPreToolUseDecisionShape, TestPreToolUseDecisionShapeIsRegistered, TestLookupShapeDefault, TestRegisterResponseShapeRoundTrip, TestNilModelClientFailsAtFirstDispatch, TestPromptTemplateTruncateHelper | `tests::model_handler_test::*` | ported (`TestPreToolUseDecisionShape` renamed `pre_tool_use_decision_shape_table` to avoid shadowing the imported fn) |
+| model_prompt_off_test.go: TestModelHookTemplatesDisabled | `model_hook_templates_disabled` | ported (`--no-default-features`) |
+| pipeline_test.go: TestPipelineFailuresKeepPriorRewriteAndRunRemainingHooks | same | adapted: JSON includes `"role"` (deviation 10) |
+| pipeline_test.go: TestPipelineInvalidRewritePreservesDenyAndInput | — | skipped: needs an unserializable value (deviation 5) |
+| pipeline_test.go: TestPipelineToolInputPatchesCompose, TestPipelineMessagesCompose, TestPipelineToolResponseComposesAndPreservesEmptyRewrite, TestPipelineToolDocumentsCompose, TestPipelineToolInputEmptyPatch, TestPipelineNoRewrite, TestNonTransformEventsRemainConcurrent, TestPipelineTimeoutDoesNotCancelNextHook, TestPipelineModelJudgeSeesRewrittenInput | `tests::pipeline_test::*` | ported (timing tests use paused time) |
+| prompt_file_guard_test.go: TestPromptFileGuardProtocol, TestPromptFileGuardModel, TestPromptFileGuardTimeout | `tests::prompt_file_guard_test::*` | ported |
+| result_meta_test.go: TestPipelineResultMetadataComposesIndependentlyOfText | same | ported |
+| result_meta_null_test.go: TestParseStdoutJSONMetadataPresence | same | adapted: null clears to `None` (deviation 2) |
+| routing_test.go: TestRoutingEvaluatorDecision, TestToolGuardEvaluatorBehaviorUnchangedByRoutingSupport, TestIdenticalRoutingHooksDeduplicate | same | adapted: nil-result row via `decide`; `is_err` for exit -1; derived `PartialEq` for `sameHook` |
+| routing_test.go: TestControlEventProtocol, TestControlOutputIsStrictEvenWhenHookIsPermissive, TestTransitionRejectedOnObservationalEvents, TestConflictingTransitionsBlock, TestRoutingMetadataSurvivesAggregation, TestRoutingEvaluatorHonoursProviderProbabilityTolerance, TestRoutingEvaluatorTerminalErrorsDoNotFallBack, TestRoutingEvaluatorProjectionAndMetadata, TestRoutingEvaluatorHandlerConfiguration | `tests::routing_test::*` | ported |
+| routing_gemini_test.go: TestRoutingWithGeminiEvaluatorAcceptsRoundedProbabilities | same | adapted: fake Gemini-like evaluator (provider unported) |
+| skill_guard_test.go: TestContentGuardCommandRejectsAmbiguousJSON | same | adapted: last lenient check differs (deviation 4) |
+| skill_guard_test.go: TestSkillGuardExplicitVerdicts, TestSkillGuardModel, TestGuardDecisionOtherEvents, TestSkillGuardTimeout, TestGuardDecisionRejectsAmbiguousJSON | `tests::skill_guard_test::*` | ported |
+| tool_documents_json_test.go: TestToolDocumentsJSONRoundTripDistinguishesNilFromEmpty | `tool_documents_json_round_trip_distinguishes_nil_from_empty` | ported |
+| tool_phases_test.go: TestDispatchSerializationFailureBlocksPreApprovalEvents | — | skipped: unreachable (deviation 5) |
+| tool_phases_test.go: TestToolInputTransformComposesPatchesAndKeepsInputEventName, TestToolInputTransformFailurePolicy, TestToolGuardAggregatesMostRestrictiveVerdict, TestToolGuardFailsClosed | `tests::tool_phases_test::*` | ported |
+| helpers_*_test.go, main_test.go | `tests::helpers` | ported (helpers; no shell warm-up needed) |
 | — (new) | `tests::edge_cases_test::*` (13): command/builtin timeout, non-zero exit warn, on_error ignore/block, malformed and trailing JSON, strict plain text and unknown field, unicode stdout, builtin cancellation, unknown event, concurrent dispatches | new |
 | — (new) | `template::tests` (3), `portcullis::tests` (5) | new (`interim::tests` (3) deleted with `interim.rs`) |
 
@@ -127,31 +129,31 @@ Status: P = ported, A = adapted, S = skipped. Rust paths are relative to `crates
 
 | Go test | Rust test | Status |
 |---|---|---|
-| add_context_test.go (4), add_context_off_test.go (1) | `builtins::tests::add_context_test::*` | P; nil-input rows skipped (Rust takes `&Input`) |
-| add_date (in builtins_test.go) | `builtins_test::add_date_returns_todays_date` | P |
-| add_directory_listing_test.go (4) | `add_directory_listing_test::*` | P; nil-input call skipped |
-| add_environment_info_test.go (1) | `add_environment_info_test::environment_info_block` | P (`TestEnvironmentInfo` renamed to avoid shadowing the module fn) |
-| add_environment_info_js_test.go, limit_large_tool_results_js_test.go (2) | — | S: js/wasm only |
-| add_git_diff_test.go (4), add_git_status_test.go (3), add_recent_commits_test.go (5), git_test.go (2) | `add_git_*_test::*`, `git_test::*` | P (skip without git); nil-input calls skipped; `TestIsGitRepo` renamed `is_git_repo_cases` |
-| add_user_info_test.go (2) | `add_user_info_test::*` | A: env-derived expectations (deviation 11) |
-| bound_tool_messages_test.go (5) | `bound_tool_messages_test::*` | P |
-| builtins_test.go: Register, AddEnvironmentInfo (2), ApplyAgentDefaults (5), TransformPipelineRedactsBeforeSpillingLargeOutput | `builtins_test::*` | P |
-| builtins_test.go: AddPromptFiles (6) | `builtins_test::add_prompt_files_*` | P: real `platform_ext::promptfiles` (deviation 8); the `FsPromptFiles` stand-in and `Options::with_prompt_files` are gone |
-| builtins_test.go: LimitLargeToolResults (13) | `builtins_test::limit_large_tool_results_*` | A: unique session IDs instead of `TMPDIR` override |
-| builtins_test.go: RegisterSnapshot (2), SnapshotControllerAutoInject (2) | `builtins_test::*` | A: fake `SnapshotManager` |
-| dedup_test.go (1) | `dedup_test::agent_defaults_deduplicate_identical_hooks` | P |
-| http_post_test.go (6) | `http_post_test::*` | P (wiremock, loopback `ReqwestDoer`) |
-| keep_awake_test.go (3) | `keep_awake_test::*` | P (`ErrorIs` → message check) |
-| limit_large_tool_results_other_test.go (2) | `limit_large_tool_results_other_test::*` | A: spill failure via a file at the spill dir |
-| max_iterations_test.go (3) | `max_iterations_test::*` | P |
-| redact_meta_test.go: TestRedactSecretsResultMetadata | `redact_meta_test::redact_secrets_result_metadata`, `redact_secrets_result_metadata_before_llm_call` | P: both legs (tool_response_transform and before_llm_call; the before_llm_call leg was skipped until core grew `Message.tool_result_meta`); meta is hand-built JSON of the `filesystem.NewEditFileMeta` shape (not ported) |
-| redact_meta_test.go: TestRedactSecretsUnserializableResultMetadataFailsClosed | — | S: deviation 5 |
-| redact_secrets_hook_boundary_test.go (3) | `redact_secrets_hook_boundary_test::*` | P (real shell stdin capture) |
-| redact_secrets_test.go (22) | `redact_secrets_test::*` | P: all 22 incl. ScrubsProviderRequestContext, ScrubsCompactionRequestContext, KeepsCleanRequestContextBytes (skipped until core grew `provider_state`/`compaction`; `redact_secrets` scrubs their `request_context`) |
-| safer_shell_test.go (7) | `safer_shell_test::*` | P |
-| snapshot_test.go (3) | `snapshot_test::*` | A: fake manager/repo over real temp files; plus `snapshot_builtin_undo_with_real_shadow_git` against the real `platform_ext` manager (skips without git) |
-| transform_json_test.go (4), unload_test.go (6) | `transform_json_test::*`, `unload_test::*` | P (wiremock); nil-input rows skipped |
-| testhelpers_test.go, capture_stdin_*_test.go | `builtins::tests::support` | P (helpers) |
+| add_context_test.go: TestAddContext, TestAddContextNoop, TestAddContextTemplateErrors, TestAddContextDispatch; add_context_off_test.go: TestAddContextHookTemplatesDisabled | `builtins::tests::add_context_test::*` | ported; nil-input rows skipped (Rust takes `&Input`) |
+| add_date (builtins_test.go): TestAddDateReturnsTodaysDate | `builtins_test::add_date_returns_todays_date` | ported |
+| add_directory_listing_test.go: TestAddDirectoryListingIncludesFilesAndDirs, TestAddDirectoryListingTruncatesLongList, TestAddDirectoryListingEmptyOrNoCwdIsNoop, TestAddDirectoryListingUnreadableDirIsNoop | `add_directory_listing_test::*` | ported; nil-input call skipped |
+| add_environment_info_test.go: TestEnvironmentInfo | `add_environment_info_test::environment_info_block` | ported (`TestEnvironmentInfo` renamed to avoid shadowing the module fn) |
+| add_environment_info_js_test.go (js/wasm build tag; same `TestEnvironmentInfo` entry point as above), limit_large_tool_results_js_test.go: TestLimitLargeToolResultsBrowserBoundsMCPResponse, TestLimitLargeToolResultsBrowserSessionEndIsNoop | — | skipped: js/wasm only |
+| add_git_diff_test.go: TestAddGitDiffStatModeShowsTouchedFile, TestAddGitDiffFullModeShowsHunks, TestAddGitDiffCleanTreeIsNoop, TestAddGitDiffNoCwdOrNotARepoIsNoop; add_git_status_test.go: TestAddGitStatusReportsUntrackedFiles, TestAddGitStatusNoCwdIsNoop, TestAddGitStatusNotARepoIsNoop; add_recent_commits_test.go: TestAddRecentCommitsListsHistory, TestAddRecentCommitsHonorsLimitArg, TestAddRecentCommitsInvalidLimitFallsBack, TestAddRecentCommitsEmptyRepoIsNoop, TestAddRecentCommitsNoCwdOrNotARepoIsNoop; git_test.go: TestGitOutputUsesHookEnv, TestIsGitRepo | `add_git_*_test::*`, `git_test::*` | ported (skip without git); nil-input calls skipped; `TestIsGitRepo` renamed `is_git_repo_cases` |
+| add_user_info_test.go: TestAddUserInfoEmitsHostAndUser, TestAddUserInfoIgnoresInputCwd | `add_user_info_test::*` | adapted: env-derived expectations (deviation 11) |
+| bound_tool_messages_test.go: TestBoundToolResultAllowList, TestBoundToolMessagesPreservesHistoryAndPairing, TestBoundToolMessagesRequiresMatchingSavedDefinition, TestBoundToolMessagesReadFileHeadAndEmptyID, TestBoundToolResultBoundaries | `bound_tool_messages_test::*` | ported |
+| builtins_test.go: TestRegisterInstallsAllBuiltins, TestAddEnvironmentInfoUsesInputCwd, TestAddEnvironmentInfoNoCwdIsNoop, TestApplyAgentDefaultsAlwaysInjectsLargeResultLimiter, TestApplyAgentDefaultsPromptFilesDepth, TestApplyAgentDefaultsInjectsExpectedEvents, TestApplyAgentDefaultsAppendsToUserHooks, TestApplyAgentDefaultsOrdersTransformsAroundRedaction, TestTransformPipelineRedactsBeforeSpillingLargeOutput | `builtins_test::*` | ported |
+| builtins_test.go: TestAddPromptFilesReadsFromCwd, TestAddPromptFilesListsNestedFiles, TestAddPromptFilesDepthArgIsNotAFilename, TestAddPromptFilesUnusableDepthIsIgnored, TestAddPromptFilesMissingFileIsTolerated, TestAddPromptFilesNoArgsIsNoop | `builtins_test::add_prompt_files_*` | ported: real `platform_ext::promptfiles` (deviation 8); the `FsPromptFiles` stand-in and `Options::with_prompt_files` are gone |
+| builtins_test.go: TestLimitLargeToolResultsStoresFullOutputAndReturnsTailNotice, TestLimitLargeToolResultsPreservesUTF8Tail, TestLimitLargeToolResultsCleansSessionTempDir, TestLimitLargeToolResultsNoopsForInternalCategory, TestLimitLargeToolResultsCapsExternalToolCategories, TestLimitLargeToolResultsTriggersOnLineCount, TestLimitLargeToolResultsNoopsForSmallOutput, TestLimitLargeToolResultsReadFileKeepsHeadWithRangedReadNotice, TestLimitLargeToolResultsReadFileContinuationRespectsRequestedStartLine, TestLimitLargeToolResultsReadFileSingleLongLineDoesNotSuggestLoopingRead, TestLimitLargeToolResultsReadFileHeadPreservesUTF8, TestLimitLargeToolResultsShellKeepsTail, TestLimitLargeToolResultsMCPReadFileKeepsTail | `builtins_test::limit_large_tool_results_*` | adapted: unique session IDs instead of `TMPDIR` override |
+| builtins_test.go: TestRegisterSnapshotInstallsBuiltin, TestRegisterSnapshotDisabledStillExposesController, TestSnapshotControllerAutoInjectWiresFourEvents, TestSnapshotControllerAutoInjectDisabledIsNoop | `builtins_test::*` | adapted: fake `SnapshotManager` |
+| dedup_test.go: TestAgentDefaultsDeduplicateIdenticalHooks | `dedup_test::agent_defaults_deduplicate_identical_hooks` | ported |
+| http_post_test.go: TestHTTPPostSendsBodyToURL, TestHTTPPostEmptyBodyIsAllowed, TestHTTPPostNoOpWithoutURL, TestHTTPPostSwallowsErrors, TestHTTPPostRejectsNonHTTPSchemes, TestHTTPPostHonoursContextCancellation | `http_post_test::*` | ported (wiremock, loopback `ReqwestDoer`) |
+| keep_awake_test.go: TestKeepAwakeLifecycle, TestKeepAwakeFailure, TestKeepAwakeRegistration | `keep_awake_test::*` | ported (`ErrorIs` → message check) |
+| limit_large_tool_results_other_test.go: TestLimitLargeToolResultsSpillFailure, TestLimitLargeToolResultsBackgroundStatusAndFullLog | `limit_large_tool_results_other_test::*` | adapted: spill failure via a file at the spill dir |
+| max_iterations_test.go: TestMaxIterationsTripsAfterLimit, TestMaxIterationsNoOpWithoutValidLimit, TestMaxIterationsIgnoresIncompleteInput | `max_iterations_test::*` | ported |
+| redact_meta_test.go: TestRedactSecretsResultMetadata | `redact_meta_test::redact_secrets_result_metadata`, `redact_secrets_result_metadata_before_llm_call` | ported: both legs (tool_response_transform and before_llm_call; the before_llm_call leg was skipped until core grew `Message.tool_result_meta`); meta is hand-built JSON of the `filesystem.NewEditFileMeta` shape (not ported) |
+| redact_meta_test.go: TestRedactSecretsUnserializableResultMetadataFailsClosed | — | skipped: deviation 5 |
+| redact_secrets_hook_boundary_test.go: TestConfiguredCommandHookReceivesRedactedToolDocuments, TestFinalRedactionPassSurvivesExplicitRedactorEntry, TestExplicitRedactorCopyingLeadingPassNameRunsInPlace | `redact_secrets_hook_boundary_test::*` | ported (real shell stdin capture) |
+| redact_secrets_test.go: TestRedactSecretsScrubsTopLevelStringValue, TestRedactSecretsReturnsNilWhenNothingChanged, TestRedactSecretsHandlesNilAndEmptyInputs, TestRedactSecretsWalksNestedStructures, TestRedactSecretsIsRegistered, TestApplyAgentDefaultsInjectsRedactSecrets, TestRedactSecretsScrubsOutgoingMessages, TestRedactSecretsBeforeLLMCallNoOpOnCleanMessages, TestRedactSecretsBeforeLLMCallScrubsToolCallArguments, TestRedactSecretsScrubsToolOutput, TestRedactSecretsToolOutputNoOpOnCleanResponse, TestRedactSecretsToolOutputIgnoresNonStringResponse, TestRedactSecretsScrubsToolDocuments, TestRedactSecretsScrubsToolDocumentStringFields, TestRedactSecretsToolDocumentsNoOpOnCleanAttachments, TestRedactSecretsLenientOnUnsupportedEvent, TestRedactSecretsToolInputTransformEndToEnd, TestRedactSecretsBeforeLLMCallScrubsProviderRequestContext, TestRedactSecretsBeforeLLMCallScrubsCompactionRequestContext, TestRedactSecretsBeforeLLMCallKeepsCleanRequestContextBytes, TestRedactSecretsBeforeLLMCallScrubsDocumentsWithoutMutatingHistory, TestRedactSecretsCleanAndBinaryDocuments | `redact_secrets_test::*` | ported: all 22 incl. ScrubsProviderRequestContext, ScrubsCompactionRequestContext, KeepsCleanRequestContextBytes (skipped until core grew `provider_state`/`compaction`; `redact_secrets` scrubs their `request_context`) |
+| safer_shell_test.go: TestSaferShell_LabelsWithoutVerdict, TestSaferShell_AcceptsCommandAliasKey, TestSaferShell_LabelsBackgroundJobCommand, TestSaferShell_NoOpForNonShellTool, TestSaferShell_NoOpUnderWrongEvent, TestSaferShell_NilInputIsNoOp, TestSaferShell_MissingCommandLabelsUnknown | `safer_shell_test::*` | ported |
+| snapshot_test.go: TestSnapshotBuiltinUndoSurvivesStreamEnd, TestSnapshotBuiltinListAndReset, TestSnapshotBuiltinResetKeepBeyondHistoryIsNoop | `snapshot_test::*` | adapted: fake manager/repo over real temp files; plus `snapshot_builtin_undo_with_real_shadow_git` against the real `platform_ext` manager (skips without git) |
+| transform_json_test.go: TestTransformJSON, TestTransformJSONErrors, TestTransformJSONNoop, TestTransformJSONPipeline; unload_test.go: TestUnloadBuiltin_Registered, TestUnload_PostsToDefaultEndpoint, TestUnload_HonoursOverrideUnloadAPI, TestUnload_FiltersPerElement, TestUnload_NoOpInputs, TestUnload_SwallowsServerErrors | `transform_json_test::*`, `unload_test::*` | ported (wiremock); nil-input rows skipped |
+| testhelpers_test.go, capture_stdin_*_test.go | `builtins::tests::support` | ported (helpers) |
 
 ## Follow-ups for other owners
 

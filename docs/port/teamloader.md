@@ -112,87 +112,88 @@ Owner: qw-a1 (herdr `qw-a1`).
 
 ## Test ledger
 
-Status: P = ported, A = adapted (see note), D = deferred (blocked).
-Rust tests live beside the code (`#[cfg(test)]` modules).
+Status: `ported` / `adapted` (see note) / `deferred` (blocked) — literal words;
+parity.py counts only `ported`/`adapted` as covered. Rust tests live beside the
+code (`#[cfg(test)]` modules).
 
 | Go test (file) | Rust test | Status |
 |---|---|---|
-| `diff_test.go` `TestDiffToolsets_NoChanges` | `diff::tests::diff_toolsets_no_changes` | P |
-| `TestDiffToolsets_Added` | `diff_toolsets_added` | P |
-| `TestDiffToolsets_Removed` | `diff_toolsets_removed` | P |
-| `TestDiffToolsets_Changed` | `diff_toolsets_changed` | P |
-| `TestDiffToolsets_PreservesOrder` | `diff_toolsets_preserves_order` | P |
-| `TestToolsetIdentity_NamedFirst` | `toolset_identity_named_first` | P |
-| `TestToolsetIdentity_RefCommandRemoteFallback` | `toolset_identity_ref_command_remote_fallback` | P |
-| `TestToolsetSignature_StableAcrossEqualValues` | `toolset_signature_stable_across_equal_values` | P |
-| `TestToolsetSignature_DifferentForDifferentValues` | `toolset_signature_different_for_different_values` | P |
-| `expander_test.go` `TestEnvExpander` | `expander::tests::env_expander` | P |
-| `TestEnvExpanderMap` | `env_expander_map` | P |
-| `filter_test.go` `TestWithToolsFilter_NilToolNames` | `filter::tests::with_tools_filter_nil_tool_names` | P |
-| `TestWithToolsFilter_EmptyNames` | `with_tools_filter_empty_names` | P |
-| `TestWithToolsFilter_PickOne` | `with_tools_filter_pick_one` | P |
-| `TestWithToolsFilter_PickAll` | `with_tools_filter_pick_all` | P |
-| `TestWithToolsFilter_NoMatch` | `with_tools_filter_no_match` | P |
-| `TestWithToolsFilter_ErrorFromInner` | `with_tools_filter_error_from_inner` | A (asserts message text; core::Error has no ErrorIs) |
-| `TestWithToolsFilter_CaseSensitive` | `with_tools_filter_case_sensitive` | P |
-| `TestWithToolsFilter_InstructablePassthrough` | `with_tools_filter_instructable_passthrough` | P |
-| `TestWithToolsFilter_NonInstructableInner` | `with_tools_filter_non_instructable_inner` | P |
-| `TestWithNoToolsFilter_HidesAllTools` | `with_no_tools_filter_hides_all_tools` | P |
-| `TestWithNoToolsFilter_PreservesInstructions` | `with_no_tools_filter_preserves_instructions` | P |
-| `TestWithNoToolsFilter_NonInstructableInner` | `with_no_tools_filter_non_instructable_inner` | P |
-| (extra) exclude filter | `with_tools_exclude_filter_drops_listed`, `…_empty_names_returns_inner` | A (Go has no exclude test; wrapper ported for parity) |
-| (extra) unwrap/capability reachability | `filters_unwrap_to_inner`, `instructable_capability_reachable_through_wrapper` | A |
-| `readonly_test.go` `TestWithReadOnlyFilter_Disabled` | `readonly::tests::with_read_only_filter_disabled` | P |
-| `TestWithReadOnlyFilter_KeepsOnlyReadOnly` | `…_keeps_only_read_only` | P |
-| `TestWithReadOnlyFilter_NoReadOnlyTools` | `…_no_read_only_tools` | P |
-| `TestWithReadOnlyFilter_InstructablePassthrough` | `…_instructable_passthrough` | P |
-| `instructions_test.go` `TestWithEmptyInstructions` | `instructions::tests::with_empty_instructions` | P |
-| `TestWithInstructions_replace` | `with_instructions_replace` | P |
-| `TestWithInstructions_add` | `with_instructions_add` | P |
-| `model_override_test.go` `TestWithModelOverride_Empty` | `model_override::tests::with_model_override_empty` | P |
-| `TestWithModelOverride_SetsModelOnTools` | `…_sets_model_on_tools` | P |
-| `TestWithModelOverride_DoesNotMutateOriginal` | `…_does_not_mutate_original` | P |
-| `TestWithModelOverride_Unwrap` | `…_unwrap` | P |
-| `TestWithModelOverride_Instructions` | `…_instructions` | P |
-| `registry_test.go` `testToolsetRegistry` + `TestCreateShellTool` | `registry::tests::create_tool_shell_real_creator` | A (Go's helper wires 5 real creators — shell/background_jobs/mcp/fetch/lsp; only shell is ported in `ruagent-tools` so far, so the test registers shell via a test-local adapter mirroring Go `shell.Creator` (`builtin/shell/creator.go:15`) until the tools agent lands the production creator API. Fake-creator tests below cover registry semantics meanwhile) |
-| `TestCreateBackgroundJobsTool` | — | D (`backgroundjobs` in `ruagent-tools` is name-constants only; needs its `CreateToolSet` port) |
-| `TestCreateMCPTool_CommandNotFound_CreatesToolsetAnyway` | — | D (needs `ruagent-mcp` creator API) |
-| `TestCreateMCPTool_BareCommandNotFound_CreatesToolsetAnyway` | — | D (same) |
-| `TestCreateMCPTool_WorkingDir_ReachesSubprocess` | — | D (same) |
-| `TestCreateMCPTool_RelativeWorkingDir_ResolvedAgainstAgentDir` | — | D (same) |
-| `TestCreateMCPTool_NonexistentWorkingDir_ReturnsError` | — | D (same) |
-| `TestCreateLSPTool_WorkingDir_ReachesHandler` | — | D (needs lsp creator) |
-| `TestCreateMCPTool_RefRemote_WorkingDir_ReturnsError` | — | D (needs mcp + test catalog) |
-| `TestCreateMCPTool_RefRemote_NoWorkingDir_Succeeds` | — | D (same) |
-| (extra) registry semantics | `registry::tests::{create_tool_unknown_type, create_tool_wraps_with_name, create_tool_falls_back_to_type_as_name, has_reports_registered_types, default_registry_is_empty, creator_adapter_ignores_arguments, creator_from_toolset_adapter_passes_declaration}` | A |
-| `cache_test.go` `TestBuildAgentCache_pathTraversalRejected` | `cache::tests::build_agent_cache_path_traversal_rejected` | P |
-| `TestBuildAgentCache_disabled` (nil + disabled) | `cache::tests::build_agent_cache_disabled` | P |
-| `TestBuildAgentCache_inMemory` | `cache::tests::build_agent_cache_in_memory` | P |
-| `TestBuildAgentCache_relativePath` | `cache::tests::build_agent_cache_relative_path` | A (also asserts the file is actually persisted, per the Go comment's intent) |
-| `TestBuildAgentCache_absolutePath` | `cache::tests::build_agent_cache_absolute_path` | P |
-| (extra) `resolveCachePath` cases | `cache::tests::resolve_cache_path_*` (9 tests: empty/absolute/relative/dot-segments/parent-clean/traversal/deep-traversal/parent-itself/sibling-prefix) | A (Go only tests traversal via buildAgentCache; full path-resolution semantics covered directly) |
+| `diff_test.go` `TestDiffToolsets_NoChanges` | `diff::tests::diff_toolsets_no_changes` | ported |
+| `TestDiffToolsets_Added` | `diff_toolsets_added` | ported |
+| `TestDiffToolsets_Removed` | `diff_toolsets_removed` | ported |
+| `TestDiffToolsets_Changed` | `diff_toolsets_changed` | ported |
+| `TestDiffToolsets_PreservesOrder` | `diff_toolsets_preserves_order` | ported |
+| `TestToolsetIdentity_NamedFirst` | `toolset_identity_named_first` | ported |
+| `TestToolsetIdentity_RefCommandRemoteFallback` | `toolset_identity_ref_command_remote_fallback` | ported |
+| `TestToolsetSignature_StableAcrossEqualValues` | `toolset_signature_stable_across_equal_values` | ported |
+| `TestToolsetSignature_DifferentForDifferentValues` | `toolset_signature_different_for_different_values` | ported |
+| `expander_test.go` `TestEnvExpander` | `expander::tests::env_expander` | ported |
+| `TestEnvExpanderMap` | `env_expander_map` | ported |
+| `filter_test.go` `TestWithToolsFilter_NilToolNames` | `filter::tests::with_tools_filter_nil_tool_names` | ported |
+| `TestWithToolsFilter_EmptyNames` | `with_tools_filter_empty_names` | ported |
+| `TestWithToolsFilter_PickOne` | `with_tools_filter_pick_one` | ported |
+| `TestWithToolsFilter_PickAll` | `with_tools_filter_pick_all` | ported |
+| `TestWithToolsFilter_NoMatch` | `with_tools_filter_no_match` | ported |
+| `TestWithToolsFilter_ErrorFromInner` | `with_tools_filter_error_from_inner` | adapted (asserts message text; core::Error has no ErrorIs) |
+| `TestWithToolsFilter_CaseSensitive` | `with_tools_filter_case_sensitive` | ported |
+| `TestWithToolsFilter_InstructablePassthrough` | `with_tools_filter_instructable_passthrough` | ported |
+| `TestWithToolsFilter_NonInstructableInner` | `with_tools_filter_non_instructable_inner` | ported |
+| `TestWithNoToolsFilter_HidesAllTools` | `with_no_tools_filter_hides_all_tools` | ported |
+| `TestWithNoToolsFilter_PreservesInstructions` | `with_no_tools_filter_preserves_instructions` | ported |
+| `TestWithNoToolsFilter_NonInstructableInner` | `with_no_tools_filter_non_instructable_inner` | ported |
+| (extra) exclude filter | `with_tools_exclude_filter_drops_listed`, `…_empty_names_returns_inner` | adapted (Go has no exclude test; wrapper ported for parity) |
+| (extra) unwrap/capability reachability | `filters_unwrap_to_inner`, `instructable_capability_reachable_through_wrapper` | adapted |
+| `readonly_test.go` `TestWithReadOnlyFilter_Disabled` | `readonly::tests::with_read_only_filter_disabled` | ported |
+| `TestWithReadOnlyFilter_KeepsOnlyReadOnly` | `…_keeps_only_read_only` | ported |
+| `TestWithReadOnlyFilter_NoReadOnlyTools` | `…_no_read_only_tools` | ported |
+| `TestWithReadOnlyFilter_InstructablePassthrough` | `…_instructable_passthrough` | ported |
+| `instructions_test.go` `TestWithEmptyInstructions` | `instructions::tests::with_empty_instructions` | ported |
+| `TestWithInstructions_replace` | `with_instructions_replace` | ported |
+| `TestWithInstructions_add` | `with_instructions_add` | ported |
+| `model_override_test.go` `TestWithModelOverride_Empty` | `model_override::tests::with_model_override_empty` | ported |
+| `TestWithModelOverride_SetsModelOnTools` | `…_sets_model_on_tools` | ported |
+| `TestWithModelOverride_DoesNotMutateOriginal` | `…_does_not_mutate_original` | ported |
+| `TestWithModelOverride_Unwrap` | `…_unwrap` | ported |
+| `TestWithModelOverride_Instructions` | `…_instructions` | ported |
+| `registry_test.go` `testToolsetRegistry` + `TestCreateShellTool` | `registry::tests::create_tool_shell_real_creator` | adapted (Go's helper wires 5 real creators — shell/background_jobs/mcp/fetch/lsp; only shell is ported in `ruagent-tools` so far, so the test registers shell via a test-local adapter mirroring Go `shell.Creator` (`builtin/shell/creator.go:15`) until the tools agent lands the production creator API. Fake-creator tests below cover registry semantics meanwhile) |
+| `TestCreateBackgroundJobsTool` | — | deferred (`backgroundjobs` in `ruagent-tools` is name-constants only; needs its `CreateToolSet` port) |
+| `TestCreateMCPTool_CommandNotFound_CreatesToolsetAnyway` | — | deferred (needs `ruagent-mcp` creator API) |
+| `TestCreateMCPTool_BareCommandNotFound_CreatesToolsetAnyway` | — | deferred (same) |
+| `TestCreateMCPTool_WorkingDir_ReachesSubprocess` | — | deferred (same) |
+| `TestCreateMCPTool_RelativeWorkingDir_ResolvedAgainstAgentDir` | — | deferred (same) |
+| `TestCreateMCPTool_NonexistentWorkingDir_ReturnsError` | — | deferred (same) |
+| `TestCreateLSPTool_WorkingDir_ReachesHandler` | — | deferred (needs lsp creator) |
+| `TestCreateMCPTool_RefRemote_WorkingDir_ReturnsError` | — | deferred (needs mcp + test catalog) |
+| `TestCreateMCPTool_RefRemote_NoWorkingDir_Succeeds` | — | deferred (same) |
+| (extra) registry semantics | `registry::tests::{create_tool_unknown_type, create_tool_wraps_with_name, create_tool_falls_back_to_type_as_name, has_reports_registered_types, default_registry_is_empty, creator_adapter_ignores_arguments, creator_from_toolset_adapter_passes_declaration}` | adapted |
+| `cache_test.go` `TestBuildAgentCache_pathTraversalRejected` | `cache::tests::build_agent_cache_path_traversal_rejected` | ported |
+| `TestBuildAgentCache_disabled` (nil + disabled) | `cache::tests::build_agent_cache_disabled` | ported |
+| `TestBuildAgentCache_inMemory` | `cache::tests::build_agent_cache_in_memory` | ported |
+| `TestBuildAgentCache_relativePath` | `cache::tests::build_agent_cache_relative_path` | adapted (also asserts the file is actually persisted, per the Go comment's intent) |
+| `TestBuildAgentCache_absolutePath` | `cache::tests::build_agent_cache_absolute_path` | ported |
+| (extra) `resolveCachePath` cases | `cache::tests::resolve_cache_path_*` (9 tests: empty/absolute/relative/dot-segments/parent-clean/traversal/deep-traversal/parent-itself/sibling-prefix) | adapted (Go only tests traversal via buildAgentCache; full path-resolution semantics covered directly) |
 | `skill_loading.go` (no Go test) | — | n/a (const only; a tautological `assert!` was removed as it trips `clippy::assertions_on_constants` and tests nothing) |
-| `teamloader_test.go` `TestCompactionThresholdResolution` (7 subtests, :698) | `loader::tests::compaction_*` — 7 ported subtests + 2 extra (`compaction_first_matching_model_wins`, `compaction_unknown_model_skipped`) | A (Go drives it through `Load`; the Rust tests drive `compaction_threshold_for_agent` directly since `Load` is blocked) |
-| `teamloader_test.go` Load-level threshold wiring | — | D (needs `Load`) |
-| `teamloader.go` `configNameFromSource` (:1240) — no Go test exists | `loader::tests::config_name_*` (11 tests; SHA-256 prefixes pinned, incl. `""`/`.`/`..` → `default`, dotfiles, trailing slash, collision + determinism) | A (extra edge cases) |
-| `teamloader.go` `configUsesCatalogRefs` (:1216) — no Go test exists | `loader::tests::catalog_refs_*` (6 tests: nil/empty/agent-ref/agent-no-ref/top-ref/top-no-ref) | A (extra edge cases) |
-| `teamloader.go` `loadOptions` + `With*` opts (no direct Go tests; exercised through `Load`) | `loader::tests::{load_options_default_is_go_zero_value, load_options_new_matches_go_load_defaults, load_options_default_expander_is_env_expander, with_working_dir_and_replacing_lists, with_provider_registry_none_keeps_default, with_strict_appends_features_across_calls, with_model_options_appends_across_calls, with_expander_replaces_factory, inherit_options_copies_shared_fields_only, load_result_constructs_with_empty_maps}` (10) | A (pins builder/inherit/default semantics; Load-level coverage stays D) |
-| `teamloader.go` `LoadWithConfig` front half (:271-379, exercised through `Load` in Go) | `loader::tests::prepare_*` (8: `prepare_loads_minimal_config`, `prepare_working_dir_override`, `prepare_adopts_encrypted_config_from_source`, `prepare_applies_model_overrides`, `prepare_strict_rejects_provider_missing_from_registry`, `prepare_snapshots_first_available_selectors`, `prepare_invalid_yaml_errors`, `prepare_merges_global_providers`) | A (Go drives the front half through `Load`; the Rust tests drive `prepare_config` directly with the same config shapes — strict YAML mirrors `strict_test.go` `strictYAML`, first_available mirrors `teamloader_test.go` selector tests) |
-| `strict_test.go` Load-level strict tests (7 top-level + 4 subtests) | — | D (needs full `Load`; the provider-audit slice is covered by `prepare_strict_rejects_provider_missing_from_registry`) |
-| `merge_test.go` `TestGetToolsForAgent_MergesSiblingMergeableToolsets` (2 subtests) | `loader::tests::{get_tools_for_agent_single_mergeable_used_as_is, get_tools_for_agent_mergeables_merged_into_one}` | P (Go fakes `mergeableSet`/`mergedSet`/`plainSet` + registry ported as test-local fakes with `provide_caps`; merge order, single-group-as-is and sibling identity asserted as in Go) |
-| `teamloader_test.go` `TestGetToolsForAgent_ContinuesOnCreateToolError` (:84) | `loader::tests::get_tools_for_agent_continues_on_create_tool_error` | P (Go's zero `&toolsetRegistry{}` → empty `new_toolset_registry(HashMap::new())`) |
-| `teamloader_test.go` `TestGetToolsForAgent_MultipleLSPToolsetsAreCombined` (:1137), `TestGetToolsForAgent_SingleLSPToolsetNotWrapped` (:1186) | — | D (needs the `lsp` creator — `ruagent-tools`' lsp module is name-constants only) |
-| `readonly_integration_test.go` `TestGetToolsForAgent_ToolsetReadOnly` (:27), `TestGetToolsForAgent_AgentReadOnly` (:52), `TestGetToolsForAgent_NoReadOnlyKeepsAllTools` (:80) | `loader::tests::{get_tools_for_agent_toolset_readonly, get_tools_for_agent_agent_readonly, get_tools_for_agent_no_readonly_keeps_all_tools}` | A (Go's `testToolsetRegistry` wires 5 real creators; only shell is ported → real `shell_creator`, `background_jobs` is a test-local fake mirroring the real tool's five names + read-only annotations (`backgroundjobs.go:611-641`: list/view/wait read-only, run/stop not). mcp/fetch/lsp stay D) |
-| `deferred_integration_test.go` `TestDeferredToolsSurviveSlowSourceStart` (:85), `TestDeferredCatalogHonoursSourceFilters` (:172) | — | D (needs real `deferred.New()` + `toon.Wrap` + `agent.New` + `lifecycle` slow-start; `ruagent-tools`' deferred/toon are name-constants only) |
-| (adapted) defer branch of `getToolsForAgent` (:995-1013) | `loader::tests::{get_tools_for_agent_defer_all_hides_source_and_adds_aggregator, get_tools_for_agent_named_defer_excludes_tools, get_tools_for_agent_defer_needs_factory}` | A (test-local `FakeDeferred` implementing the `DeferredToolSet` seam records `add_source` and stands in for the blocked `deferred.New()`; defer_all hides the source + aggregator appended, named defer excludes, missing factory errors — mirrors the Go wiring assertions without the real package) |
-| (extra) `withToon` (:1175) branches | `loader::tests::{get_tools_for_agent_toon_needs_wrap, get_tools_for_agent_applies_toon_wrap}` | A (missing-wrap error + wrap receives inner/spec; Go covers `toon.Wrap` itself in the toon package, not here) |
-| (extra) code-mode branch (:1050-1061) | `loader::tests::{get_tools_for_agent_code_mode_needs_wrap, get_tools_for_agent_code_mode_wraps}` | A (missing-wrap error; agent flag and `GlobalCodeMode` both collapse to the single wrapped set) |
-| (extra) `wrapToolset` app-filters step (:1159-1163) | `loader::tests::get_tools_for_agent_applies_app_filters` | A (test-local `AppFilterSet` fake is the only observable for the `dyn AppFilters` downcast until the MCP toolset lands; toolset- and agent-level readonly both asserted) |
-| `skills_filter_test.go` `filterSkillsByName` tests (6: NoFilterReturnsAll, KeepsMatchingSkills, PreservesOriginalOrder, IgnoresUnknownNames, EmptyLoaded, KeepsAllDuplicateNameMatches) | `loader::tests::filter_skills_by_name_*` (6) | P (Go's nil-vs-empty include distinction collapses to one empty slice — same `len == 0` path) |
-| `skills_filter_test.go` `inlineSkills` tests (2: Conversion, Empty) | `loader::tests::inline_skills_{conversion,empty}` | P (Go returns nil for empty defs, Rust an empty vec) |
-| `skills_filter_test.go` `overrideWithInlineSkills` tests (5: NoInlineKeepsLoaded, InlineWinsOverDiscovered, DropsEveryShadowedDuplicate, DisjointNamesAreConcatenated, NoLoadedSkills) | `loader::tests::override_with_inline_skills_*` (5) | P |
-| (adapted) `forkSkillToolSets` (:1104) | `loader::tests::fork_skill_tool_sets_builds_wraps_and_warns` | A (no direct Go teamloader test — only exercised through `Load`; adapted coverage: startable-wrapped built sets via `graph::as_::<StartableToolSet>`, warnings in declaration order, non-fork / toolset-less skills skipped) |
-| `teamloader_test.go` `TestExternalDepthContext` (:1225) + external-agent depth helpers (:1313-1400) | — | D (Go `context.WithValue` has no ruagent `Context` equivalent; `loadExternalAgent` needs the full `Load` + source resolver + OCI refs) |
+| `teamloader_test.go` `TestCompactionThresholdResolution` (7 subtests, :698) | `loader::tests::compaction_*` — 7 ported subtests + 2 extra (`compaction_first_matching_model_wins`, `compaction_unknown_model_skipped`) | adapted (Go drives it through `Load`; the Rust tests drive `compaction_threshold_for_agent` directly since `Load` is blocked) |
+| `teamloader_test.go` Load-level threshold wiring | — | deferred (needs `Load`) |
+| `teamloader.go` `configNameFromSource` (:1240) — no Go test exists | `loader::tests::config_name_*` (11 tests; SHA-256 prefixes pinned, incl. `""`/`.`/`..` → `default`, dotfiles, trailing slash, collision + determinism) | adapted (extra edge cases) |
+| `teamloader.go` `configUsesCatalogRefs` (:1216) — no Go test exists | `loader::tests::catalog_refs_*` (6 tests: nil/empty/agent-ref/agent-no-ref/top-ref/top-no-ref) | adapted (extra edge cases) |
+| `teamloader.go` `loadOptions` + `With*` opts (no direct Go tests; exercised through `Load`) | `loader::tests::{load_options_default_is_go_zero_value, load_options_new_matches_go_load_defaults, load_options_default_expander_is_env_expander, with_working_dir_and_replacing_lists, with_provider_registry_none_keeps_default, with_strict_appends_features_across_calls, with_model_options_appends_across_calls, with_expander_replaces_factory, inherit_options_copies_shared_fields_only, load_result_constructs_with_empty_maps}` (10) | adapted (pins builder/inherit/default semantics; Load-level coverage stays deferred) |
+| `teamloader.go` `LoadWithConfig` front half (:271-379, exercised through `Load` in Go) | `loader::tests::prepare_*` (8: `prepare_loads_minimal_config`, `prepare_working_dir_override`, `prepare_adopts_encrypted_config_from_source`, `prepare_applies_model_overrides`, `prepare_strict_rejects_provider_missing_from_registry`, `prepare_snapshots_first_available_selectors`, `prepare_invalid_yaml_errors`, `prepare_merges_global_providers`) | adapted (Go drives the front half through `Load`; the Rust tests drive `prepare_config` directly with the same config shapes — strict YAML mirrors `strict_test.go` `strictYAML`, first_available mirrors `teamloader_test.go` selector tests) |
+| `strict_test.go`: TestLoadStrict_RejectsEverythingUnsupportedAtOnce, TestLoadStrict_PassesWhenEverythingIsEnabled, TestLoadNonStrict_UnknownToolsetIsOnlyAWarning, TestLoadStrict_ResolvesAutoModelProvider, TestLoadExternalAgent_InheritsLoaderOptions, TestLoadStrict_UnsupportedProviderWinsOverMissingCredentials, TestLoadStrict_ChecksResolvedFirstAvailable (7 top-level; up to 4 subtests each) | — | deferred (needs full `Load`; the provider-audit slice is covered by `prepare_strict_rejects_provider_missing_from_registry`) |
+| `merge_test.go` `TestGetToolsForAgent_MergesSiblingMergeableToolsets` (2 subtests) | `loader::tests::{get_tools_for_agent_single_mergeable_used_as_is, get_tools_for_agent_mergeables_merged_into_one}` | ported (Go fakes `mergeableSet`/`mergedSet`/`plainSet` + registry ported as test-local fakes with `provide_caps`; merge order, single-group-as-is and sibling identity asserted as in Go) |
+| `teamloader_test.go` `TestGetToolsForAgent_ContinuesOnCreateToolError` (:84) | `loader::tests::get_tools_for_agent_continues_on_create_tool_error` | ported (Go's zero `&toolsetRegistry{}` → empty `new_toolset_registry(HashMap::new())`) |
+| `teamloader_test.go` `TestGetToolsForAgent_MultipleLSPToolsetsAreCombined` (:1137), `TestGetToolsForAgent_SingleLSPToolsetNotWrapped` (:1186) | — | deferred (needs the `lsp` creator — `ruagent-tools`' lsp module is name-constants only) |
+| `readonly_integration_test.go` `TestGetToolsForAgent_ToolsetReadOnly` (:27), `TestGetToolsForAgent_AgentReadOnly` (:52), `TestGetToolsForAgent_NoReadOnlyKeepsAllTools` (:80) | `loader::tests::{get_tools_for_agent_toolset_readonly, get_tools_for_agent_agent_readonly, get_tools_for_agent_no_readonly_keeps_all_tools}` | adapted (Go's `testToolsetRegistry` wires 5 real creators; only shell is ported → real `shell_creator`, `background_jobs` is a test-local fake mirroring the real tool's five names + read-only annotations (`backgroundjobs.go:611-641`: list/view/wait read-only, run/stop not). mcp/fetch/lsp stay deferred) |
+| `deferred_integration_test.go` `TestDeferredToolsSurviveSlowSourceStart` (:85), `TestDeferredCatalogHonoursSourceFilters` (:172) | — | deferred (needs real `deferred.New()` + `toon.Wrap` + `agent.New` + `lifecycle` slow-start; `ruagent-tools`' deferred/toon are name-constants only) |
+| (adapted) defer branch of `getToolsForAgent` (:995-1013) | `loader::tests::{get_tools_for_agent_defer_all_hides_source_and_adds_aggregator, get_tools_for_agent_named_defer_excludes_tools, get_tools_for_agent_defer_needs_factory}` | adapted (test-local `FakeDeferred` implementing the `DeferredToolSet` seam records `add_source` and stands in for the blocked `deferred.New()`; defer_all hides the source + aggregator appended, named defer excludes, missing factory errors — mirrors the Go wiring assertions without the real package) |
+| (extra) `withToon` (:1175) branches | `loader::tests::{get_tools_for_agent_toon_needs_wrap, get_tools_for_agent_applies_toon_wrap}` | adapted (missing-wrap error + wrap receives inner/spec; Go covers `toon.Wrap` itself in the toon package, not here) |
+| (extra) code-mode branch (:1050-1061) | `loader::tests::{get_tools_for_agent_code_mode_needs_wrap, get_tools_for_agent_code_mode_wraps}` | adapted (missing-wrap error; agent flag and `GlobalCodeMode` both collapse to the single wrapped set) |
+| (extra) `wrapToolset` app-filters step (:1159-1163) | `loader::tests::get_tools_for_agent_applies_app_filters` | adapted (test-local `AppFilterSet` fake is the only observable for the `dyn AppFilters` downcast until the MCP toolset lands; toolset- and agent-level readonly both asserted) |
+| `skills_filter_test.go`: TestFilterSkillsByName_NoFilterReturnsAll, TestFilterSkillsByName_KeepsMatchingSkills, TestFilterSkillsByName_PreservesOriginalOrder, TestFilterSkillsByName_IgnoresUnknownNames, TestFilterSkillsByName_EmptyLoaded, TestFilterSkillsByName_KeepsAllDuplicateNameMatches | `loader::tests::filter_skills_by_name_*` (6) | ported (Go's nil-vs-empty include distinction collapses to one empty slice — same `len == 0` path) |
+| `skills_filter_test.go`: TestInlineSkills_Conversion, TestInlineSkills_Empty | `loader::tests::inline_skills_{conversion,empty}` | ported (Go returns nil for empty defs, Rust an empty vec) |
+| `skills_filter_test.go`: TestOverrideWithInlineSkills_NoInlineKeepsLoaded, TestOverrideWithInlineSkills_InlineWinsOverDiscovered, TestOverrideWithInlineSkills_DropsEveryShadowedDuplicate, TestOverrideWithInlineSkills_DisjointNamesAreConcatenated, TestOverrideWithInlineSkills_NoLoadedSkills | `loader::tests::override_with_inline_skills_*` (5) | ported |
+| (adapted) `forkSkillToolSets` (:1104) | `loader::tests::fork_skill_tool_sets_builds_wraps_and_warns` | adapted (no direct Go teamloader test — only exercised through `Load`; adapted coverage: startable-wrapped built sets via `graph::as_::<StartableToolSet>`, warnings in declaration order, non-fork / toolset-less skills skipped) |
+| `teamloader_test.go` `TestExternalDepthContext` (:1225) + external-agent depth helpers (:1313-1400) | — | deferred (Go `context.WithValue` has no ruagent `Context` equivalent; `loadExternalAgent` needs the full `Load` + source resolver + OCI refs) |
 
 ## Validation
 

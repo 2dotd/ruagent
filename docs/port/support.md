@@ -45,27 +45,27 @@ Rust: **44 `#[test]` fns** — 43 mapped 1:1 plus 1 extra superset spot check
 (`test_foldset_flagged`). Every Go func and subtest has a named Rust
 counterpart; no Go test is dropped.
 
-| Go test (file) | Go subtests | Rust test fn(s) |
-|---|---|---|
-| `fuzzy_test.go` `TestScore` | 26 (`t.Run(text+"/"+pattern)`) | `score_01_empty_pattern` … `score_25_rocket_emoji` (macro `score_case!`), `score_26_invalid_utf8_ab` (hand-written; raw `0xFF` byte cannot live in a `&str`) |
-| `fuzzy_test.go` `TestScoreRanksCloserMatchesHigher` | — | `test_score_ranks_closer_matches_higher` |
-| `parity_test.go` `TestScoreParityWithUpstream` (4000 cases) | — | `test_golden_parity_score` |
-| `fzfalgo/normalize_test.go` `TestNormalizedKeysAreFlagged` | — | `test_normalized_keys_are_flagged` |
-| `fzfalgo/normalize_test.go` `TestMayFoldToASCIIIsSuperset` | — | `test_may_fold_to_ascii_is_superset` |
-| `fzfalgo/normalize_test.go` `TestNormalizeRune` | — | `test_normalize_rune` |
-| `fzfalgo/algo_parity_test.go` `TestFuzzyMatchV2ParityWithUpstream` | `"uninitialized"` | `test_golden_uninitialized` |
-| ↳ | `"default"` | `test_golden_default` |
-| ↳ | `"path"` | `test_golden_path` |
-| ↳ | `"history"` | `test_golden_history` |
-| ↳ (inside the scheme subtests) `require.True(Init(scheme))` ×3 | — | `test_init_schemes` (+ `expect()` in each replay) |
-| ↳ (after the subtests) `require.False(Init("bogus"))` | — | `test_init_bogus` |
-| `fzfutil/chars_test.go` `TestToCharsASCII` | — | `test_to_chars_ascii` |
-| `fzfutil/chars_test.go` `TestToCharsUnicode` | — | `test_to_chars_unicode` |
-| `fzfutil/chars_test.go` `TestToCharsNoFold` | — | `test_to_chars_no_fold` |
-| `fzfutil/chars_test.go` `TestToCharsInvalidUTF8` | — | `test_to_chars_invalid_utf8` |
-| `fzfutil/chars_test.go` `TestToCharsEmpty` | — | `test_to_chars_empty` |
-| `fzfutil/chars_test.go` `TestMayFoldToASCII` | — | `test_may_fold_to_ascii` |
-| (no Go counterpart) | — | `test_foldset_flagged` (extra: `golden_foldset.json` superset spot check) |
+| Go test (file) | Go subtests | Rust test fn(s) | Status |
+|---|---|---|---|
+| `fuzzy_test.go` `TestScore` | 26 (`t.Run(text+"/"+pattern)`) | `score_01_empty_pattern` … `score_25_rocket_emoji` (macro `score_case!`), `score_26_invalid_utf8_ab` (hand-written; raw `0xFF` byte cannot live in a `&str`) | ported |
+| `fuzzy_test.go` `TestScoreRanksCloserMatchesHigher` | — | `test_score_ranks_closer_matches_higher` | ported |
+| `parity_test.go` `TestScoreParityWithUpstream` (4000 cases) | — | `test_golden_parity_score` | adapted (golden replay, deviation 5) |
+| `fzfalgo/normalize_test.go` `TestNormalizedKeysAreFlagged` | — | `test_normalized_keys_are_flagged` | ported |
+| `fzfalgo/normalize_test.go` `TestMayFoldToASCIIIsSuperset` | — | `test_may_fold_to_ascii_is_superset` | ported |
+| `fzfalgo/normalize_test.go` `TestNormalizeRune` | — | `test_normalize_rune` | ported |
+| `fzfalgo/algo_parity_test.go` `TestFuzzyMatchV2ParityWithUpstream` | `"uninitialized"` | `test_golden_uninitialized` | adapted (golden replay, deviation 5) |
+| ↳ | `"default"` | `test_golden_default` | adapted |
+| ↳ | `"path"` | `test_golden_path` | adapted |
+| ↳ | `"history"` | `test_golden_history` | adapted |
+| ↳ (inside the scheme subtests) `require.True(Init(scheme))` ×3 | — | `test_init_schemes` (+ `expect()` in each replay) | adapted |
+| ↳ (after the subtests) `require.False(Init("bogus"))` | — | `test_init_bogus` | adapted |
+| `fzfutil/chars_test.go` `TestToCharsASCII` | — | `test_to_chars_ascii` | ported |
+| `fzfutil/chars_test.go` `TestToCharsUnicode` | — | `test_to_chars_unicode` | ported |
+| `fzfutil/chars_test.go` `TestToCharsNoFold` | — | `test_to_chars_no_fold` | ported |
+| `fzfutil/chars_test.go` `TestToCharsInvalidUTF8` | — | `test_to_chars_invalid_utf8` | ported |
+| `fzfutil/chars_test.go` `TestToCharsEmpty` | — | `test_to_chars_empty` | ported |
+| `fzfutil/chars_test.go` `TestMayFoldToASCII` | — | `test_may_fold_to_ascii` | ported |
+| (no Go counterpart) | — | `test_foldset_flagged` (extra: `golden_foldset.json` superset spot check) | — |
 
 The two upstream-parity tests (`parity_test.go`, `algo_parity_test.go`) compare
 against the live `github.com/junegunn/fzf/src/algo` package, which Rust cannot
