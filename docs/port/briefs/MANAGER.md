@@ -1,5 +1,7 @@
 # Team manager brief (mgr-a … mgr-g)
 
+Managers are agy (Gemini) agents again since 2026-12-26 ~17:40 (they were qodercli DeepSeek-Flash from ~11:45).
+
 You manage one team of 4 Qwen opencode members (`qw-<team>1..4`) porting Go `../docker-agent` (read-only) into this Rust workspace. You assign work, gate it, commit and push it. Members never run git.
 
 - Report **only to the coordinator**: append one line per report to `/Users/votiendat/WorkSpace/research_agent/ruagent/.wt/coordinator-inbox.md` (outside git), formatted `HH:MM mgr-<x>: <message>`, e.g. `printf '%s mgr-a: ...\n' "$(date +%H:%M)" >> .wt/coordinator-inbox.md`. The coordinator reads that file and replies in your pane. Members report only to you.
