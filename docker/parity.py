@@ -39,13 +39,14 @@ RULES = [
     (r"pkg/model(/.*)?|pkg/rag/types", "model"),
     (r"pkg/hooks(/.*)?", "hooks"),
     (r"pkg/memory(/.*)?", "memory"),
+    (r"pkg/fake(/.*)?", "fake"),
     (r"pkg/(runtime|session|agent|team|compaction|toolapproval|sessiontitle|plans|modelpicker)(/.*)?", "runtime"),
     (r"pkg/(teamloader|bootstrap|creator|embeddedchat|codingharness|internal/serveteam)(/.*)?", "teamloader"),
     (r"cmd(/.*)?|e2e(/.*)?|\.", "cli"),
     (r"pkg/(%s)(/.*)?" % "|".join(map(re.escape, SUPPORT)), "support"),
 ]
 CRATES = ["support", "core", "config", "platform", "model", "configload", "hooks", "memory",
-          "tools", "mcp", "runtime", "teamloader", "cli"]
+          "fake", "tools", "mcp", "runtime", "teamloader", "cli"]
 TEST_RE = re.compile(r"^func (Test\w+)\(\w+ \*testing\.T\)", re.M)
 
 
