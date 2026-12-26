@@ -33,7 +33,7 @@ client features; server feature only for in-process test servers).
 | `oauthflow/oauthflow.go` flows core (exchange/refresh/register/authorization-URL builders) | `mcp::oauthflow` | **done** (wave-1b-3) |
 | `oauth_login.go`, `pending_oauth.go`, `oauthflow/` server + callback drivers | `mcp::oauthflow` | deferred (wave-1b-4; `keyringstore/` done — `docs/port/keyringstore.md`) |
 | `events*.go`, `tasks*.go`, `skills*.go`, `apps.go`, `sse_body.go` (experimental extensions) | — | deferred (off by default in Go) |
-| `session_remote.go`, `NewSessionToolsetCommand` (session-owned connections) | — | deferred |
+| `session_remote.go`, `NewSessionToolsetCommand` (session-owned connections) | `mcp::session_remote` | **partial** (slice 1: `sessionRemoteError` + `sessionRemoteHTTP` + body/wait; `NewSessionRemoteToolset`, initialize/close, legacy SSE pending) |
 | legacy `sse` transport | — | deferred: rmcp 3 has no legacy SSE client |
 | `unix://` remote URLs | — | deferred |
 
@@ -118,6 +118,7 @@ client features; server feature only for in-process test servers).
 | `OAuthTransport::round_trip` is an inherent method returning `anyhow::Result`, not an `upstream::Transport` impl | platform's trait is reqwest 0.12 while rmcp pins mcp to reqwest 0.13; `HttpResult::Other(String)` would also flatten the AuthorizationRequired/OAuthDeclined sentinels |
 | Per-server OAuth HTTP client rebuilt locally (`mcp::oauth_http`) on reqwest 0.13 | same version split; reuses platform's pure SSRF guards (`is_public_ip`, dial control, allowlist, bounded redirects) — Go `httpclient.NewSafeClient(30s, false)` parity |
 | Interactive OAuth flow drivers deferred behind a crate-private `OAuthFlowDriver` trait (tests inject `NoopDriver`) | the three Go drivers need `RequestAuthorizationCode` (oauthflow/server.go) — wave-1b-4 |
+| `session_remote` drives per-request cancel from the session context (reqwest requests carry no context); body also finishes on `Drop` and `close()` is infallible; invalid header name/value skipped | Go intercepts at `http.RoundTripper` with ctx on `*http.Request`; Go requires explicit `Body.Close` and `Header.Set` accepts any string — slice 1 deviations documented in `session_remote.rs` |
 
 ## 5. Test ledger
 
@@ -159,7 +160,7 @@ Legend: ✅ ported · 🔁 adapted · ⏳ pending (scope in progress) · ⏸ def
 | keyringstore/tokenstore_test.go (30) | `keyringstore::tests` (32: 30 ported + 2 security additions) | ✅/🔁 all accounted (qw-c3; per-test table in `docs/port/keyringstore.md`) |
 | oauth_login_test.go, pending_oauth_test.go, rest of oauthflow | — | ⏸ OAuth wave-1b-4 |
 | events*_test.go, tasks_test.go, skills_test.go, sse_body_test.go, standalone_sse_test.go | — | ⏸ experimental extensions |
-| session_remote_test.go, session_stdio_test.go | — | ⏸ session-owned connections |
+| session_remote_test.go (10), session_stdio_test.go | see per-test table below | 🟡 slice 1: 1 Go test ported 1:1 + 2 Rust-only in `session_remote::tests`; 9 pending; session_stdio pending |
 
 #### remote_test.go (33 Go tests → 15 Rust: 14 in `remote::tests` + 1 in `creator::tests`)
 
@@ -343,6 +344,21 @@ Rust-only addition: `oauth::tests::consume_quoted_string_handles_backslash_escap
 (backslash-escape semantics have no direct Go test; Rust's char-wise handling keeps a
 backslash-escaped multi-byte rune intact where Go's byte-wise copy would split it —
 strictly safer, documented in the module header).
+
+#### session_remote.go (slice 1) → session_remote_test.go (1 of 10) → 3 Rust tests
+
+| Go test | Rust test (`session_remote::tests`) | Status |
+|---|---|---|
+| TestSessionRemoteHTTPBodyCancellationAndOrigin (session_remote_test.go:259) | `http_body_cancellation_and_origin` | 🔁 axum hold-server stands in for httptest; origin/userinfo/fragment checks, cancel-while-reading, close→wait drain, post-wait Canceled, error sanitization |
+| — (Rust-only edge) | `literal_headers_are_stamped_and_replace` | literal headers override caller's same-name header |
+| — (Rust-only edge) | `dropping_body_finishes_request` | RAII Drop net drains `wait` (Go requires explicit Close) |
+
+Deferred to the toolset slice (need `NewSessionRemoteToolset`):
+TestSessionRemoteLifetimeAndLiteralHeaders, TestSessionRemoteCancelsSetup,
+TestSessionRemoteRejectsAuthRedirectsAndDiscoveredOrigins,
+TestSessionRemotePrivateNetworkPolicy, TestSessionRemoteCloseDeadlineAndNoReconnect,
+TestSessionRemoteLegacyDelete, TestSessionRemoteFailedSubscriptionCleanup,
+TestSessionRemoteDoesNotResumeInterruptedStream, TestSessionRemoteStartAfterStop.
 
 ### New edge-case tests (Rust only, planned)
 
