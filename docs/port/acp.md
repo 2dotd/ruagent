@@ -23,7 +23,8 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | SDK `testdata/json_golden/` (33 files) + `json_parity_test.go` | `sdk::types_tests` + `testdata/json_golden/` | done (5 tests) |
 | acp-go-sdk `extensions.go` | `sdk::extensions` | done (13 tests) |
 | acp-go-sdk `agent_gen.go` (agent-side dispatch), `client_gen.go` (client side) | `sdk::agent`, `sdk::client` | done (9 + 2 tests) |
-| `agent.go`, `run.go`, `registry.go` | `agent`, `run`, `registry` | todo |
+| `agent.go` (session path resolution: `resolveSessionPath`, `defaultWorkingDir`, `workspaceSnapshot`, `pathRoots`, `dedupePaths`, `resolveWorkingDir`) | `agent` | done (9 tests: 1 Go test 1:1 + 1 ignored + 7 edge) — `Agent` struct, RPC handlers, session lifecycle, team loading, `Stop` pending |
+| `run.go`, `registry.go` | `run`, `registry` | todo |
 | `authentication.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `replay.go`, `terminal*.go`, `tracing.go` | one module per file, same names | todo |
 | `toolcall.go` (pure wire content builders: start/complete/update payloads, title+detail, tool kind, locations, argument parsing, todo plan-update trio) | `toolcall` | done (19 tests) — `*fileChange` diff branch of `buildToolCallComplete` pending with filesystem.go |
 | `steering.go` (pure wire types, `parseSteerRequest`, `turnSteering` state machine only) | `steering` | done (21 tests) — `Agent.Steer` RPC, `runSteeredTurn`, session lock/ctx wiring pending |
@@ -218,8 +219,8 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | agent_test.go | TestBuildUserContent_ResourceLinkFallbackDoesNotExposeAbsoluteURI | `content::content_tests::build_user_content_resource_link_fallback_does_not_expose_absolute_uri` | ported |
 | agent_test.go | TestResourceLinkNameIsSafeAndBounded | `content::content_tests::resource_link_name_is_safe_and_bounded` | ported |
 | agent_test.go | TestBuildUserMessage_ImageContent | `content::content_tests::build_user_message_image_content` | ported |
-| agent_test.go | TestResolveSessionPathUsesSessionRoots | | pending |
-| agent_test.go | TestACPSessionPersistence | | pending |
+| agent_test.go | TestResolveSessionPathUsesSessionRoots | `agent::agent_tests::resolve_session_path_uses_session_roots` | ported |
+| agent_test.go | TestACPSessionPersistence | `agent::agent_tests::acp_session_persistence` | ignored (needs Agent `NewAgent`/`NewSession` RPC + session lifecycle + team-loading seam — unported) |
 | audio_test.go | TestPromptAudioPreservesBytesMIMEAndOrder | | pending |
 | audio_test.go | TestPromptAudioInvalidAndSizeBounds | | pending |
 | audio_test.go | TestPromptAudioProviderFilteringPersistenceAndCache | | pending |
@@ -1066,10 +1067,36 @@ integer precision where Go's `float64` would round beyond 2^53. Tests are
 additive coverage derived from the Go source (the 10 `toolcall_test.go`
 ledger rows stay pending until a 1:1 pass); no new dependencies.
 
-pkg/acp totals so far: **154 tests** (`tool_name` 3 + `message_ids` 7 +
+### `src/agent.rs` — `pkg/acp/agent.go` (session path resolution) — 8 tests + 1 ignored (`agent_tests.rs`)
+
+The `Agent` struct, RPC handlers, session lifecycle, team loading and
+`Stop` stay pending; the session path-resolution slice (agent.go:1128-1218)
+ports as free functions over the session-map state the pending `Agent`
+owns:
+
+| Go (agent.go / agent_test.go) | Rust |
+| --- | --- |
+| `Session` workspace fields (69-79) | `SessionWorkspace` — `working_dir`, `additional_dirs`, `session: Option<RuntimeSession>` (`None` ↔ nil `*session.Session`; only `WorkingDir` is read) |
+| `(s *Session).workspaceSnapshot` (1170) | `workspace_snapshot` — runtime-session fallback only when the acp field is empty |
+| `dedupePaths` (1194) | `dedupe_paths` — drop empties, clean, first occurrence wins per `normalize_path_for_comparison` key |
+| `(s *Session).pathRoots` (1179) | `path_roots` — `cmp.Or` fallback, empty working dir skipped as a root, additions deduplicated |
+| `resolveWorkingDir` (1208) | `resolve_working_dir` — acp-local normalizer (trim + `abs_path` + `clean`), distinct from the runtime's provenance `resolve_working_dir`; `ResolveWorkingDirError` mirrors `fmt.Errorf("invalid working directory: %w")` |
+| `(a *Agent).defaultWorkingDir` (1152) | `default_working_dir` — run-config dir when set, else the process cwd (lossy `PathBuf`, cleaned; raw cwd on normalization failure) |
+| `(a *Agent).resolveSessionPath` (1140) | `resolve_session_path` — map lookup + `path_roots` + the ported `resolve_path_in_roots`; `ResolveSessionPathError::SessionNotFound` mirrors `fmt.Errorf("session %s not found")` |
+| `TestResolveSessionPathUsesSessionRoots` (agent_test.go:115) | `resolve_session_path_uses_session_roots` — 1:1 (relative → working dir, absolute-in-additional → additional dir, outside dir → "escapes the working directory") |
+| `TestACPSessionPersistence` (agent_test.go:152) | `acp_session_persistence` — ignored (`todo!()` body): needs `NewAgent`/`NewSession` RPC + session lifecycle + team-loading seam; runtime (`LocalRuntime`), stores (`SqliteSessionStore`) and provider fakes (`ruagent_runtime::testutil`) are already ported |
+
+Deviations: Go's `a.sessions` mutex becomes a caller-serialized seam (the
+pending `Agent` wraps it, like the other state machines); the nil
+`*config.RuntimeConfig` check collapses into the empty-string working dir
+(same branch); `os.Getwd`'s `string` becomes a lossy `PathBuf`. The 7 edge
+tests are additive (dedupe/snapshot/roots/working-dir fallback semantics,
+session-not-found message). No new dependencies.
+
+pkg/acp totals so far: **163 tests** (`tool_name` 3 + `message_ids` 7 +
 `pathcase` 2 + `filesystem` 10 + `content` 7 + `mcp` 9 + `resume` 11 +
 `outcome` 15 + `commands` 10 + `usage` 7 + `list` 8 + `steering` 21 +
-`tool_lifecycle` 15 + 9 wire + 1 ignored + `toolcall` 19), passing under
-`cargo test -p ruagent-acp`
-(80 SDK + 154 `pkg/acp` = 234; 233 passing + 1 ignored); `cargo clippy
+`tool_lifecycle` 15 + 9 wire + 1 ignored + `toolcall` 19 + `agent` 8 + 1
+ignored), passing under `cargo test -p ruagent-acp`
+(80 SDK + 163 `pkg/acp` = 243; 241 passing + 2 ignored); `cargo clippy
 -p ruagent-acp --all-targets -- -D warnings` clean.
