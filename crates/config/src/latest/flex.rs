@@ -1997,4 +1997,404 @@ description: Fast and cheap; good for summaries.
             }
         }
     }
+
+    // ------------------------------------------------------------------
+    // ThinkingBudget (Go pkg/config/types_test.go)
+    // ------------------------------------------------------------------
+
+    /// Go's test wrapper: an anonymous struct with one `thinking_budget`
+    /// field (yaml/json tags applied via serde rename).
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    struct ThinkingBudgetDoc {
+        #[serde(rename = "thinking_budget")]
+        thinking_budget: Option<ThinkingBudget>,
+    }
+
+    /// Port of Go TestThinkingBudget_MarshalUnmarshal_String.
+    #[test]
+    fn thinking_budget_marshal_unmarshal_string() {
+        let doc: ThinkingBudgetDoc =
+            serde_yaml::from_str("thinking_budget: minimal").expect("unmarshal");
+        let b = doc.thinking_budget.as_ref().expect("present");
+        assert_eq!(b.effort, "minimal");
+        assert_eq!(b.tokens, 0);
+        let out = serde_yaml::to_string(&doc).expect("marshal");
+        assert_eq!(out, "thinking_budget: minimal\n");
+    }
+
+    /// Port of Go TestThinkingBudget_MarshalUnmarshal_Integer.
+    #[test]
+    fn thinking_budget_marshal_unmarshal_integer() {
+        let doc: ThinkingBudgetDoc =
+            serde_yaml::from_str("thinking_budget: 8192").expect("unmarshal");
+        let b = doc.thinking_budget.as_ref().expect("present");
+        assert!(b.effort.is_empty());
+        assert_eq!(b.tokens, 8192);
+        let out = serde_yaml::to_string(&doc).expect("marshal");
+        assert_eq!(out, "thinking_budget: 8192\n");
+    }
+
+    /// Port of Go TestThinkingBudget_MarshalUnmarshal_NegativeInteger
+    /// (e.g. -1 for Gemini dynamic thinking).
+    #[test]
+    fn thinking_budget_marshal_unmarshal_negative_integer() {
+        let doc: ThinkingBudgetDoc =
+            serde_yaml::from_str("thinking_budget: -1").expect("unmarshal");
+        let b = doc.thinking_budget.as_ref().expect("present");
+        assert!(b.effort.is_empty());
+        assert_eq!(b.tokens, -1);
+        let out = serde_yaml::to_string(&doc).expect("marshal");
+        assert_eq!(out, "thinking_budget: -1\n");
+    }
+
+    /// Port of Go TestThinkingBudget_MarshalUnmarshal_Zero
+    /// (e.g. 0 for Gemini no thinking).
+    #[test]
+    fn thinking_budget_marshal_unmarshal_zero() {
+        let doc: ThinkingBudgetDoc =
+            serde_yaml::from_str("thinking_budget: 0").expect("unmarshal");
+        let b = doc.thinking_budget.as_ref().expect("present");
+        assert!(b.effort.is_empty());
+        assert_eq!(b.tokens, 0);
+        let out = serde_yaml::to_string(&doc).expect("marshal");
+        assert_eq!(out, "thinking_budget: 0\n");
+    }
+
+    /// Port of Go TestThinkingBudget_IsDisabled (all 7 rows).
+    #[test]
+    fn thinking_budget_is_disabled() {
+        let rows: &[(&str, Option<ThinkingBudget>, bool)] = &[
+            ("nil", None, false),
+            ("zero tokens", Some(ThinkingBudget { tokens: 0, ..Default::default() }), true),
+            ("none effort", Some(ThinkingBudget::effort("none")), true),
+            ("positive tokens", Some(ThinkingBudget::tokens(8192)), false),
+            ("medium effort", Some(ThinkingBudget::effort("medium")), false),
+            ("adaptive effort", Some(ThinkingBudget::effort("adaptive")), false),
+            ("negative tokens (dynamic)", Some(ThinkingBudget::tokens(-1)), false),
+        ];
+        for (name, b, want) in rows {
+            assert_eq!(
+                *want,
+                b.as_ref().map(ThinkingBudget::is_disabled).unwrap_or(false),
+                "row {name}"
+            );
+        }
+    }
+
+    /// Port of Go TestThinkingBudget_UnmarshalYAML_InvalidEffort (both rows).
+    #[test]
+    fn thinking_budget_unmarshal_yaml_invalid_effort() {
+        let rows: &[(&str, &str)] = &[
+            ("typo", "thinking_budget: adaptative\n"),
+            ("invalid adaptive effort", "thinking_budget: adaptive/ultra\n"),
+        ];
+        for (name, input) in rows {
+            let res: Result<ThinkingBudgetDoc, _> = serde_yaml::from_str(input);
+            let e = res.expect_err(&format!("row {name}: expected error")).to_string();
+            assert!(e.contains("invalid thinking_budget effort"), "row {name}: {e:?}");
+        }
+    }
+
+    /// Port of Go TestThinkingBudget_UnmarshalYAML_AdaptiveWithEffort
+    /// (all 6 rows).
+    #[test]
+    fn thinking_budget_unmarshal_yaml_adaptive_with_effort() {
+        let rows: &[(&str, &str)] = &[
+            ("adaptive", "thinking_budget: adaptive\n"),
+            ("adaptive/low", "thinking_budget: adaptive/low\n"),
+            ("adaptive/medium", "thinking_budget: adaptive/medium\n"),
+            ("adaptive/high", "thinking_budget: adaptive/high\n"),
+            ("adaptive/xhigh", "thinking_budget: adaptive/xhigh\n"),
+            ("adaptive/max", "thinking_budget: adaptive/max\n"),
+        ];
+        for (name, input) in rows {
+            let doc: ThinkingBudgetDoc =
+                serde_yaml::from_str(input).unwrap_or_else(|e| panic!("row {name}: {e}"));
+            let b = doc.thinking_budget.expect("present");
+            assert_eq!(*name, b.effort, "row {name}");
+            assert!(b.is_adaptive(), "row {name}");
+        }
+    }
+
+    /// Port of Go TestThinkingBudget_UnmarshalJSON_InvalidEffort.
+    #[test]
+    fn thinking_budget_unmarshal_json_invalid_effort() {
+        let res: Result<ThinkingBudgetDoc, _> =
+            serde_json::from_str(r#"{"thinking_budget": "adaptative"}"#);
+        let e = res.expect_err("expected error").to_string();
+        assert!(
+            e.contains(r#"invalid thinking_budget effort "adaptative""#),
+            "{e:?}"
+        );
+    }
+
+    /// Port of Go TestThinkingBudget_IsAdaptive (all 9 rows).
+    #[test]
+    fn thinking_budget_is_adaptive() {
+        let rows: &[(&str, Option<ThinkingBudget>, bool)] = &[
+            ("nil", None, false),
+            ("adaptive", Some(ThinkingBudget::effort("adaptive")), true),
+            ("adaptive/high", Some(ThinkingBudget::effort("adaptive/high")), true),
+            ("adaptive/low", Some(ThinkingBudget::effort("adaptive/low")), true),
+            ("adaptive/medium", Some(ThinkingBudget::effort("adaptive/medium")), true),
+            ("adaptive/xhigh", Some(ThinkingBudget::effort("adaptive/xhigh")), true),
+            ("adaptive/max", Some(ThinkingBudget::effort("adaptive/max")), true),
+            ("medium", Some(ThinkingBudget::effort("medium")), false),
+            ("tokens", Some(ThinkingBudget::tokens(8192)), false),
+        ];
+        for (name, b, want) in rows {
+            assert_eq!(*want, b.as_ref().is_some_and(ThinkingBudget::is_adaptive), "row {name}");
+        }
+    }
+
+    /// Port of Go TestThinkingBudget_AdaptiveEffort (all 9 rows). Go returns
+    /// (effort, ok); Rust returns Option<String>.
+    #[test]
+    fn thinking_budget_adaptive_effort() {
+        let rows: &[(&str, Option<ThinkingBudget>, &str, bool)] = &[
+            ("nil", None, "", false),
+            ("adaptive defaults to high", Some(ThinkingBudget::effort("adaptive")), "high", true),
+            ("adaptive/low", Some(ThinkingBudget::effort("adaptive/low")), "low", true),
+            ("adaptive/medium", Some(ThinkingBudget::effort("adaptive/medium")), "medium", true),
+            ("adaptive/high", Some(ThinkingBudget::effort("adaptive/high")), "high", true),
+            ("adaptive/xhigh", Some(ThinkingBudget::effort("adaptive/xhigh")), "xhigh", true),
+            ("adaptive/max", Some(ThinkingBudget::effort("adaptive/max")), "max", true),
+            ("not adaptive", Some(ThinkingBudget::effort("medium")), "", false),
+            ("tokens", Some(ThinkingBudget::tokens(8192)), "", false),
+        ];
+        for (name, b, want_effort, want_ok) in rows {
+            let got = b.as_ref().and_then(ThinkingBudget::adaptive_effort);
+            assert_eq!(*want_ok, got.is_some(), "row {name}");
+            assert_eq!(*want_effort, got.unwrap_or_default(), "row {name}");
+        }
+    }
+
+    /// Port of Go TestThinkingBudget_EffortTokens (all 9 rows; Bedrock
+    /// token table via ruagent_support::effort).
+    #[test]
+    fn thinking_budget_effort_tokens() {
+        let rows: &[(&str, Option<ThinkingBudget>, i64, bool)] = &[
+            ("nil", None, 0, false),
+            ("minimal", Some(ThinkingBudget::effort("minimal")), 1024, true),
+            ("low", Some(ThinkingBudget::effort("low")), 2048, true),
+            ("medium", Some(ThinkingBudget::effort("medium")), 8192, true),
+            ("high", Some(ThinkingBudget::effort("high")), 16384, true),
+            ("adaptive", Some(ThinkingBudget::effort("adaptive")), 0, false),
+            ("none", Some(ThinkingBudget::effort("none")), 0, false),
+            ("explicit tokens", Some(ThinkingBudget::tokens(4096)), 0, false),
+            ("empty effort", Some(ThinkingBudget::default()), 0, false),
+        ];
+        for (name, b, want_tokens, want_ok) in rows {
+            let got = b.as_ref().and_then(ThinkingBudget::effort_tokens);
+            assert_eq!(*want_ok, got.is_some(), "row {name}");
+            assert_eq!(*want_tokens, got.unwrap_or(0), "row {name}");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Agents (Go pkg/config/types_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestAgents_UnmarshalYAML_RejectsUnknownFields:
+    /// "instructions" (plural) is not a valid field; strict decode must
+    /// reject it so typos don't silently drop config.
+    #[test]
+    fn agents_unmarshal_yaml_rejects_unknown_fields() {
+        const SRC: &str = "agents:\n  root:\n    model: openai/gpt-4o\n    instructions: \"You are a helpful assistant.\"\n";
+        let res: Result<Config, _> = crate::strict::from_slice(SRC.as_bytes());
+        let e = res.expect_err("expected error").to_string();
+        assert!(e.contains("instructions"), "{e:?}");
+    }
+
+    /// Port of Go TestAgents_UnmarshalYAML_AcceptsValidConfig.
+    #[test]
+    fn agents_unmarshal_yaml_accepts_valid_config() {
+        const SRC: &str = "agents:\n  root:\n    model: openai/gpt-4o\n    instruction: \"You are a helpful assistant.\"\n";
+        let cfg: Config = crate::strict::from_slice(SRC.as_bytes()).expect("valid config");
+        assert_eq!(cfg.agents.len(), 1);
+        assert_eq!(cfg.agents[0].name, "root");
+        assert_eq!(cfg.agents[0].instruction, "You are a helpful assistant.");
+    }
+
+    /// Port of Go TestAgents_UnmarshalYAML_InstructionList: the list form is
+    /// input sugar; parts are joined by a blank line and marshalling emits
+    /// the joined string.
+    #[test]
+    fn agents_unmarshal_yaml_instruction_list() {
+        const SRC: &str = "agents:\n  root:\n    model: openai/gpt-4o\n    instruction:\n      - |\n        You are a helpful assistant.\n      - Always be concise.\n  other:\n    model: openai/gpt-4o\n    instruction: [\"Single item.\"]\n";
+        let cfg: Config = crate::strict::from_slice(SRC.as_bytes()).expect("valid config");
+        assert_eq!(cfg.agents.len(), 2);
+        // Parts are joined by a blank line, like several instruction_file
+        // entries; the block scalar keeps its trailing newline.
+        assert_eq!(
+            cfg.agents[0].instruction,
+            "You are a helpful assistant.\n\n\nAlways be concise."
+        );
+        assert_eq!(cfg.agents[1].instruction, "Single item.");
+
+        // Marshalling emits the joined string: the list form is input sugar.
+        let out = serde_yaml::to_string(&cfg).expect("marshal");
+        assert!(!out.contains("- Always be concise."), "{out:?}");
+    }
+
+    /// Port of Go TestAgents_UnmarshalYAML_InstructionListRejectsNonStrings.
+    #[test]
+    fn agents_unmarshal_yaml_instruction_list_rejects_non_strings() {
+        const SRC: &str = "agents:\n  root:\n    model: openai/gpt-4o\n    instruction:\n      - Be helpful.\n      - 42\n";
+        let res: Result<Config, _> = crate::strict::from_slice(SRC.as_bytes());
+        let e = res.expect_err("expected error").to_string();
+        assert!(
+            e.contains("agent root: instruction must be a string or a list of strings"),
+            "{e:?}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // RAGStrategyConfig (Go pkg/config/types_test.go)
+    // ------------------------------------------------------------------
+
+    /// Port of Go TestRAGStrategyConfig_MarshalUnmarshal_FlattenedParams:
+    /// params are flattened during unmarshal and remain flattened after
+    /// marshal (no "params:" key).
+    #[test]
+    fn rag_strategy_config_marshal_unmarshal_flattened_params() {
+        const SRC: &str = "type: chunked-embeddings\nmodel: embeddinggemma\ndatabase: ./rag/test.db\nthreshold: 0.5\nvector_dimensions: 768\n";
+        let strategy: RAGStrategyConfig = serde_yaml::from_str(SRC).expect("parse");
+        assert_eq!(strategy.r#type, "chunked-embeddings");
+        assert_eq!(strategy.database.as_string(), "./rag/test.db");
+        assert_eq!(
+            strategy.params.get("model").and_then(Value::as_str),
+            Some("embeddinggemma")
+        );
+        let threshold = strategy
+            .params
+            .get("threshold")
+            .and_then(Value::as_f64)
+            .expect("threshold");
+        assert!((threshold - 0.5).abs() < 1e-9, "{threshold}");
+        // YAML may unmarshal numbers as different numeric types
+        let dims = strategy
+            .params
+            .get("vector_dimensions")
+            .and_then(Value::as_f64)
+            .expect("vector_dimensions");
+        assert!((dims - 768.0).abs() < 1e-9, "{dims}");
+
+        let out = serde_yaml::to_string(&strategy).expect("marshal");
+        assert!(out.contains("type: chunked-embeddings"), "{out:?}");
+        assert!(out.contains("model: embeddinggemma"), "{out:?}");
+        assert!(out.contains("threshold: 0.5"), "{out:?}");
+        assert!(out.contains("vector_dimensions: 768"), "{out:?}");
+        assert!(!out.contains("params:"), "{out:?}");
+
+        // Unmarshal again to verify round-trip.
+        let strategy2: RAGStrategyConfig = serde_yaml::from_str(&out).expect("round trip");
+        assert_eq!(strategy.r#type, strategy2.r#type);
+        assert_eq!(strategy.params.get("model"), strategy2.params.get("model"));
+        assert_eq!(strategy.params.get("threshold"), strategy2.params.get("threshold"));
+        let dims2 = strategy2
+            .params
+            .get("vector_dimensions")
+            .and_then(Value::as_f64)
+            .expect("vector_dimensions");
+        assert!((dims2 - 768.0).abs() < 1e-9, "{dims2}");
+    }
+
+    /// Port of Go TestRAGStrategyConfig_MarshalUnmarshal_WithDatabase:
+    /// database stays a simple string, not nested with sub-fields.
+    #[test]
+    fn rag_strategy_config_marshal_unmarshal_with_database() {
+        const SRC: &str = "type: chunked-embeddings\ndatabase: ./test.db\nmodel: test-model\n";
+        let strategy: RAGStrategyConfig = serde_yaml::from_str(SRC).expect("parse");
+        let out = serde_yaml::to_string(&strategy).expect("marshal");
+        assert!(out.contains("database: ./test.db"), "{out:?}");
+        assert!(!out.contains("  value:"), "{out:?}");
+        assert!(out.contains("model: test-model"), "{out:?}");
+        assert!(!out.contains("params:"), "{out:?}");
+    }
+
+    /// Port of Go TestRAGStrategyConfig_Unmarshal_Limit (all 23 subcases).
+    ///
+    /// Adaptation: Go's JSON path hands parseRAGStrategyLimit an
+    /// encoding/json `json.RawMessage` token, so JSON decimals surface the
+    /// raw text ("got 2.5"); Rust buffers every format into
+    /// serde_yaml::Value, so JSON decimals report the shared "a decimal
+    /// number" text. Accept/reject parity is preserved; the three
+    /// JSON-decimal rows assert the common error prefix instead of Go's
+    /// token text.
+    #[test]
+    fn rag_strategy_config_unmarshal_limit() {
+        const BAD: &str = "limit must be an integer of at least 1, got ";
+        let max_int = i64::MAX.to_string();
+
+        struct Row {
+            name: &'static str,
+            input: String,
+            json: bool,
+            round_trip: bool,
+            want_limit: i64,
+            want_err: Option<String>,
+            want_params: Option<BTreeMap<String, Value>>,
+        }
+        let rows = vec![
+            Row { name: "integer limit", input: "type: bm25\nlimit: 10\n".into(), json: false, round_trip: false, want_limit: 10, want_err: None, want_params: None },
+            Row { name: "no limit", input: "type: bm25\nk1: 1.5\n".into(), json: false, round_trip: false, want_limit: 0, want_err: None, want_params: None },
+            Row { name: "json integer limit", input: r#"{"type":"bm25","limit":10}"#.into(), json: true, round_trip: false, want_limit: 10, want_err: None, want_params: None },
+            Row { name: "json maximum limit", input: format!(r#"{{"type":"bm25","limit":{max_int},"k1":1.5,"nested":{{"threshold":0.25}},"weights":[1,2.5]}}"#), json: true, round_trip: false, want_limit: i64::MAX, want_err: None, want_params: Some(BTreeMap::from([
+                ("k1".to_string(), serde_json::json!(1.5)),
+                ("nested".to_string(), serde_json::json!({"threshold": 0.25})),
+                ("weights".to_string(), serde_json::json!([1, 2.5])),
+            ])) },
+            Row { name: "json maximum limit round trip", input: String::new(), json: true, round_trip: true, want_limit: i64::MAX, want_err: None, want_params: None },
+            Row { name: "maximum limit", input: format!("type: bm25\nlimit: {max_int}\n"), json: false, round_trip: false, want_limit: i64::MAX, want_err: None, want_params: None },
+            Row { name: "int tag", input: "type: bm25\nlimit: !!int 7\n".into(), json: false, round_trip: false, want_limit: 7, want_err: None, want_params: None },
+            Row { name: "int tag zero", input: "type: bm25\nlimit: !!int 0\n".into(), json: false, round_trip: false, want_limit: 0, want_err: Some(format!("{BAD}0")), want_params: None },
+            Row { name: "null", input: "type: bm25\nlimit:\n".into(), json: false, round_trip: false, want_limit: 0, want_err: None, want_params: None },
+            Row { name: "json null", input: r#"{"type":"bm25","limit":null}"#.into(), json: true, round_trip: false, want_limit: 0, want_err: None, want_params: None },
+            Row { name: "negative", input: "type: bm25\nlimit: -1\n".into(), json: false, round_trip: false, want_limit: 0, want_err: Some(format!("{BAD}-1")), want_params: None },
+            Row { name: "zero", input: "type: bm25\nlimit: 0\n".into(), json: false, round_trip: false, want_limit: 0, want_err: Some(format!("{BAD}0")), want_params: None },
+            Row { name: "fraction", input: "type: bm25\nlimit: 2.5\n".into(), json: false, round_trip: false, want_limit: 0, want_err: Some(format!("{BAD}a decimal number")), want_params: None },
+            Row { name: "whole decimal", input: "type: bm25\nlimit: 1.0\n".into(), json: false, round_trip: false, want_limit: 0, want_err: Some(format!("{BAD}a decimal number")), want_params: None },
+            Row { name: "string", input: "type: bm25\nlimit: x\n".into(), json: false, round_trip: false, want_limit: 0, want_err: Some(format!("{BAD}\"x\"")), want_params: None },
+            Row { name: "quoted number", input: "type: bm25\nlimit: \"10\"\n".into(), json: false, round_trip: false, want_limit: 0, want_err: Some(format!("{BAD}\"10\"")), want_params: None },
+            Row { name: "overflow", input: "type: bm25\nlimit: 18446744073709551615\n".into(), json: false, round_trip: false, want_limit: 0, want_err: Some(format!("{BAD}18446744073709551615")), want_params: None },
+            Row { name: "json negative", input: r#"{"type":"bm25","limit":-3}"#.into(), json: true, round_trip: false, want_limit: 0, want_err: Some(format!("{BAD}-3")), want_params: None },
+            Row { name: "json fraction", input: r#"{"type":"bm25","limit":2.5}"#.into(), json: true, round_trip: false, want_limit: 0, want_err: Some(BAD.into()), want_params: None },
+            Row { name: "json rounded fraction", input: r#"{"type":"bm25","limit":1.0000000000000001}"#.into(), json: true, round_trip: false, want_limit: 0, want_err: Some(BAD.into()), want_params: None },
+            Row { name: "json whole decimal", input: r#"{"type":"bm25","limit":1.0}"#.into(), json: true, round_trip: false, want_limit: 0, want_err: Some(BAD.into()), want_params: None },
+            Row { name: "json quoted number", input: r#"{"type":"bm25","limit":"10"}"#.into(), json: true, round_trip: false, want_limit: 0, want_err: Some(format!("{BAD}\"10\"")), want_params: None },
+            Row { name: "json overflow", input: r#"{"type":"bm25","limit":18446744073709551615}"#.into(), json: true, round_trip: false, want_limit: 0, want_err: Some(format!("{BAD}18446744073709551615")), want_params: None },
+        ];
+
+        for row in &rows {
+            let input = if row.round_trip {
+                serde_json::to_string(&RAGStrategyConfig {
+                    r#type: "bm25".into(),
+                    limit: row.want_limit,
+                    ..Default::default()
+                })
+                .expect("marshal round trip")
+            } else {
+                row.input.clone()
+            };
+            let res: Result<RAGStrategyConfig, String> = if row.json {
+                serde_json::from_str(&input).map_err(|e| e.to_string())
+            } else {
+                serde_yaml::from_str(&input).map_err(|e| e.to_string())
+            };
+            if let Some(want) = &row.want_err {
+                let e = res.expect_err(&format!("row {}: expected error", row.name));
+                assert!(e.contains(want), "row {}: {e:?} lacks {want:?}", row.name);
+                continue;
+            }
+            let strategy =
+                res.unwrap_or_else(|e| panic!("row {}: unexpected error: {e}", row.name));
+            assert_eq!(row.want_limit, strategy.limit, "row {}", row.name);
+            // limit is a known field, so it must not leak into the params
+            assert!(!strategy.params.contains_key("limit"), "row {}", row.name);
+            if let Some(want) = &row.want_params {
+                assert_eq!(want, &strategy.params, "row {}", row.name);
+            }
+        }
+    }
 }

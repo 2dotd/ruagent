@@ -268,4 +268,55 @@ mod tests {
         let many: StringOrList = serde_yaml::from_str("[a, b]").unwrap();
         assert_eq!(many.0, vec!["a", "b"]);
     }
+
+    /// Go `Command.DisplayText` (pkg/config/types/commands.go); not ported to
+    /// production yet — local copy, same adaptation as configload's
+    /// resolve_tests display_text helper (extended with the URL/agent arms
+    /// for TestCommandsUnmarshal_URL).
+    fn display_text(c: &Command) -> String {
+        if !c.description.is_empty() {
+            return c.description.clone();
+        }
+        if !c.instruction.is_empty() {
+            return c.instruction.clone();
+        }
+        if !c.url.is_empty() {
+            return format!("Open {}", c.url);
+        }
+        if !c.agent.is_empty() {
+            return format!("Switch to {}", c.agent);
+        }
+        String::new()
+    }
+
+    /// Port of Go TestCommandsUnmarshal_Map (pkg/config/types_test.go).
+    #[test]
+    fn commands_unmarshal_map() {
+        let c = cmds("df: \"check disk\"\nls: \"list files\"\n").unwrap();
+        assert_eq!(c["df"].instruction, "check disk");
+        assert_eq!(c["ls"].instruction, "list files");
+    }
+
+    /// Port of Go TestCommandsUnmarshal_List.
+    #[test]
+    fn commands_unmarshal_list() {
+        let c = cmds("- df: \"check disk\"\n- ls: \"list files\"\n").unwrap();
+        assert_eq!(c["df"].instruction, "check disk");
+        assert_eq!(c["ls"].instruction, "list files");
+    }
+
+    /// Port of Go TestCommandsUnmarshal_URL.
+    #[test]
+    fn commands_unmarshal_url() {
+        let c = cmds(
+            "feedback:\n  description: \"Open the feedback site\"\n  url: https://example.com/feedback\ndesktop:\n  url: docker-desktop://dashboard\n",
+        )
+        .unwrap();
+        assert_eq!(c["feedback"].url, "https://example.com/feedback");
+        assert_eq!(c["feedback"].description, "Open the feedback site");
+        assert!(c["feedback"].instruction.is_empty());
+        assert_eq!(c["desktop"].url, "docker-desktop://dashboard");
+        // A URL-only command falls back to the URL for its display text.
+        assert_eq!(display_text(&c["desktop"]), "Open docker-desktop://dashboard");
+    }
 }
