@@ -8,8 +8,10 @@ Deps: core, runtime, teamloader, tools, platform, support, configload + rusqlite
 Landed so far: skeleton (`Cargo.toml`, `lib.rs`), module 1 (`error`, `types`, `jsonrpc`,
 `sse`, `seam`, `ctx`), support module `gourl`, module 2 (`a2astore`), module 3 (`pushsender`),
 module 4 (`approval`), module 5 (`executor_wrapper`), module 6 (`adapter`), module 7
-(`server` — slices 1–2: `routable_addr`, `corsMiddlewareConfig`, `bearerAuthMiddleware`).
-Pending: rest of `server` (`newServer` / a2asrv handler wiring).
+(`server` — slices 1–3: `routable_addr`, `corsMiddlewareConfig`, `bearerAuthMiddleware`,
+`RunOptions`/`TaskDeps`, `recoverInterruptedTasks`, `failAbandonedTask`, agent-card build,
+`newServer`).
+Pending: `Run` listener lifecycle + POST `/invoke` JSON-RPC dispatch (a2asrv handler slice).
 
 ## Go → Rust mapping
 
@@ -28,7 +30,7 @@ Pending: rest of `server` (`newServer` / a2asrv handler wiring).
 | `pkg/a2a/approval*.go` (`approval.go`, `approval_reply.go`, `approval_extension.go`) | `approval.rs` | done (registry, reply validation, extension metadata; hooks invoked by executor_wrapper/adapter when they land) |
 | `pkg/a2a/executor_wrapper.go` | `executor_wrapper` | pending |
 | `pkg/a2a/adapter*.go` | `adapter` | pending |
-| `pkg/a2a/server*.go` + a2asrv handler | `server` | in progress — slices 1–2: `routable_addr` (+ private `split_host_port` mirroring `net.SplitHostPort`), `corsMiddlewareConfig` (tower-http `CorsLayer`), `bearerAuthMiddleware` (axum guard over `httpsec::request_authorized`); `newServer`/a2asrv handler wiring pending |
+| `pkg/a2a/server*.go` + a2asrv handler | `server` | in progress — slices 1–3: `routable_addr` (+ private `split_host_port` mirroring `net.SplitHostPort`), `corsMiddlewareConfig` (tower-http `CorsLayer`), `bearerAuthMiddleware` (axum guard over `httpsec::request_authorized`), `RunOptions`, `TaskDeps`, `recoverInterruptedTasks`, `failAbandonedTask` (abandon handler), agent-card build, `newServer` (Echo → axum `Router`, card route + middleware stack); `Run` + POST `/invoke` JSON-RPC dispatch (a2asrv handler) pending |
 | testdata YAMLs | `crates/a2a/tests/testdata/*.yaml` | copied byte-identical (md5 verified) |
 
 ## Test ledger (gate rule: Go `func Test` + subcases → matching Rust tests)
@@ -214,9 +216,9 @@ Go subcases (5 + 3 + 4 + 2) kept in-table.
 Validation state: `cargo test -p ruagent-a2a` → **119 passed, 0 failed** (103 prior +
 16 adapter); `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
 
-### Module 7 — `server` (slices 1–2: 14 Rust vs 3 Go funcs + 8 subcases; 3 extra edge cases)
+### Module 7 — `server` (slices 1–3: 18 Rust vs 4 Go funcs + 8 subcases mapped; 2 Go funcs + 8 `server_invoke_test.go` funcs deferred; 7 extra)
 
-| Go (`pkg/a2a/server.go`, `server_test.go`) | Rust (`crates/a2a/src/server.rs`) |
+| Go (`pkg/a2a/server.go`, `server_test.go`, `server_invoke_test.go`) | Rust (`crates/a2a/src/server.rs`) |
 |---|---|
 | `routableAddr` `TestRoutableAddr` `[::]:8080` → `localhost:8080` | `tests::routable_addr_ipv6_wildcard` |
 | `TestRoutableAddr` `0.0.0.0:8080` → `localhost:8080` | `tests::routable_addr_ipv4_wildcard` |
@@ -229,20 +231,29 @@ Validation state: `cargo test -p ruagent-a2a` → **119 passed, 0 failed** (103 
 | — (no Go counterpart) | extra: `tests::routable_addr_empty_string` (`""` → `""`) |
 | — (no Go counterpart) | extra: `tests::routable_addr_ipv6_loopback_unchanged` (`[::1]:80` — bracketed but not wildcard) |
 | `TestCorsMiddlewareConfigRejectsInvalidOrigin` | `tests::cors_middleware_config_rejects_invalid_origin` |
-| `TestCorsMiddlewareConfigMixedLiteralAndPattern` (2 origins × preflight + actual) | `tests::cors_middleware_config_mixed_literal_and_pattern` (live stub server; preflight status 200 not Go's 204 — deviation below) |
-| `TestServerSecurity` (middleware assertions: 401 + `WWW-Authenticate: Bearer` on both endpoints, 200 with token, OPTIONS preflight + ACAO + Allow-Headers) | `tests::server_security_unauthenticated_and_preflight` (live stub server; full `newServer` harness deferred to the handler slice) |
-| `bearerAuthMiddleware` OPTIONS skip when no CORS middleware configured | extra: `tests::options_skips_auth_without_cors_layer` (OPTIONS reaches routing → 405, not 401) |
+| `TestCorsMiddlewareConfigMixedLiteralAndPattern` (2 origins × preflight + actual) | `tests::cors_middleware_config_mixed_literal_and_pattern` (real `newServer` on a live server; preflight status 200 not Go's 204 — deviation below; POST `/invoke` deferred → 404, Go asserts only the ACAO header on the actual request) |
+| `TestServerSecurity` (401 + `WWW-Authenticate: Bearer` on both endpoints, 200 with token, OPTIONS preflight + ACAO + Allow-Headers) | `tests::server_security_unauthenticated_and_preflight` (real `newServer` harness: Go `newTestTaskDeps`/`serveTeam` equivalents — test team, in-memory session store, SQLite task deps, `Resolved{}`-zero policy) |
+| `bearerAuthMiddleware` OPTIONS skip when no CORS middleware configured | extra: `tests::options_skips_auth_without_cors_layer` (OPTIONS reaches routing, not 401; 404 until the dispatch slice registers `/invoke`, Go's Echo answers 405) |
+| `newServer` agent-card build (`strings.TrimSuffix(filepath.Base(...), filepath.Ext(...))` name, description fallback, skill, capabilities, invoke URL) | extra: `tests::agent_card_name_is_file_stem` + `tests::agent_card_contents` + `tests::agent_card_advertises_tool_approval_extension` (Go covers the card only implicitly via `TestServerSecurity`'s 200) |
+| `server_invoke_test.go` `TestServer_InFlightTaskFailedAfterRestart` (drives the whole server; calls `recoverInterruptedTasks` directly) | extra adaptation: `tests::recover_interrupted_tasks_fails_in_flight_and_notifies` (unit level: Working task + push config → reopen store → recover → task Failed with the restart reason + webhook got the failed-status event; Go's `waitPushState` ≙ `Sender::close` drain) |
+| `server_test.go` `TestRun_RejectsAutonomousYAMLSafety`, `TestRun_StopsOnContextCancel` | deferred — `Run` listener lifecycle lands with the a2asrv/Run slice |
+| `server_invoke_test.go` remaining 8 funcs (`TestServer_ToolPolicyOverInvoke`, `TestServer_RejectsNonA2AContextCollision`, `TestServer_PushNotificationDelivered`, `TestServer_PushConfigSurvivesRestart`, `TestRun_SecondServerOnSameSessionDBLeavesLiveTasks`, `TestServer_TaskStoreScopedToSessionDB`, `TestServer_CompletesBeforeBackgroundAgentCleanup` + `startLiveTask`/`serveA2A` harnesses) | deferred — all need the POST `/invoke` JSON-RPC dispatch (a2asrv handler slice) |
 
 Deviations: Go's `net.SplitHostPort` is re-implemented as a private `split_host_port`
 helper covering the documented shapes (`[ipv6]:port`, `host:port`, `:port`); missing port
 or extra unbracketed colons → `None` → address returned unchanged, same as Go's error path.
-`routable_addr`/`split_host_port`/`cors_middleware_config`/`bearer_auth_middleware`/
-`bearer_auth_guard` carry `#[allow(dead_code)]` until the a2asrv handler slice wires them
-(same pattern as `adapter.rs`, `a2astore/mod.rs`).
+`filepath.Base`/`filepath.Ext` are mirrored by a manual split on `/` (Unix-only port).
+`new_server` takes a `CancellationToken` where Go threads `ctx` + the server lifetime;
+`recover_interrupted_tasks`/`new_server`/the `RunOptions` fields only `Run` reads carry
+`#[allow(dead_code)]` until that slice wires them. `failAbandonedTask` omits Go's
+`UpdateRequest.Event`/`PrevTask` (the Rust store never reads them — see Deviations) and
+logs push-list/send failures instead of returning early (the task is already persisted).
 
-Validation state: `cargo test -p ruagent-a2a` → **133 passed, 0 failed** (119 prior +
-10 `routable_addr` + 4 middleware); `cargo clippy -p ruagent-a2a --all-targets --no-deps
--- -D warnings` → clean.
+Validation state: `cargo test -p ruagent-a2a` → **137 passed, 0 failed** (133 prior +
+4 new: `agent_card_name_is_file_stem`, `agent_card_contents`,
+`agent_card_advertises_tool_approval_extension`,
+`recover_interrupted_tasks_fails_in_flight_and_notifies`);
+`cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
 
 ## Deviations
 
@@ -250,6 +261,14 @@ Validation state: `cargo test -p ruagent-a2a` → **133 passed, 0 failed** (119 
   OPTIONS preflight with `200` + the CORS headers (Echo answers `204`). Both are success
   statuses for a preflight; the ported tests assert `StatusCode::OK` where Go asserts
   `http.StatusNoContent`.
+- **`newServer` serves the agent card only until the dispatch slice lands**: Go registers
+  GET `/.well-known/agent-card.json` + POST `/invoke` (JSON-RPC) on the same Echo; the Rust
+  `new_server` registers the card route and the full middleware stack (CORS outermost,
+  bearer inside — Echo `e.Use` order) but defers POST `/invoke` to the a2asrv handler
+  slice, so unregistered paths answer 404 (Go's Echo answers 405 for a known path with an
+  unregistered method). Bearer auth still fires before routing, so the security tests are
+  unaffected. Go's request logger + otelhttp instrumentation have no counterpart (the
+  tracing subscriber covers them).
 - **`Access-Control-Allow-Headers` is lower-cased**: Go configures `"Authorization"`,
   `"Content-Type"`, `"Accept"` and `a2a.SvcParamExtensions` (`"A2A-Extensions"`) and Echo
   echoes them with the configured casing; the `http` crate stores `HeaderName` lower-cased,
