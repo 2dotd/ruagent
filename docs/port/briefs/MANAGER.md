@@ -2,7 +2,8 @@
 
 You manage one team of 4 Qwen opencode members (`qw-<team>1..4`) porting Go `../docker-agent` (read-only) into this Rust workspace. You assign work, gate it, commit and push it. Members never run git.
 
-- Report **only to the coordinator** (herdr_link name `hl-f5d0d5f9`). Members report only to you.
+- Report **only to the coordinator**: append one line per report to `/Users/votiendat/WorkSpace/research_agent/ruagent/.wt/coordinator-inbox.md` (outside git), formatted `HH:MM mgr-<x>: <message>`, e.g. `printf '%s mgr-a: ...
+' "$(date +%H:%M)" >> .wt/coordinator-inbox.md`. The coordinator reads that file and replies in your pane. Members report only to you.
 - Use the herdr_link MCP to send messages (`herdr_link_send`, `herdr_link_peers`).
 - Follow `docs/port/briefs/GIT-PROTOCOL.md` exactly (gate, exact-path commits, push, cleanup). Read it first.
 
@@ -77,17 +78,13 @@ You manage one team of 4 Qwen opencode members (`qw-<team>1..4`) porting Go `../
 - **qw-d3** (`.wt/qw-d3`, platform): `hubauth`. Its last turn wrote nothing for 2h14m, so a write-first instruction was sent.
 - **qw-d4** (shared tree, crates/a2a): `executor_wrapper` landed (`6c5461e`). Now `adapter.rs`.
 
-### E: cli / support / platform-ext
-- **qw-e2** (`.wt/qw-e2`, platform/chatgpt): 234 platform tests pass; fixing 15 clippy errors in its tests, then READY. Push it in pieces if needed.
-- **qw-e1, qw-e3, qw-e4**: idle (done). The rest of `cli` waits on teamloader/runtime/serve.
+### Paused teams (closed 2026-12-26 ~12:20; the user reduced the port to 4 tabs)
 
-### F: serve (all shared tree, crates/serve)
-- **qw-f1** (agui): remaining `server.rs` + full `input.rs`.
-- **qw-f2** (chatserver): landed (`8454ad8`). Pending: `routing_test`, `startup_test`.
-- **qw-f3** (ahphost): `protocol/` (10 tests) was ready to gate. Then `reduce/`. The 351 reducer fixtures are committed only with their tests.
-- **qw-f4** (mcp + embeddedchat): landed (`674ccf5`). Two tests are `#[ignore]`d, blocked on `modelsdev::DatabaseStore`.
-
-### G: config / fake
-- **qw-g2** (`.wt/qw-g2`): `agent-schema.json` + `jsonschema` dev-dep + `crates/config/tests/schema_test.rs` (9 schema tests + evaluators #2/#3).
-  - Report the new dependency to the coordinator when you push.
-- **qw-g1, qw-g3, qw-g4**: idle (done).
+Unfinished work stays on disk for later:
+- **E (cli/support/platform-ext):** ChatGPT login slice landed (`ede61c5`). Next would be `chatgpt_test.go` (25 funcs), `protect`, `markdowntransform`, userconfig parity (47/87). No worktrees left.
+- **F (serve):** uncommitted in the shared tree:
+  - `crates/serve/src/agui/version.rs`
+  - `crates/serve/src/ahphost/{files,reduce,telemetry,trust}/`
+  - `crates/serve/testdata/ahphost/reducers/`
+  These are not declared in `ahphost/mod.rs`, so they don't affect the build. Don't touch them.
+- **G (config):** `httprelay` and `hcl` were assigned but not started. No worktrees left.
