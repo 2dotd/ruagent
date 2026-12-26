@@ -14,7 +14,7 @@ pub mod userconfig;
 #[path = "../../support/src/version/mod.rs"]
 pub mod version;
 
-pub use cmd::root::{execute, Io};
+pub use cmd::root::{execute, Io, Stdin};
 pub use error::{CliError, StatusError};
 
 /// Crate-wide lock serializing tests that mutate process-global state

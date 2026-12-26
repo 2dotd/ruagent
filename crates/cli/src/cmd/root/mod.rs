@@ -39,9 +39,33 @@ const METADATA_SUBCOMMAND_NAME: &str = "docker-cli-plugin-metadata";
 const SHELL_COMP_REQUEST_CMD: &str = "__complete";
 const SHELL_COMP_NO_DESC_REQUEST_CMD: &str = "__completeNoDesc";
 
+/// Process stdin, injectable for tests (Go `Execute(ctx, stdin, ...)` takes an
+/// `io.Reader`; self-update additionally probes whether it is a terminal, see
+/// Go `isInteractive` (pkg/selfupdate/selfupdate.go:688)).
+///
+/// Go probes an `Fd()` accessor + isatty so a wrapped real terminal is still
+/// detected; the Rust equivalent is this trait's `is_terminal`, which defaults
+/// to false: only a real terminal answers true, so pipes/CI/redirects and test
+/// buffers are non-interactive and self-update auto-confirms.
+pub trait Stdin: Read {
+    fn is_terminal(&self) -> bool {
+        false
+    }
+}
+
+impl Stdin for std::io::Stdin {
+    fn is_terminal(&self) -> bool {
+        std::io::IsTerminal::is_terminal(self)
+    }
+}
+
+// Piped/empty stdin (the `std::io::empty()` stand-in used at the Io call
+// sites in run.rs and completion.rs tests): never a terminal.
+impl Stdin for std::io::Empty {}
+
 /// Process streams, injectable for tests (Go `Execute(ctx, stdin, stdout, stderr, ...)`).
 pub struct Io<'a> {
-    pub stdin: &'a mut dyn Read,
+    pub stdin: &'a mut dyn Stdin,
     pub stdout: &'a mut dyn Write,
     pub stderr: &'a mut dyn Write,
 }
@@ -337,6 +361,20 @@ where
     S: Into<String>,
 {
     let args: Vec<String> = args.into_iter().map(Into::into).collect();
+
+    // Go root.Execute: remove the previous update's backup before startup
+    // can spawn any child, then the opt-in self-update. Management and
+    // --resume-instance invocations never update. DEVIATION: Go passes the
+    // programresume handoff token as reExecEnv; that package is not ported
+    // yet, so the hook passes no extra env (docs/port/cli.md).
+    crate::selfupdate::cleanup();
+    if crate::selfupdate::is_enabled()
+        && !is_management_invocation(&args)
+        && !is_resume_instance_invocation(&args)
+    {
+        crate::selfupdate::run(io.stdin, io.stderr, &[]);
+    }
+
     let mut argv = vec!["ruagent".to_string()];
     argv.extend(args.iter().cloned());
 
@@ -583,5 +621,57 @@ mod tests {
         let gs = cmd.find_subcommand("getting-started").expect("registered");
         assert!(gs.get_all_aliases().any(|a| a == "tour"));
         assert_eq!(group_of("getting-started"), Some("core"));
+    }
+
+    /// Rust-only (Go has no test for the Execute() self-update hook itself —
+    /// cmd/root/selfupdate_test.go covers only isManagementInvocation, which
+    /// is ported above). Pins the wiring: enabled + non-management +
+    /// non-resume-instance args trigger selfupdate::run, which fails fast on
+    /// the dev version (no network) and is swallowed with a stderr line;
+    /// management invocations skip the hook entirely.
+    #[test]
+    fn self_update_hook_runs_when_enabled() {
+        let _g = lock();
+        let _auto = EnvGuard::set(crate::selfupdate::ENV_AUTO_UPDATE, "true");
+        let _reexec = EnvGuard::set(crate::selfupdate::ENV_RE_EXEC_MARKER, "");
+        let _backup = EnvGuard::set(crate::selfupdate::ENV_BACKUP_MARKER, "");
+        assert_eq!(
+            crate::version::VERSION,
+            "dev",
+            "test assumes an unwrapped dev build (fails fast, no network)"
+        );
+
+        // Non-management invocation: the hook fires; the dev version fails
+        // the release-version parse before any network call, and run()
+        // swallows it with a stderr line. The unknown command still errors.
+        let mut stdin = std::io::empty();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut io = Io {
+            stdin: &mut stdin,
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+        };
+        let err = execute(["selfupdate-hook-probe"], &mut io).unwrap_err();
+        assert!(format!("{err:#}").contains("unknown command"), "{err:#}");
+        let stderr_str = String::from_utf8_lossy(&stderr);
+        assert!(
+            stderr_str.contains("self-update failed"),
+            "hook must report the swallowed failure: {stderr_str}"
+        );
+
+        // Management invocation ("version"): the hook is skipped entirely.
+        let mut stderr2 = Vec::new();
+        let mut io2 = Io {
+            stdin: &mut stdin,
+            stdout: &mut stdout,
+            stderr: &mut stderr2,
+        };
+        execute(["version"], &mut io2).expect("version must run");
+        let stderr2_str = String::from_utf8_lossy(&stderr2);
+        assert!(
+            !stderr2_str.contains("self-update failed"),
+            "management invocation must skip the hook: {stderr2_str}"
+        );
     }
 }

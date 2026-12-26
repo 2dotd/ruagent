@@ -51,7 +51,19 @@ Owner: `ru-cli`. Build: `CARGO_TARGET_DIR=target/ru-cli cargo test -p ruagent-cl
 - **userconfig comments**: goccy/go-yaml preserves comments on round trip; serde_yaml cannot. Unknown keys are preserved (`#[serde(flatten)] extra`), comments are not.
 - **userconfig typed config fields** (`default_model`, `providers`, `settings.permissions`, `settings.hooks`, `markdown_transformers`) are kept as `serde_yaml::Value` until ru-config's `latest` types land; `default_model` shorthand `provider/model` is still interpreted.
 - Docker CLI plugin mode (`plugin.Run`, `docker agent` naming) is not ported: ruagent always runs standalone; `version` prints `ruagent version …`.
-- Self-update, OTel, DMR docker connection, keyring registration: deferred (no-op), `is_management_invocation` / `is_resume_instance_invocation` ported for later use.
+- **Self-update** (`pkg/selfupdate` → `src/selfupdate/`): ported in slices (mgr-e gate). Slice 1 = pure helpers + env gate; slice 2 = the `Updater` (release lookup, download+stage, SHA-256 verify, atomic replace + restore, re-exec) + `exec_unix.rs`/`exec_windows.rs` (Go build-tag mirrored via `cfg`) + `Io.stdin` → `&mut dyn Stdin` + the `Execute()` hook (`cleanup()` + opt-in `run()` before clap parsing). Slice 3 (OTel, DMR docker connection, keyring registration): still deferred. Constants kept **verbatim from Go** (owner `docker` / repo `docker-agent`, `DOCKER_AGENT_*` env names) for 1:1 fidelity pending a coordinator rename decision. Failures go to stderr (`ruagent:` prefix, not Go's `docker-agent:`) instead of slog (cli has no logging dependency yet). Version parsing ports Masterminds/semver v3.5.0's lenient `NewVersion` (lowercase `v` prefix, partial versions coerce to `x.y.0`, 256-byte cap) onto dtolnay's strict `semver` via the same regex (`parse_version`); residual prerelease-validation differences are possible on exotic tags.
+- **Self-update slice-2 deviations** (all documented, none semantic):
+  - `run()` builds a fresh current-thread tokio runtime + `block_on` (Go's `Execute` is synchronous); must not be called from inside an existing runtime.
+  - Download streams via `Response::chunk()` with a `MAX_BINARY_SIZE` guard instead of `io.Copy` + `LimitReader` (reqwest's `stream` feature is not enabled); release metadata is a bounded (4 MiB) `bytes()` + `from_slice` instead of Go's streaming `json.Decoder`.
+  - Temp files are hand-rolled (`pid+nanos+attempt`, `create_new`/O_EXCL, 1000 retries) because `tempfile` is a dev-dependency only; Go's `CreateTemp` uses a random suffix.
+  - Go's `tmp.Close()` error check stands in as `sync_all()` (Rust closes on drop, no recoverable error).
+  - `validate_download_url` compares the raw path tail of `Url::as_str()` (percent-encodings intact) because the url crate's `path()` decodes and would dissolve a smuggled `%2F`; empty-userinfo (`https://@host/…`) is indistinguishable from no-userinfo in the url crate (Go tests never cover it).
+  - `Cleanup()` takes no ctx (Go's is slog-only) and swallows removal failures silently.
+  - The re-exec env strips invalid-UTF-8 entries (Go keeps raw bytes); the markers this package appends are always valid UTF-8.
+  - Go's `programresume` handoff token (`reExecEnv`) is not ported yet: the `Execute()` hook passes `&[]`.
+  - Tests serialize on the crate-wide lock wherever process env is observable (std env mutation/iteration is not thread-safe the way Go's runtime env is); Go marks only `t.Setenv` tests non-parallel.
+  - wiremock counts asset downloads via `received_requests()` (no mutable responder); Go uses an `atomic.Int64`.
+  - `exec_windows.rs` is `cfg(windows)`-only (mirrors Go's build tag) and is not compiled by the macOS CI gates.
 
 ## Test ledger
 
@@ -62,6 +74,39 @@ Owner: `ru-cli`. Build: `CARGO_TARGET_DIR=target/ru-cli cargo test -p ruagent-cl
 | data_dir_test `TestDataDir_RootCommand` (8 rows) | `tests/cli_dirs.rs::data_dir_*` | adapted: asserts data dir + session.db path; history part skipped (pkg/history not ported) |
 | safety_test `TestValidateSafetyFlag` | `run::tests::validate_safety_flag` | ported |
 | selfupdate_test `TestIsManagementInvocation` | `root::tests::is_management_invocation` | ported (`__complete*` + `docker-cli-plugin-metadata` names kept) |
+| selfupdate_test `TestIsTruthy` (10 rows) | `selfupdate::tests::is_truthy_rows` | ported (slice 1) |
+| selfupdate_test `TestEnabled` | `selfupdate::tests::enabled` | ported (slice 1) |
+| selfupdate_test `TestAnswerIsYes` (10 rows) | `selfupdate::tests::answer_is_yes_rows` | ported (slice 1) |
+| selfupdate_test `TestParseSHA256Digest` (2 valid + 6 invalid rows) | `selfupdate::tests::parse_sha256_digest_cases` | ported (slice 1) |
+| selfupdate_test `TestVerifyEnv` | `selfupdate::tests::verify_env_allowlist` | ported (slice 1) |
+| — (no standalone Go test; Masterminds `NewVersion` is a library call exercised via tryUpdate tests) | `selfupdate::tests::parse_version_rows` | Rust-only: pins v-prefix + partial-version coercion + rejections (slice 1) |
+| selfupdate_test `TestAssetName` | `selfupdate::tests::asset_name_rows` | ported (slice 2) |
+| selfupdate_test `TestVerifyChecksum` | `selfupdate::tests::verify_checksum_cases` | ported (slice 2) |
+| selfupdate_test `TestTryUpdateSuccess` | `selfupdate::tests::try_update_success` | ported (slice 2) |
+| selfupdate_test `TestTryUpdateUppercaseDigest` | `selfupdate::tests::try_update_uppercase_digest` | ported (slice 2) |
+| selfupdate_test `TestTryUpdatePassesReExecEnvOnlyToReExec` | `selfupdate::tests::try_update_passes_re_exec_env_only_to_re_exec` | ported (slice 2) |
+| selfupdate_test `TestTryUpdateDeclinedDoesNotUpdate` | `selfupdate::tests::try_update_declined_does_not_update` | ported (slice 2) |
+| selfupdate_test `TestConfirmUpdateNonInteractiveAutoConfirms` | `selfupdate::tests::confirm_update_non_interactive_auto_confirms` | ported (slice 2) |
+| selfupdate_test `TestTryUpdateAlreadyLatest` | `selfupdate::tests::try_update_already_latest` | ported (slice 2) |
+| selfupdate_test `TestTryUpdateDevVersionNeverUpdates` | `selfupdate::tests::try_update_dev_version_never_updates` | ported (slice 2) |
+| selfupdate_test `TestTryUpdateChecksumMismatch` | `selfupdate::tests::try_update_checksum_mismatch` | ported (slice 2) |
+| selfupdate_test `TestTryUpdateBadDigestFailsClosed` (5 subcases) | `selfupdate::tests::try_update_bad_digest_fails_closed` | ported (slice 2; 5 subcases in one test) |
+| selfupdate_test `TestTryUpdateReExecFailureRestoresPreviousBinary` | `selfupdate::tests::try_update_re_exec_failure_restores_previous_binary` | ported (slice 2) |
+| selfupdate_test `TestTryUpdateDownloadNotFound` | `selfupdate::tests::try_update_download_not_found` | ported (slice 2) |
+| selfupdate_test `TestRunSwallowsErrors` | `selfupdate::tests::run_swallows_errors` | ported (slice 2) |
+| selfupdate_test `TestLatestReleaseAuthHeader` | `selfupdate::tests::latest_release_auth_header` | ported (slice 2) |
+| selfupdate_test `TestLatestReleaseRejectsBadDigest` | `selfupdate::tests::latest_release_rejects_bad_digest` | ported (slice 2) |
+| selfupdate_test `TestLatestReleaseRejectsUntrustedDownloadHost` | `selfupdate::tests::latest_release_rejects_untrusted_download_host` | ported (slice 2) |
+| selfupdate_test `TestValidateDownloadURL` (3 valid + 15 invalid rows) | `selfupdate::tests::validate_download_url_rows` | ported (slice 2; all 18 rows) |
+| selfupdate_test `TestNewHTTPClientRedirectPolicy` (3 asserts) | `selfupdate::tests::redirect_policy_rows` | ported (slice 2; via pure `redirect_action`, Go calls `CheckRedirect`) |
+| selfupdate_test `TestSelfUpdateEnvStripsMarkers` | `selfupdate::tests::self_update_env_strips_markers` | ported (slice 2) |
+| selfupdate_test `TestVerifyBinaryProvidesHome` (cfg unix) | `selfupdate::tests::verify_binary_provides_home` | ported (slice 2) |
+| selfupdate_test `TestCleanupRemovesBackup` | `selfupdate::tests::cleanup_removes_backup` | ported (slice 2) |
+| selfupdate_test `TestCleanupIgnoresForeignBackupPath` | `selfupdate::tests::cleanup_ignores_foreign_backup_path` | ported (slice 2) |
+| selfupdate_test `TestIsOwnedBackupPath` (5 rows) | `selfupdate::tests::is_owned_backup_path_rows` | ported (slice 2; all 5 rows) |
+| selfupdate_test `TestSwapBinary` | `selfupdate::tests::swap_binary_replaces_dst` | ported (slice 2) |
+| — (Rust-only: `Execute()` hook wiring, Go covered by manual review of `cmd/root`) | `root::tests::self_update_hook_runs_when_enabled` | Rust-only: enabled+non-management args → hook fires; `version` → skipped (slice 2) |
+| — (Rust-only: `Stdin` trait default) | `selfupdate::tests::stdin_trait_defaults_to_non_terminal` | Rust-only: trait default `is_terminal() == false` (slice 2) |
 | askpass_test `TestIsAskpassInvocation`, `TestAskpassIsManagementInvocation` | `root::tests::askpass_*` | ported |
 | program_resume_test `TestIsResumeInstanceInvocation` | `root::tests::is_resume_instance_invocation` | ported |
 | session_db_test `TestSessionDBPath_FollowsDataDir`, `_ExplicitFlagWins` | `flags::tests::session_db_path_*` | ported; `TestCreateSessionRequest_*` deferred (backend) |
