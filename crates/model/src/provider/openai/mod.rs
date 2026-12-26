@@ -12,6 +12,7 @@ pub mod schema;
 pub mod state;
 pub mod tool_search;
 pub mod ws;
+#[cfg(test)] mod sse_comment_tests;
 
 pub use client::Client;
 pub use responses::ResponseStreamAdapter;
