@@ -16,6 +16,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, RwLock};
 use std::time::{Duration, Instant};
 
+use ruagent_core::chat::{
+    detect_mime_type, format_dimension_note, is_supported_mime_type, is_text_file,
+    process_attachment_with_metadata, read_file_for_inline, Document, DocumentSource,
+    MessageFile, MessagePart, MessagePartType, MAX_INLINE_FILE_SIZE,
+};
 use ruagent_core::context::Context;
 use ruagent_core::tools::Tool;
 use ruagent_core::{Error, Result};
@@ -33,6 +38,7 @@ use ruagent_runtime::runtime::{
 use ruagent_runtime::session::{store::Store, Message, Session, SharedSession};
 use ruagent_support::shellpath;
 use ruagent_tools::status::ToolsetStatus;
+use ruagent_tui::messages::Attachment;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -1123,36 +1129,274 @@ impl App {
         self.runtime.follow_up(ctx, msg)
     }
 
+    /// Go `buildUserMultiContent` (app.go:661-715): assembles the
+    /// MultiContent parts for a user message with attachments. One text part
+    /// first (the message plus inlined text — keeping everything in one text
+    /// block so the model sees file content together with the message),
+    /// then any binary parts (images, PDFs, …).
+    ///
+    /// DEVIATION (ledger): Go's slog lines (skip/default branches) are
+    /// dropped — no logger seam; warnings still go through the event bus.
+    fn build_user_multi_content(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        message: &str,
+        attachments: &[Attachment],
+    ) -> Vec<MessagePart> {
+        let mut text = message.to_string();
+        // Go: binaryParts holds non-text file parts (images, PDFs, etc.)
+        let mut binary_parts: Vec<MessagePart> = Vec::new();
+
+        for att in attachments {
+            // Go: switch { case att.FilePath != "": ... }
+            if !att.file_path.is_empty() {
+                // File-reference attachment: read and classify from disk.
+                // Only remember the path on the session when the file
+                // actually exists as a regular file — sub-agents must not
+                // inherit dangling references to directories or missing
+                // paths.
+                if self.process_file_attachment(ctx, att, &mut text, &mut binary_parts) {
+                    sess.write()
+                        .expect("session lock poisoned")
+                        .add_attached_file(&att.file_path);
+                }
+            } else if !att.content.is_empty() {
+                // Inline content attachment (e.g. pasted text).
+                self.process_inline_attachment(att, &mut text);
+            } else if !att.data.is_empty() {
+                // Binary inline content. Go routes through
+                // ProcessAttachmentWithMetadata for normalised Document
+                // output; images also yield resize metadata for a dimension
+                // note.
+                let part = MessagePart {
+                    kind: Some(MessagePartType::Document),
+                    text: String::new(),
+                    image_url: None,
+                    file: None,
+                    document: Some(Document {
+                        name: att.name.clone(),
+                        mime_type: att.mime_type.clone(),
+                        source: DocumentSource {
+                            inline_data: att.data.clone(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                };
+                match process_attachment_with_metadata(&part) {
+                    Ok((doc, resize)) => {
+                        if let Some(resize) = resize {
+                            let note = format_dimension_note(&resize);
+                            if !note.is_empty() {
+                                text.push('\n');
+                                text.push_str(&note);
+                            }
+                        }
+                        binary_parts.push(MessagePart {
+                            kind: Some(MessagePartType::Document),
+                            text: String::new(),
+                            image_url: None,
+                            file: None,
+                            document: Some(doc),
+                        });
+                    }
+                    Err(err) => {
+                        self.warn_skipped_attachment(ctx, &att.name, &err.to_string());
+                    }
+                }
+            }
+            // Go: default: slog.DebugContext — skipped (no logger seam).
+        }
+
+        let mut multi_content = vec![MessagePart {
+            kind: Some(MessagePartType::Text),
+            text,
+            image_url: None,
+            file: None,
+            document: None,
+        }];
+        multi_content.extend(binary_parts);
+        multi_content
+    }
+
+    /// Go `processFileAttachment` (app.go:725-820): reads a file from disk,
+    /// classifies it, and either appends its text content to `text` or adds
+    /// a binary part to `binary_parts`. Returns true when the path resolved
+    /// to a real, regular file that we attempted to surface to the model —
+    /// even if the content itself was rejected (too large, unsupported MIME,
+    /// transient read error, …). Callers record the path on the session from
+    /// this flag: never directories or missing files, but "the agent has
+    /// bigger tools than us" cases are covered.
+    ///
+    /// DEVIATION (ledger): Go's slog lines are dropped — no logger seam.
+    fn process_file_attachment(
+        &self,
+        ctx: &Context,
+        att: &Attachment,
+        text: &mut String,
+        binary_parts: &mut Vec<MessagePart>,
+    ) -> bool {
+        let abs_path = att.file_path.as_str();
+
+        let metadata = match std::fs::metadata(abs_path) {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                // Go: os.Stat error classification (os.IsNotExist /
+                // os.IsPermission); Rust maps via ErrorKind.
+                let reason = match err.kind() {
+                    std::io::ErrorKind::NotFound => "file does not exist".to_string(),
+                    std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+                    _ => format!("cannot access file: {err}"),
+                };
+                self.warn_skipped_attachment(ctx, &att.name, &reason);
+                return false;
+            }
+        };
+
+        if !metadata.file_type().is_file() {
+            self.warn_skipped_attachment(ctx, &att.name, "not a regular file");
+            return false;
+        }
+
+        const MAX_ATTACHMENT_SIZE: u64 = 100 * 1024 * 1024; // 100MB
+        if metadata.len() > MAX_ATTACHMENT_SIZE {
+            self.warn_skipped_attachment(ctx, &att.name, "file too large (max 100MB)");
+            return true;
+        }
+
+        let mime_type = detect_mime_type(abs_path);
+
+        if is_text_file(abs_path) {
+            if metadata.len() > MAX_INLINE_FILE_SIZE as u64 {
+                self.warn_skipped_attachment(
+                    ctx,
+                    &att.name,
+                    "text file too large to inline (max 5MB)",
+                );
+                return true;
+            }
+            match read_file_for_inline(abs_path) {
+                Err(_) => {
+                    self.warn_skipped_attachment(ctx, &att.name, "failed to read file");
+                    return true;
+                }
+                Ok(content) => {
+                    text.push_str("\n\n");
+                    text.push_str(&content);
+                }
+            }
+        } else if is_supported_mime_type(&mime_type) {
+            // Route through process_attachment_with_metadata for normalised
+            // Document output. For images this also returns resize metadata
+            // used to emit a dimension note.
+            let part = MessagePart {
+                kind: Some(MessagePartType::File),
+                text: String::new(),
+                image_url: None,
+                file: Some(MessageFile {
+                    path: abs_path.to_string(),
+                    mime_type: mime_type.clone(),
+                    ..Default::default()
+                }),
+                document: None,
+            };
+            match process_attachment_with_metadata(&part) {
+                Err(err) => {
+                    self.warn_skipped_attachment(ctx, &att.name, &err.to_string());
+                    return true;
+                }
+                Ok((doc, resize)) => {
+                    // For images, emit a dimension note so the model can map
+                    // coordinates back to the original.
+                    if let Some(resize) = resize {
+                        let note = format_dimension_note(&resize);
+                        if !note.is_empty() {
+                            text.push('\n');
+                            text.push_str(&note);
+                        }
+                    }
+                    binary_parts.push(MessagePart {
+                        kind: Some(MessagePartType::Document),
+                        text: String::new(),
+                        image_url: None,
+                        file: None,
+                        document: Some(doc),
+                    });
+                }
+            }
+        } else {
+            self.warn_skipped_attachment(ctx, &att.name, "unsupported file type");
+        }
+
+        true
+    }
+
+    /// Go `processInlineAttachment` (app.go:1017-1022): handles content
+    /// already in memory (e.g. pasted text), appended to `text` wrapped in
+    /// an XML tag for context.
+    ///
+    /// DEVIATION (ledger): Go's `%q` quoting is replaced by Rust's `{:?}`
+    /// string debug format (identical for the simple names the TUI produces;
+    /// differs only on exotic escapes).
+    fn process_inline_attachment(&self, att: &Attachment, text: &mut String) {
+        text.push_str("\n\n");
+        text.push_str(&format!(
+            "<attached_file path={:?}>\n{}\n</attached_file>",
+            att.name, att.content
+        ));
+    }
+
+    /// Go's repeated `sendEvent(ctx, runtime.Warning(fmt.Sprintf(
+    /// "Skipped attachment %s: %s", att.Name, reason), ""))` — one helper
+    /// for the warning sites in the attachment paths.
+    fn warn_skipped_attachment(&self, ctx: &Context, name: &str, reason: &str) {
+        self.send_event(
+            ctx,
+            Event::Warning {
+                ctx: AgentContext::new(""),
+                message: format!("Skipped attachment {name}: {reason}"),
+                session_id: String::new(),
+            },
+        );
+    }
+
     /// Go `SteerMessage`: resolves attachments into message parts and
     /// queues the result for mid-turn injection into the running agent.
-    ///
-    /// DEVIATION (ledger): Go's signature carries `[]messages.Attachment`
-    /// (PENDING #6 — the tui messages package); when it lands this forwards
-    /// the attachments to [`App::queue_steering_message`].
-    pub fn steer_message(&self, ctx: &Context, content: &str) -> Result<()> {
-        self.queue_steering_message(ctx, content).map(|_| ())
+    pub fn steer_message(
+        &self,
+        ctx: &Context,
+        content: &str,
+        attachments: &[Attachment],
+    ) -> Result<()> {
+        self.queue_steering_message(ctx, content, attachments)
+            .map(|_| ())
     }
 
     /// Go `QueueSteerMessage`: SteerMessage with the queue entry returned
     /// for cancellation. DEVIATION: Go returns the partially-built message
     /// alongside the error (Rust `Result` carries it only on success; no
     /// Go consumer reads it on the error path).
-    pub fn queue_steering_message(&self, ctx: &Context, content: &str) -> Result<QueuedMessage> {
+    pub fn queue_steering_message(
+        &self,
+        ctx: &Context,
+        content: &str,
+        attachments: &[Attachment],
+    ) -> Result<QueuedMessage> {
         let sess = self.session();
-        self.queue_steering_message_for_session(ctx, &sess, content)
+        self.queue_steering_message_for_session(ctx, &sess, content, attachments)
     }
 
     /// Go `QueueSteerMessageForSession`: uses the caller's session snapshot
-    /// during asynchronous attachment resolution. DEVIATION (ledger): the
-    /// `sess` parameter is unused until attachments land (PENDING #6) —
-    /// kept for Go's signature shape.
+    /// during asynchronous attachment resolution.
     pub fn queue_steering_message_for_session(
         &self,
         ctx: &Context,
-        _sess: &SharedSession,
+        sess: &SharedSession,
         content: &str,
+        attachments: &[Attachment],
     ) -> Result<QueuedMessage> {
-        let msg = self.prepare_queued_message(ctx, _sess, content)?;
+        let msg = self.prepare_queued_message(ctx, sess, content, attachments)?;
         // Go returns (msg, a.runtime.Steer(ctx, msg)) — the entry alongside
         // the result; the clone keeps the returned value identical to the
         // submitted one (DEVIATION: on the error path Rust's Result drops
@@ -1162,30 +1406,40 @@ impl App {
     }
 
     /// Go `FollowUpMessage`: resolves attachments and queues a message for
-    /// a separate turn after the current agent turn finishes. DEVIATION:
-    /// attachments PENDING #6 (see [`App::steer_message`]).
-    pub fn follow_up_message(&self, ctx: &Context, content: &str) -> Result<()> {
-        self.queue_follow_up_message(ctx, content).map(|_| ())
+    /// a separate turn after the current agent turn finishes.
+    pub fn follow_up_message(
+        &self,
+        ctx: &Context,
+        content: &str,
+        attachments: &[Attachment],
+    ) -> Result<()> {
+        self.queue_follow_up_message(ctx, content, attachments)
+            .map(|_| ())
     }
 
     /// Go `QueueFollowUpMessage`: FollowUpMessage with the queue entry
     /// returned for cancellation. DEVIATION: see
     /// [`App::queue_steering_message`].
-    pub fn queue_follow_up_message(&self, ctx: &Context, content: &str) -> Result<QueuedMessage> {
+    pub fn queue_follow_up_message(
+        &self,
+        ctx: &Context,
+        content: &str,
+        attachments: &[Attachment],
+    ) -> Result<QueuedMessage> {
         let sess = self.session();
-        self.queue_follow_up_message_for_session(ctx, &sess, content)
+        self.queue_follow_up_message_for_session(ctx, &sess, content, attachments)
     }
 
     /// Go `QueueFollowUpMessageForSession`: uses the caller's session
-    /// snapshot during asynchronous attachment resolution. DEVIATION: see
-    /// [`App::queue_steering_message_for_session`].
+    /// snapshot during asynchronous attachment resolution.
     pub fn queue_follow_up_message_for_session(
         &self,
         ctx: &Context,
-        _sess: &SharedSession,
+        sess: &SharedSession,
         content: &str,
+        attachments: &[Attachment],
     ) -> Result<QueuedMessage> {
-        let msg = self.prepare_queued_message(ctx, _sess, content)?;
+        let msg = self.prepare_queued_message(ctx, sess, content, attachments)?;
         // Go returns (msg, a.runtime.FollowUp(ctx, msg)) — see
         // [`App::queue_steering_message_for_session`].
         self.runtime.follow_up(ctx, msg.clone())?;
@@ -1195,15 +1449,15 @@ impl App {
     /// Go `prepareQueuedMessage`: builds the queue entry, rejecting a
     /// cancelled ctx before the runtime sees the message. DEVIATION
     /// (ledger): Go checks `ctx.Err()` twice — once up front and once after
-    /// attachment resolution (which can take time); without attachments
-    /// (PENDING #6) the two checks are adjacent, both kept for shape.
+    /// attachment resolution (which can take time); both checks kept.
     fn prepare_queued_message(
         &self,
         ctx: &Context,
-        _sess: &SharedSession,
+        sess: &SharedSession,
         content: &str,
+        attachments: &[Attachment],
     ) -> Result<QueuedMessage> {
-        let msg = QueuedMessage {
+        let mut msg = QueuedMessage {
             id: uuid::Uuid::new_v4().to_string(),
             content: content.to_string(),
             multi_content: Vec::new(),
@@ -1213,11 +1467,9 @@ impl App {
             // Go: ctx.Err() == context.Canceled.
             return Err(Error::Cancelled);
         }
-        // Go: if len(attachments) > 0 {
-        //     msg.MultiContent = a.buildUserMultiContent(ctx, sess, content, attachments)
-        // }
-        // — attachments PENDING #6 (tui messages.Attachment +
-        // buildUserMultiContent, owned by glm-c1).
+        if !attachments.is_empty() {
+            msg.multi_content = self.build_user_multi_content(ctx, sess, content, attachments);
+        }
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -2002,5 +2254,142 @@ fn fan_out(app: &Arc<App>) {
                 buffer.deliver(msg.clone(), bus::is_turn_boundary_event(&msg));
             }
         }
+    }
+}
+#[cfg(test)]
+mod attachment_tests {
+    // Edge coverage for the attachment helpers (not Go ports — Go covers
+    // these paths end-to-end through `TestQueueMessageUsesSessionSnapshot`
+    // and the tui editor tests; the cases below pin the helper contracts
+    // directly).
+
+    use super::*;
+    use crate::mock::MockRuntime;
+
+    fn helper_app() -> (Context, Arc<App>, SharedSession) {
+        let ctx = Context::background();
+        let sess: SharedSession = Arc::new(RwLock::new(Session::new()));
+        let app = App::new(
+            &ctx,
+            Arc::new(MockRuntime::new()),
+            Arc::clone(&sess),
+            Vec::<Opt>::new(),
+        );
+        (ctx, app, sess)
+    }
+
+    #[test]
+    fn inline_attachment_wraps_content_in_tag() {
+        let (ctx, app, sess) = helper_app();
+        let att = Attachment {
+            name: "paste-1".to_string(),
+            content: "hello".to_string(),
+            ..Default::default()
+        };
+        let parts = app.build_user_multi_content(&ctx, &sess, "msg", &[att]);
+        // Go processInlineAttachment: "\n\n" +
+        // <attached_file path=%q>\n%s\n</attached_file>
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].kind, Some(MessagePartType::Text));
+        assert_eq!(
+            parts[0].text,
+            "msg\n\n<attached_file path=\"paste-1\">\nhello\n</attached_file>"
+        );
+        // Inline content never attaches a path.
+        assert!(
+            sess.read()
+                .expect("session lock poisoned")
+                .attached_files_snapshot()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn missing_file_attachment_is_rejected_and_not_attached() {
+        let (ctx, app, sess) = helper_app();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let missing = dir.path().join("gone.txt");
+        let att = Attachment {
+            name: "gone.txt".to_string(),
+            file_path: missing.to_str().expect("UTF-8").to_string(),
+            ..Default::default()
+        };
+        // processFileAttachment returns false for a missing file (the
+        // "Skipped attachment gone.txt: file does not exist" Warning goes
+        // to the bus); the text stays the bare message.
+        let mut text = String::new();
+        let mut binary_parts: Vec<MessagePart> = Vec::new();
+        assert!(!app.process_file_attachment(&ctx, &att, &mut text, &mut binary_parts));
+        assert!(text.is_empty());
+        assert!(binary_parts.is_empty());
+        // And the caller contract: a false return records nothing.
+        let parts = app.build_user_multi_content(&ctx, &sess, "msg", &[att]);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].text, "msg");
+        assert!(
+            sess.read()
+                .expect("session lock poisoned")
+                .attached_files_snapshot()
+                .is_empty(),
+            "a missing file must not be attached to the session"
+        );
+    }
+
+    #[test]
+    fn unsupported_mime_attachment_is_recorded_not_inlined() {
+        let (ctx, app, sess) = helper_app();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("archive.zip");
+        // Binary content with a null byte: not a text file by sniffing, and
+        // the detected MIME is outside the supported list → unsupported
+        // branch (Warning + return true).
+        std::fs::write(&file, b"PK\x03\x04\x00\x00\x00\x00binary").expect("write");
+        let path = file.to_str().expect("UTF-8").to_string();
+        let att = Attachment {
+            name: "archive.zip".to_string(),
+            file_path: path.clone(),
+            ..Default::default()
+        };
+        let parts = app.build_user_multi_content(&ctx, &sess, "msg", &[att]);
+        // Unsupported types still return true ("the agent has bigger tools
+        // than us") → the path is recorded; nothing is inlined, no binary
+        // part is produced.
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].text, "msg");
+        assert_eq!(
+            sess.read()
+                .expect("session lock poisoned")
+                .attached_files_snapshot(),
+            vec![path]
+        );
+    }
+
+    #[test]
+    fn data_attachment_builds_document_part() {
+        let (ctx, app, sess) = helper_app();
+        let att = Attachment {
+            name: "doc.pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            data: b"%PDF-1.4 minimal".to_vec(),
+            ..Default::default()
+        };
+        let parts = app.build_user_multi_content(&ctx, &sess, "msg", &[att]);
+        // Text part first, then the processed Document part (Go appends
+        // binaryParts after the single text part).
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].kind, Some(MessagePartType::Text));
+        assert_eq!(parts[0].text, "msg");
+        assert_eq!(parts[1].kind, Some(MessagePartType::Document));
+        let doc = parts[1].document.as_ref().expect("document part");
+        assert_eq!(doc.name, "doc.pdf");
+        assert_eq!(doc.mime_type, "application/pdf");
+        assert_eq!(doc.source.inline_data, b"%PDF-1.4 minimal");
+        // Inline data never attaches a path.
+        assert!(
+            sess.read()
+                .expect("session lock poisoned")
+                .attached_files_snapshot()
+                .is_empty()
+        );
     }
 }

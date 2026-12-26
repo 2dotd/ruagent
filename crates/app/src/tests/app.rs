@@ -828,13 +828,13 @@ fn app_with_recall_flags_user_messages() {
 
     // Go: steered, err := app.QueueSteerMessage(runtime.WithRecall(t.Context(), true), "job finished", nil)
     let steered = app
-        .queue_steering_message(&with_recall(&ctx, true), "job finished")
+        .queue_steering_message(&with_recall(&ctx, true), "job finished", &[])
         .expect("steer must accept the recall ctx");
     assert!(steered.recall, "the steer entry must carry the recall flag");
 
     // Go: typed, err := app.QueueFollowUpMessage(runtime.WithRecall(t.Context(), false), "typed", nil)
     let typed = app
-        .queue_follow_up_message(&with_recall(&ctx, false), "typed")
+        .queue_follow_up_message(&with_recall(&ctx, false), "typed", &[])
         .expect("follow-up must accept the plain ctx");
     assert!(
         !typed.recall,

@@ -83,15 +83,28 @@ Coordinated via herdr-link `mgr-a` (supersedes `hl-f5d0d5f9`). Each blocks the l
    `tui::messages::Attachment` (`crates/tui/src/messages/{mod.rs,session.rs}`; Go
    `pkg/tui/messages/session.go:10-29`; plain derives — Go has no json tags). Go's
    `pkg/tui/messages` has no Attachment tests (grep-verified); 2 edge tests added
-   (not Go ports). `SendMsg`/`StartupPromptsMsg`/the rest of the package and the
-   consumer signatures above remain with `glm-c1`.
+   (not Go ports). **Update 2026-12-26 (attachment slice, `qw-a2`)**: the
+   queue-path consumer signatures landed — `steer_message`,
+   `queue_steering_message(_for_session)`, `follow_up_message`,
+   `queue_follow_up_message(_for_session)` and `prepare_queued_message` now
+   take `attachments: &[Attachment]` after content, and
+   `build_user_multi_content`/`process_file_attachment`/
+   `process_inline_attachment` are 1:1 ports of Go `app.go:661-820` /
+   `1017-1022`. `SendMsg`/`StartupPromptsMsg`/the rest of the package,
+   `Run`'s signature and `inject_user_message` remain with `glm-c1`.
 7. **`cli.PrepareSessionUserMessage` / `ResolveSessionCommand`** absent →
    `send_first_message`, `resolve_input*`, `resolve_command`, `lookup_command` pending;
    owned by the cli agent.
-8. **`chat` inline-attachment helpers** (`ReadFileForInline`, `DetectMimeType`,
-   `IsTextFile`, `MaxInlineFileSize`, `ProcessAttachment`, `FormatDimensionNote`,
-   `IsImageMimeType`) absent from `ruagent-core` → attachment processing pending.
-   `transcript.rs` carries a local `is_image_mime_type` shim (Go `chat.IsImageMimeType`).
+8. **`chat` inline-attachment helpers** — LANDED 2026-12-26: `ReadFileForInline`,
+   `DetectMimeType`, `IsTextFile`, `MaxInlineFileSize`, `ProcessAttachment`
+   (`process_attachment_with_metadata`), `FormatDimensionNote`,
+   `IsImageMimeType` all live in `ruagent-core`'s `chat` module (submodules
+   `mime.rs`/`attach.rs`/`image_metadata.rs`, re-exported at the `chat` root;
+   `MAX_INLINE_FILE_SIZE` const in `chat.rs`). The app-side consumers landed
+   the same day (`build_user_multi_content`/`process_file_attachment`/
+   `process_inline_attachment` in `crates/app/src/app.rs`, see PENDING #6).
+   `transcript.rs` still carries a local `is_image_mime_type` shim (Go
+   `chat.IsImageMimeType`) — switch it to the core re-export when convenient.
 9. **`chat.Message.Recall`** absent from `ruagent-core` → `Run`/`prepare_queued_message`
    cannot stamp recall on the session message (the ctx-level recall flag is ported in
    `bus.rs`; `QueuedMessage.recall` exists in the runtime crate). Update 2026-12-26:
@@ -177,10 +190,17 @@ method + impls), `fork_session`/`branch_session` + `generate_fork_title`/
     the result; Rust `Result<QueuedMessage>` drops the msg on the error path
     (no Go consumer reads it; the submitted entry is cloned so the returned
     value equals the submitted one on success).
-  - The queue surface carries **no attachments parameter** until PENDING #6
-    (`messages.Attachment`) lands; `_sess` is kept unused for Go's signature
-    shape. `prepare_queued_message` keeps Go's two `ctx.Err()` checks
-    (adjacent without attachments — both kept for shape).
+  - **Attachment wiring (2026-12-26, `qw-a2`)**: the queue surface now carries
+    `attachments: &[Attachment]` after content; `prepare_queued_message`
+    builds `msg.multi_content` via `build_user_multi_content` when the slice
+    is non-empty. Go's slog lines in the attachment paths are dropped (no
+    logger seam); warnings still go out as `Event::Warning` on the bus (one
+    `warn_skipped_attachment` helper covers the eight sites). Go's
+    `os.IsNotExist`/`os.IsPermission` classification maps to Rust
+    `io::ErrorKind::{NotFound, PermissionDenied}`; Go's `%q` name quoting
+    maps to Rust `{:?}` string debug format (identical for simple names).
+    `prepareQueuedMessage`'s two `ctx.Err()` checks are kept (now genuinely
+    separated by attachment resolution).
   - Go's four shell-event constructors (`ShellOutput`, `ShellCommandStarted`,
     `ShellCommandOutput`, `ShellCommandFinished`) collapse into the runtime
     crate's single `Event::ShellOutput` variant (`done` flag distinguishes
@@ -331,7 +351,7 @@ Status reflects the tree as of 2026-12-25: module-internal unit tests exist inli
 | `app_test.go` | `src/tests/run.rs` (run slice) + `src/tests/app.rs` (rest) | **run/forward slice ported (9 tests)** — `TestApp_Run_HoldsStreamGuardForStreamDuration`, `TestApp_AcquireStreamGuard_NoopWhenUnset`, `TestApp_Retry_SuppressesReEmittedUserMessage`, `TestForwardRunStreamEvents_SynthesizesRootStreamStopped` (5 subtests × 3 entry points), `TestElicitationDeliveryAcrossEntryPoints` unmirrored case (3 entry points; mirrored case PENDING #2). **Slice-3b (5 tests, `tests/app.rs`)**: `TestApp_Start_ForwardsBackgroundEvents`, `TestApp_Start_ForwardsElicitationRequests`, `TestApp_SendEvent_DeliversElicitationWithoutDedupe`, `TestApp_ResumeElicitation_ForwardsID`. **NewSession/snapshots slice (8 tests, `tests/app.rs`)**: `TestApp_NewSession_PreservesSafetyPolicy` (strict+balanced subtests), `TestApp_NewSession_PreservesPriorSafetyPolicy`, `TestApp_UndoLastSnapshot`, `TestApp_UndoLastSnapshot_NoSnapshot`, `TestApp_UndoLastSnapshot_NoController`, `TestApp_SnapshotsEnabled_DoesNotRequireSession` + edge case `new_session_reemits_startup_info` (mock counter; not a Go test). `TestApp_NewSession_WithNilSession` skipped (non-nullable session field, DEVIATIONS). **Model-state slice (2026-12-26)**: `app_working_dir_test.go`'s `TestApp_NewSession_PreservesSessionOptions` (AllowedDirectories assertion skipped — PENDING #11). **Agent-surfaces slice (2026-12-26)**: `TestApp_UpdateSessionTitle` (app_test.go:516) **1/3 subtests** — "updates title in session" ported with edge additions (event carries session ID + bumped version + manual source); "returns error when no session" skipped (non-nullable session field, DEVIATIONS); "supersedes in-flight auto title generation" blocked (`startTitleJob`, PENDING #3). **test(app) follow-up (2026-12-26)**: `TestApp_WithRecallFlagsUserMessages` (app_test.go:793) ported PARTIALLY — the queue-entry recall assertions (steer `true` / follow-up `false` via `runtime::message_queue::with_recall`, unblocked by `7321d3e`) land 1:1; the Run part's `msgs[0].Message.Recall` assertion is blocked (PENDING #9 — `chat.Message` has no `recall` field), so the Run call + message count are ported without it. Remaining app_test.go cases (permissions-info command surface beyond `permissions_info`, title, elicitation mocks beyond the Start sink) land with their slices |
 | `session_lifecycle_test.go` | `src/tests/app.rs` (scope + guard-drop cases) | **3/4 ported (2026-12-26)** — `TestAppRunKeepsWorkScopedToOriginalSession` (Run + RunWithMessage), `TestAppRunDropsCanceledWorkWaitingForStreamGuard` (Run + RunWithMessage; `signalingLocker` → condvar `SignalingGuard`), `TestAppBackgroundWorkSnapshotsSessionBeforeReplace` — **2/3 entries**: Start + `reEmitStartupInfo` (the `RunSkillFork` entry is blocked, PENDING #2). Remaining: `TestGenerateTitleKeepsOriginalSession` (title flow, PENDING #3) |
 | `app_working_dir_test.go` | `src/tests/app.rs` | **ported (1/1, 2026-12-26)** — `TestApp_NewSession_PreservesSessionOptions` (`AllowedDirectories` assertion skipped, PENDING #11) |
-| `queue_session_test.go` | `src/tests/queue_session.rs` | **1/2 ported (2026-12-26)** — `TestQueueMessageRejectsCancelledSubmission` (steer + follow-up subtests; the nil-attachments path needs no PENDING #6). `TestQueueMessageUsesSessionSnapshot` still BLOCKED, but only on the app-side attachment wiring now: `messages.Attachment` landed (Step 2) and `Session::attached_files_snapshot` landed (PENDING #5, 2026-12-26) — the queue surface still carries no attachments parameter |
+| `queue_session_test.go` | `src/tests/queue_session.rs` | **2/2 ported (2026-12-26)** — `TestQueueMessageRejectsCancelledSubmission` (steer + follow-up subtests), `TestQueueMessageUsesSessionSnapshot` (steer + follow-up subtests; the attachment lands on the *original* session only after `ReplaceSession`, the runtime receives exactly the returned entry with non-empty ID + MultiContent) |
 | `generated_file_test.go` | — | pending (artifacts, PENDING #2) |
 | `model_state_test.go` | `src/tests/model_state.rs` | **ported (3/3, 2026-12-26)** — `TestAppModelStateSwitching`, `TestAppModelStateRejectedSwitch` (plain + `ErrUnsupported` errors), `TestAppModelStateConcurrentReaders` (persistence + model-picker readers) |
 | `skills_fork_test.go` | — | pending (PENDING #2/#6) |
@@ -349,6 +369,7 @@ Gate green 2026-12-26 (`cargo test --offline -p ruagent-app` + `cargo clippy --o
 
 | Module | Tests |
 |---|---|
+| `app.rs` | 4 (attachment-helper edge tests — inline wrap formatting, missing-file reject + not-attached, unsupported-MIME recorded-not-inlined, data-branch Document part; not Go ports) |
 | `bus.rs` | 4 |
 | `eventmerge.rs` | 4 |
 | `subscriber.rs` | 4 (3 unit + `queue_wakeup_and_drain` = Go `TestEventQueueWakeupAndDrain`) |
@@ -362,9 +383,9 @@ Gate green 2026-12-26 (`cargo test --offline -p ruagent-app` + `cargo clippy --o
 | `tests/fanout.rs` | 2 (all of `fanout_test.go`) |
 | `tests/run.rs` | 9 (run/forward slice of `app_test.go`; the 5 synth-stop tests loop 3 entry points internally) |
 | `tests/app.rs` | 24 (slice-3b: 4 `app_test.go` Start-wiring ports + `TestAppRunKeepsWorkScopedToOriginalSession`; NewSession slice: 6 `app_test.go` ports + `new_session_reemits_startup_info` edge case + `TestAppRunDropsCanceledWorkWaitingForStreamGuard` + `TestAppBackgroundWorkSnapshotsSessionBeforeReplace` (2/3 entries); model-state slice: `new_session_preserves_session_options`; queue/bang slice: `run_bang_command_streams_output` smoke test — not a Go port; test(app) follow-up: `app_with_recall_flags_user_messages` (partial Go port, PENDING #9) + 4 edge cases — `toggle_pause_round_trip`, `toggle_pause_while_idle`, `run_bang_command_reports_nonzero_exit`, `run_bang_command_empty_command` — not Go ports; agent-surfaces slice: `app_update_session_title` (Go port 1/3 subtests) + `agent_tool_surfaces_delegate` + `plain_text_transcript_and_session_store` smoke tests — not Go ports) |
-| `tests/queue_session.rs` | 1 (`TestQueueMessageRejectsCancelledSubmission`; snapshot case blocked, see test map) |
+| `tests/queue_session.rs` | 2 (all of `queue_session_test.go`) |
 | `tests/model_state.rs` | 3 (all of `model_state_test.go`) |
-| **total** | **76 passed, 0 failed** |
+| **total** | **81 passed, 0 failed** |
 
 ## Coordinator messages
 
@@ -530,3 +551,30 @@ Gate green 2026-12-26 (`cargo test --offline -p ruagent-app` + `cargo clippy --o
   surface carries no attachments parameter), runtime.md Session test parity
   gains the `session_options_test.go` attached-file row (file's other funcs
   out of slice scope). READY sent to `mgr-a`.
+- 2026-12-26: Attachment slice (`qw-a2` worktree, base `4844537`) — queue-path
+  attachment wiring landed in `crates/app/src/app.rs`: `build_user_multi_content`
+  (Go `app.go:661-715`), `process_file_attachment` (`725-820`),
+  `process_inline_attachment` (`1017-1022`) + a `warn_skipped_attachment`
+  helper for the eight `Skipped attachment %s: %s` Warning sites; the seven
+  queue methods (`steer_message`, `queue_steering_message(_for_session)`,
+  `follow_up_message`, `queue_follow_up_message(_for_session)`,
+  `prepare_queued_message`) now take `attachments: &[Attachment]` after
+  content, and `prepare_queued_message` builds `multi_content` via
+  `build_user_multi_content` when non-empty (both `ctx.Err()` checks kept,
+  now genuinely separated). Outdated PENDING #6 attachment DEVIATION comments
+  removed (the error-path msg DEVIATION kept). `crates/app/Cargo.toml` gains
+  `ruagent-tui = { path = "../tui" }` (same form as leantui; no cycle — tui
+  does not depend on app). Tests: `TestQueueMessageUsesSessionSnapshot`
+  ported 1:1 into `tests/queue_session.rs` (steer + follow-up; attachment
+  lands on the original session only, runtime receives the returned entry
+  with non-empty ID + MultiContent) — queue_session_test.go now 2/2; 4
+  attachment-helper edge tests added in `app.rs` `attachment_tests` (not Go
+  ports: inline wrap formatting, missing-file reject + not-attached,
+  unsupported-MIME recorded-not-inlined, data-branch Document part);
+  callers in `tests/app.rs` pass `&[]`. `TestQueueMessageUsesSessionSnapshot`
+  unblocked end-to-end (PENDING #5 + #6 attachments + core helpers). Docs:
+  PENDING #8 → LANDED (core chat helpers), PENDING #6 updated (queue-path
+  signatures landed; Run/SendMsg/inject_user_message remain with `glm-c1`),
+  DEVIATIONS queue entry updated, test map 2/2, test totals 76 → 81.
+  Gate: `cargo test --offline -p ruagent-app` 81 passed / 0 failed; clippy
+  `-D warnings` clean. READY sent to `mgr-a`.

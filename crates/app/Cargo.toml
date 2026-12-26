@@ -14,6 +14,7 @@ ruagent-tools.workspace = true
 ruagent-mcp.workspace = true
 ruagent-runtime.workspace = true
 ruagent-support.workspace = true
+ruagent-tui = { path = "../tui" }
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
