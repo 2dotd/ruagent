@@ -92,6 +92,9 @@ pub(crate) fn login_base_compatible(
 /// Zero-valued timestamps use `Option` (Go's `time.Time` + `omitzero`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Credentials {
+    // Go's `json:"access_token"` has no omitempty: a missing field loads as
+    // "not signed in" (empty string), and an empty token still serializes.
+    #[serde(default)]
     pub access_token: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub refresh_token: String,
@@ -801,5 +804,37 @@ mod tests {
             !listen_called.load(std::sync::atomic::Ordering::SeqCst),
             "StartLogin must fail upfront when credential storage is unavailable"
         );
+    }
+
+    #[tokio::test]
+    async fn has_credentials_file_rules() {
+        // Go TestHasCredentialsFile.
+        use super::super::error::is_not_logged_in;
+        use super::super::test_support::TempCreds;
+
+        // Without an override under cargo test, must never inspect the
+        // developer's real file. TempCreds::with_guard keeps the crate-wide
+        // lock across both phases so a parallel test cannot install an
+        // override mid-test.
+        let guard = crate::test_lock::lock().await;
+        assert!(!has_credentials_file());
+
+        let creds = TempCreds::with_guard(guard);
+        assert!(!has_credentials_file());
+
+        std::fs::write(&creds.path, br#"{"refresh_token":"rt"}"#).expect("write file");
+        assert!(has_credentials_file());
+        let err = load_snapshot()
+            .await
+            .expect_err("refresh-token-only file has no access token");
+        assert!(is_not_logged_in(&err), "{err}");
+
+        assert!(
+            logout_context(&Context::background())
+                .await
+                .expect("logout removes the corrupt-ish file"),
+            "logout reports the removed file"
+        );
+        assert!(!has_credentials_file());
     }
 }

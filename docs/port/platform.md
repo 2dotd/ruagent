@@ -34,7 +34,7 @@ module.
 | `attachment` | 20 | All 13 Go test funcs 1:1 with every table subcase kept — `decide_test.go` (2): TestDecide (8 cases) → `decide`, TestDecideExplicitTextIgnoresBinaryMIMECapabilities (4 MIMEs) → `decide_explicit_text_ignores_binary_mime_capabilities`; `envelope_test.go` (8): → `txt_envelope_body_cannot_close_the_envelope`, `txt_envelope_no_delimiter_survives_in_the_body` (14 variants), `txt_envelope_nested_delimiters_leave_no_residue`, `txt_envelope_unrelated_markup_is_preserved` (6 fragments), `txt_envelope_prefix_extending_tag_is_defused`, `txt_envelope_shape`, `txt_envelope_distinct_documents_get_distinct_tags`, `txt_envelope_empty_body`; `redact_test.go` (3): TestRedactPayloads (6 cases + invalid) → `redact_payloads`, TestRedactRequest → `redact_request`, TestRedactPayloadsRegistered (8 cases) → `redact_payloads_registered`. Plus 7 edge tests: `slugify_cases`, `defuse_delimiters_scope_and_stability`, `redact_envelope_cases`, `redact_string_data_uri_cases`, `mentions_and_redacts_arguments`, `redact_payloads_decodes_first_value_only`, `with_plain_text_marks_context_only`. JSON assertions compare parsed `Value`s (testify `JSONEq` semantics); the two tests that MUTATE the global redaction registry hold `crate::test_lock` |
 | `promptattach` | 6 | All 3 Go `promptattach_test.go` test funcs 1:1 with every table subcase kept — TestDecodeDataURI (9 cases) → `decode_data_uri_cases`; TestDecodeDataURIRejects (9 cases; errors must never quote the URI) → `decode_data_uri_rejects`; TestDocumentErrorCategories (4 cases) → `document_error_categories`. Plus 3 tests pinning the hand-rolled `mime` port (Go stdlib owns mime's own tests; semantics verified against Go 1.24 directly via a probe): `parse_media_type_cases` (16 rows), `parse_media_type_rejects` (6 rows), `format_media_type_cases` (10 rows). No global state touched, so no `test_lock` needed |
 | `evaluator` | 4 | All 3 Go `evaluator/usage_test.go` tests 1:1 + 1 bonus (no Go test for `terminal.go`/`ProbabilitySumWithin`); full-name ledger below. `evaluator/provider`'s 52 Go tests are BLOCKED — production not ported |
-| `chatgpt` | 59 | Port of `pkg/chatgpt` (claims/store/token/lock/browser/error/login). Full-name ledger for `chatgpt_test.go` (25 funcs) below; `login_test.go` funcs are covered by the 35 `login::tests` (login.rs port) |
+| `chatgpt` | 64 | Port of `pkg/chatgpt` (claims/store/token/lock/browser/error/login). Full-name ledger for `chatgpt_test.go` (25 funcs) below; `login_test.go` funcs are covered by the 35 `login::tests` (login.rs port) |
 
 ### Tests: `evaluator` ledger
 
@@ -127,14 +127,14 @@ save_with_file_lock_for_tests`.
 | `TestCredentialStorageUnavailableUnderTestsWithoutOverride` | `chatgpt::store::tests::credential_storage_unavailable_under_tests_without_override` | ported (batch 1) |
 | `TestAccessToken_ValidTokenIsReturnedWithoutRefresh` | `chatgpt::token::tests::access_token_valid_token_is_returned_without_refresh` | ported (batch 1) |
 | `TestAccessToken_NotLoggedIn` | `chatgpt::token::tests::access_token_not_logged_in` | ported (batch 1) |
-| `TestAccessToken_RefreshesExpiredToken` | — | pending (batch 2) |
-| `TestAccessToken_RefreshRejectedSuggestsSigningInAgain` | — | pending (batch 2) |
-| `TestAccessToken_ExpiredWithoutRefreshToken` | — | pending (batch 2) |
+| `TestAccessToken_RefreshesExpiredToken` | `chatgpt::token::tests::access_token_refreshes_expired_token` | ported (batch 2) |
+| `TestAccessToken_RefreshRejectedSuggestsSigningInAgain` | `chatgpt::token::tests::access_token_refresh_rejected_suggests_signing_in_again` | ported (batch 2) |
+| `TestAccessToken_ExpiredWithoutRefreshToken` | `chatgpt::token::tests::access_token_expired_without_refresh_token` | ported (batch 2) |
 | `TestExpiryFromToken` | `chatgpt::token::tests::expiry_from_token_prefers_expires_in` | ported |
 | `TestCredentialsExpired` | `chatgpt::store::tests::credentials_expired_rules` | ported |
-| `TestRefreshDoesNotReplaceNewLogin` | — | pending |
+| `TestRefreshDoesNotReplaceNewLogin` | `chatgpt::token::tests::refresh_does_not_replace_new_login` (sync seam hook mirrors `save`'s atomic 0600 write under the cross-process file lock; the async `save` cannot be awaited from `Fn()`) | ported (batch 2) |
 | `TestAcquireStoreFileLock_PlatformBehavior` | `chatgpt::lock::tests::second_acquire_blocks_until_first_released`, `cancelled_context_returns_cancelled`, `noop_mode_creates_no_sentinel_and_honours_cancel`, `unsupported_mode_fails_closed`, `platform_defaults_are_consistent` (js/wasm branches N/A — crate is native-only) | ported |
-| `TestHasCredentialsFile` | — | pending |
+| `TestHasCredentialsFile` | `chatgpt::store::tests::has_credentials_file_rules` (no-override phase under `crate::test_lock`, then `TempCreds::with_guard`) | ported (batch 2) |
 | `TestLogoutContext_RemovesCorruptFile` | — | pending |
 | `TestLogoutContext_PreCanceledLeavesCredentialsIntact` | — | pending |
 | `TestLogoutContext_CancelsWhileRefreshHoldsStoreLock` | — | pending |

@@ -307,4 +307,190 @@ mod tests {
             .expect_err("no login stored");
         assert!(is_not_logged_in(&err), "{err}");
     }
+
+    #[tokio::test]
+    async fn access_token_refreshes_expired_token() {
+        // Go TestAccessToken_RefreshesExpiredToken: the refresh grant
+        // exchanges the old refresh token and persists rotated tokens with
+        // identity re-derived from the fresh access token.
+        use super::super::claims::{chatgpt_claims, make_jwt};
+        use super::super::seams;
+        use super::super::store::{login_base_compatible, load_snapshot_with_fingerprint};
+        use super::super::test_support::{IssuerResponse, IssuerServer, TempCreds};
+
+        let new_access = make_jwt(&chatgpt_claims("acc_9", "pro"));
+        let got_request: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = std::sync::Arc::clone(&got_request);
+        let issued = new_access.clone();
+        let server = IssuerServer::start(std::sync::Arc::new(move |request, _stream| {
+            // Go: assert path, JSON content type, decode the grant body.
+            assert_eq!(request.path, "/oauth/token");
+            assert_eq!(request.content_type, "application/json");
+            let parsed: serde_json::Value =
+                serde_json::from_str(&request.body).expect("json grant body");
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(parsed);
+            IssuerResponse {
+                status: 200,
+                body: serde_json::json!({
+                    "access_token": issued,
+                    "refresh_token": "refresh-2",
+                    "expires_in": 3600,
+                })
+                .to_string(),
+            }
+        }));
+
+        let creds_dir = TempCreds::new().await;
+        let mut stack = super::super::test_support::SeamStack::default();
+        stack.push(seams::set_auth_base_url_for_tests(&server.uri()));
+
+        creds_dir
+            .write(&Credentials {
+                access_token: "expired".into(),
+                refresh_token: "refresh-1".into(),
+                plan: "plus".into(),
+                expires_at: Some(Utc::now() - ChronoDuration::minutes(1)),
+                ..Default::default()
+            })
+            .await;
+        let (legacy_snapshot, legacy_fp) = load_snapshot_with_fingerprint().await;
+        let _legacy = legacy_snapshot.expect("legacy snapshot loads");
+
+        let token = access_token(&Context::background())
+            .await
+            .expect("refreshed token");
+        assert_eq!(token, new_access);
+
+        let request = got_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .expect("refresh request arrived");
+        assert_eq!(request["grant_type"], "refresh_token");
+        assert_eq!(request["refresh_token"], "refresh-1");
+        assert_eq!(request["client_id"], CLIENT_ID);
+
+        // The refreshed credentials are persisted with rotated tokens and
+        // identity re-derived from the fresh access token.
+        let (stored_snapshot, current_fp) = load_snapshot_with_fingerprint().await;
+        let stored = stored_snapshot.expect("stored snapshot loads");
+        assert!(!stored.login_id.is_empty());
+        assert!(
+            login_base_compatible(&legacy_fp, &current_fp),
+            "refresh must preserve a pending login on legacy credentials"
+        );
+        assert!(legacy_fp.matches(&current_fp));
+        assert_eq!(stored.access_token, new_access);
+        assert_eq!(stored.refresh_token, "refresh-2");
+        assert_eq!(stored.account_id, "acc_9");
+        assert_eq!(stored.plan, "pro");
+        let expires = stored.expires_at.expect("expiry from expires_in");
+        let delta = (expires.timestamp() - (Utc::now() + ChronoDuration::hours(1)).timestamp()).abs();
+        assert!(delta <= 5, "expiry within 5s of now+1h: {delta}");
+    }
+
+    #[tokio::test]
+    async fn access_token_refresh_rejected_suggests_signing_in_again() {
+        // Go TestAccessToken_RefreshRejectedSuggestsSigningInAgain.
+        use super::super::seams;
+        use super::super::test_support::{IssuerResponse, IssuerServer, SeamStack, TempCreds};
+
+        let server = IssuerServer::start(std::sync::Arc::new(|_request, _stream| IssuerResponse {
+            status: 400,
+            body: r#"{"error":"invalid_grant"}"#.to_string(),
+        }));
+
+        let creds_dir = TempCreds::new().await;
+        let mut stack = SeamStack::default();
+        stack.push(seams::set_auth_base_url_for_tests(&server.uri()));
+
+        creds_dir
+            .write(&Credentials {
+                access_token: "expired".into(),
+                refresh_token: "revoked".into(),
+                expires_at: Some(Utc::now() - ChronoDuration::minutes(1)),
+                ..Default::default()
+            })
+            .await;
+
+        let err = access_token(&Context::background())
+            .await
+            .expect_err("revoked refresh token must be rejected");
+        assert!(err.to_string().contains("ruagent setup"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn access_token_expired_without_refresh_token() {
+        // Go TestAccessToken_ExpiredWithoutRefreshToken.
+        use super::super::error::is_not_logged_in;
+        use super::super::test_support::TempCreds;
+
+        let creds_dir = TempCreds::new().await;
+        creds_dir
+            .write(&Credentials {
+                access_token: "expired".into(),
+                expires_at: Some(Utc::now() - ChronoDuration::minutes(1)),
+                ..Default::default()
+            })
+            .await;
+
+        let err = access_token(&Context::background())
+            .await
+            .expect_err("expired without refresh token");
+        assert!(is_not_logged_in(&err), "{err}");
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_replace_new_login() {
+        // Go TestRefreshDoesNotReplaceNewLogin: a separate writer replaces
+        // the credentials file between the token exchange and the CAS
+        // persist, so the refresh must not clobber the replacement.
+        use super::super::lock;
+        use super::super::seams;
+        use super::super::test_support::{
+            IssuerResponse, IssuerServer, SeamStack, TempCreds,
+        };
+
+        let creds_dir = TempCreds::new().await;
+        creds_dir
+            .write(&Credentials {
+                access_token: "old".into(),
+                refresh_token: "old-refresh".into(),
+                expires_at: Some(Utc::now() - ChronoDuration::hours(1)),
+                ..Default::default()
+            })
+            .await;
+
+        let server = IssuerServer::start(std::sync::Arc::new(|_request, _stream| IssuerResponse {
+            status: 200,
+            body: r#"{"access_token":"refreshed"}"#.to_string(),
+        }));
+        let mut stack = SeamStack::default();
+        stack.push(seams::set_auth_base_url_for_tests(&server.uri()));
+
+        let path = creds_dir.path.clone();
+        stack.push(seams::set_on_before_persist_refresh(std::sync::Arc::new(move || {
+            // Go's hook locks the file and calls save(); the synchronous
+            // seam cannot await, so mirror save's write (pretty JSON,
+            // owner-only atomic write) under the same cross-process lock.
+            let held = lock::try_acquire_file_lock(&lock::lock_path_for(&path))
+                .expect("store file lock");
+            let replacement = Credentials {
+                access_token: "replacement".into(),
+                ..Default::default()
+            };
+            let data = serde_json::to_vec_pretty(&replacement).expect("marshal replacement");
+            ruagent_support::atomicfile::write(&path, &data[..], 0o600).expect("save replacement");
+            drop(held);
+        })));
+
+        let token = access_token(&Context::background())
+            .await
+            .expect("refresh succeeds despite the replacement");
+        assert_eq!(token, "refreshed");
+
+        let stored = super::super::store::load().await.expect("load stored");
+        assert_eq!(stored.access_token, "replacement");
+    }
 }
