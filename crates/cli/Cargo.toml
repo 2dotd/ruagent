@@ -24,6 +24,19 @@ ruagent-runtime.workspace = true
 ruagent-model.workspace = true
 ruagent-hooks.workspace = true
 ruagent-platform-ext.workspace = true
+# ruagent-server has no [workspace.dependencies] entry yet (root Cargo.toml is
+# outside the cli agent's edit scope); path dep is equivalent until the
+# coordinator adds one (precedent: crates/serve). Used by `run --listen`
+# (cmd/root/run_listen.rs): SessionManager, the listener dispatcher and the
+# control-plane router.
+ruagent-server = { path = "../server" }
+# axum serves the control-plane router (Go `server.Serve`); the server crate
+# has not landed its Serve slice yet, so the cli drives the router itself.
+axum = "0.8"
+# runregistry::Record.started_at is a time OffsetDateTime (matches
+# ruagent-support's time features).
+time = { version = "0.3", features = ["serde-human-readable"] }
+async-trait.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true

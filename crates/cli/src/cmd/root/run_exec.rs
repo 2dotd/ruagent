@@ -6,9 +6,12 @@
 //! (`--session`), `--last` and `--dry-run` fail with a clear error. The
 //! `--worktree` family is ported (see `run_worktree`); the session working
 //! directory (Go `createSessionRequest(wd)`) is not, so the loaded `wd` is
-//! not yet threaded into the session.
+//! not yet threaded into the session. `--listen` exposes the control plane
+//! for the duration of the run (`run_listen.rs`); the run ends with the
+//! first response set, so the control plane does not outlive the runner.
 
 use std::io::{BufReader, IsTerminal};
+use std::sync::Arc;
 
 use ruagent_config::latest::{ModelConfig, ProviderConfig};
 use ruagent_configload::config::sources::{resolve, ResolveOptions};
@@ -27,6 +30,7 @@ use super::run_worktree::{
     cleanup_worktree, dispatch_worktree_create, load_team_in_worktree, print_worktree_status,
     WorktreeFlags,
 };
+use super::run_listen::{start_session_coordinator, CoordinatorWiring, LocalRuntimeServer};
 use super::Ctx;
 use crate::error::{CliError, Result};
 use crate::runner::printer::Printer;
@@ -46,7 +50,10 @@ impl RunCmd {
             (f.dry_run, "--dry-run"),
         ] {
             if set {
-                return Err(CliError::not_implemented(&format!("run {name}"), "not ported yet"));
+                return Err(CliError::not_implemented(
+                    &format!("run {name}"),
+                    "not ported yet",
+                ));
             }
         }
         let Some(agent_file) = self.args.first() else {
@@ -147,10 +154,12 @@ impl RunCmd {
             dispatch_worktree_create(&gctx, &mut printer, &team, &f.agent, wt).await?;
         }
 
-        let rt = LocalRuntime::builder((*team).clone())
-            .with_current_agent(f.agent.clone())
-            .build()
-            .map_err(|e| CliError::Runtime(format!("creating runtime: {e}")))?;
+        let rt = Arc::new(
+            LocalRuntime::builder((*team).clone())
+                .with_current_agent(f.agent.clone())
+                .build()
+                .map_err(|e| CliError::Runtime(format!("creating runtime: {e}")))?,
+        );
 
         let mut sess = Session::new();
         let policy = session_safety(f.yolo, &f.safety);
@@ -176,11 +185,30 @@ impl RunCmd {
             output_json: f.json,
         };
         let mut reader = BufReader::new(&mut *io.stdin);
+
+        // Go run.go: startSessionCoordinator wires the recall path and, with
+        // --listen, exposes the control plane before the UI starts. The
+        // App-side wiring of the returned opt is deferred (see run_listen).
+        let coordinator = start_session_coordinator(
+            &gctx,
+            Some(&mut printer),
+            Arc::new(LocalRuntimeServer::new(Arc::clone(&rt))),
+            sess.clone(),
+            CoordinatorWiring {
+                listen_addr: f.listen.clone(),
+                run_config,
+                working_dir_root: f.session_workingdir_root.clone(),
+                agent_name: f.agent.clone(),
+                run_registry: None,
+            },
+        )
+        .await?;
+
         let res = runner::run(
             &gctx,
             &mut printer,
             &cfg,
-            &rt,
+            &*rt,
             sess,
             messages,
             Input { reader: &mut reader, is_tty: stdin_tty },
@@ -205,6 +233,13 @@ impl RunCmd {
                 cleanup_worktree(&fresh, &mut printer, wt, &mut reader).await;
             }
         }
+        // Go defers cleanup = detachOnClose(cleanup, detachCoordinator) to
+        // the TUI; the runner's run is finite, so the same teardown runs
+        // when it ends: detach before registry cleanup (detachOnClose's
+        // order), then stop serving.
+        coordinator.detach().await;
+        coordinator.cleanup_registry();
+        coordinator.stop_serving();
 
         match res {
             Ok(()) => Ok(()),
@@ -240,11 +275,14 @@ fn loader_runtime_config(rc: &RuntimeConfig) -> Result<LoaderRuntimeConfig> {
                 .collect::<Result<_>>()?,
         ),
     };
-    let default_model = rc.default_model.as_ref().map(|(provider, model)| ModelConfig {
-        provider: provider.clone(),
-        model: model.clone(),
-        ..Default::default()
-    });
+    let default_model = rc
+        .default_model
+        .as_ref()
+        .map(|(provider, model)| ModelConfig {
+            provider: provider.clone(),
+            model: model.clone(),
+            ..Default::default()
+        });
     Ok(LoaderConfig {
         env_files: rc.env_files.clone(),
         models_gateway: rc.models_gateway.clone(),
