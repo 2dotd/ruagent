@@ -17,17 +17,21 @@ use std::sync::{Arc, Condvar, Mutex, Once, RwLock};
 use std::time::{Duration, Instant};
 
 use ruagent_core::context::Context;
-use ruagent_core::Result;
+use ruagent_core::{Error, Result};
 use ruagent_hooks::builtins::SnapshotController;
+use ruagent_runtime::runtime::event::AgentContext;
 use ruagent_runtime::runtime::loop_steps::{
     TURN_END_REASON_CANCELED, TURN_END_REASON_ERROR, TURN_END_REASON_NORMAL,
 };
 use ruagent_runtime::runtime::mcp::PromptInfo;
+use ruagent_runtime::runtime::message_queue::{is_recall, QueuedMessage};
 use ruagent_runtime::runtime::modelcatalog;
 use ruagent_runtime::runtime::{
     ElicitationAction, ERR_UNSUPPORTED, Event, EventSink, PermissionsInfo, Runtime,
 };
 use ruagent_runtime::session::{Message, Session, SharedSession};
+use ruagent_support::shellpath;
+use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -1022,6 +1026,311 @@ impl App {
         self.runtime.execute_mcp_prompt(ctx, prompt_name, arguments)
     }
 
+    // --- queue surface (Go app.go Steer/FollowUp/*Message/prepareQueuedMessage)
+
+    /// Go `Steer`: queues an urgent mid-turn message. Stamps the recall
+    /// flag from ctx (a tool-produced recall keeps its own flag).
+    pub fn steer(&self, ctx: &Context, mut msg: QueuedMessage) -> Result<()> {
+        msg.recall = msg.recall || is_recall(ctx);
+        self.runtime.steer(ctx, msg)
+    }
+
+    /// Go `FollowUp`: queues a user message for a separate turn after the
+    /// current turn.
+    pub fn follow_up(&self, ctx: &Context, mut msg: QueuedMessage) -> Result<()> {
+        msg.recall = msg.recall || is_recall(ctx);
+        self.runtime.follow_up(ctx, msg)
+    }
+
+    /// Go `SteerMessage`: resolves attachments into message parts and
+    /// queues the result for mid-turn injection into the running agent.
+    ///
+    /// DEVIATION (ledger): Go's signature carries `[]messages.Attachment`
+    /// (PENDING #6 — the tui messages package); when it lands this forwards
+    /// the attachments to [`App::queue_steering_message`].
+    pub fn steer_message(&self, ctx: &Context, content: &str) -> Result<()> {
+        self.queue_steering_message(ctx, content).map(|_| ())
+    }
+
+    /// Go `QueueSteerMessage`: SteerMessage with the queue entry returned
+    /// for cancellation. DEVIATION: Go returns the partially-built message
+    /// alongside the error (Rust `Result` carries it only on success; no
+    /// Go consumer reads it on the error path).
+    pub fn queue_steering_message(&self, ctx: &Context, content: &str) -> Result<QueuedMessage> {
+        let sess = self.session();
+        self.queue_steering_message_for_session(ctx, &sess, content)
+    }
+
+    /// Go `QueueSteerMessageForSession`: uses the caller's session snapshot
+    /// during asynchronous attachment resolution. DEVIATION (ledger): the
+    /// `sess` parameter is unused until attachments land (PENDING #6) —
+    /// kept for Go's signature shape.
+    pub fn queue_steering_message_for_session(
+        &self,
+        ctx: &Context,
+        _sess: &SharedSession,
+        content: &str,
+    ) -> Result<QueuedMessage> {
+        let msg = self.prepare_queued_message(ctx, _sess, content)?;
+        // Go returns (msg, a.runtime.Steer(ctx, msg)) — the entry alongside
+        // the result; the clone keeps the returned value identical to the
+        // submitted one (DEVIATION: on the error path Rust's Result drops
+        // the msg Go would still return; no Go consumer reads it).
+        self.runtime.steer(ctx, msg.clone())?;
+        Ok(msg)
+    }
+
+    /// Go `FollowUpMessage`: resolves attachments and queues a message for
+    /// a separate turn after the current agent turn finishes. DEVIATION:
+    /// attachments PENDING #6 (see [`App::steer_message`]).
+    pub fn follow_up_message(&self, ctx: &Context, content: &str) -> Result<()> {
+        self.queue_follow_up_message(ctx, content).map(|_| ())
+    }
+
+    /// Go `QueueFollowUpMessage`: FollowUpMessage with the queue entry
+    /// returned for cancellation. DEVIATION: see
+    /// [`App::queue_steering_message`].
+    pub fn queue_follow_up_message(&self, ctx: &Context, content: &str) -> Result<QueuedMessage> {
+        let sess = self.session();
+        self.queue_follow_up_message_for_session(ctx, &sess, content)
+    }
+
+    /// Go `QueueFollowUpMessageForSession`: uses the caller's session
+    /// snapshot during asynchronous attachment resolution. DEVIATION: see
+    /// [`App::queue_steering_message_for_session`].
+    pub fn queue_follow_up_message_for_session(
+        &self,
+        ctx: &Context,
+        _sess: &SharedSession,
+        content: &str,
+    ) -> Result<QueuedMessage> {
+        let msg = self.prepare_queued_message(ctx, _sess, content)?;
+        // Go returns (msg, a.runtime.FollowUp(ctx, msg)) — see
+        // [`App::queue_steering_message_for_session`].
+        self.runtime.follow_up(ctx, msg.clone())?;
+        Ok(msg)
+    }
+
+    /// Go `prepareQueuedMessage`: builds the queue entry, rejecting a
+    /// cancelled ctx before the runtime sees the message. DEVIATION
+    /// (ledger): Go checks `ctx.Err()` twice — once up front and once after
+    /// attachment resolution (which can take time); without attachments
+    /// (PENDING #6) the two checks are adjacent, both kept for shape.
+    fn prepare_queued_message(
+        &self,
+        ctx: &Context,
+        _sess: &SharedSession,
+        content: &str,
+    ) -> Result<QueuedMessage> {
+        let msg = QueuedMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            content: content.to_string(),
+            multi_content: Vec::new(),
+            recall: is_recall(ctx),
+        };
+        if ctx.is_cancelled() {
+            // Go: ctx.Err() == context.Canceled.
+            return Err(Error::Cancelled);
+        }
+        // Go: if len(attachments) > 0 {
+        //     msg.MultiContent = a.buildUserMultiContent(ctx, sess, content, attachments)
+        // }
+        // — attachments PENDING #6 (tui messages.Attachment +
+        // buildUserMultiContent, owned by glm-c1).
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Ok(msg)
+    }
+
+    /// Go `TogglePause`: toggles whether the runtime loop is paused at
+    /// iteration boundaries. The second value is false if the underlying
+    /// runtime doesn't support pausing, in which case the first is
+    /// meaningless.
+    pub fn toggle_pause(&self) -> (bool, bool) {
+        match self.runtime.toggle_pause(&self.base_ctx) {
+            Err(_) => {
+                // Go: ErrUnsupported → (false, false); any other error →
+                // slog.Error + (false, false) — no logger seam (ledger
+                // DEVIATIONS), so both collapse here.
+                (false, false)
+            }
+            Ok(paused) => (paused, true),
+        }
+    }
+
+    /// Go `RunBangCommand`: runs a shell command (the `/` bang syntax) in
+    /// the background, streaming its output as shell events. Returns the
+    /// command ID ("" for an empty command, which also emits Go's
+    /// "Error: empty command" shell output).
+    ///
+    /// DEVIATIONS (ledger): Go's four shell event constructors collapse
+    /// into the runtime crate's single `Event::ShellOutput` variant (with a
+    /// `done` flag); output chunks are lossy-UTF-8-converted per chunk
+    /// (Go carries raw bytes); process kill on ctx cancellation follows the
+    /// tools-crate shell pattern (kill + grace + hard kill).
+    pub fn run_bang_command(self: &Arc<Self>, ctx: &Context, command: &str) -> String {
+        let ctx = self.ensure_event_context(ctx);
+        let command = command.trim().to_string();
+        if command.is_empty() {
+            // Go: a.sendEvent(ctx, runtime.ShellOutput("Error: empty command"))
+            // — Done: true, empty command ID.
+            self.send_event(
+                &ctx,
+                Event::ShellOutput {
+                    ctx: AgentContext::new(""),
+                    command_id: String::new(),
+                    command: String::new(),
+                    output: "Error: empty command".into(),
+                    error: String::new(),
+                    done: true,
+                },
+            );
+            return String::new();
+        }
+        let command_id = uuid::Uuid::new_v4().to_string();
+        // Go: a.sendEvent(ctx, runtime.ShellCommandStarted(commandID, command))
+        self.send_event(
+            &ctx,
+            Event::ShellOutput {
+                ctx: AgentContext::new(""),
+                command_id: command_id.clone(),
+                command: command.clone(),
+                output: String::new(),
+                error: String::new(),
+                done: false,
+            },
+        );
+        let this = Arc::clone(self);
+        let thread_command_id = command_id.clone();
+        let command_for_thread = command.clone();
+        // Go: `go func() { ... }()` — a spawned goroutine per command.
+        std::thread::Builder::new()
+            .name("app-bang-command".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("bang command runtime");
+                rt.block_on(async move {
+                    let (shell, args_prefix) = shellpath::detect_shell();
+                    // The writer closure outlives individual reads (it lives
+                    // in the Arc'd writer) and outlives the rest of this
+                    // block's uses, so it carries its own clones.
+                    let writer_ctx = ctx.clone();
+                    let writer_this = Arc::clone(&this);
+                    let writer_command_id = thread_command_id.clone();
+                    let writer = Arc::new(CommandOutputWriter::new(move |output| {
+                        // Go: runtime.ShellCommandOutput(commandID, output).
+                        writer_this.send_event(
+                            &writer_ctx,
+                            Event::ShellOutput {
+                                ctx: AgentContext::new(""),
+                                command_id: writer_command_id.clone(),
+                                command: String::new(),
+                                output,
+                                error: String::new(),
+                                done: false,
+                            },
+                        );
+                    }));
+                    let mut child = match tokio::process::Command::new(&shell)
+                        .args(&args_prefix)
+                        .arg(&command_for_thread)
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .kill_on_drop(true)
+                        .spawn()
+                    {
+                        Ok(child) => child,
+                        Err(err) => {
+                            // Go: cmd.Run() fails before starting →
+                            // ShellCommandFinished carries the error.
+                            this.send_event(
+                                &ctx,
+                                Event::ShellOutput {
+                                    ctx: AgentContext::new(""),
+                                    command_id: thread_command_id.clone(),
+                                    command: command_for_thread.clone(),
+                                    output: writer.string(),
+                                    error: err.to_string(),
+                                    done: true,
+                                },
+                            );
+                            return;
+                        }
+                    };
+                    // Go: cmd.Stdout/cmd.Stderr = writer — exec copies both
+                    // streams (each Write forwards to the writer). The two
+                    // pipe types unify through a box, as the tools-crate
+                    // shell tool does.
+                    enum BangPipe {
+                        Out(tokio::process::ChildStdout),
+                        Err(tokio::process::ChildStderr),
+                    }
+                    let readers: Vec<_> = [
+                        child.stdout.take().map(BangPipe::Out),
+                        child.stderr.take().map(BangPipe::Err),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .map(|pipe| {
+                        let writer = Arc::clone(&writer);
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 8192];
+                            let mut r: Box<dyn tokio::io::AsyncRead + Unpin + Send> =
+                                match pipe {
+                                    BangPipe::Out(o) => Box::new(o),
+                                    BangPipe::Err(e) => Box::new(e),
+                                };
+                            while let Ok(n) = r.read(&mut buf).await {
+                                if n == 0 {
+                                    break;
+                                }
+                                writer.write(&String::from_utf8_lossy(&buf[..n]));
+                            }
+                        })
+                    })
+                    .collect();
+                    // Go: exec.CommandContext kills the process when ctx is
+                    // done; cmd.Run() then returns ctx.Err().
+                    let status = tokio::select! {
+                        st = child.wait() => Some(st),
+                        _ = ctx.cancelled() => None,
+                    };
+                    let error = match status {
+                        Some(Ok(_)) => None,
+                        Some(Err(err)) => Some(err.to_string()),
+                        None => {
+                            // Killed via ctx: terminate, then reap.
+                            let _ = child.start_kill();
+                            let _ = child.wait().await;
+                            Some("context canceled".to_string())
+                        }
+                    };
+                    // Go: cmd.Run() waits for both stream copies.
+                    for reader in readers {
+                        let _ = reader.await;
+                    }
+                    // Go: runtime.ShellCommandFinished(commandID, command,
+                    // writer.String(), err).
+                    this.send_event(
+                        &ctx,
+                        Event::ShellOutput {
+                            ctx: AgentContext::new(""),
+                            command_id: thread_command_id,
+                            command: command_for_thread,
+                            output: writer.string(),
+                            error: error.unwrap_or_default(),
+                            done: true,
+                        },
+                    );
+                });
+            })
+            .expect("spawn app bang-command thread");
+        command_id
+    }
+
     /// Go `errors.Is(err, runtime.ErrUnsupported)`: the runtime trait's
     /// `unsupported()` is `Error::Other(anyhow!(ERR_UNSUPPORTED))` with no
     /// typed identity, so the rendered message is compared (ledger
@@ -1436,6 +1745,43 @@ impl App {
             Some(elicitation_id.as_str()),
         );
         true
+    }
+}
+
+/// Go `commandOutputWriter`: accumulates a command's output while forwarding
+/// each written chunk to `onWrite` (which emits the streaming shell event).
+///
+/// DEVIATION (ledger): Go's `Write(p []byte)` stores raw bytes; the Rust
+/// writer takes `&str` (readers lossy-convert per chunk — the App event
+/// surface carries strings anyway).
+struct CommandOutputWriter {
+    mu: Mutex<String>,
+    on_write: Box<dyn Fn(String) + Send + Sync>,
+}
+
+impl CommandOutputWriter {
+    fn new(on_write: impl Fn(String) + Send + Sync + 'static) -> Self {
+        Self {
+            mu: Mutex::new(String::new()),
+            on_write: Box::new(on_write),
+        }
+    }
+
+    /// Go `Write`: append the chunk, then forward it.
+    fn write(&self, chunk: &str) {
+        self.mu
+            .lock()
+            .expect("command output lock poisoned")
+            .push_str(chunk);
+        (self.on_write)(chunk.to_string());
+    }
+
+    /// Go `String`: the accumulated output.
+    fn string(&self) -> String {
+        self.mu
+            .lock()
+            .expect("command output lock poisoned")
+            .clone()
     }
 }
 

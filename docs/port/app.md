@@ -7,8 +7,8 @@ Validation gate: `cargo test -p ruagent-app` + `cargo clippy -p ruagent-app --al
 
 | Go source | Rust module | Status |
 |---|---|---|
-| `app.go` (App, New, opts, Start, send/subscribe/fanout/throttle, Run/Retry/RunWithMessage, forwardRunStreamEvents, NewSession/ReplaceSession, reEmitStartupInfo/pumpToEvents, RunBangCommand, Steer/FollowUp queueing, TogglePause, ResumeElicitation, permissions, attached files, compact, title flow, transcript/export hooks) | `src/app.rs` | **run core landed** (2026-12-26): `App` struct, `new`/`start`/`send_event`/`subscribe_with`/`subscribe_reliable`, `Channel` bus (cap 128), throttle (50ms)+`merge_events`+fan-out threads, `retire_events`, `begin_operation`/`is_current_operation`, `startup_input`, `Opt` enum (FirstMessage/FirstMessageAttachment/ExitAfterFirstResponse/QueuedMessages/ReadOnly/**StreamGuard**). **`replace_session` landed** (retire + session swap via `RwLock` + first-message clear via `Mutex`). **`run`/`retry`/`run_with_message` + `forward_run_stream_events` + `synthesize_stream_stopped` + `acquire_stream_guard` landed** (#4136/#3584/#3590; attachments PENDING #6, recall PENDING #9, title-flow calls skipped — `titleGen` nil in Go too, mirrored-elicitation skip PENDING #2). **Slice-3b landed (2026-12-26)**: `start` wires the `OnElicitationRequest` sink (Go's raw-ctx fallback — `OnElicitationRequestWithContext` still PENDING #2) + `resume_elicitation`. **NewSession/permissions/snapshots slice landed (2026-12-26)**: `new_session` (retire + cancel/consume `run_cancel` + preserve tools-approved/safety-policy/prior-policy/hide-tool-results/working-dir + first-message clear + `base_ctx` re-emit), `replace_session` completed (run-cancel + `apply_session_model_overrides` + `re_emit_startup_info`), `re_emit_startup_info`/`pump_to_events` (`Channel::try_send` non-blocking seam), snapshot surface (`Opt::SnapshotController`, `snapshots_enabled`/`undo_last_snapshot`/`list_snapshots`/`reset_snapshot`/`snapshot_cwd`), `permissions_info`/`has_permissions`. **Model-state slice landed (2026-12-26)**: `current_agent_model` field (`Mutex<String>`, Go `currentAgentModel`) + `current_agent_model`/`track_current_agent_model`/`set_current_agent_model`/`available_models`/`supports_model_switching` (PENDING #4 fully closed) + `current_mcp_prompts`/`execute_mcp_prompt` delegation (trait defaults landed). Remaining: queues/title/bang/compact |
-| `app_test.go` (`mockRuntime`) | `src/mock.rs` | ported (frozen-trait surface only; skills/MCP/thinking/model-catalog methods absent — PENDING #2). **RunStream behaviour configurable** (2026-12-26): `Closed` (Go `mockRuntime`) / `Scripted` (Go `scriptedStreamMockRuntime`, with `cancel_after_script`) / `Blocking` (Go `blockingRunStreamRuntime`) — Go's separate mock types collapse into one mock (DEVIATIONS); `retryMockRuntime`'s script is ordinary `Scripted` test data. **Slice-3b**: handler capture for `backgroundEventMockRuntime.handler` / `elicitationRequestMockRuntime.handler` (`background_handler`/`elicitation_handler` accessors, trait hooks overridden) + `Holding` RunStream behavior (Go `sessionCaptureRuntime`: captures the session, holds until release) via `MockRuntime::holding`. **NewSession slice**: `startup_emits` counter + `background_session_capture` (Go `backgroundSessionCaptureRuntime`: records the session handed to `EmitStartupInfo`, holds until release) + Go-mock `SetAgentModel`(nil)/`SupportsModelSwitching`(false) overrides. **Model-state slice**: Go `modelStateRuntime` + `mockRuntime{store: store}` collapse into `MockRuntime::model_state(Option<Error>)` / `::with_store(Arc<dyn Store>)` builders |
+| `app.go` (App, New, opts, Start, send/subscribe/fanout/throttle, Run/Retry/RunWithMessage, forwardRunStreamEvents, NewSession/ReplaceSession, reEmitStartupInfo/pumpToEvents, RunBangCommand, Steer/FollowUp queueing, TogglePause, ResumeElicitation, permissions, attached files, compact, title flow, transcript/export hooks) | `src/app.rs` | **run core landed** (2026-12-26): `App` struct, `new`/`start`/`send_event`/`subscribe_with`/`subscribe_reliable`, `Channel` bus (cap 128), throttle (50ms)+`merge_events`+fan-out threads, `retire_events`, `begin_operation`/`is_current_operation`, `startup_input`, `Opt` enum (FirstMessage/FirstMessageAttachment/ExitAfterFirstResponse/QueuedMessages/ReadOnly/**StreamGuard**). **`replace_session` landed** (retire + session swap via `RwLock` + first-message clear via `Mutex`). **`run`/`retry`/`run_with_message` + `forward_run_stream_events` + `synthesize_stream_stopped` + `acquire_stream_guard` landed** (#4136/#3584/#3590; attachments PENDING #6, recall PENDING #9, title-flow calls skipped — `titleGen` nil in Go too, mirrored-elicitation skip PENDING #2). **Slice-3b landed (2026-12-26)**: `start` wires the `OnElicitationRequest` sink (Go's raw-ctx fallback — `OnElicitationRequestWithContext` still PENDING #2) + `resume_elicitation`. **NewSession/permissions/snapshots slice landed (2026-12-26)**: `new_session` (retire + cancel/consume `run_cancel` + preserve tools-approved/safety-policy/prior-policy/hide-tool-results/working-dir + first-message clear + `base_ctx` re-emit), `replace_session` completed (run-cancel + `apply_session_model_overrides` + `re_emit_startup_info`), `re_emit_startup_info`/`pump_to_events` (`Channel::try_send` non-blocking seam), snapshot surface (`Opt::SnapshotController`, `snapshots_enabled`/`undo_last_snapshot`/`list_snapshots`/`reset_snapshot`/`snapshot_cwd`), `permissions_info`/`has_permissions`. **Model-state slice landed (2026-12-26)**: `current_agent_model` field (`Mutex<String>`, Go `currentAgentModel`) + `current_agent_model`/`track_current_agent_model`/`set_current_agent_model`/`available_models`/`supports_model_switching` (PENDING #4 fully closed) + `current_mcp_prompts`/`execute_mcp_prompt` delegation (trait defaults landed). **Queue/toggle-pause/bang slice landed (2026-12-26)**: `steer`/`follow_up` (recall stamping), `steer_message`/`queue_steering_message(_for_session)` + follow-up mirrors + `prepare_queued_message` (attachments parameter PENDING #6), `toggle_pause`, `run_bang_command` + `CommandOutputWriter` (Go `commandOutputWriter`). `SwitchAgent` unblocked (trait has `set_current_agent`) but has no Go pkg/app test — not ported. Remaining: title/compact (compact blocked on PENDING #2) |
+| `app_test.go` (`mockRuntime`) | `src/mock.rs` | ported (frozen-trait surface only; skills/MCP/thinking/model-catalog methods absent — PENDING #2). **RunStream behaviour configurable** (2026-12-26): `Closed` (Go `mockRuntime`) / `Scripted` (Go `scriptedStreamMockRuntime`, with `cancel_after_script`) / `Blocking` (Go `blockingRunStreamRuntime`) — Go's separate mock types collapse into one mock (DEVIATIONS); `retryMockRuntime`'s script is ordinary `Scripted` test data. **Slice-3b**: handler capture for `backgroundEventMockRuntime.handler` / `elicitationRequestMockRuntime.handler` (`background_handler`/`elicitation_handler` accessors, trait hooks overridden) + `Holding` RunStream behavior (Go `sessionCaptureRuntime`: captures the session, holds until release) via `MockRuntime::holding`. **NewSession slice**: `startup_emits` counter + `background_session_capture` (Go `backgroundSessionCaptureRuntime`: records the session handed to `EmitStartupInfo`, holds until release) + Go-mock `SetAgentModel`(nil)/`SupportsModelSwitching`(false) overrides. **Model-state slice**: Go `modelStateRuntime` + `mockRuntime{store: store}` collapse into `MockRuntime::model_state(Option<Error>)` / `::with_store(Arc<dyn Store>)` builders. **Queue/bang slice**: Go `queueSessionRuntime` → `MockRuntime::queue_capture()` builder (records Steer/FollowUp submissions) + Go-mock `TogglePause` (false, nil) override — the trait default errors, unlike Go |
 | `app.go` (`WithStreamGuard` opt, `acquireStreamGuard`) | `src/stream_guard.rs` + `src/app.rs` | ported (lock/unlock redesign — see DEVIATIONS); **App wiring landed** (2026-12-26): `Opt::stream_guard`, `stream_guard` field, `acquire_stream_guard` (RAII handle held for the whole RunStream call, #3590) |
 | `event_generation.go` (RetireEvents, IsEventGeneration, eventContext, ensureEventContext, stampEvent, generationOf, cancelRetiredElicitation) | `src/app.rs` + `src/bus.rs` | ported (bus half in `bus.rs`; App half in `app.rs`: `retire_events`, `is_event_generation`, `event_context`/`generation_of`, `cancel_retired_elicitation`; CancelElicitations/RetireBackgroundEvents steps skipped — trait lacks them, PENDING #2) |
 | `operation.go` (BeginOperation, operationContext, IsCurrentOperation, operationEvent) | `src/app.rs` + `src/bus.rs` | ported (bus half in `bus.rs`; App half in `app.rs`: `begin_operation`, `is_current_operation`; `operation_context` consumed by `run`/`retry`/`run_with_message`) |
@@ -143,6 +143,33 @@ method + impls), `fork_session`/`branch_session` + `generate_fork_title`/
     `update_session` (the Rust store API takes `&Session`).
   - Test-side `block()` helper mirrors the App's `block_on` bridge for the async
     store assertions (`get_session`/`update_session`).
+- **Queue/toggle-pause/bang slice (2026-12-26)**:
+  - Go's `Queue*MessageForSession` return `(msg, err)` — the entry alongside
+    the result; Rust `Result<QueuedMessage>` drops the msg on the error path
+    (no Go consumer reads it; the submitted entry is cloned so the returned
+    value equals the submitted one on success).
+  - The queue surface carries **no attachments parameter** until PENDING #6
+    (`messages.Attachment`) lands; `_sess` is kept unused for Go's signature
+    shape. `prepare_queued_message` keeps Go's two `ctx.Err()` checks
+    (adjacent without attachments — both kept for shape).
+  - Go's four shell-event constructors (`ShellOutput`, `ShellCommandStarted`,
+    `ShellCommandOutput`, `ShellCommandFinished`) collapse into the runtime
+    crate's single `Event::ShellOutput` variant (`done` flag distinguishes
+    them; spawn failure carries the error on the finished event, as Go's
+    `cmd.Run()` failure does).
+  - `RunBangCommand`'s goroutine becomes a std thread + dedicated
+    current-thread runtime (same pattern as the run threads); stdout/stderr
+    copy through `tokio::spawn` reader tasks (the tools-crate shell tool's
+    boxed-pipe pattern), each chunk lossy-UTF-8-converted (Go carries raw
+    bytes — the App event surface carries strings anyway). Ctx cancellation
+    kills the process via `start_kill` + reap after the select (Go's
+    `exec.CommandContext` semantics; the finished event carries "context
+    canceled" as `cmd.Run()` would return `ctx.Err()`).
+  - `CommandOutputWriter` takes `&str` (Go `Write(p []byte)` stores raw
+    bytes); accumulation + per-chunk forwarding match Go's Write.
+  - The mock's `toggle_pause` override returns `(false, Ok)` — Go's base
+    `mockRuntime.TogglePause` is `(false, nil)` while the Rust trait default
+    errors; the override keeps App behavior 1:1 with Go's mock.
 - **Title re-emit reads `session.title` field directly** (Go `TitleSnapshot()`; superseded
   by `session.title_snapshot()` now that Item 1 landed — use it in `app.rs`).
 - **Minimal-slice bus (`app.rs`, 2026-12-26)**:
@@ -246,7 +273,7 @@ Status reflects the tree as of 2026-12-25: module-internal unit tests exist inli
 | `app_test.go` | `src/tests/run.rs` (run slice) + `src/tests/app.rs` (rest) | **run/forward slice ported (9 tests)** — `TestApp_Run_HoldsStreamGuardForStreamDuration`, `TestApp_AcquireStreamGuard_NoopWhenUnset`, `TestApp_Retry_SuppressesReEmittedUserMessage`, `TestForwardRunStreamEvents_SynthesizesRootStreamStopped` (5 subtests × 3 entry points), `TestElicitationDeliveryAcrossEntryPoints` unmirrored case (3 entry points; mirrored case PENDING #2). **Slice-3b (5 tests, `tests/app.rs`)**: `TestApp_Start_ForwardsBackgroundEvents`, `TestApp_Start_ForwardsElicitationRequests`, `TestApp_SendEvent_DeliversElicitationWithoutDedupe`, `TestApp_ResumeElicitation_ForwardsID`. **NewSession/snapshots slice (8 tests, `tests/app.rs`)**: `TestApp_NewSession_PreservesSafetyPolicy` (strict+balanced subtests), `TestApp_NewSession_PreservesPriorSafetyPolicy`, `TestApp_UndoLastSnapshot`, `TestApp_UndoLastSnapshot_NoSnapshot`, `TestApp_UndoLastSnapshot_NoController`, `TestApp_SnapshotsEnabled_DoesNotRequireSession` + edge case `new_session_reemits_startup_info` (mock counter; not a Go test). `TestApp_NewSession_WithNilSession` skipped (non-nullable session field, DEVIATIONS). **Model-state slice (2026-12-26)**: `app_working_dir_test.go`'s `TestApp_NewSession_PreservesSessionOptions` (AllowedDirectories assertion skipped — PENDING #11). Remaining app_test.go cases (permissions-info command surface beyond `permissions_info`, title, elicitation mocks beyond the Start sink) land with their slices |
 | `session_lifecycle_test.go` | `src/tests/app.rs` (scope + guard-drop cases) | **3/4 ported (2026-12-26)** — `TestAppRunKeepsWorkScopedToOriginalSession` (Run + RunWithMessage), `TestAppRunDropsCanceledWorkWaitingForStreamGuard` (Run + RunWithMessage; `signalingLocker` → condvar `SignalingGuard`), `TestAppBackgroundWorkSnapshotsSessionBeforeReplace` — **2/3 entries**: Start + `reEmitStartupInfo` (the `RunSkillFork` entry is blocked, PENDING #2). Remaining: `TestGenerateTitleKeepsOriginalSession` (title flow, PENDING #3) |
 | `app_working_dir_test.go` | `src/tests/app.rs` | **ported (1/1, 2026-12-26)** — `TestApp_NewSession_PreservesSessionOptions` (`AllowedDirectories` assertion skipped, PENDING #11) |
-| `queue_session_test.go` | `src/tests/queue_session.rs` | NOT YET WRITTEN; attachment cases blocked (PENDING #6/#8) |
+| `queue_session_test.go` | `src/tests/queue_session.rs` | **1/2 ported (2026-12-26)** — `TestQueueMessageRejectsCancelledSubmission` (steer + follow-up subtests; the nil-attachments path needs no PENDING #6). `TestQueueMessageUsesSessionSnapshot` BLOCKED: needs `messages.Attachment` (PENDING #6) + `Session::attached_files_snapshot` (PENDING #5) |
 | `generated_file_test.go` | — | pending (artifacts, PENDING #2) |
 | `model_state_test.go` | `src/tests/model_state.rs` | **ported (3/3, 2026-12-26)** — `TestAppModelStateSwitching`, `TestAppModelStateRejectedSwitch` (plain + `ErrUnsupported` errors), `TestAppModelStateConcurrentReaders` (persistence + model-picker readers) |
 | `skills_fork_test.go` | — | pending (PENDING #2/#6) |
@@ -276,9 +303,10 @@ Gate green 2026-12-26 (`cargo test --offline -p ruagent-app` + `cargo clippy --o
 | `tests/event_generation.rs` | 4 (of 7; 3 blocked on PENDING #2) |
 | `tests/fanout.rs` | 2 (all of `fanout_test.go`) |
 | `tests/run.rs` | 9 (run/forward slice of `app_test.go`; the 5 synth-stop tests loop 3 entry points internally) |
-| `tests/app.rs` | 15 (slice-3b: 4 `app_test.go` Start-wiring ports + `TestAppRunKeepsWorkScopedToOriginalSession`; NewSession slice: 6 `app_test.go` ports + `new_session_reemits_startup_info` edge case + `TestAppRunDropsCanceledWorkWaitingForStreamGuard` + `TestAppBackgroundWorkSnapshotsSessionBeforeReplace` (2/3 entries); model-state slice: `new_session_preserves_session_options`) |
+| `tests/app.rs` | 16 (slice-3b: 4 `app_test.go` Start-wiring ports + `TestAppRunKeepsWorkScopedToOriginalSession`; NewSession slice: 6 `app_test.go` ports + `new_session_reemits_startup_info` edge case + `TestAppRunDropsCanceledWorkWaitingForStreamGuard` + `TestAppBackgroundWorkSnapshotsSessionBeforeReplace` (2/3 entries); model-state slice: `new_session_preserves_session_options`; queue/bang slice: `run_bang_command_streams_output` smoke test — not a Go port) |
+| `tests/queue_session.rs` | 1 (`TestQueueMessageRejectsCancelledSubmission`; snapshot case blocked, see test map) |
 | `tests/model_state.rs` | 3 (all of `model_state_test.go`) |
-| **total** | **66 passed, 0 failed** |
+| **total** | **68 passed, 0 failed** |
 
 ## Coordinator messages
 
@@ -345,3 +373,19 @@ Gate green 2026-12-26 (`cargo test --offline -p ruagent-app` + `cargo clippy --o
   (AvailableModels/toolset-statuses/MCP-prompt surfaces landed since last refresh;
   `SwitchAgent` now unblocked, no Go test, not ported), test map, counts 62→66.
   READY sent to `mgr-a`.
+- 2026-12-26: mgr-a committed `1ead7b3` (model-state slice, 66 tests) and
+  approved all 3 deviations.
+- 2026-12-26: queue/toggle-pause/bang slice code-complete — `steer`/
+  `follow_up` (recall stamping) + `*Message`/`Queue*Message(_ForSession)`/
+  `prepare_queued_message` (attachments parameter deferred with PENDING #6),
+  `toggle_pause`, `run_bang_command` + `CommandOutputWriter`; mock gained
+  `queue_capture` + Go-mock `TogglePause` override. Tests (+2 → 68 total, 3×
+  stable): `TestQueueMessageRejectsCancelledSubmission` + the
+  `run_bang_command_streams_output` smoke test (not a Go port —
+  `RunBangCommand` has no `pkg/app` test; exercises the spawned-process
+  path end to end).
+  `TestQueueMessageUsesSessionSnapshot` stays blocked (PENDING #6/#5).
+  Notes: no App-level `ToggleYolo` exists in Go pkg/app (it is a TUI
+  message/keybinding — nothing to port); compact stays blocked (trait lacks
+  `live_sessions`/`compact_live_session`, PENDING #2). READY sent to
+  `mgr-a`.

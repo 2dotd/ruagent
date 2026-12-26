@@ -17,7 +17,7 @@ use ruagent_core::context::Context;
 use ruagent_core::tools::Tool;
 use ruagent_core::Result;
 use ruagent_runtime::runtime::{
-    CurrentAgentInfo, ElicitationAction, Event, EventSink, ResumeRequest, Runtime,
+    CurrentAgentInfo, ElicitationAction, Event, EventSink, QueuedMessage, ResumeRequest, Runtime,
 };
 use ruagent_runtime::session::{store::InMemorySessionStore, store::Store, Message, SharedSession};
 use tokio::sync::mpsc;
@@ -84,6 +84,9 @@ pub(crate) struct MockRuntime {
     /// not `Clone` and Go's mock returns the same value on every call.
     supports_model_switching: bool,
     set_model_error: Mutex<Option<Arc<ruagent_core::Error>>>,
+    /// Go `queueSessionRuntime`: records the messages submitted via
+    /// `Steer`/`FollowUp`.
+    queue_capture: Option<Arc<Mutex<Vec<QueuedMessage>>>>,
 }
 
 impl MockRuntime {
@@ -98,6 +101,7 @@ impl MockRuntime {
             startup_capture: None,
             supports_model_switching: false,
             set_model_error: Mutex::new(None),
+            queue_capture: None,
         }
     }
 
@@ -169,6 +173,17 @@ impl MockRuntime {
             .lock()
             .expect("set model error lock poisoned") = set_model_error.map(Arc::new);
         self
+    }
+
+    /// Go `queueSessionRuntime`: returns the mock plus the submission list
+    /// it records on each `Steer`/`FollowUp` call.
+    pub fn queue_capture() -> (Self, Arc<Mutex<Vec<QueuedMessage>>>) {
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let mock = Self {
+            queue_capture: Some(Arc::clone(&submitted)),
+            ..Self::new()
+        };
+        (mock, submitted)
     }
 
     /// Go `elicitationRequestMockRuntime`'s recorded resumes.
@@ -243,6 +258,32 @@ impl Runtime for MockRuntime {
     }
     fn supports_model_switching(&self) -> bool {
         self.supports_model_switching
+    }
+    // Go `queueSessionRuntime.Steer`/`FollowUp`: record the submitted
+    // message (the default mock trait methods error; the capture builder
+    // turns them into recordings).
+    fn steer(&self, _ctx: &Context, msg: QueuedMessage) -> Result<()> {
+        if let Some(capture) = &self.queue_capture {
+            capture
+                .lock()
+                .expect("queue capture lock poisoned")
+                .push(msg);
+        }
+        Ok(())
+    }
+    fn follow_up(&self, _ctx: &Context, msg: QueuedMessage) -> Result<()> {
+        if let Some(capture) = &self.queue_capture {
+            capture
+                .lock()
+                .expect("queue capture lock poisoned")
+                .push(msg);
+        }
+        Ok(())
+    }
+    // Go `mockRuntime.TogglePause`: (false, nil) — the base mock reports
+    // unpaused and supported (the trait default errors, unlike Go).
+    fn toggle_pause(&self, _ctx: &Context) -> Result<bool> {
+        Ok(false)
     }
     async fn emit_startup_info(&self, ctx: &Context, sess: &SharedSession, _events: &EventSink) {
         // Go's mock emits nothing; the counter keeps the call observable.

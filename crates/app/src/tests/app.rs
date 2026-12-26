@@ -8,7 +8,8 @@
 //! `TestApp_UndoLastSnapshot*`,
 //! `TestApp_SnapshotsEnabled_DoesNotRequireSession`),
 //! `app_working_dir_test.go`'s `TestApp_NewSession_PreservesSessionOptions`
-//! plus edge cases (the NewSession re-emit wiring) and
+//! plus edge cases (the NewSession re-emit wiring, the `RunBangCommand`
+//! smoke test) and
 //! `session_lifecycle_test.go`'s `TestAppRunKeepsWorkScopedToOriginalSession`
 //! + `TestAppRunDropsCanceledWorkWaitingForStreamGuard`.
 //!
@@ -41,7 +42,7 @@ use tokio_util::sync::CancellationToken;
 use crate::app::{App, Opt};
 use crate::mock::MockRuntime;
 use crate::stream_guard::StreamGuard;
-use crate::tests::support::{test_session, wait_until};
+use crate::tests::support::{new_app, test_session, wait_until};
 use crate::undo::ERR_NOTHING_TO_UNDO;
 
 /// Go's `time.After(2 * time.Second)` bounds on the forwarded-event waits.
@@ -727,4 +728,54 @@ fn background_work_snapshots_session_before_replace() {
     background_work_snapshots_session_case("reEmitStartupInfo", |app, ctx| {
         app.re_emit_startup_info(ctx)
     });
+}
+
+/// Edge-case smoke test (NOT a Go port — `RunBangCommand` has no
+/// `pkg/app` test): exercises the spawned-command path end to end — a
+/// started event carrying the command, streamed output chunks, and a
+/// finished event with the accumulated output. `echo` exists on every
+/// shell `detect_shell` finds.
+#[test]
+fn run_bang_command_streams_output() {
+    let ctx = Context::background();
+    let app = new_app(&ctx);
+
+    // Go: commandID := a.RunBangCommand(ctx, "echo hello")
+    let command_id = app.run_bang_command(&ctx, "echo hello");
+    assert!(!command_id.is_empty(), "a non-empty command must get an ID");
+
+    let mut outputs = String::new();
+    let mut started = false;
+    let mut finished = false;
+    let deadline = Instant::now() + TWO_SECONDS;
+    while !finished && Instant::now() < deadline {
+        let Some(stamped) = app.bus_recv(Duration::from_millis(100)) else {
+            continue;
+        };
+        if let Event::ShellOutput {
+            command_id: id,
+            command,
+            output,
+            done,
+            ..
+        } = stamped.event
+        {
+            if id != command_id {
+                continue;
+            }
+            // Go: ShellCommandStarted carries the command; the finished
+            // event carries it too (output events carry an empty command).
+            started |= !command.is_empty();
+            outputs.push_str(&output);
+            finished = done;
+        }
+    }
+    assert!(started, "the started event must carry the command");
+    assert!(finished, "the finished event must arrive");
+    assert!(
+        outputs.contains("hello"),
+        "the output must stream through (got {outputs:?})"
+    );
+
+    ctx.cancel.cancel();
 }

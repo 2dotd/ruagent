@@ -6,6 +6,7 @@ mod event_generation;
 mod fanout;
 mod model_state;
 mod operation;
+mod queue_session;
 mod reliable_subscriber;
 mod run;
 mod support;
