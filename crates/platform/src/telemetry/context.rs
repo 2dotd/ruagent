@@ -5,7 +5,7 @@
 //!
 //! The `Client.Record*` methods these helpers delegate to live in events.go
 //! (bookkeeping ported in slice 1; the Track/send machinery defers to
-//! slice 2). See docs/port/platform.md.
+//! slice 3). See docs/port/platform.md.
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -1,14 +1,15 @@
 //! Port of docker-agent `pkg/telemetry/types.go` (types.go:1-289), plus the
 //! `Client.Record*` bookkeeping from events.go that `context.go` depends on.
 //!
-//! Slice 1 lands the type surface before its consumers: `Track`/`track` and
-//! the send machinery (events.go + http.go + client.go) land in slice 2, so
+//! Slice 1 lands the type surface; slice 2 lands client.go (the `logger` /
+//! `httpClient` fields and `newClient`, in `client.rs`) and global.go. The
+//! `Track`/`track` send machinery (events.go + http.go) lands in slice 3, so
 //! the file carries the same `allow(dead_code)` convention hubauth's
 //! exchange.rs/token.rs used — the attribute comes off when `track` wires
 //! the helpers in. See docs/port/platform.md.
 
-// Slice 1: event/payload structs and the deferred-send Client fields are not
-// read yet; the allow comes off when slice 2 (client.go/http.go) lands.
+// Event/payload structs and the deferred-send Client fields are not all
+// read yet; the allow comes off when slice 3 (events.go/http.go) lands.
 #![allow(dead_code)]
 
 use std::sync::{Mutex, RwLock};
@@ -17,6 +18,8 @@ use chrono::{DateTime, Utc};
 use ruagent_core::Context;
 use serde::Serialize;
 use serde_json::{Map, Value};
+
+use super::client::TelemetryLogger;
 
 // EVENTS BASE
 
@@ -362,30 +365,37 @@ impl StructuredEvent for SessionEndEvent {
 /// Go `Client` (types.go:260): provides simplified telemetry functionality.
 ///
 /// Slice 1 ports the session-tracking surface (`context.go` depends on the
-/// `Record*` methods, which live in events.go). Go's `logger`
-/// (`*telemetryLogger`) and `httpClient` fields, and the `newClient`
-/// constructor, live in client.go and land in slice 2 — the fields below
-/// that only the deferred send path reads are kept so the struct matches
-/// types.go 1:1.
+/// `Record*` methods, which live in events.go); slice 2 ports client.go —
+/// the `logger`/`httpClient` fields and the `newClient` constructor (in
+/// `client.rs`). The `Track`/`TrackSynchronous` send machinery still defers
+/// to slice 3 (events.go + http.go); the seam keeps the `Record*` bodies
+/// mirroring events.go 1:1.
+///
+/// Fields are `pub(super)` so `client.rs`'s `new_client` can build the
+/// struct literal the way Go's same-package `newClient` does — the Rust
+/// module tree stands in for Go's package boundary.
 ///
 /// `Default` mirrors Go's `new(Client)` zero value (telemetry_test.go:162).
 #[derive(Default)]
 pub struct Client {
-    // Go: logger *telemetryLogger — slice 2 (client.go).
-    user_uuid: String,
-    desktop_uuid: String,
-    enabled: bool,
-    debug_mode: bool, // Print to stdout instead of sending
-    // Go: httpClient HTTPClient — slice 2 (client.go).
-    endpoint: String, // Docker events API endpoint
-    api_key: String,  // Docker events API key for authentication
-    header: String,   // Authorization header for remote telemetry
-    version: RwLock<String>, // App version for User-Agent and events
+    // Go: logger *telemetryLogger (types.go:261).
+    pub(super) logger: TelemetryLogger,
+    pub(super) user_uuid: String,
+    pub(super) desktop_uuid: String,
+    pub(super) enabled: bool,
+    pub(super) debug_mode: bool, // Print to stdout instead of sending
+    // Go: httpClient HTTPClient (types.go:266) — an interface in Go; the
+    // port stores a concrete reqwest client. None ≡ the zero value's nil.
+    pub(super) http_client: Option<reqwest::Client>,
+    pub(super) endpoint: String,  // Docker events API endpoint
+    pub(super) api_key: String,   // Docker events API key for authentication
+    pub(super) header: String,    // Authorization header for remote telemetry
+    pub(super) version: RwLock<String>, // App version for User-Agent and events
     // Go: mu sync.RWMutex guards version + session with one lock; the port
     // splits them because they protect disjoint state and no Go critical
     // section spans both (Record* lock the session, set/getVersion lock the
     // version, Track runs outside both).
-    session: Mutex<SessionState>,
+    pub(super) session: Mutex<SessionState>,
 }
 
 impl Client {
@@ -549,16 +559,30 @@ impl Client {
         }
     }
 
-    /// Go `Client.Track` (events.go:14): record → structToMap → createEvent
-    /// → (debug) printEvent → sendEvent. The machinery lands in slice 2
-    /// (events.go + http.go + client.go); slice 1 keeps the seam so the
-    /// `Record*` bodies above mirror events.go 1:1 and the `enabled`
-    /// gating stays at the call sites, exactly like Go.
-    fn track(&self, _ctx: &Context, _event: &dyn StructuredEvent) {
-        // Slice 2: structToMap(event.to_structured_properties()) →
-        // createEvent → sendEvent (detached under WithoutCancel for
-        // Track; synchronous for TrackSynchronous).
+    /// Go `Client.Track` (events.go:14): "the only method for telemetry
+    /// tracking, all event-specific methods are wrappers around this one" —
+    /// the async wrapper around the shared `track` impl.
+    ///
+    /// The impl (structToMap → createEvent → printEvent → sendEvent) lands
+    /// in slice 3 (events.go + http.go); the seam keeps global.go's and the
+    /// `Record*` call sites 1:1, and drops events exactly as the disabled
+    /// path would until then.
+    pub fn track(&self, ctx: &Context, event: &dyn StructuredEvent) {
+        self.track_impl(ctx, event, true);
     }
+
+    /// Go `Client.TrackSynchronous` (events.go:8): synchronous send — the
+    /// error paths use it so the event reaches the backend before the
+    /// process exits (global.go:24-25).
+    pub fn track_synchronous(&self, ctx: &Context, event: &dyn StructuredEvent) {
+        self.track_impl(ctx, event, false);
+    }
+
+    /// Go `track` (events.go:18, `async bool`): the shared body. Slice 3:
+    /// structToMap(event.to_structured_properties()) → createEvent →
+    /// (debug) printEvent → sendEvent (detached under WithoutCancel when
+    /// async; synchronous otherwise).
+    fn track_impl(&self, _ctx: &Context, _event: &dyn StructuredEvent, _async: bool) {}
 
     /// Test-only snapshot of the session state (Go tests read
     /// `client.session` directly; the field is private in the port).
@@ -571,35 +595,6 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Go `TestNewClient` (telemetry_test.go:100) exercises the disabled
-    /// client: Track + Record* must not panic. Slice 1's `track` is a stub,
-    /// so the disabled path is what lands here; the full test ports with
-    /// slice 2 (newClient + sendEvent).
-    #[test]
-    fn disabled_client_record_paths_do_not_panic() {
-        let ctx = Context::background();
-        let client = Client::default(); // enabled: false, like Go's disabled client
-
-        let command_event = CommandEvent {
-            action: "test-command".to_string(),
-            args: Vec::new(),
-            success: true,
-            error: String::new(),
-        };
-        // Go: client.Track(ctx, commandEvent) — the stub drops it.
-        client.track(&ctx, &command_event);
-        client.record_tool_call(&ctx, "test-tool", "session-id", "agent-name", std::time::Duration::from_millis(1), None);
-        client.record_token_usage(&ctx, "test-model", 100, 50, 0.5);
-
-        // Bookkeeping runs even when disabled (Go: Record* mutate session
-        // state before the `enabled` gate).
-        let state = client.session_state();
-        assert_eq!(1, state.tool_calls);
-        assert_eq!(100, state.token_usage.input_tokens);
-        assert_eq!(50, state.token_usage.output_tokens);
-        assert_eq!(0.5, state.token_usage.cost);
-    }
 
     /// Go `TestSessionTracking` (telemetry_test.go:119) — bookkeeping half
     /// (the HTTP-capture half ports with slice 2). Mirrors the Go sequence:

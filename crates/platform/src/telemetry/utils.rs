@@ -1,12 +1,13 @@
 //! Port of docker-agent `pkg/telemetry/utils.go`, plus the log-sanitizing
 //! helpers Go keeps in client.go (`sanitizeLogValue`/`sanitizeLogArgs`,
-//! client.go:26/45) — slice 1's test ledger (`sanitize_test.go`) targets
-//! them, and they have no other home until client.go lands in slice 2.
-//! See docs/port/platform.md.
+//! client.go:26/45) — the `sanitize_test.go` ledger targets them, and they
+//! have no other home until client.go lands. Slice 2 wired the first
+//! consumers (`client.rs`'s `TelemetryLogger`/`new_client`, `global.rs`);
+//! the rest wait on slice 3. See docs/port/platform.md.
 
-// Slice 1 lands the helpers before their consumers (client.go's newClient /
-// telemetryLogger and http.go's createEvent land in slice 2); the attribute
-// comes off when they wire in — same convention as hubauth's exchange.rs.
+// `struct_to_map`/`get_system_info`/`CommandInfo` land their consumers in
+// slice 3 (events.go/http.go); the allow comes off then — same convention
+// as hubauth's exchange.rs.
 #![allow(dead_code)]
 
 use std::env;
@@ -81,8 +82,8 @@ pub(crate) fn get_user_uuid() -> String {
 ///
 /// Deviation: the workspace's serde_json runs with `preserve_order`, so
 /// the result keeps field order; Go re-marshals maps with sorted keys on
-/// the wire. No slice-1 consumer emits bytes, so the difference is
-/// invisible until slice 2's send path lands.
+/// the wire. No consumer emits bytes yet, so the difference is invisible
+/// until slice 3's send path lands.
 pub(crate) fn struct_to_map<T: Serialize>(v: &T) -> anyhow::Result<Map<String, Value>> {
     let data = serde_json::to_value(v).context("failed to marshal struct")?;
     serde_json::from_value::<Map<String, Value>>(data).context("failed to unmarshal to map")

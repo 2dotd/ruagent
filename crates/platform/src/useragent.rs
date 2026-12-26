@@ -76,6 +76,38 @@ fn desktop_version() -> Option<Arc<dyn DesktopVersion>> {
         .clone()
 }
 
+/// Go `desktop.GetUUID` (pkg/desktop/uuid.go:11): the Desktop installation
+/// UUID, or "" when Desktop is not running or the lookup fails. Go blocks
+/// on a memoized HTTP call (`ClientBackend.Get(ctx, "/uuid")`); `pkg/desktop`
+/// is not ported and this crate's reqwest has no blocking feature, so the
+/// lookup goes through a settable provider (default: none → empty string,
+/// what Go returns when Desktop is down) — same seam convention as
+/// [`DesktopVersion`]. The ctx rides along for the future real lookup; wire
+/// it when `pkg/desktop` lands.
+pub trait DesktopUuid: Send + Sync {
+    fn get_uuid(&self, ctx: &Context) -> String;
+}
+
+static DESKTOP_UUID: RwLock<Option<Arc<dyn DesktopUuid>>> = RwLock::new(None);
+
+/// Installs (or clears, with `None`) the desktop-UUID provider. Tests that
+/// install a provider must hold the crate-wide [`crate::test_lock`].
+pub fn set_desktop_uuid(provider: Option<Arc<dyn DesktopUuid>>) {
+    *DESKTOP_UUID.write().expect("desktop-uuid lock poisoned") = provider;
+}
+
+/// Go `desktop.GetUUID`: "" when no provider is installed (Desktop down).
+pub fn desktop_uuid(ctx: &Context) -> String {
+    match DESKTOP_UUID
+        .read()
+        .expect("desktop-uuid lock poisoned")
+        .clone()
+    {
+        Some(provider) => provider.get_uuid(ctx),
+        None => String::new(),
+    }
+}
+
 /// Go `useragent.SetIdentity`: stamps the request with User-Agent,
 /// X-Docker-Agent-Version, and (when Docker Desktop is reachable)
 /// X-Docker-Desktop-Version. Callers that want operator-supplied overrides
@@ -224,5 +256,26 @@ mod tests {
         assert!(!os.is_empty());
         assert!(!arch.is_empty());
         assert_eq!(h, header()); // computed once, stable
+    }
+
+    // Go `desktop.GetUUID` seam (telemetry client.go:126): provider wins,
+    // default "" — same as Go when Desktop is down.
+    struct FixedUuid(&'static str);
+
+    impl DesktopUuid for FixedUuid {
+        fn get_uuid(&self, _: &Context) -> String {
+            self.0.to_string()
+        }
+    }
+
+    #[test]
+    fn desktop_uuid_defaults_empty_and_provider_wins() {
+        let _lock = crate::test_lock::lock_blocking();
+        let ctx = Context::background();
+        set_desktop_uuid(None);
+        assert_eq!("", desktop_uuid(&ctx), "Desktop down → empty UUID like Go");
+        set_desktop_uuid(Some(Arc::new(FixedUuid("desk-123"))));
+        assert_eq!("desk-123", desktop_uuid(&ctx));
+        set_desktop_uuid(None);
     }
 }

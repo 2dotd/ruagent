@@ -1,24 +1,33 @@
-//! Port of docker-agent `pkg/telemetry` — slice 1.
+//! Port of docker-agent `pkg/telemetry` — slices 1-2.
 //!
-//! Slice 1 lands the type surface (`types.go`), the helper layer
-//! (`utils.go` plus the sanitize helpers Go keeps in client.go) and the
-//! context seam (`context.go`, which depends on the `Client.Record*`
-//! bookkeeping from events.go). Deferred to later slices: client
-//! construction + logger (client.go), the track/send machinery (events.go
-//! `Track`/`track`, http.go `createEvent`/`sendEvent`/`printEvent`), the
-//! global convenience layer (global.go), and the `genai/`, `mcp/`
-//! subtrees.
+//! Slice 1: the type surface (`types.go`), the helper layer (`utils.go`
+//! plus the sanitize helpers Go keeps in client.go) and the context seam
+//! (`context.go`, which depends on the `Client.Record*` bookkeeping from
+//! events.go). Slice 2: the logger wrapper + client constructor
+//! (`client.go`) and the process-wide convenience layer (`global.go`).
+//! Still deferred: the track/send machinery (events.go `Track`/`track`
+//! impl + http.go `createEvent`/`sendEvent`/`printEvent` — slice 3) and the
+//! `genai/`, `mcp/` subtrees.
 //!
 //! Test ledger + deviations: docs/port/platform.md.
 
+pub mod client;
 pub mod context;
+pub mod global;
 pub mod types;
 pub mod utils;
 
-// Re-export Go's package-level API.
+// Re-export Go's package-level API. (`newClient` is package-private in Go;
+// the port keeps it `pub(crate)` in `client` — not re-exported.)
+pub use client::{TelemetryLogger, TelemetrySink, TracingSink};
 pub use context::{
     from_context, record_error, record_session_end, record_session_start, record_token_usage,
     record_tool_call, with_client,
+};
+pub use global::{
+    ensure_global_telemetry_initialized, get_global_telemetry_client,
+    set_global_telemetry_debug_mode, set_global_telemetry_version, track_command,
+    track_command_error,
 };
 pub use types::{
     Client, CommandEvent, CommandPayload, EventPayload, EventType, SessionEndEvent,
