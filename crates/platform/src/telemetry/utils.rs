@@ -1,13 +1,13 @@
 //! Port of docker-agent `pkg/telemetry/utils.go`, plus the log-sanitizing
 //! helpers Go keeps in client.go (`sanitizeLogValue`/`sanitizeLogArgs`,
-//! client.go:26/45) — the `sanitize_test.go` ledger targets them, and they
-//! have no other home until client.go lands. Slice 2 wired the first
-//! consumers (`client.rs`'s `TelemetryLogger`/`new_client`, `global.rs`);
-//! the rest wait on slice 3. See docs/port/platform.md.
+//! client.go:26/45) — the `sanitize_test.go` ledger targets them. Slice 2
+//! wired the logger/constructor consumers (`client.rs`, `global.rs`);
+//! slice 3 wired `struct_to_map`/`get_system_info` (`events.rs`/`http.rs`).
+//! See docs/port/platform.md.
 
-// `struct_to_map`/`get_system_info`/`CommandInfo` land their consumers in
-// slice 3 (events.go/http.go); the allow comes off then — same convention
-// as hubauth's exchange.rs.
+// `CommandInfo` still has no consumer (the command-parsing callers land
+// with a later slice); the allow comes off then — same convention as
+// hubauth's exchange.rs.
 #![allow(dead_code)]
 
 use std::env;
@@ -81,9 +81,12 @@ pub(crate) fn get_user_uuid() -> String {
 /// omitempty/skip rules) are respected.
 ///
 /// Deviation: the workspace's serde_json runs with `preserve_order`, so
-/// the result keeps field order; Go re-marshals maps with sorted keys on
-/// the wire. No consumer emits bytes yet, so the difference is invisible
-/// until slice 3's send path lands.
+/// the result keeps field order; Go's `map[string]any` re-marshals with
+/// sorted keys on the wire. Now observable on the wire (slice 3's send
+/// path): the port's `properties` object keeps struct field order plus
+/// appended tag/system keys — JSON object key order is semantically
+/// irrelevant to the events API, and the ledger tests assert values, not
+/// bytes.
 pub(crate) fn struct_to_map<T: Serialize>(v: &T) -> anyhow::Result<Map<String, Value>> {
     let data = serde_json::to_value(v).context("failed to marshal struct")?;
     serde_json::from_value::<Map<String, Value>>(data).context("failed to unmarshal to map")

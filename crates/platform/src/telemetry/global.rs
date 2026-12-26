@@ -2,9 +2,8 @@
 //! convenience layer — a lazily-initialized global client plus the
 //! `TrackCommand`/`TrackCommandError` entry points the root command calls.
 //!
-//! The global client's `Track`/`TrackSynchronous` bodies land in slice 3
-//! (events.go); until then the seam drops events exactly as it drops them
-//! for a disabled client. No test here can reach the network:
+//! The global client's `Track`/`TrackSynchronous` bodies live in
+//! `events.rs` (slice 3). No test here can reach the network:
 //! `telemetry_enabled()` is false under `cargo test` (utils.rs), so the
 //! global client is built disabled.
 

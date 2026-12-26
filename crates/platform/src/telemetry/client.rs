@@ -207,9 +207,10 @@ mod tests {
     /// Go `TestNewClient` (telemetry_test.go:100): telemetry disabled →
     /// Track + Record* must not panic. Go's logger writes to `t.Output()`;
     /// nothing asserts on log output, so the port uses the production
-    /// sink. The `track` seam is still a stub until slice 3 (events.go) —
-    /// the panic check is unaffected: Go's disabled client likewise does
-    /// nothing observable. Replaces slice 1's partial port in types.rs.
+    /// sink. Slice 3 replaced the old `track` stub with the real machinery;
+    /// the disabled client returns before dispatch, so the panic check is
+    /// unaffected — Go's disabled client likewise does nothing observable.
+    /// Replaces slice 1's partial port in types.rs.
     #[test]
     fn test_new_client() {
         let ctx = Context::background();

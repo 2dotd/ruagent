@@ -2,15 +2,10 @@
 //! `Client.Record*` bookkeeping from events.go that `context.go` depends on.
 //!
 //! Slice 1 lands the type surface; slice 2 lands client.go (the `logger` /
-//! `httpClient` fields and `newClient`, in `client.rs`) and global.go. The
-//! `Track`/`track` send machinery (events.go + http.go) lands in slice 3, so
-//! the file carries the same `allow(dead_code)` convention hubauth's
-//! exchange.rs/token.rs used — the attribute comes off when `track` wires
-//! the helpers in. See docs/port/platform.md.
-
-// Event/payload structs and the deferred-send Client fields are not all
-// read yet; the allow comes off when slice 3 (events.go/http.go) lands.
-#![allow(dead_code)]
+//! `httpClient` fields and `newClient`, in `client.rs`) and global.go;
+//! slice 3 lands the `Track`/`track` send machinery — which lives in
+//! `events.rs`/`http.rs` (Go's file boundaries), leaving this file the type
+//! surface + bookkeeping. See docs/port/platform.md.
 
 use std::sync::{Mutex, RwLock};
 
@@ -367,8 +362,8 @@ impl StructuredEvent for SessionEndEvent {
 /// Slice 1 ports the session-tracking surface (`context.go` depends on the
 /// `Record*` methods, which live in events.go); slice 2 ports client.go —
 /// the `logger`/`httpClient` fields and the `newClient` constructor (in
-/// `client.rs`). The `Track`/`TrackSynchronous` send machinery still defers
-/// to slice 3 (events.go + http.go); the seam keeps the `Record*` bodies
+/// `client.rs`); slice 3 ports the `Track`/`TrackSynchronous` send
+/// machinery (in `events.rs` + `http.rs`). The `Record*` bodies below keep
 /// mirroring events.go 1:1.
 ///
 /// Fields are `pub(super)` so `client.rs`'s `new_client` can build the
@@ -558,31 +553,6 @@ impl Client {
             self.track(ctx, &token_event);
         }
     }
-
-    /// Go `Client.Track` (events.go:14): "the only method for telemetry
-    /// tracking, all event-specific methods are wrappers around this one" —
-    /// the async wrapper around the shared `track` impl.
-    ///
-    /// The impl (structToMap → createEvent → printEvent → sendEvent) lands
-    /// in slice 3 (events.go + http.go); the seam keeps global.go's and the
-    /// `Record*` call sites 1:1, and drops events exactly as the disabled
-    /// path would until then.
-    pub fn track(&self, ctx: &Context, event: &dyn StructuredEvent) {
-        self.track_impl(ctx, event, true);
-    }
-
-    /// Go `Client.TrackSynchronous` (events.go:8): synchronous send — the
-    /// error paths use it so the event reaches the backend before the
-    /// process exits (global.go:24-25).
-    pub fn track_synchronous(&self, ctx: &Context, event: &dyn StructuredEvent) {
-        self.track_impl(ctx, event, false);
-    }
-
-    /// Go `track` (events.go:18, `async bool`): the shared body. Slice 3:
-    /// structToMap(event.to_structured_properties()) → createEvent →
-    /// (debug) printEvent → sendEvent (detached under WithoutCancel when
-    /// async; synchronous otherwise).
-    fn track_impl(&self, _ctx: &Context, _event: &dyn StructuredEvent, _async: bool) {}
 
     /// Test-only snapshot of the session state (Go tests read
     /// `client.session` directly; the field is private in the port).

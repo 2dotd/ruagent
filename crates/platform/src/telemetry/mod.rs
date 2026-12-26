@@ -1,21 +1,28 @@
-//! Port of docker-agent `pkg/telemetry` — slices 1-2.
+//! Port of docker-agent `pkg/telemetry` — slices 1-3.
 //!
 //! Slice 1: the type surface (`types.go`), the helper layer (`utils.go`
 //! plus the sanitize helpers Go keeps in client.go) and the context seam
 //! (`context.go`, which depends on the `Client.Record*` bookkeeping from
 //! events.go). Slice 2: the logger wrapper + client constructor
 //! (`client.go`) and the process-wide convenience layer (`global.go`).
-//! Still deferred: the track/send machinery (events.go `Track`/`track`
-//! impl + http.go `createEvent`/`sendEvent`/`printEvent` — slice 3) and the
-//! `genai/`, `mcp/` subtrees.
+//! Slice 3: the track/send machinery — `events.go` (`Track`/`TrackSynchronous`/
+//! `track`) and `http.go` (`createEvent`/`printEvent`/`sendEvent`/
+//! `performHTTPRequest`). The `Client.Record*` bookkeeping Go keeps in
+//! events.go stays in `types.rs` (slice-1 placement — `context.rs` reaches
+//! it). Still deferred: the `genai/`, `mcp/` subtrees.
 //!
 //! Test ledger + deviations: docs/port/platform.md.
 
 pub mod client;
 pub mod context;
+pub mod events;
 pub mod global;
+pub mod http;
 pub mod types;
 pub mod utils;
+
+#[cfg(test)]
+mod testing;
 
 // Re-export Go's package-level API. (`newClient` is package-private in Go;
 // the port keeps it `pub(crate)` in `client` — not re-exported.)

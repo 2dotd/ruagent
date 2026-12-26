@@ -4,8 +4,9 @@
 //! and `upstream`.
 //!
 //! The `Client.Record*` methods these helpers delegate to live in events.go
-//! (bookkeeping ported in slice 1; the Track/send machinery defers to
-//! slice 3). See docs/port/platform.md.
+//! (bookkeeping ported in slice 1, kept in `types.rs`; the Track/send
+//! machinery ported in slice 3 lives in `events.rs`/`http.rs`). See
+//! docs/port/platform.md.
 
 use std::sync::Arc;
 use std::time::Duration;
