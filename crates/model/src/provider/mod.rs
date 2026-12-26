@@ -4,6 +4,7 @@
 
 pub mod anthropic;
 pub mod bedrock;
+pub mod context_window;
 pub mod contracts;
 pub mod defaults;
 pub mod dmr;

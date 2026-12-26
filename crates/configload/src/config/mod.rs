@@ -3,6 +3,7 @@
 
 pub mod auto;
 mod commands;
+pub mod context_window;
 pub mod effective;
 pub mod expansion_warnings;
 mod field_names;
@@ -38,6 +39,7 @@ pub use auto::{
     default_models, pick_dmr_model, prefer_local_dmr_models, preferred_max_tokens,
     pull_error_summary, AutoModelFallbackError, DmrModelLister, ProviderEnvVars,
 };
+pub use context_window::validate_context_windows;
 pub use gather::{check_required_env_vars, gather_env_vars_for_models, gather_env_vars_for_tools, model_env_requirements, required_evaluator_env_vars, required_model_env_vars};
 pub use hooks::{hooks_from_cli, load_hook_drop_ins, load_hook_drop_ins_strict, merge_agent_hooks, merge_hooks};
 pub use overrides::{apply_model_override_policy, apply_model_overrides};
