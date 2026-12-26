@@ -15,6 +15,7 @@ module.
 | `pkg/upstream` (`headers.go`) | `upstream` | done |
 | `pkg/attachment` (`attachment.go`, `redact.go`) | `attachment` | done |
 | `pkg/promptattach` (`promptattach.go`) | `promptattach` | done; Go stdlib `mime` parse/format hand-ported in `mediatype.rs` |
+| `pkg/chatgpt` (`chatgpt.go`, `token.go`, `login.go`, `lock*.go`) | `chatgpt` | production ported; login tests done, `chatgpt_test.go` tests in progress — see `docs/port/platform-chatgpt.md` |
 | `pkg/hubauth` | pending | |
 | `pkg/telemetry` | pending | |
 | `pkg/desktop` | pending | |
