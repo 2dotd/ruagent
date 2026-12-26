@@ -24,7 +24,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | acp-go-sdk `extensions.go` | `sdk::extensions` | done (13 tests) |
 | acp-go-sdk `agent_gen.go` (agent-side dispatch), `client_gen.go` (client side) | `sdk::agent`, `sdk::client` | done (9 + 2 tests) |
 | `agent.go`, `run.go`, `registry.go` | `agent`, `run`, `registry` | todo |
-| `authentication.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `list.go`, `replay.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tracing.go` | one module per file, same names | todo |
+| `authentication.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `replay.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tracing.go` | one module per file, same names | todo |
 | `commands.go` (pure `supportedCommand`, `commandInput`, `availableCommands`, `parseSlashCommand` only) | `commands` | done (10 tests: 2 Go tests 1:1 + 8 edge) — `dispatchCommand`/session wiring pending |
 | `content.go` (pure resource-link helpers only) | `content` | done (5 tests) — `buildUserContent`/audio/prompt assembly pending |
 | `mcp.go` (pure validation helpers only) | `mcp` | done (9 tests) — MCP process/session lifecycle (`prepareClientMCP`, generations, toolset wiring) pending |
@@ -35,6 +35,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | `resume.go` (pure `validateResumeWorkingDir` only) | `resume` | done (11 tests) — session/agent reconnect (`reconnectRegisteredSession`, `reserveReconnect`, `discardClientMCP`) pending |
 | `outcome.go` (pure prompt-outcome helper only) | `outcome` | done (15 tests) — `Prompt` wiring pending |
 | `usage.go` (usage accounting of the acp `Session`) | `usage` | done (7 tests) — `Session`/`Prompt` wiring pending |
+| `list.go` (pure `ListSessions` pagination/cursor/path-validation core only) | `list` | done (8 tests) — Agent RPC wiring pending |
 
 ## Patterns
 
@@ -384,16 +385,16 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | lifecycle_test.go | TestCloseRetainsPendingToolsetStopFailure | | pending |
 | lifecycle_test.go | TestCloseCancelsAndJoinsRealBackgroundAgent | | pending |
 | lifecycle_test.go | TestCloseToolsetTimeoutDoesNotPermitResume | | pending |
-| list_test.go | TestListSessionsWorkspaceMetadata | | pending |
-| list_test.go | TestListSessionsFilterIsLexical | | pending |
-| list_test.go | TestListSessionsPagination | | pending |
-| list_test.go | TestListSessionsCursorSurvivesDeletedAnchor | | pending |
-| list_test.go | TestListSessionsRejectsInvalidParams | | pending |
-| list_test.go | TestListSessionsStoreSummariesExcludeChildren | | pending |
-| list_test.go | TestListSessionsWireMetadata | | pending |
-| list_test.go | TestListCursorRoundTripsZeroTimestamp | | pending |
-| list_test.go | TestListSessionsDoesNotLoadCorruptMessageHistory | | pending |
-| list_test.go | TestListSessionsCursorRejectsChangedFilterOnWire | | pending |
+| list_test.go | TestListSessionsWorkspaceMetadata | `list::list_tests::workspace_metadata` | ported |
+| list_test.go | TestListSessionsFilterIsLexical | `list::list_tests::filter_is_lexical` | ported |
+| list_test.go | TestListSessionsPagination | `list::list_tests::pagination` | ported |
+| list_test.go | TestListSessionsCursorSurvivesDeletedAnchor | `list::list_tests::cursor_survives_deleted_anchor` | ported |
+| list_test.go | TestListSessionsRejectsInvalidParams | `list::list_tests::rejects_invalid_params` | partial (pure validation/cursor half ported; store-error propagation + ctx-cancellation pending on Agent layer) |
+| list_test.go | TestListSessionsStoreSummariesExcludeChildren | `list::list_tests::store_summaries_exclude_children` | ported (sqlite 1:1; memory variant links the child via `add_sub_session` — documented in-memory summaries gap, docs/port/runtime.md) |
+| list_test.go | TestListSessionsWireMetadata | | pending (Agent RPC wire) |
+| list_test.go | TestListCursorRoundTripsZeroTimestamp | `list::list_tests::cursor_round_trips_zero_timestamp` | ported |
+| list_test.go | TestListSessionsDoesNotLoadCorruptMessageHistory | | pending (corrupt-store wiring) |
+| list_test.go | TestListSessionsCursorRejectsChangedFilterOnWire | `list::list_tests::changed_filter_rejected` | partial (pure cursor/cwd-mismatch half ported; JSON-RPC transport half pending) |
 | load_test.go | TestLoadReplaysHistoryWithoutExecution | | pending |
 | load_test.go | TestLoadReplaysTodoPlan | | pending |
 | load_test.go | TestLoadBoundsTodoPlanTooLargeToReplay | | pending |
@@ -870,8 +871,46 @@ the cold-restore fixture clones the embedded subtrees
 (`sub_session_clone`) — Rust moves `Session` on attach. "Shared runtime
 events must not be mutated" is structural (`&Event` + clone).
 
-pkg/acp totals so far: **79 tests** (`tool_name` 3 + `message_ids` 7 +
+### `src/list.rs` — `pkg/acp/list.go` (pure `ListSessions` core) — 8 tests (`list_tests.rs`)
+
+The RPC wrapper of `(*Agent).ListSessions` (span, `beginOperation` /
+`finishOperation` accounting, the `ctx.Err()` checks, the
+`GetSessionSummaries` store call and its `failed to list sessions` wrap)
+stays pending on the unported Agent layer; `list_sessions_page` is the
+metadata-only core over caller-fetched summaries:
+
+| Go (list.go) | Rust |
+| --- | --- |
+| `sessionListPageSize` (20) | `SESSION_LIST_PAGE_SIZE` |
+| `sessionListCursor` (22-27) | `SessionListCursor` — serde field order = canonical wire order (`v`, `cwd`, `createdAt`, `id`); `#[serde(default)]` fields so missing-field payloads reach the canonical byte check with Go's message |
+| `parseSessionListCursor` (29-44) | `parse_session_list_cursor` — strict base64url + canonical JSON byte-equality + `version == 1` + non-empty `id` + `cwd` match; Go's `null`-payload unmarshal no-op reproduced via `Option` decode + zero-cursor rebuild |
+| inline cursor encode (112-117) | `encode_session_list_cursor` |
+| `validListWorkingDir` (46-48) | `valid_list_working_dir` — `filesystem::is_abs` + no NUL byte |
+| `ListSessions` (51-127) | `list_sessions_page` — sort (created_at desc, id asc) over a clone (store-owned input never reordered), cursor-anchor skip, lexical cwd filter, page cap + next cursor; `sessionListPaths` (129-137) becomes the caller-supplied `active_paths` closure |
+
+Port notes: chrono `DateTime<Utc>` serde output is RFC3339 `AutoSi`
+(trailing zeros trimmed; year 1 → `0001-01-01T00:00:00Z`), the shape Go's
+`time.Time` JSON produces, so the zero-timestamp cursor round-trips
+byte-exact; `base64` `URL_SAFE_NO_PAD` (0.22) matches
+`base64.RawURLEncoding.Strict()` (no padding, non-canonical trailing bits
+rejected). Errors: invalid cwd/cursor → `RequestError::invalid_params`
+(`-32602`, plain-string `data`, the mcp.rs pattern); cursor encode failure
+→ `RequestError::internal` (unreachable in practice — the four cursor
+fields always serialize). Store-summaries test: Go adds the child
+standalone (`AddSession` with `ParentID` set) and both stores filter it in
+`GetSessionSummaries`; the Rust SQLite store matches 1:1, but the Rust
+in-memory store has the documented no-`parent_id`-filter gap
+(docs/port/runtime.md), so the memory variant links the child via
+`add_sub_session` — the shape the runtime actually stores sub-sessions —
+with the same assertion. Skipped: `TestListSessionsWireMetadata` +
+`TestListSessionsDoesNotLoadCorruptMessageHistory` (Agent RPC /
+corrupt-store wiring) and the store-error + ctx-cancel half of
+`TestListSessionsRejectsInvalidParams`. `chrono` + `base64` added to
+`crates/acp/Cargo.toml` (exact versions already in the workspace lock:
+chrono 0.4.46, base64 0.22.1 — no new packages).
+
+pkg/acp totals so far: **87 tests** (`tool_name` 3 + `message_ids` 7 +
 `pathcase` 2 + `filesystem` 10 + `content` 5 + `mcp` 9 + `resume` 11 +
-`outcome` 15 + `commands` 10 + `usage` 7), passing under
-`cargo test --offline -p ruagent-acp` (80 SDK + 79 `pkg/acp` = 159);
+`outcome` 15 + `commands` 10 + `usage` 7 + `list` 8), passing under
+`cargo test --offline -p ruagent-acp` (80 SDK + 87 `pkg/acp` = 167);
 `cargo clippy --all-targets --no-deps -- -D warnings` clean.

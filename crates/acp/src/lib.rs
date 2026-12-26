@@ -5,6 +5,7 @@
 pub mod commands;
 pub mod content;
 pub mod filesystem;
+pub mod list;
 pub mod mcp;
 pub mod message_ids;
 pub mod outcome;
