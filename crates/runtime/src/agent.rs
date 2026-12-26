@@ -22,9 +22,17 @@ use ruagent_config::latest::{
 };
 use ruagent_config::types::Commands;
 use ruagent_platform::cache::Cache;
+use ruagent_tools::startable::StartableToolSet;
+
+mod workspace;
 
 /// Shared, swappable per-session model list (pointer identity is the CAS token).
 type OverrideModels = Arc<Vec<Arc<dyn Provider>>>;
+
+/// Go's working-dir factory (`agent.go:68`): builds a fresh agent for a
+/// workspace directory. W4a keeps Go's synchronous signature; the async
+/// `BoxFuture` migration for teamloader lands in W4b (see workspace.rs).
+pub type WorkingDirFactory = Arc<dyn Fn(&Context, String) -> Result<Arc<Agent>> + Send + Sync>;
 
 /// Go `agent.Routing` (agent.go:762): the routing targets of an agent's
 /// `before_agent_run` / `after_agent_complete` control hooks.
@@ -84,6 +92,11 @@ pub struct Agent {
     harness_effort: std::sync::Mutex<Option<String>>,
     structured_output: Option<StructuredOutput>,
     cache: Option<Arc<Cache>>,
+    // Go `workingDirFactory` (agent.go:68); W4a is sync, W4b migrates to async.
+    working_dir_factory: Option<WorkingDirFactory>,
+    // Go `ownedToolsets` (agent.go:32): lazily started toolsets owned for
+    // disposal, not listed as agent tools.
+    owned_toolsets: Vec<Arc<StartableToolSet>>,
 }
 
 impl std::fmt::Debug for Agent {
@@ -423,6 +436,8 @@ impl AgentBuilder {
                 harness_effort: std::sync::Mutex::new(None),
                 structured_output: None,
                 cache: None,
+                working_dir_factory: None,
+                owned_toolsets: Vec::new(),
             },
         }
     }
@@ -476,12 +491,33 @@ impl AgentBuilder {
         self.a.session_compaction_off = !enabled;
         self
     }
+    /// Go `WithToolSets` (opts.go:36) also clears `workingDirFactory`: a stale
+    /// factory would rebuild toolsets the caller just replaced.
     pub fn with_tool_sets(mut self, ts: impl IntoIterator<Item = Arc<dyn ToolSet>>) -> Self {
+        self.a.working_dir_factory = None;
         self.a.toolsets.extend(ts);
         self
     }
     pub fn with_tools(mut self, tools: impl IntoIterator<Item = Tool>) -> Self {
+        self.a.working_dir_factory = None;
         self.a.tools.extend(tools);
+        self
+    }
+    /// Go `WithOwnedToolSets` (opts.go:50): registers lazily started toolsets
+    /// for agent shutdown without listing them as agent tools; clears the
+    /// working-dir factory like the other toolset options.
+    pub fn with_owned_tool_sets(
+        mut self,
+        toolsets: impl IntoIterator<Item = Arc<StartableToolSet>>,
+    ) -> Self {
+        self.a.working_dir_factory = None;
+        self.a.owned_toolsets.extend(toolsets);
+        self
+    }
+    /// Go `WithWorkingDirFactory` (opts.go:24): installs the constructor for
+    /// fresh workspace-local agents; see [`Agent::for_working_dir`].
+    pub fn with_working_dir_factory(mut self, factory: WorkingDirFactory) -> Self {
+        self.a.working_dir_factory = Some(factory);
         self
     }
     pub fn with_sub_agents(mut self, subs: impl IntoIterator<Item = Arc<Agent>>) -> Self {
