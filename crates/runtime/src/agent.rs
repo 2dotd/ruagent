@@ -17,7 +17,9 @@ use ruagent_core::tools::{Tool, ToolSet};
 use ruagent_core::{Context, Result};
 
 use crate::compaction::Threshold;
-use ruagent_config::latest::HooksConfig;
+use ruagent_config::latest::{HooksConfig, SafetyMode, StreamIdleTimeout, StructuredOutput};
+use ruagent_config::types::Commands;
+use ruagent_platform::cache::Cache;
 
 /// Shared, swappable per-session model list (pointer identity is the CAS token).
 type OverrideModels = Arc<Vec<Arc<dyn Provider>>>;
@@ -50,6 +52,16 @@ pub struct Agent {
     tools: Vec<Tool>,
     hooks: Option<HooksConfig>,
     pending_warnings: std::sync::Mutex<Vec<String>>,
+    title_model: Option<Arc<dyn Provider>>,
+    compaction_model: Option<Arc<dyn Provider>>,
+    redact_secrets: bool,
+    stream_idle_timeout: Option<StreamIdleTimeout>,
+    safety: SafetyMode,
+    add_prompt_files: Vec<String>,
+    add_prompt_files_depth: i32,
+    commands: Commands,
+    structured_output: Option<StructuredOutput>,
+    cache: Option<Arc<Cache>>,
 }
 
 impl std::fmt::Debug for Agent {
@@ -126,6 +138,39 @@ impl Agent {
     }
     pub fn num_history_items(&self) -> i32 {
         self.num_history_items
+    }
+    pub fn redact_secrets(&self) -> bool {
+        self.redact_secrets
+    }
+    pub fn stream_idle_timeout(&self) -> Option<StreamIdleTimeout> {
+        self.stream_idle_timeout
+    }
+    pub fn safety(&self) -> SafetyMode {
+        self.safety.clone()
+    }
+    pub fn add_prompt_files(&self) -> &[String] {
+        &self.add_prompt_files
+    }
+    pub fn add_prompt_files_depth(&self) -> i32 {
+        self.add_prompt_files_depth
+    }
+    pub fn commands(&self) -> &Commands {
+        &self.commands
+    }
+    pub fn title_model(&self) -> Option<Arc<dyn Provider>> {
+        self.title_model.clone()
+    }
+    pub fn compaction_model(&self) -> Option<Arc<dyn Provider>> {
+        self.compaction_model.clone()
+    }
+    /// Go `StructuredOutput` (agent.go:475). The companion
+    /// `StructuredOutputTool()` lazy compile is deferred with the
+    /// `pkg/tools/builtin/structuredoutput` port.
+    pub fn structured_output(&self) -> Option<&StructuredOutput> {
+        self.structured_output.as_ref()
+    }
+    pub fn cache(&self) -> Option<&Cache> {
+        self.cache.as_deref()
     }
     pub fn sub_agents(&self) -> &[Arc<Agent>] {
         &self.sub_agents
@@ -306,6 +351,16 @@ impl AgentBuilder {
                 tools: Vec::new(),
                 hooks: None,
                 pending_warnings: std::sync::Mutex::new(Vec::new()),
+                title_model: None,
+                compaction_model: None,
+                redact_secrets: false,
+                stream_idle_timeout: None,
+                safety: SafetyMode::default(),
+                add_prompt_files: Vec::new(),
+                add_prompt_files_depth: 0,
+                commands: Commands::default(),
+                structured_output: None,
+                cache: None,
             },
         }
     }
@@ -332,6 +387,14 @@ impl AgentBuilder {
     }
     pub fn with_fallback_cooldown(mut self, d: Duration) -> Self {
         self.a.fallback_cooldown = d;
+        self
+    }
+    pub fn with_title_model(mut self, m: Arc<dyn Provider>) -> Self {
+        self.a.title_model = Some(m);
+        self
+    }
+    pub fn with_compaction_model(mut self, m: Arc<dyn Provider>) -> Self {
+        self.a.compaction_model = Some(m);
         self
     }
     /// Values outside (0,1] are ignored, matching Go.
@@ -375,8 +438,28 @@ impl AgentBuilder {
         self.a.add_environment_info = v;
         self
     }
+    pub fn with_redact_secrets(mut self, v: bool) -> Self {
+        self.a.redact_secrets = v;
+        self
+    }
+    pub fn with_stream_idle_timeout(mut self, t: Option<StreamIdleTimeout>) -> Self {
+        self.a.stream_idle_timeout = t;
+        self
+    }
+    pub fn with_safety(mut self, mode: SafetyMode) -> Self {
+        self.a.safety = mode;
+        self
+    }
     pub fn with_add_description_parameter(mut self, v: bool) -> Self {
         self.a.add_description_parameter = v;
+        self
+    }
+    pub fn with_add_prompt_files(mut self, files: Vec<String>) -> Self {
+        self.a.add_prompt_files = files;
+        self
+    }
+    pub fn with_add_prompt_files_depth(mut self, depth: i32) -> Self {
+        self.a.add_prompt_files_depth = depth;
         self
     }
     pub fn with_max_iterations(mut self, n: i32) -> Self {
@@ -399,6 +482,10 @@ impl AgentBuilder {
         self.a.num_history_items = n;
         self
     }
+    pub fn with_commands(mut self, commands: Commands) -> Self {
+        self.a.commands = commands;
+        self
+    }
     pub fn with_hooks(mut self, h: HooksConfig) -> Self {
         self.a.hooks = Some(h);
         self
@@ -407,6 +494,18 @@ impl AgentBuilder {
         for w in warnings {
             self.a.add_tool_warning(w);
         }
+        self
+    }
+    /// Field half of Go `WithStructuredOutput` (opts.go:348): the lazy
+    /// tool-mode arming (`structuredoutput.OutputTool` behind
+    /// `sync.OnceValues`) is deferred until `pkg/tools/builtin/structuredoutput`
+    /// is ported; see docs/port/runtime.md.
+    pub fn with_structured_output(mut self, so: Option<StructuredOutput>) -> Self {
+        self.a.structured_output = so;
+        self
+    }
+    pub fn with_cache(mut self, c: Option<Arc<Cache>>) -> Self {
+        self.a.cache = c;
         self
     }
 
@@ -552,5 +651,87 @@ mod tests {
             }
         );
         assert!(a.session_compaction());
+    }
+
+    // Go `TestSafety` (agent_test.go:27), 1:1.
+    #[test]
+    fn safety() {
+        assert_eq!(Agent::new("a", "").safety(), SafetyMode::default());
+        assert_eq!(
+            Agent::builder("a", "")
+                .with_safety(SafetyMode::new(SafetyMode::STRICT))
+                .build()
+                .safety(),
+            SafetyMode::new(SafetyMode::STRICT)
+        );
+    }
+
+    // Go `TestWithStructuredOutput` (opts_test.go:103), field half 1:1. The
+    // `StructuredOutputTool` lazy-cache half is blocked on the
+    // pkg/tools/builtin/structuredoutput port (docs/port/runtime.md).
+    #[test]
+    fn structured_output_field() {
+        let so = StructuredOutput {
+            name: "result".into(),
+            mode: "tool".into(),
+            ..Default::default()
+        };
+        let a = Agent::builder("root", "prompt")
+            .with_structured_output(Some(so.clone()))
+            .build();
+        assert_eq!(a.structured_output(), Some(&so));
+        assert!(Agent::new("bare", "prompt").structured_output().is_none());
+    }
+
+    // Edge cases for the W1 scalar opts (Go has no dedicated tests; the
+    // teamloader Load path consumes them).
+    #[test]
+    fn scalar_opt_defaults() {
+        let a = Agent::new("x", "");
+        assert!(!a.redact_secrets());
+        assert!(a.stream_idle_timeout().is_none());
+        assert!(a.add_prompt_files().is_empty());
+        assert_eq!(a.add_prompt_files_depth(), 0);
+        assert!(a.commands().is_empty());
+        assert!(a.title_model().is_none());
+        assert!(a.compaction_model().is_none());
+        assert!(a.structured_output().is_none());
+        assert!(a.cache().is_none());
+    }
+
+    #[test]
+    fn scalar_opt_setters_roundtrip() {
+        let cache = ruagent_platform::cache::Cache::new(ruagent_platform::cache::Config {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let mut commands = Commands::default();
+        commands.0.insert(
+            "hello".into(),
+            ruagent_config::types::Command {
+                description: "say hello".into(),
+                ..Default::default()
+            },
+        );
+        let a = Agent::builder("x", "")
+            .with_redact_secrets(true)
+            .with_stream_idle_timeout(Some(StreamIdleTimeout::disabled()))
+            .with_add_prompt_files(vec!["AGENTS.md".into()])
+            .with_add_prompt_files_depth(2)
+            .with_commands(commands)
+            .with_title_model(FakeProvider::new("p/title"))
+            .with_compaction_model(FakeProvider::new("p/compact"))
+            .with_cache(Some(Arc::new(cache)))
+            .build();
+        assert!(a.redact_secrets());
+        assert_eq!(a.stream_idle_timeout(), Some(StreamIdleTimeout::disabled()));
+        assert_eq!(a.add_prompt_files(), ["AGENTS.md"]);
+        assert_eq!(a.add_prompt_files_depth(), 2);
+        assert!(!a.commands().is_empty());
+        assert_eq!(a.title_model().unwrap().id().to_string(), "p/title");
+        assert_eq!(a.compaction_model().unwrap().id().to_string(), "p/compact");
+        assert!(a.cache().is_some());
     }
 }
