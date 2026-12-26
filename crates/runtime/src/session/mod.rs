@@ -316,6 +316,13 @@ pub struct Session {
     pub parent_id: String,
     #[serde(skip)]
     pub delegation_lineage: Vec<String>,
+    /// Go `DisableStructuredOutput` (`json:"-"`, session.go:475-482): when
+    /// true, exempts the session from tool-mode structured-output
+    /// enforcement — fork-mode skill sub-sessions answer with free-form
+    /// text for the calling agent. Not persisted: a restored or branched
+    /// session starts with enforcement re-enabled.
+    #[serde(skip)]
+    pub disable_structured_output: bool,
 }
 
 fn is_zero_i32(n: &i32) -> bool {
@@ -366,6 +373,7 @@ impl Session {
             agent_name: String::new(),
             parent_id: String::new(),
             delegation_lineage: Vec::new(),
+            disable_structured_output: false,
         }
     }
 
@@ -422,6 +430,26 @@ impl Session {
     }
     pub fn with_working_dir(mut self, d: impl Into<String>) -> Self {
         self.working_dir = d.into();
+        self
+    }
+    /// Go `AllowedDirectories` (session.go:1408): the directories that
+    /// should be considered safe for tools. Deviation: Go returns `nil` for
+    /// an empty `WorkingDir`; Rust has no nil `Vec`, so the empty case
+    /// returns an empty one (same as `SessionModelsResponse.models`).
+    pub fn allowed_directories(&self) -> Vec<String> {
+        if self.working_dir.is_empty() {
+            return Vec::new();
+        }
+        vec![self.working_dir.clone()]
+    }
+    /// Go `WithHideToolResults` (session.go:1818).
+    pub fn with_hide_tool_results(mut self, v: bool) -> Self {
+        self.hide_tool_results = v;
+        self
+    }
+    /// Go `WithStructuredOutputDisabled` (session.go:2037-2041).
+    pub fn with_structured_output_disabled(mut self, v: bool) -> Self {
+        self.disable_structured_output = v;
         self
     }
     pub fn with_title(mut self, t: impl Into<String>) -> Self {

@@ -1,6 +1,6 @@
 //! Ports of `pkg/session/{session,truncate,add_message_tool_result_cap,
 //! get_messages_tool_truncation,last_message_content}_test.go` plus the
-//! attached-file tests of `session_options_test.go`.
+//! option tests of `session_options_test.go`.
 
 use super::*;
 use crate::agent::Agent;
@@ -1406,4 +1406,47 @@ fn replace_model_state_restores_both_fields() {
     assert_eq!(s.agent_model_override("root"), Some("openai/gpt-4o"));
     assert_eq!(s.agent_model_override("extra"), None);
     assert_eq!(s.custom_models_used, vec!["openai/gpt-4o".to_string()]);
+}
+
+// Go `TestWithWorkingDir_SetsAllowedDirectories` (session_options_test.go:11).
+#[test]
+fn with_working_dir_sets_allowed_directories() {
+    let s = Session::new().with_working_dir("/projects/myapp");
+    assert_eq!(s.working_dir, "/projects/myapp");
+    assert_eq!(s.allowed_directories(), vec!["/projects/myapp"]);
+}
+
+// Go `TestWithWorkingDir_EmptyReturnsNilAllowedDirs` (:19). Deviation: Go
+// asserts a nil slice; Rust has no nil `Vec`, so the empty case asserts
+// `is_empty` (same deviation as `SessionModelsResponse.models`).
+#[test]
+fn with_working_dir_empty_returns_empty_allowed_dirs() {
+    let s = Session::new();
+    assert!(s.working_dir.is_empty());
+    assert!(s.allowed_directories().is_empty());
+}
+
+// Go `TestWithStructuredOutputDisabled` (:27).
+#[test]
+fn with_structured_output_disabled() {
+    assert!(!Session::new().disable_structured_output);
+    let off = Session::new().with_structured_output_disabled(false);
+    assert!(!off.disable_structured_output);
+    let on = Session::new().with_structured_output_disabled(true);
+    assert!(on.disable_structured_output);
+}
+
+// Go `TestNewSession_AllOptionsApplied` (:34).
+#[test]
+fn new_session_all_options_applied() {
+    let s = Session::new()
+        .with_max_iterations(10)
+        .with_tools_approved(true)
+        .with_hide_tool_results(true)
+        .with_working_dir("/work");
+    assert_eq!(s.max_iterations, 10);
+    assert!(s.tools_approved);
+    assert!(s.hide_tool_results);
+    assert_eq!(s.working_dir, "/work");
+    assert_eq!(s.allowed_directories(), vec!["/work"]);
 }
