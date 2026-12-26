@@ -3563,6 +3563,7 @@ dependencies = [
  "ruagent-tools",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
