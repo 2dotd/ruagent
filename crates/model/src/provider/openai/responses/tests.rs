@@ -1,5 +1,6 @@
 //! Ports of `response_stream_test.go`, `response_stream_terminal_test.go`,
-//! `tool_choice_responses_test.go` and Responses request-shape tests.
+//! `tool_choice_responses_test.go`, the `client_test.go`
+//! ConvertMessagesToResponseInput rows and Responses request-shape tests.
 
 use super::*;
 use crate::provider::oaistream::adapter::tests::events as sse_events;
@@ -751,4 +752,100 @@ fn image_detail_mapping() {
     assert_eq!(response_image_detail(Some(ImageUrlDetail::Low)), "low");
     assert_eq!(response_image_detail(Some(ImageUrlDetail::Auto)), "auto");
     assert_eq!(response_image_detail(None), "auto");
+}
+
+// --- client_test.go TestConvertMessagesToResponseInput rows ---
+
+// Go TestConvertMessagesToResponseInput_OrphanedFunctionCall — a call whose
+// result never arrived (cancelled/interrupted run) gets a placeholder output.
+#[tokio::test]
+async fn convert_messages_to_response_input_orphaned_function_call() {
+    let srv = server().await;
+    let c = client(mc("openai", "gpt-5", &srv.uri()), vec![]).await;
+    let assistant = Message {
+        role: MessageRole::Assistant,
+        tool_calls: vec![
+            ToolCall::function("call_1", "tool_a", "{}"),
+            ToolCall::function("call_2", "tool_b", "{}"),
+        ],
+        ..Default::default()
+    };
+    let input = c.convert_messages_to_response_input(&[
+        Message::user("hello"),
+        assistant,
+        Message::tool_result("call_1", "result a", false),
+        // call_2 has no result — orphaned
+    ]);
+    let mut call_ids: Vec<&str> = Vec::new();
+    let mut output_ids: Vec<&str> = Vec::new();
+    for item in &input {
+        if item["type"] == "function_call" {
+            call_ids.push(item["call_id"].as_str().unwrap());
+        }
+        if item["type"] == "function_call_output" {
+            output_ids.push(item["call_id"].as_str().unwrap());
+        }
+    }
+    assert_eq!(call_ids, ["call_1", "call_2"]);
+    assert_eq!(
+        output_ids,
+        ["call_1", "call_2"],
+        "orphaned function call should get a placeholder output"
+    );
+}
+
+// Go TestConvertMessagesToResponseInput_AssistantTextWithToolCalls — assistant
+// text must not be silently discarded when tool calls are present.
+#[tokio::test]
+async fn convert_messages_to_response_input_assistant_text_with_tool_calls() {
+    let srv = server().await;
+    let c = client(mc("openai", "gpt-5", &srv.uri()), vec![]).await;
+    let assistant = Message {
+        role: MessageRole::Assistant,
+        content: "Let me search that for you.".into(),
+        tool_calls: vec![ToolCall::function("call_1", "search", r#"{"q":"test"}"#)],
+        ..Default::default()
+    };
+    let input = c.convert_messages_to_response_input(&[
+        Message::user("hello"),
+        assistant,
+        Message::tool_result("call_1", "result", false),
+    ]);
+    let found_function_call = input
+        .iter()
+        .any(|item| item["type"] == "function_call" && item["call_id"] == "call_1");
+    let found_assistant_text = input.iter().any(|item| {
+        item["role"] == "assistant" && item["content"] == "Let me search that for you."
+    });
+    assert!(found_function_call, "function call should be present");
+    assert!(
+        found_assistant_text,
+        "assistant text content should not be discarded when tool calls are present"
+    );
+}
+
+// Go TestConvertMessagesToResponseInput_NoOrphans — all tool calls have
+// matching results, so no placeholder output is injected.
+#[tokio::test]
+async fn convert_messages_to_response_input_no_orphans() {
+    let srv = server().await;
+    let c = client(mc("openai", "gpt-5", &srv.uri()), vec![]).await;
+    let assistant = Message {
+        role: MessageRole::Assistant,
+        tool_calls: vec![ToolCall::function("call_1", "tool_a", "{}")],
+        ..Default::default()
+    };
+    let input = c.convert_messages_to_response_input(&[
+        Message::user("hello"),
+        assistant,
+        Message::tool_result("call_1", "result a", false),
+    ]);
+    let output_count = input
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .count();
+    assert_eq!(
+        output_count, 1,
+        "should not inject extra outputs when all calls have results"
+    );
 }

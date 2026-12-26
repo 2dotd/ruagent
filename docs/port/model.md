@@ -172,7 +172,11 @@ Counts (round 2): `cargo test -p ruagent-model` ? 346 passed (anthropic 101, pro
 | reasoning_effort_none_test.go, thinking_budget_test.go, thinking_budget_ignored_test.go | reasoning_effort_rows, token_budget_on_openai_reasoning_model_errors | ported subset (o-series effort, NoThinking floor, ignored budget); Gemini rows pending |
 | title_retry_test.go | title_generation_disables_retries | ported |
 | — | streams_content_and_finish, token_source_error_fails_construction, missing_token_key_errors_with_alternatives, custom_provider_without_token_key_sends_no_auth, gateway_and_chatgpt_are_typed_errors, empty_messages_rejected, error_body_wrapped_with_request_id, cancelled_context_aborts_request, id_is_provider_and_model | new |
-| chat_tools_reasoning_test.go, context_window_test.go, copilot_endpoint_test.go, catalog_alias_test.go, canonical_provider_test.go, audio_test.go, attachments_test.go, request_logging_test.go, sse_comment_test.go, wrap_transport_test.go, declaration_order_test.go, embed_test.go, client_test.go, opencode_test.go | — | pending (not yet reviewed row by row) |
+| context_window_test.go TestModelLevelContextWindowIsNotForwarded, TestProviderOptsContextSizeIsIgnoredOnOpenAI | client::tests::{model_level_context_window_is_not_forwarded, provider_opts_context_size_ignored_on_openai} | ported (raw-body assertions on the wiremock-captured request) |
+| canonical_provider_test.go TestCanonicalProviderBehavior | client::tests::canonical_provider_behavior | ported (catalog absence check via `catalog::providers()` keys; canonical mapping via `modelsdev::canonical_provider_id`) |
+| copilot_endpoint_test.go TestCopilotEndpointSelection (4 subcases), TestCopilotExplicitAPITypeWins, TestDirectClientPreservesErrorBody | client::tests::{copilot_endpoint_selection, copilot_explicit_api_type_wins, direct_client_preserves_error_body} | ported; adaptations: wire paths carry the `/v1` prefix the test helper appends to base_url (Go's server saw bare `/responses`), and Rust surfaces the HTTP error when the stream is created whereas Go surfaces it at the first `Recv` — the bare 400 body survives via `ErrorBodyMiddleware` in both |
+| client_test.go TestConvertMessagesToResponseInput_{OrphanedFunctionCall, AssistantTextWithToolCalls, NoOrphans} | responses::tests::convert_messages_to_response_input_{orphaned_function_call, assistant_text_with_tool_calls, no_orphans} | ported (Go counts typed `ResponseInputItem` variants; Rust counts wire-JSON `type`/`call_id` fields — same wire the SDK serializes; orphan-output assertion is exact-order instead of Go's Contains, deterministic by construction) |
+| chat_tools_reasoning_test.go, catalog_alias_test.go, audio_test.go, attachments_test.go, request_logging_test.go, sse_comment_test.go, wrap_transport_test.go, declaration_order_test.go, embed_test.go, opencode_test.go | — | pending (audio_test.go blocked: core lacks Audio; attachments_test.go + embed_test.go: embeddings pending; declaration_order_test.go needs crates/tools schema ordering; remainder not yet reviewed row by row) |
 
 ### openai schema ? `openai::schema::tests` (31)
 | Go | Rust | Status |
@@ -181,7 +185,7 @@ Counts (round 2): `cargo test -p ruagent-model` ? 346 passed (anthropic 101, pro
 | schema_anyof_test.go | convert_parameters_to_schema_any_of_property_keeps_no_sibling_type | ported |
 | schema_order_test.go | — | skipped: needs the filesystem toolset's `WriteFileArgs` (crates/tools) |
 
-### openai Responses API ? `openai::responses::tests` (27)
+### openai Responses API ? `openai::responses::tests` (30)
 | Go | Rust | Status |
 |---|---|---|
 | response_stream_test.go TestResponseStream_FunctionCallName (rows) | response_stream_function_call_name | ported (escaped-name row is covered by JSON decoding) |

@@ -2,7 +2,9 @@
 //! `keyless_alias_test.go`, `api_type_test.go`, `max_tokens_test.go`,
 //! `tool_choice_test.go`, `sampling_opts_test.go`, `extra_body_test.go`,
 //! `service_tier_test.go` chat rows, `system_message_merge_test.go`,
-//! `headers_test.go` wire rows) against a wiremock server.
+//! `headers_test.go` wire rows, `context_window_test.go`,
+//! `canonical_provider_test.go`, `copilot_endpoint_test.go`) against a
+//! wiremock server.
 
 use super::*;
 use crate::config::environment::MapEnvProvider;
@@ -795,4 +797,189 @@ fn id_is_provider_and_model() {
     let c = rt.block_on(client(mc("openai", "gpt-4o", "http://x"), vec![]));
     assert_eq!(c.id().to_string(), "openai/gpt-4o");
     assert!(c.as_any().downcast_ref::<Client>().is_some());
+}
+
+// --- context_window_test.go ---
+
+// Go TestModelLevelContextWindowIsNotForwarded — the model-level
+// context_window is capacity metadata, never a request parameter.
+#[tokio::test]
+async fn model_level_context_window_is_not_forwarded() {
+    let srv = server().await;
+    let mut cfg = mc("openai", "my-custom-model", &srv.uri());
+    cfg.context_window = Some(32768);
+    let c = client(cfg, vec![]).await;
+    drain(&c, &hello(), &[]).await;
+    let raw = String::from_utf8(last_request(&srv).await.body).unwrap();
+    assert!(
+        !raw.contains("context_window"),
+        "model-level context_window must not be forwarded: {raw}"
+    );
+    assert!(
+        !raw.contains("32768"),
+        "the window value must not appear in the request: {raw}"
+    );
+}
+
+// Go TestProviderOptsContextSizeIsIgnoredOnOpenAI — provider_opts.context_size
+// is DMR-only: on an OpenAI-compatible provider it neither clamps max_tokens
+// nor reaches the request body.
+#[tokio::test]
+async fn provider_opts_context_size_ignored_on_openai() {
+    let srv = server().await;
+    let mut cfg = mc("openai", "my-custom-model", &srv.uri());
+    cfg.max_tokens = Some(262144);
+    cfg.provider_opts
+        .insert("context_size".into(), json!(262144));
+    let c = client(cfg, vec![]).await;
+    drain(&c, &hello(), &[]).await;
+    let raw = String::from_utf8(last_request(&srv).await.body).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw).unwrap()["max_tokens"].as_i64(),
+        Some(262144),
+        "a provider_opts window must not clamp a non-DMR request"
+    );
+    assert!(
+        !raw.contains("context_size"),
+        "context_size must not reach the body: {raw}"
+    );
+}
+
+// --- canonical_provider_test.go ---
+
+// Go TestCanonicalProviderBehavior — aliases behave exactly like their
+// canonical provider and legacy alias names never enter the catalog.
+#[test]
+fn canonical_provider_behavior() {
+    for legacy in ["fireworks", "together", "moonshot", "opencode-zen"] {
+        let canonical = crate::modelsdev::canonical_provider_id(legacy);
+        assert_eq!(
+            auto_selects_responses_api(legacy),
+            auto_selects_responses_api(canonical),
+            "{legacy}"
+        );
+        assert_eq!(
+            should_merge_consecutive_messages(&ModelConfig::new(legacy, "m")),
+            should_merge_consecutive_messages(&ModelConfig::new(canonical, "m")),
+            "{legacy}"
+        );
+        assert!(
+            !catalog::providers().contains_key(legacy),
+            "{legacy} must not be a catalog key"
+        );
+    }
+    assert!(auto_selects_responses_api("opencode"));
+    assert!(auto_selects_responses_api("opencode-zen"));
+    assert!(!auto_selects_responses_api("opencode-go"));
+    assert!(should_merge_consecutive_messages(&ModelConfig::new(
+        "fireworks-ai",
+        "m"
+    )));
+    assert!(should_merge_consecutive_messages(&ModelConfig::new(
+        "togetherai",
+        "m"
+    )));
+}
+
+// --- copilot_endpoint_test.go ---
+
+// Go TestCopilotEndpointSelection — GitHub Copilot auto-selects the Responses
+// API for Responses-only models (gpt-5, Codex) and keeps chat-only models on
+// /chat/completions (docker-agent#2885).
+#[tokio::test]
+async fn copilot_endpoint_selection() {
+    for (name, model, want_path) in [
+        (
+            "copilot gpt-5 routes to responses",
+            "gpt-5",
+            "/v1/responses",
+        ),
+        (
+            "copilot codex routes to responses",
+            "gpt-5.3-codex",
+            "/v1/responses",
+        ),
+        (
+            "copilot gpt-4o stays on chat completions",
+            "gpt-4o",
+            "/v1/chat/completions",
+        ),
+        (
+            "copilot gemini chat model stays on chat completions",
+            "gemini-3.1-pro-preview",
+            "/v1/chat/completions",
+        ),
+    ] {
+        let srv = server().await;
+        let mut cfg = mc("github-copilot", model, &srv.uri());
+        cfg.token_key = "GITHUB_TOKEN".into();
+        let c = Client::new(
+            &Context::background(),
+            cfg,
+            env(&[("GITHUB_TOKEN", "ghp_secret")]),
+            vec![],
+        )
+        .await
+        .unwrap();
+        drain(&c, &hello(), &[]).await;
+        assert_eq!(last_request(&srv).await.url.path(), want_path, "{name}");
+    }
+}
+
+// Go TestCopilotExplicitAPITypeWins — an explicit api_type in provider_opts
+// overrides the auto-selection (gpt-5 would normally route to Responses).
+#[tokio::test]
+async fn copilot_explicit_api_type_wins() {
+    let srv = server().await;
+    let mut cfg = mc("github-copilot", "gpt-5", &srv.uri());
+    cfg.token_key = "GITHUB_TOKEN".into();
+    cfg.provider_opts
+        .insert("api_type".into(), json!("openai_chatcompletions"));
+    let c = Client::new(
+        &Context::background(),
+        cfg,
+        env(&[("GITHUB_TOKEN", "ghp_secret")]),
+        vec![],
+    )
+    .await
+    .unwrap();
+    drain(&c, &hello(), &[]).await;
+    assert_eq!(
+        last_request(&srv).await.url.path(),
+        "/v1/chat/completions",
+        "explicit api_type must take precedence"
+    );
+}
+
+// Go TestDirectClientPreservesErrorBody — a non-OpenAI error body (Copilot's
+// bare 400) is surfaced instead of discarded, via ErrorBodyMiddleware
+// (docker-agent#2885). Rust surfaces the error when the stream is created;
+// Go surfaces it at the first Recv.
+#[tokio::test]
+async fn direct_client_preserves_error_body() {
+    const DETAIL: &str = "model is not supported by this endpoint";
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_string(DETAIL))
+        .mount(&srv)
+        .await;
+    let mut cfg = mc("github-copilot", "gpt-4o", &srv.uri());
+    cfg.token_key = "GITHUB_TOKEN".into();
+    let c = Client::new(
+        &Context::background(),
+        cfg,
+        env(&[("GITHUB_TOKEN", "ghp_secret")]),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let err = c
+        .create_chat_completion_stream(&Context::background(), &hello(), &[])
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        err.to_string().contains(DETAIL),
+        "the underlying provider error body must be preserved: {err}"
+    );
 }
