@@ -3,6 +3,7 @@
 //! v0.13.5, protocol version 1) it is built on. See docs/port/acp.md.
 
 pub mod filesystem;
+pub mod mcp;
 pub mod message_ids;
 pub mod pathcase;
 pub mod sdk;

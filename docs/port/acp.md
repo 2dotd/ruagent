@@ -24,7 +24,8 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | acp-go-sdk `extensions.go` | `sdk::extensions` | done (13 tests) |
 | acp-go-sdk `agent_gen.go` (agent-side dispatch), `client_gen.go` (client side) | `sdk::agent`, `sdk::client` | done (9 + 2 tests) |
 | `agent.go`, `run.go`, `registry.go` | `agent`, `run`, `registry` | todo |
-| `authentication.go`, `commands.go`, `configuration.go`, `content.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `list.go`, `mcp.go`, `outcome.go`, `replay.go`, `resume.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tracing.go`, `usage.go` | one module per file, same names | todo |
+| `authentication.go`, `commands.go`, `configuration.go`, `content.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `list.go`, `outcome.go`, `replay.go`, `resume.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tracing.go`, `usage.go` | one module per file, same names | todo |
+| `mcp.go` (pure validation helpers only) | `mcp` | done (9 tests) — MCP process/session lifecycle (`prepareClientMCP`, generations, toolset wiring) pending |
 | `filesystem.go` (pure path functions only) | `filesystem` | done (10 tests) — `FilesystemToolset` agent/session layer + tool wiring pending |
 | `tool_name.go` | `tool_name` | done (3 tests) |
 | `message_ids.go` | `message_ids` | done (7 tests) |
@@ -413,12 +414,12 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | main_test.go | TestMain | | pending |
 | mcp_remote_test.go | TestClientRemoteMCPIntegration | | pending |
 | mcp_remote_test.go | TestClientRemoteMCPHelper | | pending |
-| mcp_remote_test.go | TestClientRemoteMCPValidation | | pending |
+| mcp_remote_test.go | TestClientRemoteMCPValidation | `mcp::mcp_tests::client_remote_mcp_validation_endpoints` + `client_remote_mcp_validation_headers` + `client_remote_mcp_validation_mixed` | ported |
 | mcp_test.go | TestACPStdioServer | | pending |
 | mcp_test.go | TestClientMCPNewResumeAndIsolation | | pending |
 | mcp_test.go | TestClientMCPSetupFailurePreservesSession | | pending |
 | mcp_test.go | TestClientMCPReplacementCancelsAdmittedCalls | | pending |
-| mcp_test.go | TestClientMCPValidation | | pending |
+| mcp_test.go | TestClientMCPValidation | `mcp::mcp_tests::client_mcp_validation` | ported |
 | mcp_test.go | TestClientMCPCanceledSetupAndClose | | pending |
 | mcp_test.go | TestClientMCPBusyResumeStartsNoProcess | | pending |
 | mcp_test.go | TestClientMCPSwapRetiresOldHandlersAtPublication | | pending |
@@ -667,7 +668,57 @@ Unicode `strings.EqualFold`. Symlink tests are `cfg(unix)`, mirroring Go's
 `runtime.GOOS == "windows"` skips. `tempfile` added to dev-dependencies
 (already a workspace dep, in the lock).
 
-pkg/acp totals so far: **22 tests** (`tool_name` 3 + `message_ids` 7 +
-`pathcase` 2 + `filesystem` 10), passing under
+### `src/mcp.rs` — `pkg/acp/mcp.go` (pure validation helpers) — 9 tests (`mcp_tests.rs`)
+
+The MCP process/session lifecycle (`clientMCPTools`, `clientMCPGeneration`,
+`prepareClientMCP`, toolset wiring) stays pending — it needs the runtime/tool
+layer and the teamloader seam. The pure validation helpers port 1:1, including
+the Go-stdlib semantics they ride on (`net/url` parse, `textproto`
+canonicalization, `httpguts` validators):
+
+| Go (mcp.go / mcp_test.go / mcp_remote_test.go) | Rust |
+| --- | --- |
+| `clientMCPServer` (29-34) | `ClientMCPServer` (public fields; Go's are unexported) |
+| `validateClientMCPServers` (36-113) | `validate_client_mcp_servers` — `client_mcp_validation` (Go `TestClientMCPValidation` table + stdio/env/name edge cases + happy paths), `client_remote_mcp_validation_endpoints` + `_headers` + `_mixed` (Go `TestClientRemoteMCPValidation` tables) |
+| `reservedClientMCPHeader` (115-124) | `reserved_client_mcp_header` — `reserved_header_edges` |
+| `clientMCPToolName` (193-196) | `client_mcp_tool_name` — `golden_tool_name_vectors` (7 vectors incl. NUL/unicode, spliced from `scripts/mcp_golden`) |
+| `http.CanonicalHeaderKey` | `canonical_header_key` — `canonical_header_key_ports` |
+| `httpguts.ValidHeaderFieldName` / `ValidHeaderFieldValue` (x/net v0.63.0 httplex.go) | `valid_header_field_name` / `valid_header_field_value` — `header_field_validation_edges` |
+| `net/url` parse decision surface (url.go `parse`/`getScheme`/`parseAuthority`/`parseHost`/`validOptionalPort`/`unescape`/`shouldEscape`) | `go_url_parse` replica + helpers — `golden_url_endpoint_vectors` (43 vectors from Go `net/url` on this platform, spliced from `scripts/mcp_golden`) |
+
+Port notes: Go errors are `acp.NewInvalidParams(fmt.Sprintf(...))` — the data
+payload is the plain message string, so `RequestError::invalid_params(Some(
+json!(msg)))` with `-32602`; tests assert the exact message. The `net/url`
+replica covers the five checks the validator makes (scheme, hostname,
+userinfo, raw `#`, opaque) and reproduces `stringContainsCTLByte`,
+`getScheme` (incl. the first-segment-colon rule), the authority-branch
+condition (`///` nuance), `parseAuthority` (last `@`, host errors win, empty
+userinfo still sets `User`), `parseHost` (bracket structure, first-colon port
+split, `unescape(encodeHost)` raw-byte + `%XX`-first-nibble rules with the
+`%25` exception), `validUserinfo`, `validOptionalPort`, and `splitHostPort`
+(`Hostname()`). Deviations: IP-literal contents are structure/port/escape-
+checked but not run through `netip.ParseAddr` (Go also rejects IPv4 in
+brackets — approximated by the dotted-quad check); the hostname is kept
+percent-encoded because only its emptiness is inspected (decoding preserves
+emptiness); IPv6 zone (`%25`) nuances in the bracket branch are simplified;
+the `postgres` multi-colon exception and the `GO_URLSTRICTCOLONS` knob are
+skipped (http/https never benefit — identical validator outcome); the raw-URL
+`"*"` special case only sets `Path`, which the validator never inspects; the
+`ForceQuery` distinction (trailing single `?` vs cut at first `?`) is
+collapsed (same remainder). Go's union variant counting (`variants != 1 ||
+Acp`) is unrepresentable in the Rust single-variant enum: the Go zero value
+(`{}`) is rejected at union-decode time (`McpServer::from_value` errors,
+pinned in `client_mcp_validation`) and the Acp variant carries the same
+"expected one stdio, http, or sse transport" message; the Go test's
+`mixed[0].Http = mixed[1].Http` (two transports on one value) has no Rust
+analogue. Header snapshot semantics (mutating the input after validation
+does not leak in) are pinned by `client_remote_mcp_validation_mixed`, and the
+Go `assert.NotContains(err, "secret")` leak check by
+`client_remote_mcp_validation_headers`. `scripts/mcp_golden/main.go` is
+stdlib-only (`go run`, no go.mod); `splice.py` fills the marker tables
+programmatically (NUL as `\0`). No new dependencies (`sha2` already present).
+
+pkg/acp totals so far: **31 tests** (`tool_name` 3 + `message_ids` 7 +
+`pathcase` 2 + `filesystem` 10 + `mcp` 9), passing under
 `cargo test --offline -p ruagent-acp`; `cargo clippy --all-targets
 --no-deps -- -D warnings` clean.
