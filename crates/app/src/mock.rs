@@ -10,6 +10,7 @@
 //! PENDING #2 and absent here.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use ruagent_core::context::Context;
@@ -20,6 +21,31 @@ use ruagent_runtime::runtime::{
 };
 use ruagent_runtime::session::{store::InMemorySessionStore, store::Store, Message, SharedSession};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// Go splits the mocks' RunStream behaviour across separate types
+/// (`mockRuntime`, `scriptedStreamMockRuntime`, `blockingRunStreamRuntime`);
+/// the Rust port collapses them into one configurable mock (ledger
+/// DEVIATIONS). `retryMockRuntime`'s script is ordinary `Scripted` data.
+#[derive(Clone)]
+enum RunStreamBehavior {
+    /// Go `mockRuntime`: an already-closed channel.
+    Closed,
+    /// Go `scriptedStreamMockRuntime`: replays a fixed sequence of events
+    /// and then closes, without appending a StreamStopped unless the script
+    /// itself contains one. `cancel_after_script` fires between the last
+    /// event and the close, simulating ctx being cancelled mid-stream (e.g.
+    /// Esc) with the channel closing right after.
+    Scripted {
+        events: Vec<Event>,
+        cancel_after_script: Option<CancellationToken>,
+    },
+    /// Go `blockingRunStreamRuntime`: blocks until `release` fires (or ctx
+    /// is cancelled), letting tests observe a streamGuard held for the
+    /// stream's actual duration instead of racing a fake runtime that
+    /// returns immediately.
+    Blocking { release: CancellationToken },
+}
 
 pub(crate) struct MockRuntime {
     store: Arc<dyn Store>,
@@ -27,6 +53,7 @@ pub(crate) struct MockRuntime {
     /// records every `ResumeElicitation` call so tests can assert what App
     /// forwards back to the runtime.
     resumed: Mutex<Vec<(ElicitationAction, String)>>,
+    behavior: Mutex<RunStreamBehavior>,
 }
 
 impl MockRuntime {
@@ -34,6 +61,29 @@ impl MockRuntime {
         Self {
             store: Arc::new(InMemorySessionStore::new()),
             resumed: Mutex::new(Vec::new()),
+            behavior: Mutex::new(RunStreamBehavior::Closed),
+        }
+    }
+
+    /// Go `scriptedStreamMockRuntime`: replays `events` on RunStream then
+    /// closes; `cancel_after_script` (Go's mid-stream cancellation field)
+    /// fires after the last event and before the close.
+    pub fn scripted(events: Vec<Event>, cancel_after_script: Option<CancellationToken>) -> Self {
+        Self {
+            behavior: Mutex::new(RunStreamBehavior::Scripted {
+                events,
+                cancel_after_script,
+            }),
+            ..Self::new()
+        }
+    }
+
+    /// Go `blockingRunStreamRuntime`: RunStream blocks until `release` is
+    /// cancelled (or the run ctx is cancelled), then closes.
+    pub fn blocking(release: CancellationToken) -> Self {
+        Self {
+            behavior: Mutex::new(RunStreamBehavior::Blocking { release }),
+            ..Self::new()
         }
     }
 
@@ -70,10 +120,51 @@ impl Runtime for MockRuntime {
     }
     fn emit_agent_info(&self, _ctx: &Context, _events: &EventSink) {}
     fn reset_startup_info(&self) {}
-    fn run_stream(&self, _ctx: &Context, _sess: SharedSession) -> mpsc::UnboundedReceiver<Event> {
-        // Go returns an already-closed channel: drop the sender immediately.
+    fn run_stream(&self, ctx: &Context, _sess: SharedSession) -> mpsc::UnboundedReceiver<Event> {
         let (tx, rx) = mpsc::unbounded_channel();
-        drop(tx);
+        let behavior = self
+            .behavior
+            .lock()
+            .expect("behavior lock poisoned")
+            .clone();
+        match behavior {
+            // Go `mockRuntime`: `ch := make(chan runtime.Event); close(ch)`
+            // — drop the sender immediately.
+            RunStreamBehavior::Closed => drop(tx),
+            RunStreamBehavior::Scripted {
+                events,
+                cancel_after_script,
+            } => {
+                std::thread::Builder::new()
+                    .name("mock-run-stream".into())
+                    .spawn(move || {
+                        for event in events {
+                            if tx.send(event).is_err() {
+                                return;
+                            }
+                        }
+                        if let Some(cancel) = cancel_after_script {
+                            cancel.cancel();
+                        }
+                        // Go's `defer close(ch)`: the sender drops here.
+                    })
+                    .expect("spawn mock run-stream thread");
+            }
+            RunStreamBehavior::Blocking { release } => {
+                let run_cancel = ctx.cancel.clone();
+                std::thread::Builder::new()
+                    .name("mock-blocking-stream".into())
+                    .spawn(move || {
+                        // Go: select { case <-r.release: case <-ctx.Done(): }
+                        // then `defer close(ch)` — the sender drops on exit.
+                        let _tx = tx;
+                        while !release.is_cancelled() && !run_cancel.is_cancelled() {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    })
+                    .expect("spawn mock blocking-stream thread");
+            }
+        }
         rx
     }
     async fn run(&self, _ctx: &Context, _sess: SharedSession) -> Result<Vec<Message>> {

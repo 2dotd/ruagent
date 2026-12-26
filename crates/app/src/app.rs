@@ -4,11 +4,12 @@
 //!
 //! Go fans `tea.Msg` over goroutine channels with `select` on cancellation;
 //! here the bus carries [`bus::Stamped`] envelopes of [`Event`] over bounded
-//! queues with condvar + short poll ticks (ledger DEVIATIONS). The
-//! run/session-lifecycle methods (`run`, `retry`, `run_with_message`,
-//! session replacement, queues, title flow, bang command, permissions,
-//! compaction, export) are follow-up slices; the `WithSnapshotController`,
-//! `WithStreamGuard` and `WithTitleGenerator` options land with them.
+//! queues with condvar + short poll ticks (ledger DEVIATIONS). The run core
+//! ([`App::run`], [`App::retry`], [`App::run_with_message`], stream-guard
+//! acquisition and the #4136 stop synthesis) has landed; the remaining
+//! session-lifecycle methods (queues, title flow, bang command, permissions,
+//! compaction, export) are follow-up slices, and the
+//! `WithSnapshotController` / `WithTitleGenerator` options land with them.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,12 +17,17 @@ use std::sync::{Arc, Condvar, Mutex, Once, RwLock};
 use std::time::{Duration, Instant};
 
 use ruagent_core::context::Context;
+use ruagent_runtime::runtime::loop_steps::{
+    TURN_END_REASON_CANCELED, TURN_END_REASON_ERROR, TURN_END_REASON_NORMAL,
+};
 use ruagent_runtime::runtime::{ElicitationAction, Event, EventSink, Runtime};
-use ruagent_runtime::session::SharedSession;
+use ruagent_runtime::session::{Message, SharedSession};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::bus;
 use crate::eventmerge;
+use crate::stream_guard::{StreamGuard, StreamGuardHandle};
 use crate::subscriber::{
     wait_for_shutdown, BestEffortBuffer, EventQueue, EventSubscriber, SubscribeOptions,
     SubscriberRegistry, SUBSCRIBER_BUFFER_SIZE, TICK,
@@ -34,6 +40,10 @@ const THROTTLE_BUFFER_SIZE: usize = 128;
 /// Go `50 * time.Millisecond` throttle window (`New` default; Go's
 /// `fanout_test.go` shortens it on the struct field — kept `pub(crate)`).
 const DEFAULT_THROTTLE_DURATION: Duration = Duration::from_millis(50);
+
+/// Go's `filter func(event runtime.Event) (forward bool)` parameter of
+/// `forwardRunStreamEvents`.
+type EventFilter = Arc<dyn Fn(&Event) -> bool + Send + Sync>;
 
 /// Bounded FIFO mirroring a Go `chan T` with capacity, used for the app bus
 /// (`events`) and the throttle output (`out`). Go's `select` on
@@ -169,6 +179,14 @@ pub struct App {
     read_only: bool,
     /// Go `eventGeneration atomic.Uint64`.
     event_generation: Arc<AtomicU64>,
+    /// Go `streamGuard` (set via `WithStreamGuard`): the embedder's lock,
+    /// held for the duration of every direct RunStream call (#3590).
+    stream_guard: Option<Arc<dyn StreamGuard>>,
+    /// Go `cancel`: the in-flight run's cancellation, kept so Stop /
+    /// ReplaceSession can cancel it. Consumed by those slices (ledger
+    /// PENDING), hence the allow.
+    #[allow(dead_code)]
+    run_cancel: Mutex<Option<CancellationToken>>,
     start_once: Once,
     /// Go `subsMu` + `subs`.
     pub(crate) registry: Arc<SubscriberRegistry>,
@@ -176,8 +194,8 @@ pub struct App {
     fanout_started: AtomicBool,
 }
 
-/// Option for creating a new App (Go `Opt`). The snapshot-controller,
-/// stream-guard and title-generator options land with the run slice (ledger).
+/// Option for creating a new App (Go `Opt`). The snapshot-controller and
+/// title-generator options land with their slices (ledger).
 pub enum Opt {
     /// Go `WithFirstMessage`.
     FirstMessage(String),
@@ -189,6 +207,8 @@ pub enum Opt {
     QueuedMessages(Vec<String>),
     /// Go `WithReadOnly`.
     ReadOnly,
+    /// Go `WithStreamGuard`.
+    StreamGuard(Arc<dyn StreamGuard>),
 }
 
 impl Opt {
@@ -203,6 +223,10 @@ impl Opt {
     /// Go `WithQueuedMessages`.
     pub fn queued_messages(msgs: Vec<String>) -> Self {
         Opt::QueuedMessages(msgs)
+    }
+    /// Go `WithStreamGuard`.
+    pub fn stream_guard(guard: Arc<dyn StreamGuard>) -> Self {
+        Opt::StreamGuard(guard)
     }
 
     fn apply(self, app: &mut App) {
@@ -222,6 +246,7 @@ impl Opt {
             Opt::ExitAfterFirstResponse => app.exit_after_first_response = true,
             Opt::QueuedMessages(msgs) => app.queued_messages = msgs,
             Opt::ReadOnly => app.read_only = true,
+            Opt::StreamGuard(guard) => app.stream_guard = Some(guard),
         }
     }
 }
@@ -249,6 +274,8 @@ impl App {
             exit_after_first_response: false,
             read_only: false,
             event_generation: Arc::new(AtomicU64::new(0)),
+            stream_guard: None,
+            run_cancel: Mutex::new(None),
             start_once: Once::new(),
             registry: Arc::new(SubscriberRegistry::default()),
             fanout_started: AtomicBool::new(false),
@@ -536,11 +563,292 @@ impl App {
             .expect("first message lock poisoned") = (None, String::new());
     }
 
+    /// Go `acquireStreamGuard`: locks the attached guard and returns the
+    /// matching release handle (`Drop` = Go's `defer release()`), or a no-op
+    /// handle when no guard is attached (a bare App with no SessionManager
+    /// to race against). Callers hold the lock for the entire direct
+    /// Callers hold the lock for the entire direct
+    /// RunStream call (#3590). `pub(crate)`: the `app_test.go` port drives
+    /// it directly, as Go's in-package test does.
+    pub(crate) fn acquire_stream_guard(&self) -> StreamGuardHandle {
+        match &self.stream_guard {
+            Some(guard) => {
+                guard.lock();
+                StreamGuardHandle::attached(Arc::clone(guard))
+            }
+            None => StreamGuardHandle::noop(),
+        }
+    }
+
+    /// Go `Run`: runs the agent loop with a new user message.
+    ///
+    /// DEVIATIONS (ledger): Go's `cancel context.CancelFunc` parameter folds
+    /// into `ctx.cancel` (the Rust Context bundles both); the
+    /// `attachments []messages.Attachment` parameter is not ported (messages
+    /// crate, PENDING #6) so only the message-string path exists; and
+    /// `msg.Message.Recall = runtime.IsRecall(ctx)` has no target field yet
+    /// (`chat.Message` lacks `Recall`, PENDING #9). Go's
+    /// `a.maybeStartAutoTitle` is a no-op while `titleGen` is unset (the
+    /// title flow is not ported), so the call is skipped.
+    pub fn run(self: &Arc<Self>, ctx: &Context, message: &str) {
+        let ctx = self.operation_context(ctx);
+        let ctx = self.ensure_event_context(&ctx);
+        *self
+            .run_cancel
+            .lock()
+            .expect("run cancel lock poisoned") = Some(ctx.cancel.clone());
+        let sess = self.session();
+        let this = Arc::clone(self);
+        let message = message.to_string();
+        // Go: `go func() { ... }()` — a spawned task per run.
+        std::thread::Builder::new()
+            .name("app-run".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("app run runtime");
+                rt.block_on(async move {
+                    let _release = this.acquire_stream_guard();
+                    if ctx.is_cancelled() {
+                        return;
+                    }
+                    let msg = Message::user(message);
+                    sess.write()
+                        .expect("session lock poisoned")
+                        .add_message(msg);
+                    let stream = this.runtime.run_stream(&ctx, Arc::clone(&sess));
+                    // Go: a.maybeStartAutoTitle(ctx, sess) — title flow PENDING.
+                    this.forward_run_stream_events(&ctx, sess, stream, None).await;
+                });
+            })
+            .expect("spawn app run thread");
+    }
+
+    /// Go `RunWithMessage`: runs the agent loop with a pre-constructed
+    /// message (special cases like image attachments). Same DEVIATIONS as
+    /// [`App::run`].
+    pub fn run_with_message(self: &Arc<Self>, ctx: &Context, msg: Message) {
+        let ctx = self.operation_context(ctx);
+        let ctx = self.ensure_event_context(&ctx);
+        *self
+            .run_cancel
+            .lock()
+            .expect("run cancel lock poisoned") = Some(ctx.cancel.clone());
+        let sess = self.session();
+        let this = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("app-run-message".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("app run runtime");
+                rt.block_on(async move {
+                    let _release = this.acquire_stream_guard();
+                    if ctx.is_cancelled() {
+                        return;
+                    }
+                    sess.write()
+                        .expect("session lock poisoned")
+                        .add_message(msg);
+                    let stream = this.runtime.run_stream(&ctx, Arc::clone(&sess));
+                    // Go: a.maybeStartAutoTitle(ctx, sess) — title flow PENDING.
+                    this.forward_run_stream_events(&ctx, sess, stream, None).await;
+                });
+            })
+            .expect("spawn app run-with-message thread");
+    }
+
+    /// Go `Retry`: re-runs the agent loop on the current session without
+    /// adding a new user message.
+    ///
+    /// RunStream re-emits a UserMessageEvent for the session's trailing
+    /// message at startup (before StreamStarted) whenever SendUserMessage is
+    /// set. On retry that message is already displayed, so the filter below
+    /// suppresses any UserMessage observed before StreamStarted — dropping
+    /// exactly that re-emission; genuine user messages injected mid-run
+    /// (steer / follow-up) arrive after StreamStarted and pass through.
+    pub fn retry(self: &Arc<Self>, ctx: &Context) {
+        let ctx = self.operation_context(ctx);
+        let ctx = self.ensure_event_context(&ctx);
+        *self
+            .run_cancel
+            .lock()
+            .expect("run cancel lock poisoned") = Some(ctx.cancel.clone());
+        let sess = self.session();
+        let this = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("app-retry".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("app run runtime");
+                rt.block_on(async move {
+                    let _release = this.acquire_stream_guard();
+                    if ctx.is_cancelled() {
+                        return;
+                    }
+                    // Go: `streamStarted := false` + the filter closure.
+                    let stream_started = Arc::new(AtomicBool::new(false));
+                    let flag = Arc::clone(&stream_started);
+                    let filter: EventFilter = Arc::new(move |event| match event {
+                        Event::StreamStarted { .. } => {
+                            flag.store(true, Ordering::SeqCst);
+                            true
+                        }
+                        // Go: `case *runtime.UserMessageEvent: if
+                        // !streamStarted { return false }` — the
+                        // pre-StreamStarted re-emission is dropped; a
+                        // genuine mid-run message passes through.
+                        Event::UserMessage { .. } => flag.load(Ordering::SeqCst),
+                        _ => true,
+                    });
+                    let stream = this.runtime.run_stream(&ctx, Arc::clone(&sess));
+                    this.forward_run_stream_events(&ctx, sess, stream, Some(filter))
+                        .await;
+                });
+            })
+            .expect("spawn app retry thread");
+    }
+
+    /// Go `forwardRunStreamEvents`: drains the RunStream channel and
+    /// forwards each event to the bus, applying the bookkeeping shared by
+    /// Run, Retry, and RunWithMessage. This is the SINGLE place that decides
+    /// whether a RunStream event reaches the bus (#3584 review).
+    ///
+    /// `filter`, when present, runs after the mirrored-elicitation skip and
+    /// may veto forwarding. Go's `mustSkipMirroredElicitation` check is not
+    /// ported yet: the `Runtime` trait lacks the
+    /// `MirrorsElicitationOnRunStream` capability (ledger PENDING #2), and
+    /// every runtime expressible on the trait today behaves as unmirrored
+    /// (skip = false), so the pass-through is exact for them.
+    async fn forward_run_stream_events(
+        &self,
+        ctx: &Context,
+        sess: SharedSession,
+        mut ch: mpsc::UnboundedReceiver<Event>,
+        filter: Option<EventFilter>,
+    ) {
+        let ctx = self.ensure_event_context(ctx);
+        // Go reads `sess.ID` per event; the id is immutable for the stream's
+        // life, so it is captured once.
+        let session_id = sess.read().expect("session lock poisoned").id.clone();
+        // Go: sawRootStop/sawRootStart/sawRootError/agentName drive the
+        // #4136 fallback below: the runtime documents channel close (not
+        // receipt of StreamStopped) as the terminal signal, and may drop the
+        // event under back-pressure. Only a root-session stop counts — a
+        // sub-session (delegation/fork) stop leaves the root stream running.
+        // Go's `isRootStart` tracking feeds only the title-reset branch,
+        // which is dead while `titleGen` is unset (title flow PENDING), so
+        // the tracking is omitted.
+        let mut saw_root_stop = false;
+        let mut saw_root_error = false;
+        let mut agent_name = String::new();
+
+        while let Some(event) = ch.recv().await {
+            let is_root = bus::is_root_session_event(&event, &session_id);
+            if is_root {
+                let name = event.agent_name();
+                if !name.is_empty() {
+                    agent_name = name.to_string();
+                }
+                match &event {
+                    Event::StreamStopped { .. } => {
+                        // Tracked here — before the cancellation/filter
+                        // checks below — so a filter that vetoes a genuine
+                        // root stop can never leave this bookkeeping thinking
+                        // none arrived and synthesize a spurious duplicate.
+                        saw_root_stop = true;
+                    }
+                    Event::Error { .. } => saw_root_error = true,
+                    _ => {}
+                }
+            }
+
+            // If the context is cancelled, continue draining but don't
+            // forward events — except StreamStopped, which must always
+            // propagate so the supervisor can mark the session as no longer
+            // running.
+            if ctx.is_cancelled() {
+                if matches!(event, Event::StreamStopped { .. }) {
+                    // ctx is cancelled; detach cancellation but keep its
+                    // trace context so the stop event still reaches
+                    // subscribers.
+                    self.send_event(&ctx.without_cancel(), event);
+                }
+                continue;
+            }
+
+            // Go: `if skipMirroredElicitation && isElicitationRequestEvent(event) { continue }`
+            // — PENDING #2 (trait lacks the mirror capability; see doc).
+
+            if let Some(filter) = &filter {
+                if !filter(&event) {
+                    continue;
+                }
+            }
+
+            self.send_event(&ctx, event);
+            // Go's title-reset branch (`isRootStart && a.titleGen != nil
+            // && ...`): dead while the title flow is unported (PENDING).
+        }
+
+        if !saw_root_stop {
+            self.synthesize_stream_stopped(&ctx, &session_id, &agent_name, saw_root_error);
+        }
+        // Go: a.maybeRefineTitle(ctx, sess) — title flow PENDING (no-op
+        // while `titleGen` is unset).
+    }
+
+    /// Go `synthesizeStreamStopped`: sends a StreamStopped for `session_id`
+    /// when the runtime's event channel closed without forwarding one
+    /// (#4136). Consumers clear their "Working…" state only on receipt, so a
+    /// dropped event would otherwise leave them stuck indefinitely.
+    fn synthesize_stream_stopped(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        agent_name: &str,
+        saw_error: bool,
+    ) {
+        let reason = if ctx.is_cancelled() {
+            TURN_END_REASON_CANCELED
+        } else if saw_error {
+            TURN_END_REASON_ERROR
+        } else {
+            TURN_END_REASON_NORMAL
+        };
+        let agent_name = if agent_name.is_empty() {
+            self.runtime.current_agent_name(ctx)
+        } else {
+            agent_name.to_string()
+        };
+        // Go's slog.WarnContext: the app crate has no logger seam yet
+        // (ledger DEVIATIONS), so the warning is skipped.
+        // ctx may already be cancelled; detach cancellation but keep its
+        // trace context so the synthesized stop still reaches subscribers.
+        self.send_event(
+            &ctx.without_cancel(),
+            Event::stream_stopped(session_id, &agent_name, reason, None),
+        );
+    }
+
     /// Test seam for the `fanout_test.go` / `event_generation_test.go`
     /// ports: pending deliveries on the raw bus (Go inspects `a.events`).
     #[cfg(test)]
     pub(crate) fn bus_pending(&self) -> usize {
         self.bus.len()
+    }
+
+    /// Test seam for the `app_test.go` run ports: Go reads the raw
+    /// `a.events` channel directly. `timeout` bounds each wait (Go's
+    /// `collectUntilQuiet` quiet window); `None` means the window elapsed
+    /// with the producer quiet (or the bus stopped).
+    #[cfg(test)]
+    pub(crate) fn bus_recv(&self, timeout: Duration) -> Option<bus::Stamped> {
+        match self.bus.recv(timeout, &[&self.stop_token]) {
+            Received::Item(stamped) => Some(stamped),
+            _ => None,
+        }
     }
 
     /// Go `StartupInput`: lets the TUI capture a local command before tab
@@ -580,8 +888,7 @@ impl App {
     }
 
     /// Go `ensureEventContext`: preserves the identity of work that was
-    /// already stamped. Consumed by the run/replace-session slices.
-    #[allow(dead_code)]
+    /// already stamped.
     fn ensure_event_context(&self, ctx: &Context) -> Context {
         if ctx.value::<bus::Generation>().is_some() {
             ctx.clone()
@@ -598,8 +905,7 @@ impl App {
     }
 
     /// Go `operationContext`: preserves the identity of work already bound
-    /// to an operation. Consumed by the run slice.
-    #[allow(dead_code)]
+    /// to an operation.
     fn operation_context(&self, ctx: &Context) -> Context {
         if ctx.value::<bus::Operation>().is_some() {
             ctx.clone()

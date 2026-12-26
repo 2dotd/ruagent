@@ -5,4 +5,5 @@ mod event_generation;
 mod fanout;
 mod operation;
 mod reliable_subscriber;
+mod run;
 mod support;
