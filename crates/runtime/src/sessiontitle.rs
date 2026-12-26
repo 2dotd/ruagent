@@ -3,6 +3,12 @@
 //! Deviation: Go clones each model with MaxTokens/NoThinking/GeneratingTitle
 //! options (`provider.Clone`); core `Provider` has no clone-with-options
 //! yet, so calls go to the model as configured. No OTel span.
+//!
+//! `automatic.go` (Source/Attempt/Prepare) lives in [`automatic`].
+
+pub mod automatic;
+
+pub use automatic::{prepare, Attempt, Source};
 
 use std::sync::Arc;
 use std::time::Duration;
