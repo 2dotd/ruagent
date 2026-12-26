@@ -239,7 +239,7 @@ Production changes landed with this slice:
 Deviations:
 
 - `with_attributes` takes the `BTreeMap` by value; Go clones the caller's map twice (Opt construction + apply). The move gives the same independence.
-- In-memory `get_session_summaries` still does not filter sessions with a `parent_id` set (Go's in-memory skips `ParentID != ""`); pre-existing gap, harmless because the Rust in-memory store keeps sub-sessions embedded in the parent (never standalone in the map).
+- **PENDING (`InMemorySessionStore::get_session_summaries`):** does not filter sessions with `parent_id` set (Go's in-memory skips `ParentID != ""`; SQLite filters via `WHERE parent_id IS NULL OR parent_id = ''`). Any caller inserting a child session via `add_session` with `parent_id` set (as in `acp/list_test.go` `TestListSessionsStoreSummariesExcludeChildren`) leaks children into `get_session_summaries` — behaviour difference vs SQLite/Go, needs one-line `parent_id` filter in `InMemorySessionStore`.
 - `num_messages`: SQLite summaries now count all `'message'` item rows (Go's SQL); in-memory `summarize` keeps `own_message_count` (excludes System-role items — the established Rust mapping of Go's `MessageCount`, see the serve-crate comment). The two paths diverge only for sessions storing System-role message items; the SQLite path now matches Go exactly.
 
 ## Message-count parity (`pkg/session/{own,all}_message_count_test.go` → `session/tests.rs`)
