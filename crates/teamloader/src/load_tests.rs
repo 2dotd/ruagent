@@ -277,29 +277,3 @@ async fn session_compaction_explicitly_enabled() {
     .expect("loads");
     assert!(res.team.unwrap().agent("root").unwrap().session_compaction());
 }
-
-/// Go `TestLoadHarnessAgentWithoutModel` (teamloader_test.go:898): a harness
-/// agent loads with no model of its own. ruagent's staged `Load` rejects
-/// harness agents in `reject_unsupported` (load.rs:231), so this stays ignored
-/// until harness support lands; the body mirrors the Go assertions for then.
-#[tokio::test]
-#[ignore = "needs harness agents (load.rs reject_unsupported bails until harness lands)"]
-async fn load_harness_agent_without_model() {
-    let yaml = "agents:
-  root:
-    model: openai/gpt-4o
-    sub_agents: [coder]
-  coder:
-    description: External coder
-    instruction: You are a coding agent.
-    harness:
-      type: codex
-";
-    let res = load_bytes_with_env("harness.yaml", yaml, &[("OPENAI_API_KEY", "dummy")])
-        .await
-        .expect("harness agent loads");
-    let coder = res.team.unwrap().agent("coder").unwrap();
-    assert!(coder.has_harness());
-    assert_eq!(coder.harness().unwrap().r#type, "codex");
-    assert!(coder.model().is_none());
-}

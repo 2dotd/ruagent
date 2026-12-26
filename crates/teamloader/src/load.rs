@@ -2,15 +2,16 @@
 //! that turns an agent YAML into a runnable [`Team`].
 //!
 //! Ported: config preparation (:271-379, `prepare_config`), model resolution
-//! (:381-421, `resolve_models`), per-agent options, models, fallback/title/
-//! compaction models, toolsets (`get_tools_for_agent`), sub-agents, handoffs,
-//! force_handoff, routing, permissions and the `LoadResult` assembly.
+//! (:381-421, `resolve_models`), per-agent options, harness agents
+//! (:503-508), models, fallback/title/compaction models, toolsets
+//! (`get_tools_for_agent`), sub-agents, handoffs, force_handoff, routing,
+//! permissions and the `LoadResult` assembly.
 //!
 //! Not ported yet: features below fail loudly with `… is not supported yet`
 //! instead of loading a team that silently behaves differently from Go:
-//! evaluators (:424-435), `harness` agents (:503-508), external agent
-//! references in `sub_agents`/`handoffs` (OCI/URL, Go `resolveAgentRefs`),
-//! and the skills toolset half of `agentToolOptions` (:886). Agents are
+//! evaluators (:424-435), external agent references in `sub_agents`/
+//! `handoffs` (OCI/URL, Go `resolveAgentRefs`), and the skills toolset half
+//! of `agentToolOptions` (:886). Agents are
 //! immutable in Rust, so they are built children-first; a cycle through
 //! `sub_agents`/`handoffs` is rejected (Go wires them after construction).
 
@@ -18,7 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context as _};
-use ruagent_config::latest::{AgentConfig, Config};
+use ruagent_config::latest::{AgentConfig, Config, HarnessConfig};
 use ruagent_configload::config::{auto_model_config, DynSource, RuntimeConfig};
 use ruagent_core::provider::Provider;
 use ruagent_core::Context;
@@ -108,23 +109,46 @@ pub async fn load_with_config(
             b = b.with_stream_idle_timeout(rt.stream_idle_timeout);
         }
 
-        let models = get_models_for_agent(
-            ctx,
-            &cfg,
-            agent_cfg,
-            &auto,
-            &dmr_fallback_selectors,
-            &run_config,
-            &registry,
-            &load_opts.model_opts,
-        )
-        .await
-        .context("failed to get models")?;
-        for m in models {
-            b = b.with_model(m as Arc<dyn Provider>);
-        }
-        if !agent_cfg.get_fallback_models().is_empty() {
-            let fallbacks = get_fallback_models_for_agent(
+        // Go :503-508: a harness agent keeps its harness config (Model
+        // defaulting to the agent-level model) and skips model resolution
+        // entirely — the external CLI owns the model.
+        if let Some(harness) = harness_config_for(agent_cfg) {
+            b = b.with_harness(Some(harness));
+        } else {
+            let models = get_models_for_agent(
+                ctx,
+                &cfg,
+                agent_cfg,
+                &auto,
+                &dmr_fallback_selectors,
+                &run_config,
+                &registry,
+                &load_opts.model_opts,
+            )
+            .await
+            .context("failed to get models")?;
+            for m in models {
+                b = b.with_model(m as Arc<dyn Provider>);
+            }
+            if !agent_cfg.get_fallback_models().is_empty() {
+                let fallbacks = get_fallback_models_for_agent(
+                    ctx,
+                    &cfg,
+                    agent_cfg,
+                    &run_config,
+                    &registry,
+                    &load_opts.model_opts,
+                )
+                .await
+                .context("failed to get fallback models")?;
+                for m in fallbacks {
+                    b = b.with_fallback_model(m as Arc<dyn Provider>);
+                }
+                b = b
+                    .with_fallback_retries(clamp_i32(agent_cfg.get_fallback_retries()))
+                    .with_fallback_cooldown(agent_cfg.get_fallback_cooldown().to_std());
+            }
+            if let Some(m) = get_title_model_for_agent(
                 ctx,
                 &cfg,
                 agent_cfg,
@@ -133,38 +157,28 @@ pub async fn load_with_config(
                 &load_opts.model_opts,
             )
             .await
-            .context("failed to get fallback models")?;
-            for m in fallbacks {
-                b = b.with_fallback_model(m as Arc<dyn Provider>);
+            .context("failed to get title model")?
+            {
+                b = b.with_title_model(m as Arc<dyn Provider>);
             }
-            b = b
-                .with_fallback_retries(clamp_i32(agent_cfg.get_fallback_retries()))
-                .with_fallback_cooldown(agent_cfg.get_fallback_cooldown().to_std());
-        }
-        if let Some(m) =
-            get_title_model_for_agent(ctx, &cfg, agent_cfg, &run_config, &registry, &load_opts.model_opts)
-                .await
-                .context("failed to get title model")?
-        {
-            b = b.with_title_model(m as Arc<dyn Provider>);
-        }
-        if let Some(m) = get_compaction_model_for_agent(
-            ctx,
-            &cfg,
-            agent_cfg,
-            &run_config,
-            &registry,
-            &load_opts.model_opts,
-        )
-        .await
-        .context("failed to get compaction model")?
-        {
-            b = b.with_compaction_model(m as Arc<dyn Provider>);
-        }
-        match compaction_threshold_for_agent(&cfg, agent_cfg) {
-            (_, Some(tokens)) => b = b.with_compaction_threshold_tokens(tokens),
-            (Some(fraction), None) => b = b.with_compaction_threshold(fraction),
-            (None, None) => {}
+            if let Some(m) = get_compaction_model_for_agent(
+                ctx,
+                &cfg,
+                agent_cfg,
+                &run_config,
+                &registry,
+                &load_opts.model_opts,
+            )
+            .await
+            .context("failed to get compaction model")?
+            {
+                b = b.with_compaction_model(m as Arc<dyn Provider>);
+            }
+            match compaction_threshold_for_agent(&cfg, agent_cfg) {
+                (_, Some(tokens)) => b = b.with_compaction_threshold_tokens(tokens),
+                (Some(fraction), None) => b = b.with_compaction_threshold(fraction),
+                (None, None) => {}
+            }
         }
 
         let (tool_sets, warnings) = get_tools_for_agent(
@@ -221,6 +235,16 @@ pub async fn load_with_config(
     })
 }
 
+/// Go teamloader.go:503-508: copy the agent's harness config; when its Model
+/// is empty it defaults to the agent-level model.
+fn harness_config_for(agent_cfg: &AgentConfig) -> Option<HarnessConfig> {
+    let mut harness = agent_cfg.harness.clone()?;
+    if harness.model.is_empty() {
+        harness.model = agent_cfg.model.clone();
+    }
+    Some(harness)
+}
+
 /// Features of the full Go `Load` that this staged port does not build yet.
 fn reject_unsupported(cfg: &Config) -> anyhow::Result<()> {
     if !cfg.evaluators.is_empty() {
@@ -228,9 +252,6 @@ fn reject_unsupported(cfg: &Config) -> anyhow::Result<()> {
     }
     let local: HashSet<&str> = cfg.agents.names().collect();
     for a in cfg.agents.0.iter() {
-        if a.harness.is_some() {
-            bail!("agent '{}': harness agents are not supported yet in ruagent", a.name);
-        }
         let refs = a.sub_agents.iter().chain(a.handoffs.iter());
         let refs = refs.chain((!a.force_handoff.is_empty()).then_some(&a.force_handoff));
         for r in refs {
@@ -349,3 +370,7 @@ fn clamp_i32(v: i64) -> i32 {
 #[cfg(test)]
 #[path = "load_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "load_harness_tests.rs"]
+mod harness_tests;
