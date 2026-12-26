@@ -13,6 +13,7 @@ pub mod state;
 pub mod tool_search;
 pub mod ws;
 #[cfg(test)] mod sse_comment_tests;
+#[cfg(test)] mod wrap_transport_tests;
 
 pub use client::Client;
 pub use responses::ResponseStreamAdapter;
