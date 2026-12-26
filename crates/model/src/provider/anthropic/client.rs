@@ -204,6 +204,39 @@ impl Client {
         }
     }
 
+    /// Go `NewClientFromFactoryWithOptions` validation slice: the checks that
+    /// run before a factory builds the underlying client, so configuration
+    /// errors surface without requiring provider credentials.
+    pub(crate) fn validate_for_factory(cfg: &ModelConfig) -> Result<()> {
+        validate_thinking_options(cfg)?;
+        if cache_preserving_updates_enabled(cfg) {
+            // Go `validateCachePreservingUpdates` + conversation_updates.go; tracked in docs/port/model.md.
+            return Err(Error::Provider(
+                "anthropic: cache_preserving_updates is not supported yet".into(),
+            ));
+        }
+        validate_speed(cfg)?;
+        Ok(())
+    }
+
+    /// Go `NewClientFromFactoryWithOptions` assembly seam: options are already
+    /// applied and the caller built the HTTP stack (e.g. the Vertex endpoint
+    /// and its bearer middleware); the direct-API auth checks do not run.
+    pub(crate) fn from_factory(
+        cfg: ModelConfig,
+        env: Arc<dyn environment::Provider>,
+        global: ModelOptions,
+        http: HttpClient,
+        endpoint: String,
+    ) -> Self {
+        Self {
+            cfg: Config::new(cfg, global, env, ""),
+            http,
+            api_key: String::new(),
+            endpoint,
+        }
+    }
+
     pub fn model_config(&self) -> &ModelConfig {
         &self.cfg.model_config
     }

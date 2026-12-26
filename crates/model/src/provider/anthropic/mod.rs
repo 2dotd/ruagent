@@ -9,6 +9,7 @@ pub mod convert;
 pub mod fallbacks;
 pub mod replay;
 pub mod thinking;
+pub mod vertex;
 pub mod wrap;
 
 pub use client::Client;
