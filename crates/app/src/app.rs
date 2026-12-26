@@ -1299,7 +1299,15 @@ impl App {
                         _ = ctx.cancelled() => None,
                     };
                     let error = match status {
-                        Some(Ok(_)) => None,
+                        // Go: `cmd.Run()` returns *exec.ExitError on a
+                        // non-zero exit; its Error() is "exit status N".
+                        // (Signal-killed runs report a generic string — Go's
+                        // signal-name mapping is not ported; ledger DEVIATIONS.)
+                        Some(Ok(st)) if st.success() => None,
+                        Some(Ok(st)) => Some(match st.code() {
+                            Some(code) => format!("exit status {code}"),
+                            None => "exit status: signal".to_string(),
+                        }),
                         Some(Err(err)) => Some(err.to_string()),
                         None => {
                             // Killed via ctx: terminate, then reap.

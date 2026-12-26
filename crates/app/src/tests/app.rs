@@ -19,6 +19,10 @@
 //! `TestAppBackgroundWorkSnapshotsSessionBeforeReplace`'s `RunSkillFork`
 //! entry (the trait lacks `RunSkillFork`),
 //! `TestGenerateTitleKeepsOriginalSession` (title flow, PENDING #3).
+//! `TestApp_WithRecallFlagsUserMessages` (app_test.go:793) is ported
+//! PARTIALLY: the queue-entry recall assertions land 1:1, but the Run
+//! part's `msgs[0].Message.Recall` assertion is blocked — `chat.Message`
+//! has no `recall` field (PENDING #9).
 //!
 //! Deviations (ledger): Go's `TestApp_NewSession_WithNilSession` builds an
 //! App with `session: nil`; the Rust session field is a non-nullable
@@ -35,6 +39,7 @@ use ruagent_core::context::Context;
 use ruagent_hooks::builtins::{AutoInjector, SnapshotController, SnapshotInfo};
 use ruagent_hooks::config::Config;
 use ruagent_runtime::runtime::event::{AgentContext, Usage};
+use ruagent_runtime::runtime::message_queue::with_recall;
 use ruagent_runtime::runtime::{ElicitationAction, Event, Runtime};
 use ruagent_runtime::session::{Message, SafetyPolicy, Session};
 use tokio_util::sync::CancellationToken;
@@ -777,5 +782,188 @@ fn run_bang_command_streams_output() {
         "the output must stream through (got {outputs:?})"
     );
 
+    ctx.cancel.cancel();
+}
+
+/// Partial port of Go `TestApp_WithRecallFlagsUserMessages`
+/// (app_test.go:793): the queue entries carry the recall flag end-to-end
+/// (steer `true`, follow-up `false`). The Run part's session-message
+/// recall assertion is BLOCKED — `ruagent_core::chat::Message` has no
+/// `recall` field (PENDING #9) — so only the Run call and the message
+/// count are ported from it.
+#[test]
+fn app_with_recall_flags_user_messages() {
+    let ctx = Context::background();
+    let sess = test_session();
+    let app = App::new(
+        &ctx,
+        Arc::new(MockRuntime::new()),
+        Arc::clone(&sess),
+        Vec::<Opt>::new(),
+    );
+
+    // Go: ctx, cancel := context.WithCancel(runtime.WithRecall(t.Context(), true))
+    let recall_ctx = with_recall(&ctx, true);
+    // Go: app.Run(ctx, cancel, "job finished", nil); synctest.Wait()
+    app.run(&recall_ctx, "job finished");
+    wait_until(
+        || {
+            sess.read()
+                .expect("session lock poisoned")
+                .get_all_messages()
+                .len()
+                == 1
+        },
+        "the run thread to add the user message",
+    );
+    // Go: require.Len(t, msgs, 1); assert.True(t, msgs[0].Message.Recall)
+    // — the recall assertion stays blocked (PENDING #9: `chat.Message`
+    // has no `recall` field to stamp).
+    let msgs = sess.read().expect("session lock poisoned").get_all_messages();
+    assert_eq!(msgs.len(), 1, "Run must add exactly one user message");
+
+    // Go: steered, err := app.QueueSteerMessage(runtime.WithRecall(t.Context(), true), "job finished", nil)
+    let steered = app
+        .queue_steering_message(&with_recall(&ctx, true), "job finished")
+        .expect("steer must accept the recall ctx");
+    assert!(steered.recall, "the steer entry must carry the recall flag");
+
+    // Go: typed, err := app.QueueFollowUpMessage(runtime.WithRecall(t.Context(), false), "typed", nil)
+    let typed = app
+        .queue_follow_up_message(&with_recall(&ctx, false), "typed")
+        .expect("follow-up must accept the plain ctx");
+    assert!(
+        !typed.recall,
+        "the follow-up entry must not carry the recall flag"
+    );
+
+    // Go: defer cancel()
+    ctx.cancel.cancel();
+}
+
+/// Edge case (not a Go port — Go's `mockRuntime` has no pause state):
+/// pause→resume→pause round trips through `App::toggle_pause` with a
+/// flipping mock (`MockRuntime::pause_flipping`).
+#[test]
+fn toggle_pause_round_trip() {
+    let ctx = Context::background();
+    let app = App::new(
+        &ctx,
+        Arc::new(MockRuntime::new().pause_flipping()),
+        test_session(),
+        Vec::<Opt>::new(),
+    );
+    // First toggle pauses, second resumes, third pauses again.
+    assert_eq!(app.toggle_pause(), (true, true));
+    assert_eq!(app.toggle_pause(), (false, true));
+    assert_eq!(app.toggle_pause(), (true, true));
+    ctx.cancel.cancel();
+}
+
+/// Edge case: toggling while idle (no `run` ever started) returns the
+/// runtime's state as-is — the base mock reports unpaused + supported; a
+/// runtime returning Go's `runtime.ErrUnsupported` collapses to
+/// `(false, false)` (as does any other error — no logger seam, ledger
+/// DEVIATIONS).
+#[test]
+fn toggle_pause_while_idle() {
+    let ctx = Context::background();
+    let app = new_app(&ctx);
+    assert_eq!(app.toggle_pause(), (false, true));
+    // Toggle again while still idle — no run interference.
+    assert_eq!(app.toggle_pause(), (false, true));
+
+    let unsupported = App::new(
+        &ctx,
+        Arc::new(MockRuntime::new().pause_unsupported()),
+        test_session(),
+        Vec::<Opt>::new(),
+    );
+    assert_eq!(unsupported.toggle_pause(), (false, false));
+    ctx.cancel.cancel();
+}
+
+/// Edge case (not a Go port — `RunBangCommand` has no `pkg/app` test): a
+/// command exiting non-zero carries Go's `cmd.Run()` `*exec.ExitError`
+/// text ("exit status N") on the finished event.
+#[test]
+fn run_bang_command_reports_nonzero_exit() {
+    let ctx = Context::background();
+    let app = new_app(&ctx);
+    // Go: commandID := a.RunBangCommand(ctx, "exit 3") — `sh -c "exit 3"`
+    // exits with code 3 and no output.
+    let command_id = app.run_bang_command(&ctx, "exit 3");
+    assert!(!command_id.is_empty(), "a non-empty command must get an ID");
+
+    let mut error: Option<String> = None;
+    let mut output = String::new();
+    let mut finished = false;
+    let deadline = Instant::now() + TWO_SECONDS;
+    while !finished && Instant::now() < deadline {
+        let Some(stamped) = app.bus_recv(Duration::from_millis(100)) else {
+            continue;
+        };
+        if let Event::ShellOutput {
+            command_id: id,
+            output: chunk,
+            error: err,
+            done,
+            ..
+        } = stamped.event
+        {
+            if id != command_id {
+                continue;
+            }
+            output.push_str(&chunk);
+            if !err.is_empty() {
+                error = Some(err);
+            }
+            finished = done;
+        }
+    }
+    assert!(finished, "the finished event must arrive");
+    assert!(
+        output.is_empty(),
+        "a failing command must not produce output (got {output:?})"
+    );
+    assert_eq!(
+        error.as_deref(),
+        Some("exit status 3"),
+        "the finished event must carry Go's ExitError text"
+    );
+    ctx.cancel.cancel();
+}
+
+/// Edge case (not a Go port): a whitespace-only command trims to empty —
+/// Go emits `ShellOutput("Error: empty command")` (done, empty command
+/// ID) and returns "".
+#[test]
+fn run_bang_command_empty_command() {
+    let ctx = Context::background();
+    let app = new_app(&ctx);
+    // Go: commandID := a.RunBangCommand(ctx, "   ") → ""
+    let command_id = app.run_bang_command(&ctx, "   ");
+    assert!(command_id.is_empty(), "an empty command must return \"\"");
+
+    let mut found = false;
+    let deadline = Instant::now() + TWO_SECONDS;
+    while !found && Instant::now() < deadline {
+        let Some(stamped) = app.bus_recv(Duration::from_millis(100)) else {
+            continue;
+        };
+        if let Event::ShellOutput {
+            command_id: id,
+            output,
+            done,
+            ..
+        } = stamped.event
+        {
+            found = done && id.is_empty() && output == "Error: empty command";
+        }
+    }
+    assert!(
+        found,
+        "the empty-command error event must arrive on the bus"
+    );
     ctx.cancel.cancel();
 }

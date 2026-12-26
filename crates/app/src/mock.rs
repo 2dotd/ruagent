@@ -8,7 +8,7 @@
 //! frozen Rust trait does not have yet (skills toolset, MCP prompts,
 //! thinking levels, model catalog, …) are ledger PENDING #2 and absent here.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +17,8 @@ use ruagent_core::context::Context;
 use ruagent_core::tools::Tool;
 use ruagent_core::Result;
 use ruagent_runtime::runtime::{
-    CurrentAgentInfo, ElicitationAction, Event, EventSink, QueuedMessage, ResumeRequest, Runtime,
+    CurrentAgentInfo, ElicitationAction, ERR_UNSUPPORTED, Event, EventSink, QueuedMessage,
+    ResumeRequest, Runtime,
 };
 use ruagent_runtime::session::{store::InMemorySessionStore, store::Store, Message, SharedSession};
 use tokio::sync::mpsc;
@@ -59,6 +60,20 @@ enum RunStreamBehavior {
     },
 }
 
+/// Pause edge-case behavior for `toggle_pause` (the base Go
+/// `mockRuntime.TogglePause` returns `(false, nil)` — no state).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum PauseMode {
+    /// Go `mockRuntime.TogglePause`: `(false, nil)`.
+    #[default]
+    Inert,
+    /// Flips the internal paused flag and returns the new state
+    /// (pause→resume round trips).
+    Flipping,
+    /// Returns Go's `runtime.ErrUnsupported`.
+    Unsupported,
+}
+
 pub(crate) struct MockRuntime {
     store: Arc<dyn Store>,
     /// Go `elicitationRequestMockRuntime`'s `resumedIDs`/`resumedActions`:
@@ -87,6 +102,10 @@ pub(crate) struct MockRuntime {
     /// Go `queueSessionRuntime`: records the messages submitted via
     /// `Steer`/`FollowUp`.
     queue_capture: Option<Arc<Mutex<Vec<QueuedMessage>>>>,
+    /// `toggle_pause` behavior for the pause edge-case tests.
+    pause_mode: PauseMode,
+    /// Current paused state while `pause_mode` is [`PauseMode::Flipping`].
+    toggle_paused: AtomicBool,
 }
 
 impl MockRuntime {
@@ -102,6 +121,8 @@ impl MockRuntime {
             supports_model_switching: false,
             set_model_error: Mutex::new(None),
             queue_capture: None,
+            pause_mode: PauseMode::default(),
+            toggle_paused: AtomicBool::new(false),
         }
     }
 
@@ -184,6 +205,20 @@ impl MockRuntime {
             ..Self::new()
         };
         (mock, submitted)
+    }
+
+    /// Pause edge-case mock: `toggle_pause` flips the internal paused flag
+    /// and returns the new state (first call → paused).
+    pub fn pause_flipping(mut self) -> Self {
+        self.pause_mode = PauseMode::Flipping;
+        self
+    }
+
+    /// Pause edge-case mock: `toggle_pause` returns Go's
+    /// `runtime.ErrUnsupported` (App collapses it to `(false, false)`).
+    pub fn pause_unsupported(mut self) -> Self {
+        self.pause_mode = PauseMode::Unsupported;
+        self
     }
 
     /// Go `elicitationRequestMockRuntime`'s recorded resumes.
@@ -281,9 +316,16 @@ impl Runtime for MockRuntime {
         Ok(())
     }
     // Go `mockRuntime.TogglePause`: (false, nil) — the base mock reports
-    // unpaused and supported (the trait default errors, unlike Go).
+    // unpaused and supported (the trait default errors, unlike Go). The
+    // pause-mode builders reconfigure it for the edge-case tests.
     fn toggle_pause(&self, _ctx: &Context) -> Result<bool> {
-        Ok(false)
+        match self.pause_mode {
+            PauseMode::Inert => Ok(false),
+            PauseMode::Flipping => Ok(!self.toggle_paused.fetch_xor(true, Ordering::SeqCst)),
+            PauseMode::Unsupported => Err(ruagent_core::Error::Other(anyhow::anyhow!(
+                ERR_UNSUPPORTED
+            ))),
+        }
     }
     async fn emit_startup_info(&self, ctx: &Context, sess: &SharedSession, _events: &EventSink) {
         // Go's mock emits nothing; the counter keeps the call observable.
