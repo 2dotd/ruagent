@@ -155,6 +155,7 @@ Legend: ✅ ported · 🔁 adapted · ⏳ pending (scope in progress) · ⏸ def
 | gateway_test.go (10) | see per-test table below | ✅/🔁 all 10 accounted |
 | tokenstore_factory_test.go (4), tokenstore_context_test.go (3) | see per-test table below | ✅ all 7 accounted (wave-1b-1) |
 | oauth_test.go (51 of 73), protected_resource_metadata_test.go (5 of 7) | see per-test tables below | ✅/🔁 56 accounted (wave-1b-2: 20 · wave-1b-3: 35 · :947 in `session_client::tests`) · ⏸ 22 oauth (wave-1b-4 drivers + header transport) + 2 PRM (wave-1b-4) |
+| oauthflow/authmethod_test.go (10) | see per-test table below | ✅/🔁 all 10 accounted (wave-1b-3 follow-up) |
 | keyringstore/tokenstore_test.go (30) | `keyringstore::tests` (32: 30 ported + 2 security additions) | ✅/🔁 all accounted (qw-c3; per-test table in `docs/port/keyringstore.md`) |
 | oauth_login_test.go, pending_oauth_test.go, rest of oauthflow | — | ⏸ OAuth wave-1b-4 |
 | events*_test.go, tasks_test.go, skills_test.go, sse_body_test.go, standalone_sse_test.go | — | ⏸ experimental extensions |
@@ -182,7 +183,7 @@ Legend: ✅ ported · 🔁 adapted · ⏳ pending (scope in progress) · ⏸ def
 | TestBackoffGate_* (3) | — | ⏸ backoff-gate module |
 | TestEnrichConnectError_* (6) | — | ⏸ `enrichConnectError` |
 | TestInitialize_NonInteractiveCtx…, TestInitialize_OAuthDefers…, TestOAuthHTTPClientWithHeaders_* (5) | — | ⏸ OAuth wave-1b |
-| TestNewRemoteToolsetFromConfig | `creator::tests::remote_toolset_from_config` | ✅/🔁 tokenStore identity (ctx-injected store, `Arc::ptr_eq`) + URL-once expansion, call_timeout=60s, standalone_sse, allow_private_ips, header rotation initial→rotated all asserted; oauthConfig identity ⏸ wave-1b-3 |
+| TestNewRemoteToolsetFromConfig | `creator::tests::remote_toolset_from_config` | ✅/🔁 tokenStore identity (ctx-injected store, `Arc::ptr_eq`) + URL-once expansion, call_timeout=60s, standalone_sse, allow_private_ips, header rotation initial→rotated all asserted; oauthConfig identity ⏸ wave-1b-4 (RemoteMcpClient ↔ OAuthTransport wiring) |
 | TestRemoteClientUnixSocket | — | ⏸ unix:// module |
 | TestRemoteClient_ExpandsMixedEnvAndUpstream…, TestRemoteClient_ResolvesUpstreamHeader… (2) | — | ⏸ wave-4 upstream placeholders |
 
@@ -213,7 +214,7 @@ Rust-only addition: `parse_names` (temp-name parsing table).
 | TestSetDefaultTokenStoreFactory_UsesFactory | `set_default_token_store_factory_uses_factory` | ✅ |
 | TestSetDefaultTokenStoreFactory_NilFallsBackToInMemory | `set_default_token_store_factory_nil_falls_back_to_in_memory` | 🔁 Go type-asserts `*InMemoryTokenStore`; Rust uses `as_any().downcast_ref` (deviation: trait escape hatch mirroring `McpClient::as_any`) |
 | TestSetDefaultTokenStoreFactory_PanicsAfterStoreCreated | `set_default_token_store_factory_panics_after_store_created` | 🔁 Go `recover()` ↔ `catch_unwind` |
-| TestWithOAuthTokenStore_IsolatesSessionsForSameResource | `with_oauth_token_store_isolates_sessions_for_same_resource` | 🔁 Go also asserts `transportA.tokenStore` identity via `createHTTPClient()`; oauthTransport lands wave-1b-3. Store isolation + "override must not build the process-wide store" asserted |
+| TestWithOAuthTokenStore_IsolatesSessionsForSameResource | `with_oauth_token_store_isolates_sessions_for_same_resource` | 🔁 Go also asserts `transportA.tokenStore` identity via `createHTTPClient()`; OAuthTransport core landed wave-1b-3, client wiring lands wave-1b-4. Store isolation + "override must not build the process-wide store" asserted |
 | TestWithOAuthTokenStore_SharedOverrideIsSharedWithinTeam | `with_oauth_token_store_shared_override_is_shared_within_team` | ✅ |
 | TestWithOAuthTokenStore_DefaultUnchanged | `with_oauth_token_store_default_unchanged` | 🔁 Go resolves the default store eagerly at construction; Rust resolves lazily on first `token_store()` access (deviation) — identity asserts identical, incl. nil-override + exported-constructor rows |
 
@@ -304,6 +305,24 @@ crate-private `OAuthFlowDriver` seam with a `NoopDriver`. Decline latching asser
 Also accounted: `TestRequestElicitation_NoHandlerReturnsAuthRequired` (oauth_test.go:947)
 lives in `session_client::tests::request_elicitation_without_handler_defers_auth` (the
 elicitation bridge, not the transport).
+
+#### oauthflow auth-method → oauthflow/authmethod_test.go (10) → 10 Rust (wave-1b-3 follow-up)
+
+All in `oauthflow::tests`; an axum capturing server (per-request Authorization header +
+parsed form/JSON body) stands in for Go's `httptest.NewServer` with capture vars.
+
+| Go test | Rust test | Status |
+|---|---|---|
+| TestRegisterClientHonorsServerAuthMethod (authmethod_test.go:14) | `register_client_honors_server_auth_method` | 🔁 axum stands in for httptest |
+| TestRegisterClientAsksForBasicWhenThatIsAll (:44) | `register_client_asks_for_basic_when_that_is_all` | 🔁 |
+| TestRegisterClientOmittedMetadataUsesBasic (:69) | `register_client_omitted_metadata_uses_basic` | 🔁 |
+| TestRegisterClientOmittedResponseIsBasic (:94) | `register_client_omitted_response_is_basic` | 🔁 RFC 7591 omitted-response-means-basic |
+| TestExchangeUsesBasicWhenRegisteredThatWay (:119) | `exchange_uses_basic_when_registered_that_way` | 🔁 |
+| TestExchangePostsSecretByDefault (:147) | `exchange_posts_secret_by_default` | 🔁 Go's in-handler assertions ↔ post-hoc capture inspection |
+| TestBasicAuthEncodesReservedCharacters (:170) | `basic_auth_encodes_reserved_characters` | 🔁 expected Basic header pinned as a literal base64 (Go computes it with `url.QueryEscape`); JSON round-trip via serde; exchange/refresh separated by `grant_type` |
+| TestNoneOmitsClientSecret (:228) | `none_omits_client_secret` | 🔁 |
+| TestLegacyEmptyMethodStillPostsSecret (:269) | `legacy_empty_method_still_posts_secret` | 🔁 legacy fixture omits `token_type` — needed `#[serde(default)]` on `OAuthToken::access_token`/`token_type` for Go's lenient decode parity |
+| TestUnsupportedAuthMethodIsRejected (:300) | `unsupported_auth_method_is_rejected` | 🔁 anyhow `Debug` (full cause chain) ↔ Go's `err.Error()`; all 3 rejection paths |
 
 Deferred to wave-1b-4 (flow drivers + header transport): the 22 remaining
 oauth_test.go tests — `TestOAuthHTTPClientWithHeaders_StripsDefaultPort` (:1088),

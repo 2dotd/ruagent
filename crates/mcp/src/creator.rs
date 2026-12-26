@@ -288,7 +288,7 @@ mod tests {
         let client = ts.client().as_any().downcast_ref::<RemoteMcpClient>().unwrap();
         // Go asserts tokenStore + oauthConfig identity here; the ctx-store
         // seam closes the tokenStore half now, oauthConfig lands with the
-        // oauthTransport (wave-1b-3).
+        // RemoteMcpClient ↔ OAuthTransport wiring (wave-1b-4).
         assert!(Arc::ptr_eq(&client.token_store(), &store), "the context token store must be the client's store");
         assert!(client.standalone_sse(), "standalone_sse must be forwarded to the client");
         assert!(client.allow_private_ips(), "allow_private_ips must be forwarded to the client");

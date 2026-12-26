@@ -356,7 +356,7 @@ mod tests {
 
         // 🔁 Go also asserts the oauthTransport is bound to the injected
         // store (transportA.tokenStore via createHTTPClient); the transport
-        // lands in wave-1b-3.
+        // core landed in wave-1b-3, the client wiring lands in wave-1b-4.
 
         store_a.store_token(CTX_STORE_TEST_URL, &token("a")).unwrap();
         assert!(

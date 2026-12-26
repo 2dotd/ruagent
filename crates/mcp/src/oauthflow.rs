@@ -39,7 +39,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// refresh it later.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OAuthToken {
+    // Go's json.Unmarshal leaves missing fields at their zero value; the
+    // legacy-token fixture (authmethod_test.go:280) relies on that for
+    // fields stored before token_endpoint_auth_method existed.
+    #[serde(default)]
     pub access_token: String,
+    #[serde(default)]
     pub token_type: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub expires_in: i64,
@@ -884,5 +889,564 @@ mod tests {
 
         assert!(raw.get("client_id").is_none(), "client_id should be omitted when empty");
         assert!(raw.get("client_secret").is_none(), "client_secret should be omitted when empty");
+    }
+
+    // ---- auth-method tests (Go oauthflow/authmethod_test.go) ----
+
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    /// One captured request: Authorization header + parsed body (form or
+    /// JSON, whichever the request carried).
+    #[derive(Clone, Debug, Default)]
+    struct CapturedRequest {
+        authorization: String,
+        form: BTreeMap<String, String>,
+        json: Option<serde_json::Value>,
+    }
+
+    type Captures = Arc<Mutex<Vec<CapturedRequest>>>;
+
+    /// Go's `httptest.NewServer` with per-test capture vars: an axum server
+    /// on an ephemeral loopback port that records every request's
+    /// Authorization header and body, then replies with `response` under
+    /// `status`.
+    async fn spawn_capturing_server(
+        captured: Captures,
+        status: axum::http::StatusCode,
+        response: serde_json::Value,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/",
+                axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
+                    let captured = captured.clone();
+                    async move {
+                        let mut entry = CapturedRequest {
+                            authorization: headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or_default()
+                                .to_string(),
+                            ..Default::default()
+                        };
+                        match serde_json::from_str::<serde_json::Value>(&body) {
+                            Ok(v) => entry.json = Some(v),
+                            Err(_) => entry.form = parse_form(&body),
+                        }
+                        captured.lock().unwrap().push(entry);
+                        (status, axum::Json(response.clone()))
+                    }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    /// Go `url.ParseQuery` (the subset the flows produce): split on `&`/`=`,
+    /// percent-decode, `+` → space.
+    fn parse_form(body: &str) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for pair in body.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            map.insert(percent_decode(k), percent_decode(v));
+        }
+        map
+    }
+
+    fn percent_decode(s: &str) -> String {
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'%' if i + 2 < bytes.len() => {
+                    let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                    out.push(u8::from_str_radix(hex, 16).unwrap_or(b'%'));
+                    i += 3;
+                }
+                b'+' => {
+                    out.push(b' ');
+                    i += 1;
+                }
+                _ => {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// Go `TestRegisterClientHonorsServerAuthMethod`
+    /// (authmethod_test.go:14): with both post and basic supported,
+    /// registration asks for post; the server's negotiated method wins.
+    #[tokio::test]
+    async fn register_client_honors_server_auth_method() {
+        let captured: Captures = Default::default();
+        let origin = spawn_capturing_server(
+            captured.clone(),
+            axum::http::StatusCode::CREATED,
+            serde_json::json!({
+                "client_id": "cid",
+                "client_secret": "sec",
+                "token_endpoint_auth_method": "client_secret_basic",
+            }),
+        )
+        .await;
+
+        let meta = AuthorizationServerMetadata {
+            registration_endpoint: origin,
+            token_endpoint_auth_methods_supported: vec![
+                "client_secret_basic".to_string(),
+                "client_secret_post".to_string(),
+            ],
+            ..Default::default()
+        };
+        let (id, secret, method) =
+            register_client_with_client(&reqwest::Client::new(), &meta, "http://127.0.0.1/cb", &[])
+                .await
+                .unwrap();
+        assert_eq!(id, "cid");
+        assert_eq!(secret, "sec");
+        assert_eq!(method, "client_secret_basic");
+
+        let entries = captured.lock().unwrap();
+        assert_eq!(
+            entries[0].json.as_ref().unwrap()["token_endpoint_auth_method"],
+            serde_json::json!("client_secret_post"),
+            "registration asked for client_secret_post"
+        );
+    }
+
+    /// Go `TestRegisterClientAsksForBasicWhenThatIsAll`
+    /// (authmethod_test.go:44): a basic-only supported list asks for basic
+    /// and keeps it.
+    #[tokio::test]
+    async fn register_client_asks_for_basic_when_that_is_all() {
+        let captured: Captures = Default::default();
+        let origin = spawn_capturing_server(
+            captured.clone(),
+            axum::http::StatusCode::CREATED,
+            serde_json::json!({
+                "client_id": "cid",
+                "client_secret": "sec",
+                "token_endpoint_auth_method": "client_secret_basic",
+            }),
+        )
+        .await;
+
+        let meta = AuthorizationServerMetadata {
+            registration_endpoint: origin,
+            token_endpoint_auth_methods_supported: vec!["client_secret_basic".to_string()],
+            ..Default::default()
+        };
+        let (_, _, method) =
+            register_client_with_client(&reqwest::Client::new(), &meta, "http://127.0.0.1/cb", &[])
+                .await
+                .unwrap();
+        assert_eq!(method, "client_secret_basic");
+
+        let entries = captured.lock().unwrap();
+        assert_eq!(
+            entries[0].json.as_ref().unwrap()["token_endpoint_auth_method"],
+            serde_json::json!("client_secret_basic"),
+            "registration asked for client_secret_basic"
+        );
+    }
+
+    /// Go `TestRegisterClientOmittedMetadataUsesBasic`
+    /// (authmethod_test.go:69): an omitted supported list means
+    /// client_secret_basic (RFC 8414), on both the request and the returned
+    /// method.
+    #[tokio::test]
+    async fn register_client_omitted_metadata_uses_basic() {
+        let captured: Captures = Default::default();
+        let origin = spawn_capturing_server(
+            captured.clone(),
+            axum::http::StatusCode::CREATED,
+            // Basic-only server that omits the method on the response.
+            serde_json::json!({"client_id": "cid", "client_secret": "sec"}),
+        )
+        .await;
+
+        let meta = AuthorizationServerMetadata {
+            registration_endpoint: origin,
+            ..Default::default()
+        };
+        let (_, _, method) =
+            register_client_with_client(&reqwest::Client::new(), &meta, "http://127.0.0.1/cb", &[])
+                .await
+                .unwrap();
+        assert_eq!(method, "client_secret_basic");
+
+        let entries = captured.lock().unwrap();
+        assert_eq!(
+            entries[0].json.as_ref().unwrap()["token_endpoint_auth_method"],
+            serde_json::json!("client_secret_basic"),
+            "registration asked for client_secret_basic"
+        );
+    }
+
+    /// Go `TestRegisterClientOmittedResponseIsBasic`
+    /// (authmethod_test.go:94): RFC 7591 — an omitted method on the
+    /// registration *response* is client_secret_basic even when the request
+    /// asked for post.
+    #[tokio::test]
+    async fn register_client_omitted_response_is_basic() {
+        let captured: Captures = Default::default();
+        let origin = spawn_capturing_server(
+            captured.clone(),
+            axum::http::StatusCode::CREATED,
+            serde_json::json!({"client_id": "cid", "client_secret": "sec"}),
+        )
+        .await;
+
+        let meta = AuthorizationServerMetadata {
+            registration_endpoint: origin,
+            token_endpoint_auth_methods_supported: vec![
+                "client_secret_basic".to_string(),
+                "client_secret_post".to_string(),
+            ],
+            ..Default::default()
+        };
+        let (_, _, method) =
+            register_client_with_client(&reqwest::Client::new(), &meta, "http://127.0.0.1/cb", &[])
+                .await
+                .unwrap();
+        assert_eq!(method, "client_secret_basic");
+
+        let entries = captured.lock().unwrap();
+        assert_eq!(
+            entries[0].json.as_ref().unwrap()["token_endpoint_auth_method"],
+            serde_json::json!("client_secret_post"),
+            "registration asked for client_secret_post"
+        );
+    }
+
+    /// Go `TestExchangeUsesBasicWhenRegisteredThatWay`
+    /// (authmethod_test.go:119): basic auth puts the credentials in the
+    /// Authorization header and strips them from the form; the negotiated
+    /// method is stored on the token.
+    #[tokio::test]
+    async fn exchange_uses_basic_when_registered_that_way() {
+        let captured: Captures = Default::default();
+        let origin = spawn_capturing_server(
+            captured.clone(),
+            axum::http::StatusCode::OK,
+            serde_json::json!({"access_token": "tok", "token_type": "Bearer"}),
+        )
+        .await;
+
+        let tok = exchange_code_for_token_with_client(
+            &reqwest::Client::new(),
+            &origin,
+            "code",
+            "ver",
+            "cid",
+            "sec",
+            "http://127.0.0.1/cb",
+            "",
+            "client_secret_basic",
+        )
+        .await
+        .unwrap();
+        assert_eq!(tok.token_endpoint_auth_method, "client_secret_basic");
+
+        let entries = captured.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        let c = &entries[0];
+        assert!(
+            !c.form.contains_key("client_secret") && !c.form.contains_key("client_id"),
+            "basic auth still put credentials in the form: {:?}",
+            c.form
+        );
+        let want = format!("Basic {}", STANDARD.encode(b"cid:sec"));
+        assert_eq!(c.authorization, want);
+    }
+
+    /// Go `TestExchangePostsSecretByDefault` (authmethod_test.go:147): an
+    /// empty method posts the credentials in the form and sends no
+    /// Authorization header.
+    #[tokio::test]
+    async fn exchange_posts_secret_by_default() {
+        let captured: Captures = Default::default();
+        let origin = spawn_capturing_server(
+            captured.clone(),
+            axum::http::StatusCode::OK,
+            serde_json::json!({"access_token": "tok", "token_type": "Bearer"}),
+        )
+        .await;
+
+        exchange_code_for_token_with_client(
+            &reqwest::Client::new(),
+            &origin,
+            "code",
+            "ver",
+            "cid",
+            "sec",
+            "http://127.0.0.1/cb",
+            "",
+            "",
+        )
+        .await
+        .unwrap();
+
+        let entries = captured.lock().unwrap();
+        let c = &entries[0];
+        assert_eq!(c.form["client_secret"], "sec");
+        assert_eq!(c.form["client_id"], "cid");
+        assert_eq!(c.authorization, "", "unexpected Authorization header");
+    }
+
+    /// Go `TestBasicAuthEncodesReservedCharacters`
+    /// (authmethod_test.go:170): each credential is
+    /// application/x-www-form-urlencoded on its own before the base64, so
+    /// spaces/`+`/`@`/`:` survive the round trip through exchange → JSON →
+    /// refresh.
+    #[tokio::test]
+    async fn basic_auth_encodes_reserved_characters() {
+        const ID: &str = "ci d+1";
+        const SECRET: &str = "s@ec:ret";
+        // Go computes the expectation with url.QueryEscape; pin the exact
+        // escaped pair here so the assertion does not mirror the impl.
+        let want = format!("Basic {}", STANDARD.encode(b"ci+d%2B1:s%40ec%3Aret"));
+
+        let captured: Captures = Default::default();
+        let origin = spawn_capturing_server(
+            captured.clone(),
+            axum::http::StatusCode::OK,
+            serde_json::json!({
+                "access_token": "tok",
+                "token_type": "Bearer",
+                "expires_in": 60,
+                "refresh_token": "rt",
+            }),
+        )
+        .await;
+        let client = reqwest::Client::new();
+
+        let tok = exchange_code_for_token_with_client(
+            &client, &origin, "code", "ver", ID, SECRET, "http://127.0.0.1/cb", "",
+            "client_secret_basic",
+        )
+        .await
+        .unwrap();
+
+        let by_grant = |grant: &str| {
+            captured
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|c| c.form.get("grant_type").map(String::as_str) == Some(grant))
+                .expect("request with that grant_type")
+                .clone()
+        };
+        let exchange = by_grant("authorization_code");
+        assert_eq!(exchange.authorization, want, "exchange Authorization");
+        assert!(
+            !exchange.form.contains_key("client_id") && !exchange.form.contains_key("client_secret"),
+            "exchange form still has credentials: {:?}",
+            exchange.form
+        );
+
+        // Go round-trips the token through JSON so the refresh exercises
+        // the reloaded credentials + method.
+        let raw = serde_json::to_string(&tok).unwrap();
+        let loaded: OAuthToken = serde_json::from_str(&raw).unwrap();
+        assert_eq!(loaded.token_endpoint_auth_method, "client_secret_basic");
+
+        let refreshed = refresh_access_token_with_client(
+            &client,
+            &origin,
+            &loaded.refresh_token,
+            &loaded.client_id,
+            &loaded.client_secret,
+            &loaded.token_endpoint_auth_method,
+        )
+        .await
+        .unwrap();
+        let refresh = by_grant("refresh_token");
+        assert_eq!(refresh.authorization, want, "refresh Authorization");
+        assert!(
+            !refresh.form.contains_key("client_id") && !refresh.form.contains_key("client_secret"),
+            "refresh form still has credentials: {:?}",
+            refresh.form
+        );
+        assert_eq!(refreshed.token_endpoint_auth_method, "client_secret_basic");
+    }
+
+    /// Go `TestNoneOmitsClientSecret` (authmethod_test.go:228): the `none`
+    /// method sends no Authorization header and omits the secret from the
+    /// form (client_id stays), through exchange and refresh alike.
+    #[tokio::test]
+    async fn none_omits_client_secret() {
+        let captured: Captures = Default::default();
+        let origin = spawn_capturing_server(
+            captured.clone(),
+            axum::http::StatusCode::OK,
+            serde_json::json!({
+                "access_token": "tok",
+                "token_type": "Bearer",
+                "refresh_token": "rt",
+            }),
+        )
+        .await;
+        let client = reqwest::Client::new();
+
+        let tok = exchange_code_for_token_with_client(
+            &client, &origin, "code", "ver", "cid", "sec", "http://127.0.0.1/cb", "", "none",
+        )
+        .await
+        .unwrap();
+        assert_eq!(tok.token_endpoint_auth_method, "none");
+
+        let refreshed = refresh_access_token_with_client(
+            &client,
+            &origin,
+            &tok.refresh_token,
+            &tok.client_id,
+            &tok.client_secret,
+            &tok.token_endpoint_auth_method,
+        )
+        .await
+        .unwrap();
+        assert_eq!(refreshed.token_endpoint_auth_method, "none");
+
+        let entries = captured.lock().unwrap();
+        assert_eq!(entries.len(), 2, "want one exchange + one refresh");
+        let mut saw_exchange = false;
+        let mut saw_refresh = false;
+        for c in entries.iter() {
+            assert_eq!(c.authorization, "", "unexpected Authorization header");
+            assert!(!c.form.contains_key("client_secret"), "form = {:?}", c.form);
+            assert_eq!(c.form["client_id"], "cid");
+            match c.form["grant_type"].as_str() {
+                "authorization_code" => saw_exchange = true,
+                "refresh_token" => saw_refresh = true,
+                other => panic!("unexpected grant_type {other:?}"),
+            }
+        }
+        assert!(saw_exchange && saw_refresh, "saw exchange={saw_exchange} refresh={saw_refresh}");
+    }
+
+    /// Go `TestLegacyEmptyMethodStillPostsSecret`
+    /// (authmethod_test.go:269): a token stored before
+    /// token_endpoint_auth_method existed (empty method) still posts the
+    /// secret and stays empty through the refresh.
+    #[tokio::test]
+    async fn legacy_empty_method_still_posts_secret() {
+        let captured: Captures = Default::default();
+        let origin = spawn_capturing_server(
+            captured.clone(),
+            axum::http::StatusCode::OK,
+            serde_json::json!({
+                "access_token": "tok",
+                "token_type": "Bearer",
+                "refresh_token": "rt2",
+            }),
+        )
+        .await;
+
+        // A token stored before token_endpoint_auth_method existed.
+        let raw = r#"{"access_token":"old","refresh_token":"rt","client_id":"cid","client_secret":"sec"}"#;
+        let loaded: OAuthToken = serde_json::from_str(raw).unwrap();
+        assert_eq!(loaded.token_endpoint_auth_method, "", "legacy method must decode empty");
+
+        let refreshed = refresh_access_token_with_client(
+            &reqwest::Client::new(),
+            &origin,
+            &loaded.refresh_token,
+            &loaded.client_id,
+            &loaded.client_secret,
+            &loaded.token_endpoint_auth_method,
+        )
+        .await
+        .unwrap();
+
+        let entries = captured.lock().unwrap();
+        let c = &entries[0];
+        assert_eq!(c.form["client_id"], "cid");
+        assert_eq!(c.form["client_secret"], "sec");
+        assert_eq!(c.authorization, "");
+        assert_eq!(refreshed.token_endpoint_auth_method, "", "legacy method changed");
+    }
+
+    /// Go `TestUnsupportedAuthMethodIsRejected`
+    /// (authmethod_test.go:300): three rejection paths — a supported list
+    /// with no usable method (error before any request), a server that
+    /// negotiates a method this client cannot send, and an exchange with an
+    /// unsupported method.
+    #[tokio::test]
+    async fn unsupported_auth_method_is_rejected() {
+        // 1. Nothing listening at the endpoint: selection must fail before
+        //    any request goes out (Go hits http.DefaultClient + a dead URL
+        //    the same way).
+        let meta = AuthorizationServerMetadata {
+            registration_endpoint: "http://127.0.0.1/register".to_string(),
+            token_endpoint_auth_methods_supported: vec![
+                "client_secret_jwt".to_string(),
+                "private_key_jwt".to_string(),
+            ],
+            ..Default::default()
+        };
+        let err = register_client_with_client(&reqwest::Client::new(), &meta, "http://127.0.0.1/cb", &[])
+            .await
+            .unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("no usable token endpoint auth method"),
+            "register err = {msg}"
+        );
+
+        // 2. Server negotiates private_key_jwt, which this client cannot
+        //    send (supported list only has post).
+        let captured: Captures = Default::default();
+        let origin = spawn_capturing_server(
+            captured.clone(),
+            axum::http::StatusCode::CREATED,
+            serde_json::json!({
+                "client_id": "cid",
+                "client_secret": "sec",
+                "token_endpoint_auth_method": "private_key_jwt",
+            }),
+        )
+        .await;
+        let meta = AuthorizationServerMetadata {
+            registration_endpoint: origin.clone(),
+            token_endpoint_auth_methods_supported: vec!["client_secret_post".to_string()],
+            ..Default::default()
+        };
+        let err = register_client_with_client(&reqwest::Client::new(), &meta, "http://127.0.0.1/cb", &[])
+            .await
+            .unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(msg.contains("private_key_jwt"), "negotiated err = {msg}");
+
+        // 3. Exchange rejects an unsupported method (arrange_client_auth
+        //    fails before any request).
+        let err = exchange_code_for_token_with_client(
+            &reqwest::Client::new(),
+            &origin,
+            "code",
+            "ver",
+            "cid",
+            "sec",
+            "http://127.0.0.1/cb",
+            "",
+            "client_secret_jwt",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("client_secret_jwt"),
+            "exchange accepted client_secret_jwt"
+        );
     }
 }
