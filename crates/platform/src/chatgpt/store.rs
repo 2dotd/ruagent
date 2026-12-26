@@ -1,0 +1,700 @@
+//! Port of docker-agent `pkg/chatgpt/chatgpt.go`: the persisted credential
+//! store (load/save/logout), non-secret fingerprints for sign-out
+//! confirmation, and the cross-process CAS that keeps an in-flight refresh
+//! from resurrecting a removed login.
+
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Duration, Utc};
+use ruagent_core::Context;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex, MutexGuard};
+
+use super::error::{wrap_io, Error};
+use super::lock::{acquire_store_file_lock, StoreFileLock};
+use super::seams;
+
+/// Go `authFileName`: the credentials file under the config directory.
+const AUTH_FILE_NAME: &str = "chatgpt-auth.json";
+
+/// Go `clientID`: OpenAI's public OAuth client for Codex CLI sign-in. It is
+/// a public (non-secret) identifier; PKCE protects the exchange.
+pub(crate) const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+
+/// Go `CredentialsFingerprint`: identifies a stored credentials snapshot
+/// without carrying secrets, so interactive sign-out can verify that the
+/// login confirmed by the user has not been replaced by another account
+/// before unlinking.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CredentialsFingerprint {
+    pub exists: bool,
+    pub valid: bool,
+    pub unreadable: bool,
+    pub digest: String,
+    pub login_id: String,
+    pub account_id: String,
+    pub email: String,
+}
+
+impl CredentialsFingerprint {
+    /// Go `(*CredentialsFingerprint).matches`. The Go nil-receiver case
+    /// (`f == nil` → true) is expressed at call sites by `Option::is_none`.
+    pub(crate) fn matches(&self, current: &CredentialsFingerprint) -> bool {
+        if !self.exists || !current.exists || self.login_id != current.login_id {
+            return false;
+        }
+        // Fail closed for unreadable, directory, or symlinked entries whose
+        // contents cannot be verified by digest.
+        if self.unreadable || current.unreadable {
+            return false;
+        }
+        if !self.digest.is_empty() && self.digest == current.digest {
+            return true;
+        }
+        // Refreshes preserve the login ID and can fill in missing identity fields.
+        !self.login_id.is_empty()
+            && self.valid
+            && current.valid
+            && (self.account_id.is_empty() || self.account_id == current.account_id)
+            && (self.email.is_empty() || self.email.eq_ignore_ascii_case(&current.email))
+    }
+}
+
+/// Go `loginBaseCompatible`: reports whether `current` still matches the
+/// credential generation observed when a LoginSession began, preventing a
+/// pending login from resurrecting a removed login or clobbering a newer
+/// sign-in (even for the same account) while still allowing routine token
+/// refreshes of the original login generation.
+pub(crate) fn login_base_compatible(
+    initial: &CredentialsFingerprint,
+    current: &CredentialsFingerprint,
+) -> bool {
+    if !initial.exists {
+        return !current.exists;
+    }
+    if !current.exists {
+        return false;
+    }
+    if initial.unreadable || current.unreadable {
+        return false;
+    }
+    if !initial.digest.is_empty() && initial.digest == current.digest {
+        return true;
+    }
+    if initial.valid && current.valid {
+        return initial.matches(current);
+    }
+    false
+}
+
+/// Go `Credentials`: the persisted result of a ChatGPT account login.
+/// Zero-valued timestamps use `Option` (Go's `time.Time` + `omitzero`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Credentials {
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub refresh_token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id_token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub login_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub email: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refresh: Option<DateTime<Utc>>,
+}
+
+impl Credentials {
+    /// Go `(*Credentials).Expired`: whether the access token is expired or
+    /// about to expire. A zero (None) ExpiresAt means the expiry could not
+    /// be determined; the token is then used as-is and a 401 from the
+    /// backend surfaces naturally.
+    pub fn expired(&self) -> bool {
+        let Some(expires_at) = self.expires_at else {
+            return false;
+        };
+        // Refresh slightly early so an in-flight request never carries a
+        // token that expires mid-stream.
+        Utc::now() + Duration::minutes(5) > expires_at
+    }
+}
+
+/// Go `storeMu`: serializes load/refresh/save/logout so concurrent model
+/// clients in one process trigger at most one token refresh and sign-out
+/// cannot race an in-flight refresh. The tokio Mutex mirrors the 1-buffered
+/// channel with context-aware acquisition, so interactive sign-out or login
+/// cancellation never blocks behind a refresh.
+static STORE_MU: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+
+fn store_mu() -> &'static Mutex<()> {
+    STORE_MU.get_or_init(|| Mutex::new(()))
+}
+
+/// Go `storeMu` acquisition used by `access_token` (token.go).
+pub(crate) async fn lock_store() -> MutexGuard<'static, ()> {
+    store_mu().lock().await
+}
+
+/// Go `lockStoreContext`: context-aware acquisition; cancellation while
+/// waiting (or immediately after winning) releases the lock again.
+pub(crate) async fn lock_store_context(ctx: &Context) -> Result<MutexGuard<'static, ()>, Error> {
+    if ctx.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        _ = ctx.cancelled() => Err(Error::Cancelled),
+        guard = store_mu().lock() => {
+            // Go re-checks ctx.Err() after acquiring and releases.
+            if ctx.is_cancelled() {
+                drop(guard);
+                return Err(Error::Cancelled);
+            }
+            Ok(guard)
+        }
+    }
+}
+
+/// Go `defaultCredentialsPath`: the host credentials file path on platforms
+/// that support sharing the host config directory safely across processes.
+pub fn default_credentials_path() -> Option<PathBuf> {
+    if !super::lock::allow_default_host_store() {
+        return None;
+    }
+    Some(ruagent_support::paths::get_config_dir().join(AUTH_FILE_NAME))
+}
+
+/// Go `credentialsPath`: the credentials file location. `None` when running
+/// under `cargo test` without an explicit override (Go's `testing.Testing()`
+/// guard), or on platforms whose host credential store is isolated
+/// (js/wasm).
+pub fn credentials_path() -> Option<PathBuf> {
+    if let Some(path) = seams::credentials_path_override() {
+        return Some(path);
+    }
+    #[cfg(test)]
+    {
+        // Go: `if testing.Testing() { return "", false }` — under the test
+        // binary without an override every credential operation behaves as
+        // "not signed in" so the developer's real login is never touched.
+        None
+    }
+    #[cfg(not(test))]
+    {
+        default_credentials_path()
+    }
+}
+
+/// Go `CredentialsPath`: the active credentials file path.
+pub fn credentials_path_public() -> Option<PathBuf> {
+    credentials_path()
+}
+
+/// Go `LoggedIn`: whether a ChatGPT account login is stored.
+pub async fn logged_in() -> bool {
+    load().await.is_ok()
+}
+
+/// Go `Load`: the stored credentials without refreshing them. Callers that
+/// need a usable token should use `access_token` instead.
+pub async fn load() -> Result<Credentials, Error> {
+    let _guard = lock_store().await;
+    load_inner().await
+}
+
+/// Go `LoadSnapshot`: reads the last atomically persisted credentials file
+/// without acquiring storeMu. Because save writes via atomic temp-file +
+/// rename, this always observes either the previous or newly committed file
+/// and never blocks interactive UI paths behind an in-flight network token
+/// refresh.
+pub async fn load_snapshot() -> Result<Credentials, Error> {
+    load_inner().await
+}
+
+/// Go `LoadSnapshotWithFingerprint`: reads the stored credentials without
+/// acquiring storeMu and also returns a non-secret fingerprint of the file
+/// on disk. Like Go's three-value return, the fingerprint is available even
+/// when the credentials themselves failed to load.
+pub async fn load_snapshot_with_fingerprint() -> (Result<Credentials, Error>, CredentialsFingerprint) {
+    let Some(path) = credentials_path() else {
+        return (Err(Error::NotLoggedIn), CredentialsFingerprint::default());
+    };
+    read_credentials_with_fingerprint(&path).await
+}
+
+/// Go `HasCredentialsFile`: whether the local credentials file currently
+/// exists on disk (even if empty, corrupt, or a dangling symlink) without
+/// acquiring storeMu or reading token contents.
+pub fn has_credentials_file() -> bool {
+    let Some(path) = credentials_path() else {
+        return false;
+    };
+    std::fs::symlink_metadata(&path).is_ok()
+}
+
+fn digest_bytes(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hex::encode(hasher.finalize())
+}
+
+/// Go `readCredentialsWithFingerprint`: always yields the fingerprint of
+/// the file on disk; the credentials result is `Err` when the file cannot
+/// be used (missing, unreadable, corrupt, or empty).
+pub(crate) async fn read_credentials_with_fingerprint(
+    path: &Path,
+) -> (Result<Credentials, Error>, CredentialsFingerprint) {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (Err(Error::NotLoggedIn), CredentialsFingerprint::default());
+        }
+        Err(e) => {
+            return (
+                Err(Error::wrapped(
+                    "failed to inspect ChatGPT credentials",
+                    Error::Message(e.to_string()),
+                )),
+                CredentialsFingerprint {
+                    exists: true,
+                    unreadable: true,
+                    ..Default::default()
+                },
+            );
+        }
+    };
+    if !meta.is_file() {
+        return (
+            Err(Error::Message(format!(
+                "ChatGPT credentials path {} is not a regular file",
+                path.display()
+            ))),
+            CredentialsFingerprint {
+                exists: true,
+                unreadable: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (Err(Error::NotLoggedIn), CredentialsFingerprint::default());
+        }
+        Err(e) => {
+            return (
+                Err(Error::wrapped(
+                    "failed to read ChatGPT credentials",
+                    Error::Message(e.to_string()),
+                )),
+                CredentialsFingerprint {
+                    exists: true,
+                    unreadable: true,
+                    ..Default::default()
+                },
+            );
+        }
+    };
+
+    let mut fp = CredentialsFingerprint {
+        exists: true,
+        digest: digest_bytes(&data),
+        ..Default::default()
+    };
+    let creds: Credentials = match serde_json::from_slice(&data) {
+        Ok(creds) => creds,
+        Err(e) => {
+            return (
+                Err(Error::Message(format!(
+                    "ChatGPT credentials file {} is corrupt: {e}",
+                    path.display()
+                ))),
+                fp,
+            );
+        }
+    };
+    if creds.access_token.is_empty() {
+        return (Err(Error::NotLoggedIn), fp);
+    }
+    fp.valid = true;
+    fp.login_id = if creds.login_id.is_empty() {
+        // Legacy logins use the original file digest until their first
+        // refresh persists it.
+        fp.digest.clone()
+    } else {
+        creds.login_id.clone()
+    };
+    fp.account_id = creds.account_id.clone();
+    fp.email = creds.email.clone();
+    (Ok(creds), fp)
+}
+
+/// Go `loadWithRaw`.
+pub(crate) async fn load_with_raw() -> Result<(Credentials, Vec<u8>), Error> {
+    let path = credentials_path().ok_or(Error::NotLoggedIn)?;
+    let data = std::fs::read(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Error::NotLoggedIn
+        } else {
+            Error::wrapped(
+                "failed to read ChatGPT credentials",
+                Error::Message(e.to_string()),
+            )
+        }
+    })?;
+    let creds: Credentials = serde_json::from_slice(&data).map_err(|e| {
+        Error::Message(format!(
+            "ChatGPT credentials file {} is corrupt: {e}",
+            path.display()
+        ))
+    })?;
+    if creds.access_token.is_empty() {
+        return Err(Error::NotLoggedIn);
+    }
+    Ok((creds, data))
+}
+
+/// Go `load`.
+async fn load_inner() -> Result<Credentials, Error> {
+    let (creds, _) = load_with_raw().await?;
+    Ok(creds)
+}
+
+/// Go `save`: atomic owner-only persist of the credentials file.
+pub(crate) async fn save(creds: &Credentials) -> Result<(), Error> {
+    let path = credentials_path().ok_or(Error::CredentialsStorageUnavailable)?;
+    if let Some(dir) = path.parent() {
+        create_dir_private(dir)?;
+    }
+    // Go uses json.MarshalIndent(creds, "", "  "); serde_json pretty uses
+    // the same two-space indent and declaration-order fields.
+    let data = serde_json::to_vec_pretty(creds).map_err(|e| {
+        Error::wrapped(
+            "failed to marshal ChatGPT credentials",
+            Error::Message(e.to_string()),
+        )
+    })?;
+    ruagent_support::atomicfile::write(&path, &data[..], 0o600).map_err(|e| {
+        Error::wrapped(
+            "failed to write ChatGPT credentials",
+            Error::Message(e.to_string()),
+        )
+    })?;
+    Ok(())
+}
+
+/// `os.MkdirAll(dir, 0o700)`: owner-only config directory.
+fn create_dir_private(dir: &Path) -> Result<(), Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(dir)
+            .map_err(|e| wrap_io("failed to create config directory", e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| wrap_io("failed to create config directory", e))?;
+    }
+    Ok(())
+}
+
+/// Go `Logout`: removes the stored login. Reports whether a login file
+/// existed.
+pub async fn logout() -> Result<bool, Error> {
+    let _guard = lock_store().await;
+    remove_credentials_file(None, None).await
+}
+
+/// Go `LogoutContext`: removes the stored login, respecting `ctx`
+/// cancellation while waiting for any in-flight credential operation (such
+/// as a network token refresh). Reports whether a credentials file existed
+/// and was removed.
+pub async fn logout_context(ctx: &Context) -> Result<bool, Error> {
+    logout_if_matches_context(ctx, None).await
+}
+
+/// Go `LogoutIfMatchesContext`: removes the stored login if `expected` is
+/// None or still matches the credentials currently on disk (allowing
+/// same-account token refreshes while refusing to delete a replacement
+/// login or an unreadable/symlinked entry). Coordinates with concurrent
+/// processes via the credentials lock file and respects `ctx` cancellation.
+pub async fn logout_if_matches_context(
+    ctx: &Context,
+    expected: Option<&CredentialsFingerprint>,
+) -> Result<bool, Error> {
+    let _guard = lock_store_context(ctx).await?;
+    remove_credentials_file(Some(ctx), expected).await
+}
+
+/// Go `removeCredentialsFile`.
+pub(crate) async fn remove_credentials_file(
+    ctx: Option<&Context>,
+    expected: Option<&CredentialsFingerprint>,
+) -> Result<bool, Error> {
+    let path = match credentials_path() {
+        Some(path) => path,
+        None => return Ok(false),
+    };
+    if std::fs::symlink_metadata(&path).is_err() {
+        return Ok(false);
+    }
+
+    // Go's legacy context-free Logout path still locks, with a background
+    // context.
+    let owned_ctx;
+    let lock_ctx: &Context = match ctx {
+        Some(ctx) => ctx,
+        None => {
+            owned_ctx = Context::background();
+            &owned_ctx
+        }
+    };
+    let _lock: StoreFileLock = acquire_store_file_lock(lock_ctx, &path)
+        .await
+        .map_err(|e| {
+            if super::error::is_cancelled(&e) {
+                return e;
+            }
+            Error::wrapped("failed to remove ChatGPT credentials", e)
+        })?;
+
+    if let Some(expected) = expected {
+        // Go ignores the read error here and only inspects the fingerprint
+        // (which fails closed for unreadable/missing entries).
+        let (_, current) = read_credentials_with_fingerprint(&path).await;
+        if !current.exists {
+            return Ok(false);
+        }
+        if !expected.matches(&current) {
+            return Err(Error::CredentialsChanged);
+        }
+    }
+
+    if let Some(ctx) = ctx {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+    }
+
+    let previous_generation = read_logout_generation(&path).await?;
+    // Advance the generation before unlinking so a crash cannot leave an
+    // absent file that looks unchanged to a pending login.
+    let generation = random_state()
+        .map_err(|e| Error::wrapped("failed to generate ChatGPT sign-out generation", e))?;
+    write_logout_generation(&path, &generation).await?;
+    seams::on_before_remove_credentials();
+    if let Some(ctx) = ctx {
+        if ctx.is_cancelled() {
+            // Go: errors.Join(ctx.Err(), writeLogoutGeneration(rollback)) —
+            // Join skips the nil (successful) rollback.
+            let mut causes = vec![Error::Cancelled];
+            if let Err(r) = write_logout_generation(&path, &previous_generation).await {
+                causes.push(r);
+            }
+            return Err(Error::join(causes));
+        }
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => {
+            let rollback = write_logout_generation(&path, &previous_generation).await;
+            let removal = Error::wrapped(
+                "failed to remove ChatGPT credentials",
+                Error::Message(e.to_string()),
+            );
+            Err(match rollback {
+                Ok(()) => removal,
+                Err(r) => Error::join(vec![removal, r]),
+            })
+        }
+    }
+}
+
+/// Go `readLogoutGeneration`.
+pub(crate) async fn read_logout_generation(path: &Path) -> Result<String, Error> {
+    let gen_path = generation_path(path);
+    match std::fs::read(&gen_path) {
+        Ok(data) => Ok(String::from_utf8_lossy(&data).into_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(Error::wrapped(
+            "failed to read ChatGPT sign-out generation",
+            Error::Message(e.to_string()),
+        )),
+    }
+}
+
+/// Go `writeLogoutGeneration`.
+pub(crate) async fn write_logout_generation(path: &Path, generation: &str) -> Result<(), Error> {
+    let gen_path = generation_path(path);
+    ruagent_support::atomicfile::write(&gen_path, generation.as_bytes(), 0o600).map_err(|e| {
+        Error::wrapped(
+            "failed to store ChatGPT sign-out generation",
+            Error::Message(e.to_string()),
+        )
+    })
+}
+
+fn generation_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".logout-generation");
+    PathBuf::from(os)
+}
+
+/// Go `saveIfUnchanged`: persists refreshed creds only if the credentials
+/// file on disk still exists and matches `before_raw`. This prevents an
+/// in-flight refresh in one process from resurrecting a file removed by
+/// another process's /logout or clobbering a newly committed login.
+pub(crate) async fn save_if_unchanged(
+    ctx: &Context,
+    before_raw: &[u8],
+    refreshed: &Credentials,
+) -> Result<(), Error> {
+    let path = credentials_path().ok_or(Error::CredentialsStorageUnavailable)?;
+    let _lock: StoreFileLock = acquire_store_file_lock(ctx, &path).await?;
+
+    let current_raw = match std::fs::read(&path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(Error::wrapped(
+                "failed to verify ChatGPT credentials before saving refresh",
+                Error::Message(e.to_string()),
+            ))
+        }
+    };
+    if current_raw != before_raw {
+        return Ok(());
+    }
+    let mut refreshed = refreshed.clone();
+    if refreshed.login_id.is_empty() {
+        refreshed.login_id = digest_bytes(before_raw);
+    }
+    save(&refreshed).await
+}
+
+/// Go `randomState`: 32 bytes of OS randomness, hex-encoded (Go uses
+/// crypto/rand; Rust uses the OS RNG via `rand::rngs::OsRng`).
+pub(crate) fn random_state() -> Result<String, Error> {
+    use rand::RngCore;
+    let mut raw = [0u8; 32];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut raw)
+        .map_err(|e| Error::wrapped("failed to generate state", Error::Message(e.to_string())))?;
+    Ok(hex::encode(raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_matches_rules() {
+        // Go TestRefreshedLoginGenerationAllowsPreviouslyUnknownIdentity.
+        let initial = CredentialsFingerprint {
+            exists: true,
+            valid: true,
+            login_id: "login".into(),
+            digest: "old".into(),
+            ..Default::default()
+        };
+        for current in [
+            CredentialsFingerprint {
+                exists: true,
+                valid: true,
+                login_id: "login".into(),
+                digest: "refreshed".into(),
+                ..Default::default()
+            },
+            CredentialsFingerprint {
+                exists: true,
+                valid: true,
+                login_id: "login".into(),
+                digest: "enriched".into(),
+                email: "alice@example.com".into(),
+                account_id: "account".into(),
+                ..Default::default()
+            },
+        ] {
+            assert!(initial.matches(&current));
+            assert!(login_base_compatible(&initial, &current));
+        }
+
+        // Unreadable fingerprint never matches another fingerprint.
+        let unreadable = CredentialsFingerprint {
+            exists: true,
+            unreadable: true,
+            ..Default::default()
+        };
+        assert!(!unreadable.matches(&unreadable));
+    }
+
+    #[test]
+    fn credentials_expired_rules() {
+        // Go TestCredentialsExpired.
+        assert!(
+            !Credentials::default().expired(),
+            "unknown expiry is not treated as expired"
+        );
+        assert!(!Credentials {
+            expires_at: Some(Utc::now() + Duration::hours(1)),
+            ..Default::default()
+        }
+        .expired());
+        assert!(
+            Credentials {
+                expires_at: Some(Utc::now() + Duration::minutes(1)),
+                ..Default::default()
+            }
+            .expired(),
+            "tokens about to expire refresh early"
+        );
+        assert!(Credentials {
+            expires_at: Some(Utc::now() - Duration::hours(1)),
+            ..Default::default()
+        }
+        .expired());
+    }
+
+    #[test]
+    fn credentials_json_round_trip() {
+        // RFC3339 wire format + omitzero semantics (Go `omitzero`).
+        let creds = Credentials {
+            access_token: "tok".into(),
+            expires_at: Some(
+                DateTime::parse_from_rfc3339("2026-12-25T10:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            ),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&creds).unwrap();
+        assert!(
+            json.contains("\"expires_at\":\"2026-12-25T10:00:00Z\""),
+            "{json}"
+        );
+        assert!(!json.contains("refresh_token"), "{json}");
+        let back: Credentials = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, creds);
+
+        // Zero timestamps stay absent.
+        let bare = serde_json::to_string(&Credentials {
+            access_token: "t".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(bare, r#"{"access_token":"t"}"#);
+    }
+}

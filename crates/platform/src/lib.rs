@@ -9,6 +9,7 @@
 pub mod attachment;
 pub mod cache;
 pub mod catalog;
+pub mod chatgpt;
 
 /// Crate-wide lock serializing tests that mutate process-global state
 /// (`paths` config/data/cache dir overrides, env vars). Every such test in
