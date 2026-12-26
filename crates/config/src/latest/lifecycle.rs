@@ -93,6 +93,7 @@ mod tests {
     use super::*;
     use super::super::types::LifecycleConfig;
     use crate::latest::Duration;
+    use crate::latest::Toolset;
 
     /// Port of Go TestEffectiveCallTimeout (all 4 assertions). The "nil
     /// config" row maps to `None` (Rust has no nil receivers).
@@ -124,5 +125,107 @@ mod tests {
             GoDuration::from_secs(45),
             "an explicit value is returned as-is"
         );
+    }
+
+    /// Go `parseToolset` (lifecycle_test.go): YAML through the validating
+    /// Toolset path. A: Go validates inside `yaml.Unmarshal`; Rust validates
+    /// after parse, so the helper merges both steps.
+    fn parse_toolset(input: &str) -> Result<Toolset, String> {
+        let ts: Toolset = serde_yaml::from_str(input).map_err(|e| e.to_string())?;
+        ts.validate()?;
+        Ok(ts)
+    }
+
+    /// Port of Go `TestLifecycleConfig_DefaultsAreNil` (lifecycle_test.go).
+    #[test]
+    fn lifecycle_config_defaults_are_nil() {
+        let ts = parse_toolset("type: mcp\ncommand: gopls\n").unwrap();
+        assert!(ts.lifecycle.is_none());
+    }
+
+    /// Port of Go `TestLifecycleConfig_RoundTrips` (lifecycle_test.go).
+    #[test]
+    fn lifecycle_config_round_trips() {
+        let input = "
+type: mcp
+command: gopls
+lifecycle:
+  profile: resilient
+  required: true
+  startup_timeout: 30s
+  call_timeout: 60s
+  restart: on_failure
+  max_restarts: 5
+  backoff:
+    initial: 1s
+    max: 32s
+    multiplier: 2
+    jitter: 0.2
+";
+        let ts = parse_toolset(input).unwrap();
+        let l = ts.lifecycle.as_ref().unwrap();
+        assert_eq!(l.profile, LIFECYCLE_PROFILE_RESILIENT);
+        assert!(LifecycleConfig::is_required(ts.lifecycle.as_ref()));
+        assert_eq!(l.startup_timeout.nanos(), GoDuration::from_secs(30).nanos());
+        assert_eq!(l.call_timeout.nanos(), GoDuration::from_secs(60).nanos());
+        assert_eq!(l.restart, "on_failure");
+        assert_eq!(l.max_restarts, 5);
+        let b = l.backoff.as_ref().unwrap();
+        assert_eq!(b.initial.nanos(), GoDuration::from_secs(1).nanos());
+        assert_eq!(b.max.nanos(), GoDuration::from_secs(32).nanos());
+        assert!((b.multiplier - 2.0).abs() < 1e-9, "{}", b.multiplier);
+        assert!((b.jitter - 0.2).abs() < 1e-9, "{}", b.jitter);
+    }
+
+    /// Port of Go `TestLifecycleConfig_ProfileDefaults` (lifecycle_test.go).
+    /// The Go `""` row is a nil receiver; Rust maps it to `None`.
+    #[test]
+    fn lifecycle_config_profile_defaults() {
+        for (profile, want) in [
+            (LIFECYCLE_PROFILE_STRICT, true),
+            (LIFECYCLE_PROFILE_RESILIENT, false),
+            (LIFECYCLE_PROFILE_BEST_EFFORT, false),
+            ("", false), // empty profile defaults to resilient
+        ] {
+            let l = LifecycleConfig { profile: profile.into(), ..Default::default() };
+            assert_eq!(LifecycleConfig::is_required(Some(&l)), want, "profile={profile:?}");
+        }
+        assert!(!LifecycleConfig::is_required(None), "nil config is not required");
+    }
+
+    /// Port of Go `TestLifecycleConfig_ExplicitRequiredOverridesProfile`
+    /// (lifecycle_test.go).
+    #[test]
+    fn lifecycle_config_explicit_required_overrides_profile() {
+        let l = LifecycleConfig { profile: LIFECYCLE_PROFILE_STRICT.into(), required: Some(false), ..Default::default() };
+        assert!(!LifecycleConfig::is_required(Some(&l)));
+    }
+
+    /// Port of Go `TestLifecycleConfig_RejectsBadProfile` (lifecycle_test.go).
+    #[test]
+    fn lifecycle_config_rejects_bad_profile() {
+        let err = parse_toolset("type: mcp\ncommand: gopls\nlifecycle:\n  profile: nope\n").unwrap_err();
+        assert!(err.contains("profile"), "{err}");
+    }
+
+    /// Port of Go `TestLifecycleConfig_RejectsBadRestart` (lifecycle_test.go).
+    #[test]
+    fn lifecycle_config_rejects_bad_restart() {
+        let err = parse_toolset("type: mcp\ncommand: gopls\nlifecycle:\n  restart: maybe\n").unwrap_err();
+        assert!(err.contains("restart"), "{err}");
+    }
+
+    /// Port of Go `TestLifecycleConfig_RejectsBadJitter` (lifecycle_test.go).
+    #[test]
+    fn lifecycle_config_rejects_bad_jitter() {
+        let err = parse_toolset("type: mcp\ncommand: gopls\nlifecycle:\n  backoff:\n    jitter: 2\n").unwrap_err();
+        assert!(err.contains("jitter"), "{err}");
+    }
+
+    /// Port of Go `TestLifecycleConfig_RejectsOnNonMcpLsp` (lifecycle_test.go).
+    #[test]
+    fn lifecycle_config_rejects_on_non_mcp_lsp() {
+        let err = parse_toolset("type: shell\nlifecycle:\n  profile: strict\n").unwrap_err();
+        assert!(err.contains("lifecycle"), "{err}");
     }
 }
