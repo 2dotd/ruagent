@@ -267,4 +267,142 @@ mod tests {
             DEFAULT_FILE_LOCK_MODE != StoreFileLockMode::SingleProcessNoop
         );
     }
+
+    /// Go `lockHelperPathEnv`: when set, this test re-execs the test binary
+    /// and the child holds the credentials lock on the given path instead
+    /// of running the cross-process scenario.
+    const LOCK_HELPER_PATH_ENV: &str = "RUAGENT_TEST_CREDENTIAL_LOCK_PATH";
+
+    /// Go `TestCredentialFileLockAcrossProcesses` (lock_process_test.go):
+    /// a second process holds the credentials file lock while this process
+    /// attempts `saveIfUnchanged`. Cancellation (via the contention hook)
+    /// and a short deadline both abort the wait without touching the file;
+    /// once the helper releases, the CAS persists.
+    #[tokio::test]
+    async fn credential_file_lock_across_processes() {
+        use std::sync::Arc;
+
+        use super::super::error::is_cancelled;
+        use super::super::store::{self, save_if_unchanged, Credentials};
+        use super::super::test_support::{os_file_lock_available, timeout_context, TempCreds};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        if !os_file_lock_available() {
+            // Go: skip unless defaultFileLockMode == storeFileLockOS.
+            return;
+        }
+
+        // Helper mode (Go's `os.Getenv(lockHelperPathEnv) != ""` branch):
+        // hold the lock, announce it, and block until the parent closes
+        // stdin (Go: io.Copy(io.Discard, os.Stdin)).
+        if let Ok(helper_path) = std::env::var(LOCK_HELPER_PATH_ENV) {
+            if !helper_path.is_empty() {
+                let _held = acquire_store_file_lock(&Context::background(), std::path::Path::new(&helper_path))
+                    .await
+                    .expect("helper acquires lock");
+                // --nocapture is required on the child invocation: libtest
+                // captures println! into the test-output pipe by default.
+                println!("locked");
+                let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+                return;
+            }
+        }
+
+        let creds = TempCreds::new().await;
+        creds
+            .write(&Credentials {
+                access_token: "before".into(),
+                ..Default::default()
+            })
+            .await;
+        let before = std::fs::read(&creds.path).expect("read before");
+
+        // Re-exec this test binary as the lock-holding helper (Go's
+        // os.Executable + -test.run). --nocapture keeps the handshake line
+        // off libtest's capture pipe.
+        let executable = std::env::current_exe().expect("test executable");
+        let mut child = tokio::process::Command::new(executable)
+            .arg("credential_file_lock_across_processes")
+            .arg("--nocapture")
+            .env(LOCK_HELPER_PATH_ENV, creds.path.as_os_str())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn helper");
+
+        // libtest writes a leading "\nrunning 1 test\n" to the child's
+        // stdout before the test body runs (Go's test binary prints
+        // nothing), so scan for the handshake line; EOF means the helper
+        // never announced (skipped or failed).
+        let mut stdout = BufReader::new(child.stdout.take().expect("stdout pipe"));
+        let mut locked = false;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = tokio::time::timeout(Duration::from_secs(15), stdout.read_line(&mut line))
+                .await
+                .expect("helper stdout activity within 15s")
+                .expect("read helper stdout");
+            if read == 0 {
+                break;
+            }
+            if line == "locked\n" {
+                locked = true;
+                break;
+            }
+        }
+        assert!(
+            locked,
+            "helper never announced \"locked\" (skipped or failed)"
+        );
+
+        let next = Credentials {
+            access_token: "after".into(),
+            ..Default::default()
+        };
+
+        // Contended CAS with cancel-on-contend (Go's
+        // onFileLockContended = stop): the context cancels on the first
+        // contention notification instead of waiting out the 5s budget.
+        let ctx = Context::background();
+        let cancel_token = ctx.cancel.clone();
+        let hook_restore = seams::set_on_file_lock_contended(Arc::new(move || {
+            cancel_token.cancel();
+        }));
+        let err = save_if_unchanged(&ctx, &before, &next)
+            .await
+            .expect_err("contended save must abort on cancellation");
+        hook_restore(); // Go: onFileLockContended = nil
+        assert!(is_cancelled(&err), "{err}");
+
+        // Deadline variant (Go context.WithTimeout 100ms → DeadlineExceeded;
+        // Rust Contexts model deadlines as cancellation, so the assertion
+        // is the same cancelled sentinel either way).
+        let deadline_ctx = timeout_context(Duration::from_millis(100));
+        let err = save_if_unchanged(&deadline_ctx, &before, &next)
+            .await
+            .expect_err("contended save must abort on deadline");
+        assert!(is_cancelled(&err), "{err}");
+
+        // The file is untouched while the helper holds the lock.
+        let stored = std::fs::read(&creds.path).expect("read stored");
+        assert_eq!(stored, before, "contended saves must not write");
+
+        // Release the helper: closing stdin ends its drain, it exits, and
+        // the lock releases with the process.
+        drop(child.stdin.take());
+        let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
+            .await
+            .expect("helper exits after stdin close")
+            .expect("helper wait");
+        assert!(status.success(), "helper test run failed: {status}");
+
+        save_if_unchanged(&Context::background(), &before, &next)
+            .await
+            .expect("save succeeds once the helper releases the lock");
+        let stored = store::load().await.expect("load");
+        assert_eq!(stored.access_token, "after");
+    }
 }

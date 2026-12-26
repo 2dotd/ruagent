@@ -15,7 +15,7 @@ module.
 | `pkg/upstream` (`headers.go`) | `upstream` | done |
 | `pkg/attachment` (`attachment.go`, `redact.go`) | `attachment` | done |
 | `pkg/promptattach` (`promptattach.go`) | `promptattach` | done; Go stdlib `mime` parse/format hand-ported in `mediatype.rs` |
-| `pkg/chatgpt` (`chatgpt.go`, `token.go`, `login.go`, `lock*.go`) | `chatgpt` | production ported; login tests done, `chatgpt_test.go` tests in progress — see `docs/port/platform-chatgpt.md` |
+| `pkg/chatgpt` (`chatgpt.go`, `token.go`, `login.go`, `lock*.go`) | `chatgpt` | done — production + all test files ported (`login_test.go` 23/23, `chatgpt_test.go` 25/25, `lock_process_test.go` 1/1); ledger below |
 | `pkg/hubauth` | pending | |
 | `pkg/telemetry` | pending | |
 | `pkg/desktop` | pending | |
@@ -34,7 +34,7 @@ module.
 | `attachment` | 20 | All 13 Go test funcs 1:1 with every table subcase kept — `decide_test.go` (2): TestDecide (8 cases) → `decide`, TestDecideExplicitTextIgnoresBinaryMIMECapabilities (4 MIMEs) → `decide_explicit_text_ignores_binary_mime_capabilities`; `envelope_test.go` (8): → `txt_envelope_body_cannot_close_the_envelope`, `txt_envelope_no_delimiter_survives_in_the_body` (14 variants), `txt_envelope_nested_delimiters_leave_no_residue`, `txt_envelope_unrelated_markup_is_preserved` (6 fragments), `txt_envelope_prefix_extending_tag_is_defused`, `txt_envelope_shape`, `txt_envelope_distinct_documents_get_distinct_tags`, `txt_envelope_empty_body`; `redact_test.go` (3): TestRedactPayloads (6 cases + invalid) → `redact_payloads`, TestRedactRequest → `redact_request`, TestRedactPayloadsRegistered (8 cases) → `redact_payloads_registered`. Plus 7 edge tests: `slugify_cases`, `defuse_delimiters_scope_and_stability`, `redact_envelope_cases`, `redact_string_data_uri_cases`, `mentions_and_redacts_arguments`, `redact_payloads_decodes_first_value_only`, `with_plain_text_marks_context_only`. JSON assertions compare parsed `Value`s (testify `JSONEq` semantics); the two tests that MUTATE the global redaction registry hold `crate::test_lock` |
 | `promptattach` | 6 | All 3 Go `promptattach_test.go` test funcs 1:1 with every table subcase kept — TestDecodeDataURI (9 cases) → `decode_data_uri_cases`; TestDecodeDataURIRejects (9 cases; errors must never quote the URI) → `decode_data_uri_rejects`; TestDocumentErrorCategories (4 cases) → `document_error_categories`. Plus 3 tests pinning the hand-rolled `mime` port (Go stdlib owns mime's own tests; semantics verified against Go 1.24 directly via a probe): `parse_media_type_cases` (16 rows), `parse_media_type_rejects` (6 rows), `format_media_type_cases` (10 rows). No global state touched, so no `test_lock` needed |
 | `evaluator` | 4 | All 3 Go `evaluator/usage_test.go` tests 1:1 + 1 bonus (no Go test for `terminal.go`/`ProbabilitySumWithin`); full-name ledger below. `evaluator/provider`'s 52 Go tests are BLOCKED — production not ported |
-| `chatgpt` | 81 | Port of `pkg/chatgpt` (claims/store/token/lock/browser/error/login). Full-name ledger for `chatgpt_test.go` (25 funcs — ALL ported) below; `login_test.go` funcs are covered by the 35 `login::tests` (login.rs port) |
+| `chatgpt` | 82 | Port of `pkg/chatgpt` (claims/store/token/lock/browser/error/login). Full-name ledger for `chatgpt_test.go` (25 funcs — ALL ported) below; `login_test.go` funcs are covered by the 35 `login::tests` (login.rs port); `lock_process_test.go` covered by `lock::tests::credential_file_lock_across_processes` |
 
 ### Tests: `evaluator` ledger
 
@@ -145,6 +145,12 @@ save_with_file_lock_for_tests`.
 | `TestAccessToken_CallerCancelAfterExchangeStillPersistsRotatedRefreshToken` | `chatgpt::token::tests::access_token_caller_cancel_after_exchange_still_persists_rotated_refresh_token` (Go `onBeforePersistRefresh` hook cancels the caller ctx; Rust persists via `ctx.without_cancel()`) | ported (batch 4) |
 | `TestLogoutRestoresGenerationWhenRemovalFails` | `chatgpt::store::tests::logout_restores_generation_when_removal_fails` (non-empty directory at the credentials path makes unlink fail) | ported (batch 4) |
 | `TestRefreshedLoginGenerationAllowsPreviouslyUnknownIdentity` | `chatgpt::store::tests::fingerprint_matches_rules` | ported |
+
+`lock_process_test.go` (separate Go file, batch 5):
+
+| Go test | Rust test | Status |
+|---|---|---|
+| `TestCredentialFileLockAcrossProcesses` | `chatgpt::lock::tests::credential_file_lock_across_processes` (Go `os.Executable` + `-test.run` self-re-exec → `std::env::current_exe` + test-filter arg with `--nocapture` — libtest captures `println!` by default; Go's "locked" handshake line is scanned past libtest's `\nrunning 1 test` banner; Go `DOCKER_AGENT_TEST_CREDENTIAL_LOCK_PATH` → `RUAGENT_TEST_CREDENTIAL_LOCK_PATH`; Go `context.DeadlineExceeded` vs `context.Canceled` both map to Rust's cancelled sentinel) | ported (batch 5) |
 
 ## Deviations
 

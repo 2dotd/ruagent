@@ -21,9 +21,11 @@ Slice state: login slice complete (37 Rust tests for the 23 Go
 `login_test.go` funcs + all their subtests). The `chatgpt_test.go` slice is
 complete too — all 25 Go funcs ported by team D (qw-d2, batches 1–4) into
 the `store`/`token` test mods; the canonical per-test ledger lives in
-`docs/port/platform.md` (§ "Tests: `chatgpt` ledger"). Still unported from
-this package: `lock_process_test.go`
-(`TestCredentialFileLockAcrossProcesses`).
+`docs/port/platform.md` (§ "Tests: `chatgpt` ledger"). The last remaining
+piece, `lock_process_test.go`
+(`TestCredentialFileLockAcrossProcesses`), is ported as well (batch 5,
+`lock::tests::credential_file_lock_across_processes`) — the whole
+`pkg/chatgpt` package is now ported, production and tests.
 
 ## Dependencies
 
@@ -68,9 +70,11 @@ Rust (`chatgpt::login::tests`): 37 `#[test]`.
 The canonical 1:1 Go→Rust mapping (per-test status, port notes) lives in
 `docs/port/platform.md`, section "Tests: `chatgpt` ledger
 (`chatgpt_test.go`, 25 funcs)". Ported by team D (qw-d2) in 4 batches;
-Rust-side extras with no Go counterpart are listed there too. The only
-remaining unported test in this package is `lock_process_test.go`
-(`TestCredentialFileLockAcrossProcesses`).
+Rust-side extras with no Go counterpart are listed there too.
+`lock_process_test.go` (`TestCredentialFileLockAcrossProcesses`) is
+covered in batch 5 (`lock::tests::credential_file_lock_across_processes`)
+— also mapped in the platform.md ledger. Nothing in `pkg/chatgpt` remains
+unported.
 
 ## Verification
 
