@@ -3154,6 +3154,7 @@ dependencies = [
  "ruagent-runtime",
  "ruagent-support",
  "ruagent-tools",
+ "ruagent-tui",
  "serde",
  "serde_json",
  "tempfile",
