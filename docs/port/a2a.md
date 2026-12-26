@@ -7,8 +7,9 @@ Deps: core, runtime, teamloader, tools, platform, support, configload + rusqlite
 
 Landed so far: skeleton (`Cargo.toml`, `lib.rs`), module 1 (`error`, `types`, `jsonrpc`,
 `sse`, `seam`, `ctx`), support module `gourl`, module 2 (`a2astore`), module 3 (`pushsender`),
-module 4 (`approval`). Pending: `executor_wrapper`, `adapter`, `server` (commented out in
-`lib.rs` until written).
+module 4 (`approval`), module 5 (`executor_wrapper`), module 6 (`adapter`), module 7
+(`server` — first slice: `routable_addr`). Pending: rest of `server` (a2asrv handler,
+`corsMiddlewareConfig`, `bearerAuthMiddleware`).
 
 ## Go → Rust mapping
 
@@ -27,7 +28,7 @@ module 4 (`approval`). Pending: `executor_wrapper`, `adapter`, `server` (comment
 | `pkg/a2a/approval*.go` (`approval.go`, `approval_reply.go`, `approval_extension.go`) | `approval.rs` | done (registry, reply validation, extension metadata; hooks invoked by executor_wrapper/adapter when they land) |
 | `pkg/a2a/executor_wrapper.go` | `executor_wrapper` | pending |
 | `pkg/a2a/adapter*.go` | `adapter` | pending |
-| `pkg/a2a/server*.go` + a2asrv handler | `server` | pending |
+| `pkg/a2a/server*.go` + a2asrv handler | `server` | in progress — first slice: `routable_addr` (+ private `split_host_port` mirroring `net.SplitHostPort`); a2asrv handler, `corsMiddlewareConfig`, `bearerAuthMiddleware` pending |
 | testdata YAMLs | `crates/a2a/tests/testdata/*.yaml` | copied byte-identical (md5 verified) |
 
 ## Test ledger (gate rule: Go `func Test` + subcases → matching Rust tests)
@@ -212,6 +213,30 @@ Go subcases (5 + 3 + 4 + 2) kept in-table.
 
 Validation state: `cargo test -p ruagent-a2a` → **119 passed, 0 failed** (103 prior +
 16 adapter); `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
+
+### Module 7 — `server` (first slice: 10 Rust vs 1 Go func + 8 subcases; 2 extra edge cases)
+
+| Go (`pkg/a2a/server.go`) | Rust (`crates/a2a/src/server.rs`) |
+|---|---|
+| `routableAddr` `TestRoutableAddr` `[::]:8080` → `localhost:8080` | `tests::routable_addr_ipv6_wildcard` |
+| `TestRoutableAddr` `0.0.0.0:8080` → `localhost:8080` | `tests::routable_addr_ipv4_wildcard` |
+| `TestRoutableAddr` `:8080` → `localhost:8080` | `tests::routable_addr_empty_host` |
+| `TestRoutableAddr` `localhost:8080` unchanged | `tests::routable_addr_localhost_unchanged` |
+| `TestRoutableAddr` `127.0.0.1:8080` unchanged | `tests::routable_addr_loopback_unchanged` |
+| `TestRoutableAddr` `192.168.1.1:9090` unchanged | `tests::routable_addr_private_ip_unchanged` |
+| `TestRoutableAddr` `my-host:8080` unchanged | `tests::routable_addr_hostname_unchanged` |
+| `TestRoutableAddr` `not-a-host-port` unchanged (SplitHostPort error) | `tests::routable_addr_no_port_unchanged` |
+| — (no Go counterpart) | extra: `tests::routable_addr_empty_string` (`""` → `""`) |
+| — (no Go counterpart) | extra: `tests::routable_addr_ipv6_loopback_unchanged` (`[::1]:80` — bracketed but not wildcard) |
+
+Deviation: Go's `net.SplitHostPort` is re-implemented as a private `split_host_port`
+helper covering the documented shapes (`[ipv6]:port`, `host:port`, `:port`); missing port
+or extra unbracketed colons → `None` → address returned unchanged, same as Go's error path.
+`routable_addr`/`split_host_port` carry `#[allow(dead_code)]` until the a2asrv handler slice
+wires them (same pattern as `adapter.rs`, `a2astore/mod.rs`).
+
+Validation state: `cargo test -p ruagent-a2a` → **129 passed, 0 failed** (119 prior +
+10 server); `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
 
 ## Deviations
 

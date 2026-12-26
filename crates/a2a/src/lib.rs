@@ -31,9 +31,9 @@ pub mod gourl;
 pub mod jsonrpc;
 pub mod pushsender;
 pub mod seam;
+pub mod server;
 pub mod sse;
 pub mod types;
-// pub mod server; // lands with the a2asrv handler port
 
 pub use error::{A2aError, ErrorKind, Typed};
 pub use types::{Message, MessageRole, Part, PartContent, Task, TaskState, TaskStatus};
