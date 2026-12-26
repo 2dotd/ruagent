@@ -24,7 +24,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | acp-go-sdk `extensions.go` | `sdk::extensions` | done (13 tests) |
 | acp-go-sdk `agent_gen.go` (agent-side dispatch), `client_gen.go` (client side) | `sdk::agent`, `sdk::client` | done (9 + 2 tests) |
 | `agent.go`, `run.go`, `registry.go` | `agent`, `run`, `registry` | todo |
-| `authentication.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `list.go`, `replay.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tracing.go`, `usage.go` | one module per file, same names | todo |
+| `authentication.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `list.go`, `replay.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tracing.go` | one module per file, same names | todo |
 | `commands.go` (pure `supportedCommand`, `commandInput`, `availableCommands`, `parseSlashCommand` only) | `commands` | done (10 tests: 2 Go tests 1:1 + 8 edge) — `dispatchCommand`/session wiring pending |
 | `content.go` (pure resource-link helpers only) | `content` | done (5 tests) — `buildUserContent`/audio/prompt assembly pending |
 | `mcp.go` (pure validation helpers only) | `mcp` | done (9 tests) — MCP process/session lifecycle (`prepareClientMCP`, generations, toolset wiring) pending |
@@ -34,6 +34,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | `pathcase_caseinsensitive.go`, `pathcase_unix.go` | `pathcase` | done (2 tests) |
 | `resume.go` (pure `validateResumeWorkingDir` only) | `resume` | done (11 tests) — session/agent reconnect (`reconnectRegisteredSession`, `reserveReconnect`, `discardClientMCP`) pending |
 | `outcome.go` (pure prompt-outcome helper only) | `outcome` | done (15 tests) — `Prompt` wiring pending |
+| `usage.go` (usage accounting of the acp `Session`) | `usage` | done (7 tests) — `Session`/`Prompt` wiring pending |
 
 ## Patterns
 
@@ -548,17 +549,17 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | tracing_test.go | TestACPTraceEveryAgentBoundary | | pending |
 | tracing_test.go | TestACPTraceMCPSetupDoesNotAnnotateRequestSpan | | pending |
 | tracing_test.go | TestACPTraceNativeCompactDoesNotAnnotateBoundary | | pending |
-| usage_test.go | TestUsageAggregatesSessionsWithoutReplacingRootContext | | pending |
-| usage_test.go | TestUsageUnknownAndInvalidSnapshots | | pending |
-| usage_test.go | TestUsageRestoredLiveChildrenAndCompaction | | pending |
-| usage_test.go | TestUsageCommandUsesAggregateForTextAndUpdate | | pending |
+| usage_test.go | TestUsageAggregatesSessionsWithoutReplacingRootContext | `usage::usage_tests::record_usage_aggregates_children_without_replacing_root_context` | partial (tracker-level core ported as an addendum; `runAgent`/captureWriter wire half + nil-`Usage` event pending) |
+| usage_test.go | TestUsageUnknownAndInvalidSnapshots | `usage::usage_tests::unknown_and_invalid_snapshots` + `usage::usage_tests::record_cost_rejects_invalid_values` | partial (direct-`Session` half ported; fixture/wire half pending) |
+| usage_test.go | TestUsageRestoredLiveChildrenAndCompaction | `usage::usage_tests::restored_live_children_and_compaction` | ported |
+| usage_test.go | TestUsageCommandUsesAggregateForTextAndUpdate | | pending (`/usage` Prompt wiring) |
 | usage_test.go | TestUsageAccountingSurvivesCancellationAndSendFailure | | pending |
 | usage_test.go | TestUsageRealRuntimeDelegation | | pending |
 | usage_test.go | TestUsageBackgroundRuntimeRecordsWithoutClientIO | | pending |
-| usage_test.go | TestUsageConcurrentSnapshots | | pending |
-| usage_test.go | TestUsageCompactKeepsAccountingAfterError | | pending |
-| usage_test.go | TestUsageInvalidRootHistoryKeepsValidContributions | | pending |
-| usage_test.go | TestUsageEvaluatorSnapshotReplacesRatherThanAdds | | pending |
+| usage_test.go | TestUsageConcurrentSnapshots | `usage::usage_tests::concurrent_snapshots` | ported |
+| usage_test.go | TestUsageCompactKeepsAccountingAfterError | | pending (`/compact` Prompt wiring) |
+| usage_test.go | TestUsageInvalidRootHistoryKeepsValidContributions | `usage::usage_tests::invalid_root_history_keeps_valid_contributions` | ported |
+| usage_test.go | TestUsageEvaluatorSnapshotReplacesRatherThanAdds | | pending (`session.Evaluation` items deferred in the runtime port) |
 | workspace_test.go | TestSessionsOwnWorkspaceToolsets | | pending |
 | workspace_test.go | TestSessionWorkspaceFallbackAndResume | | pending |
 | workspace_test.go | TestSessionReloadsConfigWithoutChangingExistingTeam | | pending |
@@ -819,8 +820,58 @@ constructor fns (`StopReason::max_tokens()` etc.) vs Go's string constants;
 `ruagent-runtime` added to `crates/acp/Cargo.toml` (internal path dep, no new
 packages).
 
-pkg/acp totals so far: **62 tests** (`tool_name` 3 + `message_ids` 7 +
+### `src/usage.rs` — `pkg/acp/usage.go` — 7 tests (`usage_tests.rs`)
+
+The Go methods hang off `*Session` and assume callers hold `s.mu`; the port
+is a plain `UsageTracker` state machine (the future acp `Session` embeds it
+and serializes access), taking the runtime `Session` as a parameter where
+Go reads `s.sess` (`Option<&Session>` mirrors the `s.sess == nil` guard):
+
+| Go (usage.go) | Rust |
+| --- | --- |
+| `recordUsage` (10-36) | `record_usage` — per-session cost replacement, root-only context gauge, negative-length drop after the cost record |
+| `currentUsage` (39-51) | `current_usage` — refreshes root counters without a provider lookup; limit zeroed for non-gauge agents |
+| `initUsageCosts` (54-59) | `init_usage_costs` — seeds the root entry from `LocalRuntime::session_usage(sess, 0, 0.0)` |
+| `totalUsageCost` (61-67) | `total_usage_cost` — `min(f64::MAX, total + cost)` clamp |
+| `recordCost` (69-73) | `record_cost` — replaces the entry; drops NaN/±Inf/negative |
+| `retainUsage` (75-79) | `retain_usage` — token-usage event funnel |
+
+| Go (usage_test.go) | Rust test |
+| --- | --- |
+| `TestUsageRestoredLiveChildrenAndCompaction` (114) | `restored_live_children_and_compaction` |
+| `TestUsageConcurrentSnapshots` (305) | `concurrent_snapshots` |
+| `TestUsageInvalidRootHistoryKeepsValidContributions` (344) | `invalid_root_history_keeps_valid_contributions` |
+| `TestUsageAggregatesSessionsWithoutReplacingRootContext` (50), tracker core | `record_usage_aggregates_children_without_replacing_root_context` (addendum) |
+| `TestUsageUnknownAndInvalidSnapshots` (84), direct-`Session` half | `unknown_and_invalid_snapshots` |
+| `recordCost` invalid-value branches (via fixture events) | `record_cost_rejects_invalid_values` (addendum) |
+| `retainUsage` (no direct Go unit test) | `retain_usage_routes_token_events_only` (addendum) |
+
+Port notes: `runtime.SessionUsage` is `LocalRuntime::session_usage` (takes
+the compaction threshold explicitly; usage.go omits it → `0.0`). Pending
+with the agent/session layer: the `runAgent`/`fakeRuntime`/`captureWriter`
+wire halves of `TestUsageAggregatesSessions…`,
+`TestUsageUnknownAndInvalidSnapshots`, and
+`TestUsageAccountingSurvivesCancellationAndSendFailure`; the `Prompt`
+tests (`/usage`, `/compact`); `TestUsageRealRuntimeDelegation` and
+`TestUsageBackgroundRuntimeRecordsWithoutClientIO` (real runtime, sqlite
+store, background agent tool); `TestUsageEvaluatorSnapshotReplacesRatherThanAdds`
+(`session.Evaluation` items deferred in the runtime port). Deviations:
+Go's `event == nil` / `event.Usage == nil` guards are unrepresentable — a
+default-`Usage` event contributes cost `0.0` and (root sid) would zero the
+gauge instead of leaving it intact (the runtime never emits nil usage);
+Go's `usageCosts == nil` init check becomes `usage_costs.is_empty()`
+(the seed only enters through the value-rejecting `record_cost`, so a
+rejected seed leaves the map empty either way — observable state
+identical); `record_usage` on a non-`TokenUsage` event returns `None`
+(Go's typed parameter makes that uncallable); Go keeps `*session.Session`
+pointers shared between parent trees, so the compaction test mutates the
+live child in place through root's item list (`live_sub_session_mut`) and
+the cold-restore fixture clones the embedded subtrees
+(`sub_session_clone`) — Rust moves `Session` on attach. "Shared runtime
+events must not be mutated" is structural (`&Event` + clone).
+
+pkg/acp totals so far: **79 tests** (`tool_name` 3 + `message_ids` 7 +
 `pathcase` 2 + `filesystem` 10 + `content` 5 + `mcp` 9 + `resume` 11 +
-`outcome` 15), passing under
-`cargo test --offline -p ruagent-acp` (80 SDK + 62 `pkg/acp` = 142);
+`outcome` 15 + `commands` 10 + `usage` 7), passing under
+`cargo test --offline -p ruagent-acp` (80 SDK + 79 `pkg/acp` = 159);
 `cargo clippy --all-targets --no-deps -- -D warnings` clean.
