@@ -8,6 +8,7 @@
 //! frozen Rust trait does not have yet (skills toolset, MCP prompts,
 //! thinking levels, model catalog, …) are ledger PENDING #2 and absent here.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -70,6 +71,14 @@ pub(crate) struct MockRuntime {
     /// App.Start registers, so tests can drive the sink directly.
     background_handler: Mutex<Option<EventHandler>>,
     elicitation_handler: Mutex<Option<EventHandler>>,
+    /// Counts `EmitStartupInfo` calls. The Go mock is a no-op, but App
+    /// wiring (Start / reEmitStartupInfo) still invokes it; counting keeps
+    /// the re-emit path observable from tests.
+    startup_emits: AtomicUsize,
+    /// Go `backgroundSessionCaptureRuntime`: records the session handed to
+    /// `EmitStartupInfo` and holds each call until the release token fires,
+    /// so a concurrent `ReplaceSession` can be interleaved.
+    startup_capture: Option<(Arc<Mutex<Vec<SharedSession>>>, CancellationToken)>,
 }
 
 impl MockRuntime {
@@ -80,6 +89,8 @@ impl MockRuntime {
             behavior: Mutex::new(RunStreamBehavior::Closed),
             background_handler: Mutex::new(None),
             elicitation_handler: Mutex::new(None),
+            startup_emits: AtomicUsize::new(0),
+            startup_capture: None,
         }
     }
 
@@ -120,6 +131,20 @@ impl MockRuntime {
         (mock, captured)
     }
 
+    /// Go `backgroundSessionCaptureRuntime`: records the session handed to
+    /// `EmitStartupInfo` on each call and holds until `release` is
+    /// cancelled, so a concurrent `ReplaceSession` can be interleaved.
+    pub fn background_session_capture(
+        release: CancellationToken,
+    ) -> (Self, Arc<Mutex<Vec<SharedSession>>>) {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mock = Self {
+            startup_capture: Some((Arc::clone(&captured), release)),
+            ..Self::new()
+        };
+        (mock, captured)
+    }
+
     /// Go `elicitationRequestMockRuntime`'s recorded resumes.
     pub(crate) fn resumed_calls(&self) -> Vec<(ElicitationAction, String)> {
         self.resumed.lock().expect("resumed lock poisoned").clone()
@@ -132,6 +157,12 @@ impl MockRuntime {
             .lock()
             .expect("background handler lock poisoned")
             .clone()
+    }
+
+    /// Count of `EmitStartupInfo` calls (Go's mock is a no-op emitter;
+    /// tests observe the re-emit wiring through this counter).
+    pub(crate) fn startup_emit_count(&self) -> usize {
+        self.startup_emits.load(Ordering::SeqCst)
     }
 
     /// Go `elicitationRequestMockRuntime.handler`: the elicitation-sink
@@ -167,7 +198,28 @@ impl Runtime for MockRuntime {
     async fn restart_toolset(&self, _ctx: &Context, _name: &str) -> Result<()> {
         Ok(())
     }
-    async fn emit_startup_info(&self, _ctx: &Context, _sess: &SharedSession, _events: &EventSink) {
+    // Go `mockRuntime`: `SetAgentModel` returns nil; `SupportsModelSwitching`
+    // returns false (the trait default matches, spelled out for 1:1).
+    fn set_agent_model(&self, _ctx: &Context, _agent_name: &str, _model_ref: &str) -> Result<()> {
+        Ok(())
+    }
+    fn supports_model_switching(&self) -> bool {
+        false
+    }
+    async fn emit_startup_info(&self, ctx: &Context, sess: &SharedSession, _events: &EventSink) {
+        // Go's mock emits nothing; the counter keeps the call observable.
+        self.startup_emits.fetch_add(1, Ordering::SeqCst);
+        if let Some((captures, release)) = &self.startup_capture {
+            // Go: r.started <- sess; <-r.release
+            captures
+                .lock()
+                .expect("startup capture lock poisoned")
+                .push(Arc::clone(sess));
+            let _ = tokio::select! {
+                _ = release.cancelled() => {}
+                _ = ctx.cancelled() => {}
+            };
+        }
     }
     fn emit_agent_info(&self, _ctx: &Context, _events: &EventSink) {}
     fn reset_startup_info(&self) {}

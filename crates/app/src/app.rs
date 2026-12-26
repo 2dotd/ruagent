@@ -18,17 +18,19 @@ use std::time::{Duration, Instant};
 
 use ruagent_core::context::Context;
 use ruagent_core::Result;
+use ruagent_hooks::builtins::SnapshotController;
 use ruagent_runtime::runtime::loop_steps::{
     TURN_END_REASON_CANCELED, TURN_END_REASON_ERROR, TURN_END_REASON_NORMAL,
 };
-use ruagent_runtime::runtime::{ElicitationAction, Event, EventSink, Runtime};
-use ruagent_runtime::session::{Message, SharedSession};
+use ruagent_runtime::runtime::{ElicitationAction, Event, EventSink, PermissionsInfo, Runtime};
+use ruagent_runtime::session::{Message, Session, SharedSession};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::bus;
 use crate::eventmerge;
 use crate::stream_guard::{StreamGuard, StreamGuardHandle};
+use crate::undo::{snapshot_result, SharedSnapshotController, UndoSnapshotResult, ERR_NOTHING_TO_UNDO};
 use crate::subscriber::{
     wait_for_shutdown, BestEffortBuffer, EventQueue, EventSubscriber, SubscribeOptions,
     SubscriberRegistry, SUBSCRIBER_BUFFER_SIZE, TICK,
@@ -86,6 +88,23 @@ impl<T> Channel<T> {
     /// Go `ch <- v` under `select { ...; case <-ctx.Done(); case
     /// <-a.eventsDone: }`: blocks until the item fits or a stop fires first
     /// (sender gives up).
+    /// Go `select { case a.events <- v: default: }` — never blocks: drops
+    /// the item when the buffer is full or a stop already fired. Used by
+    /// `pump_to_events` (Go's non-blocking send), unlike [`Channel::send`]
+    /// which blocks like Go's plain `ch <- v`.
+    fn try_send(&self, item: T, stops: &[&CancellationToken]) -> bool {
+        let mut q = self.mu.lock().expect("channel mutex poisoned");
+        if stops.iter().any(|s| s.is_cancelled()) {
+            return false;
+        }
+        if self.closed.load(Ordering::SeqCst) || q.len() >= self.capacity {
+            return false;
+        }
+        q.push_back(item);
+        self.cv.notify_all();
+        true
+    }
+
     fn send(&self, item: T, stops: &[&CancellationToken]) -> bool {
         let mut q = self.mu.lock().expect("channel mutex poisoned");
         loop {
@@ -184,10 +203,18 @@ pub struct App {
     /// held for the duration of every direct RunStream call (#3590).
     stream_guard: Option<Arc<dyn StreamGuard>>,
     /// Go `cancel`: the in-flight run's cancellation, kept so Stop /
-    /// ReplaceSession can cancel it. Consumed by those slices (ledger
-    /// PENDING), hence the allow.
-    #[allow(dead_code)]
+    /// NewSession / ReplaceSession can cancel it. Consumed (take + cancel)
+    /// by `new_session`/`replace_session`; Stop lands with a later slice.
     run_cancel: Mutex<Option<CancellationToken>>,
+    /// Go `ctx func() context.Context`: New stores
+    /// `WithoutCancel(ctx)`; `new_session` re-emits startup info through
+    /// the provider (ledger DEVIATIONS: the ctx is stored, `without_cancel`
+    /// is derived at each use).
+    base_ctx: Context,
+    /// Go `snapshotController` (set via `WithSnapshotController`): drives
+    /// /undo, /snapshots, /reset; None for runtimes that don't capture
+    /// snapshots.
+    snapshot_controller: Option<SharedSnapshotController>,
     start_once: Once,
     /// Go `subsMu` + `subs`.
     pub(crate) registry: Arc<SubscriberRegistry>,
@@ -195,8 +222,8 @@ pub struct App {
     fanout_started: AtomicBool,
 }
 
-/// Option for creating a new App (Go `Opt`). The snapshot-controller and
-/// title-generator options land with their slices (ledger).
+/// Option for creating a new App (Go `Opt`). The title-generator option
+/// lands with the title slice (ledger).
 pub enum Opt {
     /// Go `WithFirstMessage`.
     FirstMessage(String),
@@ -210,6 +237,8 @@ pub enum Opt {
     ReadOnly,
     /// Go `WithStreamGuard`.
     StreamGuard(Arc<dyn StreamGuard>),
+    /// Go `WithSnapshotController`.
+    SnapshotController(Arc<dyn SnapshotController>),
 }
 
 impl Opt {
@@ -228,6 +257,12 @@ impl Opt {
     /// Go `WithStreamGuard`.
     pub fn stream_guard(guard: Arc<dyn StreamGuard>) -> Self {
         Opt::StreamGuard(guard)
+    }
+    /// Go `WithSnapshotController`: pass the same controller to the runtime
+    /// (Go `runtime.WithAutoInjector`) so the instance that captures the
+    /// checkpoints is the one the TUI commands drive.
+    pub fn snapshot_controller(controller: Arc<dyn SnapshotController>) -> Self {
+        Opt::SnapshotController(controller)
     }
 
     fn apply(self, app: &mut App) {
@@ -248,6 +283,7 @@ impl Opt {
             Opt::QueuedMessages(msgs) => app.queued_messages = msgs,
             Opt::ReadOnly => app.read_only = true,
             Opt::StreamGuard(guard) => app.stream_guard = Some(guard),
+            Opt::SnapshotController(controller) => app.snapshot_controller = Some(controller),
         }
     }
 }
@@ -257,7 +293,7 @@ impl App {
     /// `eventsCtx` from it, but a Go child context is not cancelled by its
     /// parent, so the Rust bus stop token stays independent (ledger).
     pub fn new(
-        _ctx: &Context,
+        ctx: &Context,
         runtime: Arc<dyn Runtime>,
         session: SharedSession,
         opts: impl IntoIterator<Item = Opt>,
@@ -277,6 +313,8 @@ impl App {
             event_generation: Arc::new(AtomicU64::new(0)),
             stream_guard: None,
             run_cancel: Mutex::new(None),
+            base_ctx: ctx.without_cancel(),
+            snapshot_controller: None,
             start_once: Once::new(),
             registry: Arc::new(SubscriberRegistry::default()),
             fanout_started: AtomicBool::new(false),
@@ -560,14 +598,22 @@ impl App {
     }
 
     /// Go `ReplaceSession`: replaces the current session (used when loading
-    /// a past session). Retires the old conversation's deliveries and clears
-    /// the pending first message so it is not re-sent on re-init.
-    ///
-    /// Go also cancels the in-flight run (`a.cancel`), applies stored model
-    /// overrides and re-emits startup info; those surfaces are not ported yet
-    /// (ledger PENDING), so those steps are skipped.
-    pub fn replace_session(&self, _ctx: &Context, session: SharedSession) {
+    /// a past session). Retires the old conversation's deliveries, cancels
+    /// the in-flight run and clears the pending first message so it is not
+    /// re-sent on re-init, applies stored model overrides, then re-emits
+    /// startup info so the sidebar shows agent/tools info for the new
+    /// session.
+    pub fn replace_session(&self, ctx: &Context, session: SharedSession) {
         self.retire_events();
+        if let Some(cancel) = self
+            .run_cancel
+            .lock()
+            .expect("run cancel lock poisoned")
+            .take()
+        {
+            cancel.cancel();
+        }
+        let swapped = Arc::clone(&session);
         *self
             .session
             .write()
@@ -576,6 +622,287 @@ impl App {
             .first_message
             .lock()
             .expect("first message lock poisoned") = (None, String::new());
+        // Go: apply stored model overrides from the loaded session, then
+        // re-emit startup info through the caller's ctx (not a.ctx()):
+        // loading a session happens with the loader's context.
+        self.apply_session_model_overrides(ctx, &swapped);
+        self.re_emit_startup_info(ctx);
+    }
+
+    /// Go `applySessionModelOverrides`: applies any stored model overrides
+    /// from a loaded session. Sessions without overrides (or runtimes
+    /// without model switching) skip; per-agent failures log a warning
+    /// event but keep the session usable with default models.
+    fn apply_session_model_overrides(&self, ctx: &Context, sess: &SharedSession) {
+        let (overrides, _) = sess.read().expect("session lock poisoned").model_state_snapshot();
+        if overrides.is_empty() {
+            // Go: slog.Debug "No model overrides to apply from session".
+            return;
+        }
+        if !self.runtime.supports_model_switching() {
+            // Go: slog.Debug "Runtime does not support model switching,
+            // skipping overrides".
+            return;
+        }
+        for (agent_name, model_ref) in &overrides {
+            // Go: slog.Info on success; on failure slog.Warn +
+            // sendEvent(Warning) — the session can still be used with
+            // default models.
+            if let Err(err) = self.runtime.set_agent_model(ctx, agent_name, model_ref) {
+                self.send_event(
+                    ctx,
+                    Event::warning(
+                        &format!("Failed to apply model override for agent {agent_name:?}: {err}"),
+                        agent_name,
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Go `NewSession` (/new): retires the current conversation, cancels any
+    /// in-flight run, replaces the session with a fresh one that preserves
+    /// the user-controlled flags (tools-approved, safety policy + its
+    /// toggle-back memory, hidden tool results, working dir) and clears the
+    /// pending first message.
+    ///
+    /// DEVIATION (ledger): Go's `TestApp_NewSession_WithNilSession` builds
+    /// an App with `session: nil`; the Rust field is a non-nullable
+    /// `RwLock<SharedSession>`, so the nil path does not exist here.
+    pub fn new_session(&self) {
+        self.retire_events();
+        if let Some(cancel) = self
+            .run_cancel
+            .lock()
+            .expect("run cancel lock poisoned")
+            .take()
+        {
+            cancel.cancel();
+        }
+        // Preserve user-controlled session flags so they don't reset to
+        // default on /new. WithSafetyPolicy("") (Legacy) is a no-op, so a
+        // legacy session keeps relying on ToolsApproved alone; an explicit
+        // strict/balanced choice — which leaves ToolsApproved=false — must
+        // be carried over or /new silently falls back to legacy behavior.
+        let current = self.session();
+        let prior = current.read().expect("session lock poisoned");
+        let mut sess = Session::new()
+            .with_tools_approved(prior.is_tools_approved())
+            .with_safety_policy(prior.get_safety_policy())
+            .with_working_dir(prior.working_dir.clone());
+        // Go has no WithHideToolResults/WithPriorSafetyPolicy option; the
+        // fields are written before the session is published, matching Go's
+        // unshared-write comment.
+        sess.hide_tool_results = prior.hide_tool_results;
+        // Preserving the toggle memory keeps an autonomous escalation able
+        // to toggle back to its prior mode.
+        sess.prior_safety_policy = prior.prior_safety_policy;
+        drop(prior);
+        *self.session.write().expect("session lock poisoned") = sess.shared();
+        // Clear first message so it won't be re-sent on re-init.
+        *self
+            .first_message
+            .lock()
+            .expect("first message lock poisoned") = (None, String::new());
+        // Re-emit startup info so the sidebar shows agent/tools info in the
+        // new session. Go uses a.ctx() (WithoutCancel of the New ctx).
+        self.re_emit_startup_info(&self.base_ctx);
+    }
+
+    /// Go `reEmitStartupInfo`: resets and re-emits startup info (agent,
+    /// team, tools) through the events channel so the sidebar updates.
+    /// `pub(crate)`: `session_lifecycle_test.go` drives it directly as a
+    /// test entry point, as Go's in-package test does.
+    pub(crate) fn re_emit_startup_info(&self, ctx: &Context) {
+        let ctx = self.ensure_event_context(ctx);
+        self.runtime.reset_startup_info();
+        // Snapshot before handing off to the background goroutine so a
+        // later ReplaceSession cannot race with this read.
+        let sess = self.session();
+        let runtime = Arc::clone(&self.runtime);
+        let emit_ctx = ctx.clone();
+        self.pump_to_events(&ctx, move |sink| {
+            // Go's `EmitStartupInfo` is synchronous; the trait method is
+            // async, so the pump's emit thread drives it on a dedicated
+            // current-thread runtime (ledger DEVIATIONS).
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build startup-info runtime");
+            rt.block_on(runtime.emit_startup_info(&emit_ctx, &sess, &sink));
+        });
+    }
+
+    /// Go `pumpToEvents`: runs emit (which produces events into the supplied
+    /// sink) in a background goroutine and forwards everything it emits to
+    /// the app's events channel, without blocking the caller.
+    ///
+    /// DEVIATIONS (ledger): Go's intermediate channel has capacity 10;
+    /// [`EventSink::channel`] is unbounded, so the seam has no bound. Go's
+    /// stamp is generation-only (no operation tag) — mirrored here with
+    /// `operation: 0`. The send is non-blocking (Go `select … default`):
+    /// events drop when the bus is full instead of waiting.
+    fn pump_to_events(&self, ctx: &Context, emit: impl FnOnce(EventSink) + Send + 'static) {
+        let bus = Arc::clone(&self.bus);
+        let event_generation = Arc::clone(&self.event_generation);
+        let stop_token = self.stop_token.clone();
+        let pump_ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("app-pump-events".into())
+            .spawn(move || {
+                let (sink, mut rx) = EventSink::channel();
+                std::thread::Builder::new()
+                    .name("app-pump-emit".into())
+                    .spawn(move || emit(sink))
+                    .expect("spawn pump emit thread");
+                // Go: for event := range ch (closes when emit returns and
+                // the sink drops).
+                while let Some(event) = rx.blocking_recv() {
+                    // Go: if ctx.Err() != nil { continue }
+                    if pump_ctx.cancel.is_cancelled() {
+                        continue;
+                    }
+                    let stamped = bus::Stamped {
+                        // Go: a.stampEvent stamps the generation only.
+                        generation: pump_ctx
+                            .value::<bus::Generation>()
+                            .map(|g| g.0)
+                            .unwrap_or_else(|| event_generation.load(Ordering::SeqCst)),
+                        operation: 0,
+                        event,
+                    };
+                    // Go: select { case a.events <- …: case <-ctx.Done():
+                    // case <-a.eventsDone: default: } — drop when full or
+                    // stopped, never block.
+                    let _ = bus.try_send(stamped, &[&pump_ctx.cancel, &stop_token]);
+                }
+            })
+            .expect("spawn pump thread");
+    }
+
+    // --- snapshots (Go pkg/app/undo.go) -----------------------------------
+    //
+    // DEVIATIONS (ledger): the hooks `SnapshotController` trait methods are
+    // async while Go's are synchronous, so the App-facing methods bridge
+    // with a dedicated current-thread runtime and stay synchronous. Go's
+    // `a.session == nil` guards have no Rust counterpart: the session field
+    // is non-nullable.
+
+    /// Go `SnapshotsEnabled`: reports whether automatic shadow-git snapshots
+    /// are active. A controller-capability question — it does not depend on
+    /// having an active session attached.
+    pub fn snapshots_enabled(&self) -> bool {
+        self.snapshot_controller
+            .as_ref()
+            .is_some_and(|controller| controller.enabled())
+    }
+
+    /// Go `UndoLastSnapshot`: restores the files captured in the most
+    /// recent snapshot checkpoint for the current session.
+    pub fn undo_last_snapshot(&self, ctx: &Context) -> anyhow::Result<UndoSnapshotResult> {
+        let Some(controller) = self.snapshot_controller.clone() else {
+            return Err(anyhow::anyhow!(ERR_NOTHING_TO_UNDO));
+        };
+        let sess = self.session();
+        let session_id = sess.read().expect("session lock poisoned").id.clone();
+        let cwd = self.snapshot_cwd(&sess);
+        let result = controller.undo_last(ctx, &session_id, &cwd);
+        Self::block_on_snapshot(result)
+    }
+
+    /// Go `ListSnapshots`: returns the file count of every snapshot captured
+    /// during the current session, oldest first. Empty when no snapshots
+    /// exist or no controller is configured.
+    pub fn list_snapshots(&self) -> Vec<usize> {
+        let Some(controller) = self.snapshot_controller.clone() else {
+            return Vec::new();
+        };
+        let sess = self.session();
+        let session_id = sess.read().expect("session lock poisoned").id.clone();
+        controller
+            .list(&session_id)
+            .into_iter()
+            .map(|info| info.files)
+            .collect()
+    }
+
+    /// Go `ResetSnapshot`: reverts every checkpoint past index `keep` so the
+    /// workspace returns to the state captured at that snapshot. `keep == 0`
+    /// resets to the original pre-agent state.
+    pub fn reset_snapshot(&self, ctx: &Context, keep: usize) -> anyhow::Result<UndoSnapshotResult> {
+        let Some(controller) = self.snapshot_controller.clone() else {
+            return Err(anyhow::anyhow!(ERR_NOTHING_TO_UNDO));
+        };
+        let sess = self.session();
+        let session_id = sess.read().expect("session lock poisoned").id.clone();
+        let cwd = self.snapshot_cwd(&sess);
+        let result = controller.reset(ctx, &session_id, &cwd, keep);
+        Self::block_on_snapshot(result)
+    }
+
+    /// Go `snapshotCwd`: sessions carry their own WorkingDir; when empty,
+    /// fall back to the process working directory so snapshot commands keep
+    /// working in setups that don't propagate one.
+    fn snapshot_cwd(&self, sess: &SharedSession) -> String {
+        let wd = sess.read().expect("session lock poisoned").working_dir.clone();
+        if !wd.is_empty() {
+            return wd;
+        }
+        std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Bridges an async snapshot-controller call into the synchronous App
+    /// surface (ledger DEVIATIONS).
+    fn block_on_snapshot(
+        result: impl std::future::Future<Output = anyhow::Result<(usize, bool)>>,
+    ) -> anyhow::Result<UndoSnapshotResult> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build snapshot runtime");
+        snapshot_result(rt.block_on(result))
+    }
+
+    // --- permissions (Go app.go PermissionsInfo / HasPermissions) ---------
+
+    /// Go `PermissionsInfo`: combined permissions info from team and
+    /// session. `None` when no permissions are configured at either level.
+    /// Session-level permissions are listed first (they take priority).
+    pub fn permissions_info(&self) -> Option<PermissionsInfo> {
+        // Go: team-level permissions from the runtime.
+        let team = self.runtime.permissions_info();
+        // Go: session-level permissions.
+        let perms = self
+            .session()
+            .read()
+            .expect("session lock poisoned")
+            .permissions
+            .clone();
+        let session = perms
+            .filter(|p| !p.allow.is_empty() || !p.ask.is_empty() || !p.deny.is_empty())
+            .map(|p| PermissionsInfo {
+                allow: p.allow,
+                ask: p.ask,
+                deny: p.deny,
+            });
+        match (team, session) {
+            (None, None) => None,
+            (Some(team), None) => Some(team),
+            (None, Some(session)) => Some(session),
+            (Some(team), Some(session)) => Some(PermissionsInfo {
+                allow: [session.allow, team.allow].concat(),
+                ask: [session.ask, team.ask].concat(),
+                deny: [session.deny, team.deny].concat(),
+            }),
+        }
+    }
+
+    /// Go `HasPermissions`: true if any permissions are configured (team or
+    /// session level).
+    pub fn has_permissions(&self) -> bool {
+        self.permissions_info().is_some()
     }
 
     /// Go `acquireStreamGuard`: locks the attached guard and returns the

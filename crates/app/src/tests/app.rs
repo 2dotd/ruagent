@@ -2,30 +2,46 @@
 //! (`TestApp_Start_ForwardsBackgroundEvents`,
 //! `TestApp_Start_ForwardsElicitationRequests`,
 //! `TestApp_SendEvent_DeliversElicitationWithoutDedupe`,
-//! `TestApp_ResumeElicitation_ForwardsID`) and
-//! `session_lifecycle_test.go`'s `TestAppRunKeepsWorkScopedToOriginalSession`.
+//! `TestApp_ResumeElicitation_ForwardsID`), the NewSession/snapshots
+//! slice (`TestApp_NewSession_PreservesSafetyPolicy`,
+//! `TestApp_NewSession_PreservesPriorSafetyPolicy`,
+//! `TestApp_UndoLastSnapshot*`,
+//! `TestApp_SnapshotsEnabled_DoesNotRequireSession`) plus edge cases (the
+//! NewSession re-emit wiring) and
+//! `session_lifecycle_test.go`'s `TestAppRunKeepsWorkScopedToOriginalSession`
+//! + `TestAppRunDropsCanceledWorkWaitingForStreamGuard`.
+//!
 //! Ledger: `docs/port/app.md`.
 //!
-//! Not ported from `session_lifecycle_test.go` (blocked, ledger PENDING):
-//! `TestAppBackgroundWorkSnapshotsSessionBeforeReplace`'s
-//! `reEmitStartupInfo`/`RunSkillFork` entry points (the trait lacks
-//! `RunSkillFork`; `ReplaceSession`'s startup re-emit is unported, so only
-//! the `Start` entry could run and its two-session assertion would fail),
-//! `TestAppRunDropsCanceledWorkWaitingForStreamGuard` (needs `NewSession`),
-//! and `TestGenerateTitleKeepsOriginalSession` (title flow, PENDING #3).
+//! Not ported (blocked, ledger PENDING):
+//! `TestAppBackgroundWorkSnapshotsSessionBeforeReplace`'s `RunSkillFork`
+//! entry (the trait lacks `RunSkillFork`),
+//! `TestGenerateTitleKeepsOriginalSession` (title flow, PENDING #3).
+//!
+//! Deviations (ledger): Go's `TestApp_NewSession_WithNilSession` builds an
+//! App with `session: nil`; the Rust session field is a non-nullable
+//! `RwLock<SharedSession>`, so the nil path does not exist and the test is
+//! skipped. Go's `stubSnapshotController` carries an `err` field no test
+//! exercises (error wrapping is covered by `undo.rs`'s unit tests); the
+//! Rust stub keeps `files`/`ok` only.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use ruagent_core::context::Context;
+use ruagent_hooks::builtins::{AutoInjector, SnapshotController, SnapshotInfo};
+use ruagent_hooks::config::Config;
 use ruagent_runtime::runtime::event::{AgentContext, Usage};
 use ruagent_runtime::runtime::{ElicitationAction, Event, Runtime};
-use ruagent_runtime::session::Message;
+use ruagent_runtime::session::{Message, SafetyPolicy, Session};
 use tokio_util::sync::CancellationToken;
 
 use crate::app::{App, Opt};
 use crate::mock::MockRuntime;
+use crate::stream_guard::StreamGuard;
 use crate::tests::support::{test_session, wait_until};
+use crate::undo::ERR_NOTHING_TO_UNDO;
 
 /// Go's `time.After(2 * time.Second)` bounds on the forwarded-event waits.
 const TWO_SECONDS: Duration = Duration::from_secs(2);
@@ -264,5 +280,419 @@ fn run_keeps_work_scoped_to_original_session() {
     // session.UserMessage("hello"))}
     run_keeps_work_scoped_case("RunWithMessage", |app, ctx| {
         app.run_with_message(ctx, Message::user("hello"))
+    });
+}
+
+// --- NewSession slice (Go app.go NewSession / app_test.go) ----------------
+
+/// Go `TestApp_NewSession_PreservesSafetyPolicy`: explicit strict/balanced
+/// modes leave ToolsApproved=false, so preserving them across /new matters
+/// or /new silently falls back to legacy behavior.
+#[test]
+fn new_session_preserves_safety_policy() {
+    for policy in [SafetyPolicy::Strict, SafetyPolicy::Balanced] {
+        let ctx = Context::background();
+        let rt = Arc::new(MockRuntime::new());
+        let runtime: Arc<dyn Runtime> = rt.clone();
+
+        let initial = Session::new().with_safety_policy(policy);
+        assert_eq!(initial.get_safety_policy(), policy);
+
+        let app = App::new(&ctx, runtime, initial.shared(), Vec::<Opt>::new());
+
+        app.new_session();
+
+        let sess = app.session();
+        let sess = sess.read().expect("session lock poisoned");
+        assert_eq!(
+            sess.get_safety_policy(),
+            policy,
+            "NewSession should preserve the safety policy"
+        );
+        assert!(
+            !sess.is_tools_approved(),
+            "non-autonomous modes must not grant blanket approval"
+        );
+    }
+}
+
+/// Go `TestApp_NewSession_PreservesPriorSafetyPolicy`: an autonomous
+/// escalation must keep its toggle-back destination across /new, or
+/// toggling yolo off afterwards drops to the legacy default instead of the
+/// mode the user escalated from.
+#[test]
+fn new_session_preserves_prior_safety_policy() {
+    let ctx = Context::background();
+    let rt = Arc::new(MockRuntime::new());
+    let runtime: Arc<dyn Runtime> = rt.clone();
+
+    let mut initial = Session::new().with_safety_policy(SafetyPolicy::Balanced);
+    initial.toggle_yolo(); // escalate: autonomous with prior=balanced
+    assert_eq!(initial.get_safety_policy(), SafetyPolicy::Autonomous);
+    assert_eq!(initial.prior_safety_policy, SafetyPolicy::Balanced);
+
+    let app = App::new(&ctx, runtime, initial.shared(), Vec::<Opt>::new());
+
+    app.new_session();
+
+    let sess = app.session();
+    {
+        let sess = sess.read().expect("session lock poisoned");
+        assert_eq!(
+            sess.get_safety_policy(),
+            SafetyPolicy::Autonomous,
+            "NewSession should preserve the escalated mode"
+        );
+        assert_eq!(
+            sess.prior_safety_policy,
+            SafetyPolicy::Balanced,
+            "NewSession should preserve the toggle-back memory"
+        );
+    }
+
+    // Go: the preserved memory must actually work — toggling off restores
+    // balanced.
+    sess.write()
+        .expect("session lock poisoned")
+        .toggle_yolo();
+    assert_eq!(
+        sess.read().expect("session lock poisoned").get_safety_policy(),
+        SafetyPolicy::Balanced
+    );
+}
+
+/// Go `reEmitStartupInfo` wiring: NewSession resets and re-emits startup
+/// info through the runtime. Go's mock emits nothing but the call still
+/// happens — observable through the mock's counter; the emit runs on the
+/// pump thread, hence the wait.
+#[test]
+fn new_session_reemits_startup_info() {
+    let ctx = Context::background();
+    let rt = Arc::new(MockRuntime::new());
+    let runtime: Arc<dyn Runtime> = rt.clone();
+    let app = App::new(&ctx, runtime, test_session(), Vec::<Opt>::new());
+
+    assert_eq!(rt.startup_emit_count(), 0);
+    app.new_session();
+    wait_until(
+        || rt.startup_emit_count() > 0,
+        "NewSession to re-emit startup info",
+    );
+}
+
+// --- snapshots slice (Go undo.go / app_test.go) ---------------------------
+
+/// Go `stubSnapshotController` (app_test.go): returns a fixed
+/// `(files, ok, err)` tuple. The `err` field is dropped (ledger
+/// DEVIATIONS — no Go test exercises it; error wrapping lives in
+/// `undo.rs`'s unit tests).
+struct StubSnapshotController {
+    enabled: bool,
+    files: usize,
+    ok: bool,
+}
+
+#[async_trait]
+impl SnapshotController for StubSnapshotController {
+    fn enabled(&self) -> bool {
+        self.enabled
+    }
+    async fn undo_last(
+        &self,
+        _ctx: &Context,
+        _session_id: &str,
+        _cwd: &str,
+    ) -> anyhow::Result<(usize, bool)> {
+        Ok((self.files, self.ok))
+    }
+    fn list(&self, _session_id: &str) -> Vec<SnapshotInfo> {
+        Vec::new()
+    }
+    async fn reset(
+        &self,
+        _ctx: &Context,
+        _session_id: &str,
+        _cwd: &str,
+        _keep: usize,
+    ) -> anyhow::Result<(usize, bool)> {
+        Ok((self.files, self.ok))
+    }
+}
+
+impl AutoInjector for StubSnapshotController {
+    fn auto_inject(&self, _cfg: &mut Config) {}
+}
+
+/// Go `TestApp_UndoLastSnapshot`.
+#[test]
+fn undo_last_snapshot() {
+    let ctx = Context::background();
+    let rt = Arc::new(MockRuntime::new());
+    let runtime: Arc<dyn Runtime> = rt.clone();
+    let controller: Arc<dyn SnapshotController> =
+        Arc::new(StubSnapshotController { enabled: true, files: 2, ok: true });
+    let app = App::new(
+        &ctx,
+        runtime,
+        test_session(),
+        vec![Opt::snapshot_controller(controller)],
+    );
+
+    let result = app.undo_last_snapshot(&ctx).expect("undo should succeed");
+    assert_eq!(result.restored_files, 2);
+}
+
+/// Go `TestApp_UndoLastSnapshot_NoSnapshot`.
+#[test]
+fn undo_last_snapshot_no_snapshot() {
+    let ctx = Context::background();
+    let rt = Arc::new(MockRuntime::new());
+    let runtime: Arc<dyn Runtime> = rt.clone();
+    let controller: Arc<dyn SnapshotController> =
+        Arc::new(StubSnapshotController { enabled: true, files: 0, ok: false });
+    let app = App::new(
+        &ctx,
+        runtime,
+        test_session(),
+        vec![Opt::snapshot_controller(controller)],
+    );
+
+    let err = app.undo_last_snapshot(&ctx).unwrap_err();
+    assert_eq!(err.to_string(), ERR_NOTHING_TO_UNDO);
+}
+
+/// Go `TestApp_UndoLastSnapshot_NoController`: without a
+/// SnapshotController the App reports nothing to undo, so the same UI
+/// affordance can light up regardless of which runtime the embedder
+/// paired the App with.
+#[test]
+fn undo_last_snapshot_no_controller() {
+    let ctx = Context::background();
+    let rt = Arc::new(MockRuntime::new());
+    let runtime: Arc<dyn Runtime> = rt.clone();
+    let app = App::new(&ctx, runtime, test_session(), Vec::<Opt>::new());
+
+    let err = app.undo_last_snapshot(&ctx).unwrap_err();
+    assert_eq!(err.to_string(), ERR_NOTHING_TO_UNDO);
+    assert!(!app.snapshots_enabled());
+}
+
+/// Go `TestApp_SnapshotsEnabled_DoesNotRequireSession`: SnapshotsEnabled
+/// answers a controller-capability question; it must not silently return
+/// false just because no session is attached. (The Rust session field is
+/// non-nullable, so only the capability half is observable.)
+#[test]
+fn snapshots_enabled_does_not_require_session() {
+    let ctx = Context::background();
+    let rt = Arc::new(MockRuntime::new());
+    let runtime: Arc<dyn Runtime> = rt.clone();
+    let controller: Arc<dyn SnapshotController> =
+        Arc::new(StubSnapshotController { enabled: true, files: 0, ok: false });
+    let app = App::new(
+        &ctx,
+        runtime,
+        test_session(),
+        vec![Opt::snapshot_controller(controller)],
+    );
+
+    assert!(app.snapshots_enabled());
+}
+
+// --- guard-drop slice (Go session_lifecycle_test.go) ----------------------
+
+#[derive(Default)]
+struct GuardState {
+    locked: bool,
+    released: bool,
+    unlocked: bool,
+}
+
+/// Go `signalingLocker`: `Lock` closes `locked` then waits for `release`;
+/// `Unlock` closes `unlocked`. Go channels become a condvar + flags; the
+/// waits are deadline-bounded so a broken handshake fails the test instead
+/// of hanging the suite (Go relies on synctest determinism).
+struct SignalingGuard {
+    state: Mutex<GuardState>,
+    cv: Condvar,
+}
+
+impl SignalingGuard {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(GuardState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn wait_for(&self, what: &str, mut pick: impl FnMut(&mut GuardState) -> bool) {
+        let deadline = Instant::now() + TWO_SECONDS;
+        let mut state = self.state.lock().expect("guard state poisoned");
+        while !pick(&mut state) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!("timed out waiting for the guard to be {what}");
+            }
+            state = self
+                .cv
+                .wait_timeout(state, remaining)
+                .expect("guard condvar poisoned")
+                .0;
+        }
+    }
+
+    /// Go `<-guard.locked` / `<-guard.unlocked`.
+    fn wait_locked(&self) {
+        self.wait_for("locked", |s| s.locked);
+    }
+    fn wait_unlocked(&self) {
+        self.wait_for("unlocked", |s| s.unlocked);
+    }
+
+    /// Go `close(guard.release)`.
+    fn release(&self) {
+        let mut state = self.state.lock().expect("guard state poisoned");
+        state.released = true;
+        self.cv.notify_all();
+    }
+}
+
+impl StreamGuard for SignalingGuard {
+    fn lock(&self) {
+        let mut state = self.state.lock().expect("guard state poisoned");
+        state.locked = true;
+        self.cv.notify_all();
+        // Go `<-l.release`.
+        let deadline = Instant::now() + TWO_SECONDS;
+        while !state.released {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!("timed out waiting for the guard release");
+            }
+            state = self
+                .cv
+                .wait_timeout(state, remaining)
+                .expect("guard condvar poisoned")
+                .0;
+        }
+    }
+
+    fn unlock(&self) {
+        let mut state = self.state.lock().expect("guard state poisoned");
+        state.unlocked = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Go `TestAppRunDropsCanceledWorkWaitingForStreamGuard`: work blocked on
+/// the stream guard when NewSession cancels it must be dropped — no message
+/// reaches either session and RunStream never starts.
+fn run_drops_canceled_work_case(name: &str, run: impl Fn(Arc<App>, &Context)) {
+    let ctx = Context::background();
+    let release = CancellationToken::new();
+    let (mock, captured) = MockRuntime::holding(release);
+    let runtime: Arc<dyn Runtime> = Arc::new(mock);
+    let guard = Arc::new(SignalingGuard::new());
+    let guard_dyn: Arc<dyn StreamGuard> = guard.clone();
+    let app = App::new(&ctx, runtime, test_session(), vec![Opt::stream_guard(guard_dyn)]);
+    let old_session = app.session();
+
+    run(Arc::clone(&app), &ctx);
+    // Go: <-guard.locked
+    guard.wait_locked();
+    // Go: app.NewSession()
+    app.new_session();
+    // Go: close(guard.release); <-guard.unlocked
+    guard.release();
+    guard.wait_unlocked();
+
+    // Go: assert.Zero(t, oldSession.MessageCount());
+    // assert.Zero(t, app.Session().MessageCount()); assert.Empty(t, rt.started)
+    assert_eq!(
+        old_session.read().expect("session lock poisoned").messages.len(),
+        0,
+        "{name}: canceled work must not touch the original session"
+    );
+    assert_eq!(
+        app.session().read().expect("session lock poisoned").messages.len(),
+        0,
+        "{name}: the replacement session must stay empty"
+    );
+    assert!(
+        captured
+            .lock()
+            .expect("capture lock poisoned")
+            .is_empty(),
+        "{name}: RunStream must never start for canceled work"
+    );
+}
+
+#[test]
+fn run_drops_canceled_work_waiting_for_stream_guard() {
+    // Go: {name: "Run", run: app.Run(ctx, cancel, "hello", nil)}
+    run_drops_canceled_work_case("Run", |app, ctx| app.run(ctx, "hello"));
+    // Go: {name: "RunWithMessage", run: app.RunWithMessage(ctx, cancel,
+    // session.UserMessage("hello"))}
+    run_drops_canceled_work_case("RunWithMessage", |app, ctx| {
+        app.run_with_message(ctx, Message::user("hello"))
+    });
+}
+
+// --- background-work scoping (Go session_lifecycle_test.go) ---------------
+
+/// Go `TestAppBackgroundWorkSnapshotsSessionBeforeReplace`'s Start and
+/// `reEmitStartupInfo` entries (the `RunSkillFork` entry is blocked — the
+/// trait lacks it, ledger PENDING #2): every App entry point that hands
+/// `a.session` to background work must give the runtime the session that
+/// was current when it spawned; the field itself must not be re-read after
+/// the handoff (#4229).
+fn background_work_snapshots_session_case(name: &str, entry: impl Fn(Arc<App>, &Context)) {
+    let ctx = Context::background();
+    let release = CancellationToken::new();
+    let (mock, captured) = MockRuntime::background_session_capture(release.clone());
+    let runtime: Arc<dyn Runtime> = Arc::new(mock);
+    let old_session = test_session();
+    let app = App::new(&ctx, runtime, Arc::clone(&old_session), Vec::<Opt>::new());
+
+    entry(Arc::clone(&app), &ctx);
+
+    // Go: replace the session right away, before the background goroutine
+    // has necessarily started running; ReplaceSession re-emits startup info
+    // for the new session, so two sessions reach the runtime.
+    let new_session = test_session();
+    app.replace_session(&Context::background(), Arc::clone(&new_session));
+
+    wait_until(
+        || {
+            captured
+                .lock()
+                .expect("capture lock poisoned")
+                .len()
+                == 2
+        },
+        &format!("{name}: both sessions to reach the runtime"),
+    );
+    // Go: close(rt.release)
+    release.cancel();
+
+    // Go: assert.ElementsMatch(t, []*session.Session{oldSession, newSession},
+    // ...{first, second}, "background work must run against the session
+    // current when it was spawned")
+    let captures = captured.lock().expect("capture lock poisoned");
+    let old_ptr = Arc::as_ptr(&old_session) as usize;
+    let new_ptr = Arc::as_ptr(&new_session) as usize;
+    let ptrs: Vec<usize> = captures.iter().map(|s| Arc::as_ptr(s) as usize).collect();
+    assert!(
+        ptrs.contains(&old_ptr) && ptrs.contains(&new_ptr),
+        "{name}: background work must run against the session current when it was spawned (got {ptrs:?}, want both {old_ptr:#x} and {new_ptr:#x})"
+    );
+}
+
+#[test]
+fn background_work_snapshots_session_before_replace() {
+    // Go: {name: "Start", run: app.Start(ctx)}
+    background_work_snapshots_session_case("Start", |app, ctx| app.start(ctx));
+    // Go: {name: "reEmitStartupInfo", run: app.reEmitStartupInfo(ctx)}
+    background_work_snapshots_session_case("reEmitStartupInfo", |app, ctx| {
+        app.re_emit_startup_info(ctx)
     });
 }
