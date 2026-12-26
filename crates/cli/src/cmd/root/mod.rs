@@ -16,6 +16,7 @@ pub mod plans;
 pub mod run;
 mod run_event_hooks;
 mod run_exec;
+mod run_worktree;
 pub mod sandbox_cmd;
 pub mod serve;
 pub mod sessions;

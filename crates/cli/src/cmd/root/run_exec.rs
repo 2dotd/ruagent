@@ -2,8 +2,11 @@
 //! `loadAgentFrom`, `createLocalRuntimeAndSession`, `handleExecMode`).
 //!
 //! Staged: the TUI is not ported, so an interactive `run` uses the CLI
-//! runner's prompt loop. Remote runtimes, sandboxes, worktrees, sessions
-//! resume (`--session`), `--last` and `--dry-run` fail with a clear error.
+//! runner's prompt loop. Remote runtimes, sandboxes, sessions resume
+//! (`--session`), `--last` and `--dry-run` fail with a clear error. The
+//! `--worktree` family is ported (see `run_worktree`); the session working
+//! directory (Go `createSessionRequest(wd)`) is not, so the loaded `wd` is
+//! not yet threaded into the session.
 
 use std::io::{BufReader, IsTerminal};
 
@@ -20,6 +23,10 @@ use ruagent_teamloader::loader::LoadOptions;
 use super::flags::RuntimeConfig;
 use super::run::{parse_on_event_flags, RunCmd};
 use super::run_event_hooks::EventHooks;
+use super::run_worktree::{
+    cleanup_worktree, dispatch_worktree_create, load_team_in_worktree, print_worktree_status,
+    WorktreeFlags,
+};
 use super::Ctx;
 use crate::error::{CliError, Result};
 use crate::runner::printer::Printer;
@@ -68,20 +75,77 @@ impl RunCmd {
 
         let source = resolve(agent_file, None, &ResolveOptions::default())
             .map_err(|e| CliError::Runtime(e.to_string()))?;
-        let run_config = loader_runtime_config(rc)?;
-        let mut opts = LoadOptions::new()
-            .with_provider_registry(Some(new_default_registry()))
-            .with_model_overrides(f.model.clone())
-            .with_prompt_files(f.prompt_file.clone());
-        if !rc.working_dir.is_empty() {
-            opts = opts.with_working_dir(rc.working_dir.clone());
+        let mut run_config = loader_runtime_config(rc)?;
+
+        // Go run.go :562 — the base directory is the process working
+        // directory, which already reflects --working-dir (the gateway
+        // pre-run chdirs there). That is what lets --worktree and
+        // --working-dir compose: --working-dir selects the repository the
+        // worktree is branched from.
+        let base_dir = std::env::current_dir().map_err(CliError::Io)?;
+
+        // Go run.go :424-427: --worktree was provided (with or without a
+        // value). The clap flag lets users name the worktree
+        // (--worktree=my-name); without a value the "auto" sentinel asks
+        // for a generated name.
+        let wt_flags = WorktreeFlags {
+            worktree: ctx.changed.get("worktree") || !f.worktree.is_empty(),
+            worktree_name: f.worktree.clone(),
+            worktree_pr: f.worktree_pr.clone(),
+            worktree_base: f.worktree_base.clone(),
+        };
+
+        // Go run.go :553-591 — create the worktree BEFORE loading the team
+        // (toolsets capture the working directory when they are built) and
+        // load the team with the worktree as its working directory.
+        let model_overrides = f.model.clone();
+        let prompt_files = f.prompt_file.clone();
+        let (team, _wd, created_worktree) = load_team_in_worktree(
+            &gctx,
+            &wt_flags,
+            &base_dir,
+            &mut run_config,
+            |ctx, run_config| {
+                // Clone before the async block: `async move` would move the
+                // outer captures, which an FnMut closure may not do.
+                let model_overrides = model_overrides.clone();
+                let prompt_files = prompt_files.clone();
+                let source = source.clone();
+                Box::pin(async move {
+                    let mut opts = LoadOptions::new()
+                        .with_provider_registry(Some(new_default_registry()))
+                        .with_model_overrides(model_overrides.clone())
+                        .with_prompt_files(prompt_files.clone());
+                    // The worktree (if any) rewrote run_config.working_dir;
+                    // LoadOptions.working_dir would override it back, so the
+                    // settled value is what goes into the loader.
+                    if !run_config.config.working_dir.is_empty() {
+                        opts = opts.with_working_dir(run_config.config.working_dir.clone());
+                    }
+                    let loaded = load_with_config(ctx, &source, run_config, opts)
+                        .await
+                        .map_err(|e| CliError::Runtime(format!("{e:#}")))?;
+                    Ok(loaded.team)
+                })
+            },
+        )
+        .await?;
+
+        let io = &mut *ctx.io;
+        let stdout_tty = std::io::stdout().is_terminal();
+        let stdin_tty = std::io::stdin().is_terminal();
+        let mut printer = Printer::new(&mut *io.stdout, stdout_tty);
+
+        let Some(team) = team else {
+            return Err(CliError::Runtime("agent file produced no team".into()));
+        };
+
+        // Go run.go :580-591 — announce the worktree and fire its
+        // worktree_create hooks before the session exists.
+        if let Some(wt) = &created_worktree {
+            print_worktree_status(&mut printer, wt);
+            dispatch_worktree_create(&gctx, &mut printer, &team, &f.agent, wt).await?;
         }
-        let loaded = load_with_config(&gctx, &source, &run_config, opts)
-            .await
-            .map_err(|e| CliError::Runtime(format!("{e:#}")))?;
-        let team = loaded
-            .team
-            .ok_or_else(|| CliError::Runtime("agent file produced no team".into()))?;
 
         let rt = LocalRuntime::builder((*team).clone())
             .with_current_agent(f.agent.clone())
@@ -111,10 +175,6 @@ impl RunCmd {
             hide_tool_calls: f.hide_tool_results,
             output_json: f.json,
         };
-        let stdout_tty = std::io::stdout().is_terminal();
-        let stdin_tty = std::io::stdin().is_terminal();
-        let io = &mut *ctx.io;
-        let mut printer = Printer::new(&mut *io.stdout, stdout_tty);
         let mut reader = BufReader::new(&mut *io.stdin);
         let res = runner::run(
             &gctx,
@@ -128,6 +188,24 @@ impl RunCmd {
         )
         .await;
         printer.println("");
+
+        // Go run.go :601-606 — non-interactive (--exec) runs never clean up
+        // the worktree: there is no safe moment to prompt, and silently
+        // discarding work would be surprising. The worktree is left in
+        // place for later inspection. The TUI is not ported, so the runner's
+        // prompt loop stands in for the interactive path.
+        let use_tui = !f.exec && (f.force_tui || stdout_tty);
+        if use_tui && res.is_ok() {
+            if let Some(wt) = &created_worktree {
+                // Go run.go :675-687 — the interactive session is over; a
+                // fresh context because the run may have exited via a
+                // cancelled ctx (Ctrl-C), which would otherwise abort the
+                // prompt and the git commands.
+                let fresh = Context::background();
+                cleanup_worktree(&fresh, &mut printer, wt, &mut reader).await;
+            }
+        }
+
         match res {
             Ok(()) => Ok(()),
             Err(RunError::Runtime(e)) => Err(CliError::Runtime(e)),
