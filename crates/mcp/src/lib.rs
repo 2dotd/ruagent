@@ -8,6 +8,7 @@ pub mod creator;
 pub mod gateway;
 pub mod keyringstore;
 pub mod oauth;
+pub(crate) mod oauth_http;
 pub mod oauthflow;
 pub mod prompts;
 pub mod remote;

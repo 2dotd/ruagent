@@ -29,6 +29,16 @@ rmcp = { version = "3.17.0", default-features = false, features = [
 ] }
 base64 = "0.22"
 url = "2"
+# Rebuilding a reqwest::Response after buffering an error body for logging
+# (From<http::Response<Body>> for Response); same major reqwest 0.13 uses.
+http = "1"
+# oauthflow core: PKCE/state randomness + S256 challenge (same majors as
+# crates/core and crates/tools — zero extra compile cost).
+rand = "0.8"
+sha2 = "0.10"
+# Request-body buffering for the OAuth transport retry path (streaming
+# bodies need collect(); reusable ones use Body::as_bytes).
+http-body-util = "0.1"
 # Same major as rmcp's transport client. `cookies` powers the sticky-session
 # jar on the remote client (Go `createHTTPClient` attaches a cookie jar).
 reqwest = { version = "0.13", default-features = false, features = ["cookies"] }

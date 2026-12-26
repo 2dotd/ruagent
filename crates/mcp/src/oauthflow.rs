@@ -1,12 +1,35 @@
-//! Port of `pkg/tools/mcp/oauthflow/types.go`: `OAuthToken` and
-//! `AuthorizationServerMetadata`. The rest of the oauthflow subpackage
-//! (server, flows, traces) lands in wave-1b-4.
+//! Port of `pkg/tools/mcp/oauthflow`: `OAuthToken` + `AuthorizationServerMetadata`
+//! (types.go, wave-1b-2) and the client-side flows core (oauthflow.go,
+//! wave-1b-3): PKCE/state generation, the authorize-URL builder, form
+//! encoding, token exchange/refresh, and dynamic client registration. The
+//! loopback callback server, browser opener, and traces (server.go,
+//! oauthflow traces) land in wave-1b-4.
 //!
 //! Deviations from Go (docs/port/mcp.md):
 //! - `ExpiresAt time.Time` becomes `expires_at: Option<f64>` (epoch seconds,
 //!   `None` = Go zero time). No Go test asserts the on-disk/wire format of
 //!   the token struct; the skills-cache epoch-f64 precedent applies.
 //! - Go `IsZero()` maps to `expires_at.is_none()`.
+//! - Go threads `context.Context` through every flow function for
+//!   cancellation; reqwest carries no context (dropping the send future
+//!   cancels the request), so the flow functions take no ctx.
+//! - Go's `SetHTTPClientForTesting` global swap (TestMain) has no Rust
+//!   equivalent: tests pass explicit loopback clients through the
+//!   `_with_client` variants and the transport's `oauth_http_client`
+//!   field instead. `default_http_client` stays SSRF-safe and is only
+//!   reached through the no-client variants.
+//! - Non-200 error bodies: Go `io.LimitReader(512)` bounds the read;
+//!   reqwest reads the body then truncates to 512 bytes for the message
+//!   (same message, memory bound is post-hoc).
+//! - `generate_pkce_verifier`: x/oauth2 `GenerateVerifier` panics on a
+//!   crypto/rand failure; `thread_rng().fill_bytes` is infallible, so the
+//!   panic branch has no Rust counterpart.
+
+// Staged port: the flows core is only wired into production code by
+// wave-1b-4 (the flow drivers); until then most items are reachable only
+// from tests or the transport, which trips dead_code (house pattern:
+// oauth.rs).
+#![allow(dead_code)]
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -107,6 +130,692 @@ pub(crate) fn now_epoch_secs() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or_default()
+}
+
+// ---- flows core (Go oauthflow.go, wave-1b-3) ----
+
+use std::sync::OnceLock;
+
+use anyhow::{anyhow, Result};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine as _;
+use rand::RngCore as _;
+use sha2::{Digest as _, Sha256};
+
+/// Go `maxErrorBodyBytes` (oauthflow.go:37): caps how much of a non-200
+/// response body is read for error messages. The body comes from a server
+/// the user pointed us at, but errors end up in logs; a bound keeps a
+/// hostile or misconfigured endpoint from stuffing megabytes (or secrets
+/// past the first error fields) into them.
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 512;
+
+/// Go `defaultHTTPClient`/`DefaultHTTPClient` (oauthflow.go:51-61): the
+/// client used for outbound OAuth requests (metadata discovery, token
+/// exchange, refresh, dynamic client registration). The endpoint URLs come
+/// from MCP server metadata, i.e. effectively the remote server's choice —
+/// so a hostile MCP server could otherwise redirect us at, or hold a
+/// connection open to, an internal address. The dialer rejects non-public
+/// IPs (defeating SSRF and DNS rebinding to loopback / link-local /
+/// RFC1918 / cloud metadata), and the wall-clock timeout puts an upper
+/// bound on a slow-loris token endpoint.
+///
+/// Go keeps this behind an atomic pointer that only tests may swap (see
+/// the module-header deviation note); Rust builds it once and tests pass
+/// explicit clients instead.
+pub(crate) fn default_http_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| crate::oauth_http::client_for_allow_private_ips(false))
+        .clone()
+}
+
+/// Go `HTTPClientForAllowPrivateIPs` (oauthflow.go:99): the shared
+/// SSRF-safe client, or a variant that may reach private IPs when
+/// allowPrivateIPs is set (used by configurations that explicitly opt in
+/// to talking to a server on a private network).
+pub(crate) fn http_client_for_allow_private_ips(allow_private_ips: bool) -> reqwest::Client {
+    crate::oauth_http::client_for_allow_private_ips(allow_private_ips)
+}
+
+/// Go `GenerateState` (oauthflow.go:107): a random state parameter for
+/// OAuth CSRF protection — 16 bytes, base64url without padding.
+pub(crate) fn generate_state() -> Result<String> {
+    let mut b = [0u8; 16];
+    // Go's crypto/rand.Read error path is surfaced 1:1; rand 0.8's
+    // try_fill_bytes is the equivalent fallible CSPRNG call.
+    rand::thread_rng()
+        .try_fill_bytes(&mut b)
+        .map_err(|e| anyhow!("failed to read random state: {e}"))?;
+    Ok(URL_SAFE_NO_PAD.encode(b))
+}
+
+/// Go `GeneratePKCEVerifier` (oauthflow.go:435) → x/oauth2
+/// `GenerateVerifier` (pkce.go:27): a 32-octet random sequence,
+/// base64url-encoded to a 43-char URL-safe string (RFC 7636 §4.1).
+pub(crate) fn generate_pkce_verifier() -> String {
+    let mut b = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut b);
+    URL_SAFE_NO_PAD.encode(b)
+}
+
+/// Go `oauth2.S256ChallengeFromVerifier` (x/oauth2 pkce.go:49): SHA-256 of
+/// the verifier, base64url without padding.
+pub(crate) fn s256_challenge_from_verifier(verifier: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(hasher.finalize())
+}
+
+/// Go `url.QueryEscape` (verified against the toolchain): unreserved =
+/// alphanumerics plus `-`, `_`, `.`, `~`; space → `+`; every other byte
+/// → uppercase `%XX` (UTF-8 bytes escaped individually).
+pub(crate) fn query_escape(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0xF) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+/// Go `url.Values` (the subset the flows use): Set replaces all values for
+/// a key, Del removes, Encode sorts keys and QueryEscapes each pair.
+#[derive(Debug, Default)]
+pub(crate) struct FormParams(Vec<(String, String)>);
+
+impl FormParams {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Go `Values.Set`.
+    pub(crate) fn set(&mut self, key: &str, value: &str) {
+        self.0.retain(|(k, _)| k != key);
+        self.0.push((key.to_string(), value.to_string()));
+    }
+
+    /// Go `Values.Del`.
+    pub(crate) fn del(&mut self, key: &str) {
+        self.0.retain(|(k, _)| k != key);
+    }
+
+    /// Go `Values.Get`.
+    pub(crate) fn get(&self, key: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Go `Values.Encode`: keys sorted lexicographically, each pair
+    /// QueryEscaped and joined with "&".
+    pub(crate) fn encode(&self) -> String {
+        let mut sorted = self.0.clone();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        sorted
+            .iter()
+            .map(|(k, v)| format!("{}={}", query_escape(k), query_escape(v)))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+}
+
+/// Go `BuildAuthorizationURL` (oauthflow.go:119): builds the OAuth
+/// authorization URL with PKCE. Merges the OAuth parameters into any query
+/// string already present on authEndpoint (e.g. Grafana Cloud's
+/// grafana_url= selector) so the result always has exactly one '?' even
+/// when the endpoint carries pre-existing params.
+///
+/// Deviation: on a parse failure Go degrades to `url.URL{Path: endpoint}`
+/// (which re-escapes the path on String()); no test covers that branch,
+/// so Rust appends the encoded query to the raw endpoint verbatim.
+pub(crate) fn build_authorization_url(
+    auth_endpoint: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+    code_challenge: &str,
+    resource_url: &str,
+    scopes: &[String],
+) -> String {
+    let mut q = FormParams::new();
+    let (base, fragment) = match url::Url::parse(auth_endpoint) {
+        Ok(parsed) => {
+            // Preserve any params the auth server baked into the endpoint
+            // (e.g. grafana_url) — Go's u.Query().
+            for (k, v) in parsed.query_pairs() {
+                q.set(&k, &v);
+            }
+            let full = parsed.as_str();
+            // Go's u.String() re-emits scheme://authority/path + RawQuery +
+            // fragment; cut at the first '?' (or '#' when there is none)
+            // and re-append a fragment verbatim afterwards.
+            let (before_query, after_query) = match full.split_once('?') {
+                Some((b, a)) => (b, a),
+                None => (full, ""),
+            };
+            match after_query.split_once('#') {
+                Some((_b, f)) => (before_query.to_string(), format!("#{f}")),
+                None => (before_query.to_string(), String::new()),
+            }
+        }
+        // Degrade gracefully: treat the whole input as an opaque endpoint.
+        Err(_) => (auth_endpoint.to_string(), String::new()),
+    };
+
+    q.set("response_type", "code");
+    q.set("client_id", client_id);
+    q.set("redirect_uri", redirect_uri);
+    q.set("state", state);
+    q.set("code_challenge", code_challenge);
+    q.set("code_challenge_method", "S256");
+    q.set("resource", resource_url); // RFC 8707: Resource Indicators
+    if !scopes.is_empty() {
+        q.set("scope", &scopes.join(" "));
+    }
+    format!("{base}?{}{fragment}", q.encode())
+}
+
+/// Go `arrangeClientAuth` (oauthflow.go:409): puts the client secret where
+/// method says it goes. An empty method is client_secret_post. For basic
+/// it returns the id and secret for an Authorization header and strips
+/// them from the form.
+pub(crate) fn arrange_client_auth(
+    data: &mut FormParams,
+    client_id: &str,
+    client_secret: &str,
+    method: &str,
+) -> Result<(String, String)> {
+    match method {
+        "client_secret_basic" => {
+            data.del("client_id");
+            data.del("client_secret");
+            Ok((client_id.to_string(), client_secret.to_string()))
+        }
+        "none" => {
+            data.del("client_secret");
+            Ok((String::new(), String::new()))
+        }
+        "" | "client_secret_post" => {
+            if !client_secret.is_empty() {
+                data.set("client_secret", client_secret);
+            }
+            Ok((String::new(), String::new()))
+        }
+        other => Err(anyhow!("unsupported token endpoint auth method {other:?}")),
+    }
+}
+
+/// Go `setClientBasicAuth` (oauthflow.go:430): sets an RFC 6749
+/// client-secret-basic header. Each credential is
+/// application/x-www-form-urlencoded on its own; SetBasicAuth only
+/// base64-encodes the raw user:pass.
+fn set_client_basic_auth(req: &mut reqwest::Request, id: &str, secret: &str) {
+    let raw = format!("{}:{}", query_escape(id), query_escape(secret));
+    let value = format!("Basic {}", STANDARD.encode(raw.as_bytes()));
+    if let Ok(header) = reqwest::header::HeaderValue::from_str(&value) {
+        req.headers_mut()
+            .insert(reqwest::header::AUTHORIZATION, header);
+    }
+}
+
+/// Go `tokenResponse` (oauthflow.go:214): the on-the-wire shape of an
+/// OAuth 2.0 token response. Accepts both the standard flat shape defined
+/// by RFC 6749 §5.1 and Slack's user-token flow (`oauth.v2.user.access`),
+/// which nests the user token inside an `authed_user` object and signals
+/// application-level success/failure with an `ok` boolean and `error`
+/// string rather than via HTTP status alone.
+#[derive(Debug, serde::Deserialize)]
+struct TokenResponse {
+    #[serde(default)]
+    access_token: String,
+    #[serde(default)]
+    token_type: String,
+    #[serde(default)]
+    expires_in: i64,
+    #[serde(default)]
+    refresh_token: String,
+    #[serde(default)]
+    scope: String,
+    /// Slack application-level status. A pointer so "field absent"
+    /// (standard OAuth response) is distinguishable from "ok:false".
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default)]
+    error: String,
+    /// Slack user-token flow nests the actual token under authed_user.
+    #[serde(default)]
+    authed_user: Option<AuthedUser>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct AuthedUser {
+    #[serde(default)]
+    access_token: String,
+    #[serde(default)]
+    token_type: String,
+    #[serde(default)]
+    expires_in: i64,
+    #[serde(default)]
+    refresh_token: String,
+    #[serde(default)]
+    scope: String,
+}
+
+/// Go `parseTokenResponse` (oauthflow.go:240): decodes a JSON token
+/// response body and normalizes it to an OAuthToken, supporting both the
+/// standard flat OAuth 2.0 shape and Slack's nested `authed_user` shape.
+/// Errors when the response signals `ok:false` or contains no usable
+/// access token.
+pub(crate) fn parse_token_response(body: &[u8]) -> Result<OAuthToken> {
+    let resp: TokenResponse = serde_json::from_slice(body)?;
+
+    // Slack surfaces application-level failures with HTTP 200 + ok:false.
+    if resp.ok == Some(false) {
+        if !resp.error.is_empty() {
+            return Err(anyhow!("token endpoint returned error: {}", resp.error));
+        }
+        return Err(anyhow!("token endpoint returned ok:false with no error details"));
+    }
+
+    let mut token = OAuthToken {
+        access_token: resp.access_token,
+        token_type: resp.token_type,
+        expires_in: resp.expires_in,
+        refresh_token: resp.refresh_token,
+        scope: resp.scope,
+        ..Default::default()
+    };
+
+    // Fall back to authed_user for providers that nest the user token there
+    // (notably Slack's oauth.v2.user.access endpoint).
+    if token.access_token.is_empty() {
+        if let Some(user) = resp.authed_user.filter(|u| !u.access_token.is_empty()) {
+            token.access_token = user.access_token;
+            if token.token_type.is_empty() {
+                token.token_type = user.token_type;
+            }
+            if token.expires_in == 0 {
+                token.expires_in = user.expires_in;
+            }
+            if token.refresh_token.is_empty() {
+                token.refresh_token = user.refresh_token;
+            }
+            if token.scope.is_empty() {
+                token.scope = user.scope;
+            }
+        }
+    }
+
+    if token.access_token.is_empty() {
+        return Err(anyhow!("token response did not contain an access_token"));
+    }
+
+    if token.expires_in > 0 {
+        token.expires_at = Some(now_epoch_secs() + token.expires_in as f64);
+    }
+
+    Ok(token)
+}
+
+/// Go `constantTimeStateEqual` (oauthflow.go:295): compares two OAuth
+/// state values in constant time to avoid leaking the expected value
+/// through timing side-channels. False when either value is empty so the
+/// caller doesn't accept a missing expected state as a match.
+///
+/// Hand-rolled (no `subtle` crate): Go's ConstantTimeCompare also returns
+/// early on a length mismatch, so the length check is not a side channel.
+pub(crate) fn constant_time_state_equal(got: &str, want: &str) -> bool {
+    if got.is_empty() || want.is_empty() {
+        return false;
+    }
+    if got.len() != want.len() {
+        return false;
+    }
+    let mut acc = 0u8;
+    for (a, b) in got.as_bytes().iter().zip(want.as_bytes()) {
+        acc |= a ^ b;
+    }
+    acc == 0
+}
+
+/// Go `ExchangeCodeForToken` (oauthflow.go:141): exchanges an
+/// authorization code for an access token.
+pub(crate) async fn exchange_code_for_token(
+    token_endpoint: &str,
+    code: &str,
+    code_verifier: &str,
+    client_id: &str,
+    client_secret: &str,
+    redirect_uri: &str,
+) -> Result<OAuthToken> {
+    exchange_code_for_token_with_client(
+        &default_http_client(),
+        token_endpoint,
+        code,
+        code_verifier,
+        client_id,
+        client_secret,
+        redirect_uri,
+        "",
+        "",
+    )
+    .await
+}
+
+/// Go `ExchangeCodeForTokenWithResource` (oauthflow.go:147): exchanges an
+/// authorization code and sends the RFC 8707 resource indicator to token
+/// endpoints that require it.
+pub(crate) async fn exchange_code_for_token_with_resource(
+    token_endpoint: &str,
+    code: &str,
+    code_verifier: &str,
+    client_id: &str,
+    client_secret: &str,
+    redirect_uri: &str,
+    resource_url: &str,
+) -> Result<OAuthToken> {
+    exchange_code_for_token_with_client(
+        &default_http_client(),
+        token_endpoint,
+        code,
+        code_verifier,
+        client_id,
+        client_secret,
+        redirect_uri,
+        resource_url,
+        "",
+    )
+    .await
+}
+
+/// Go `ExchangeCodeForTokenWithClient` (oauthflow.go:154):
+/// ExchangeCodeForTokenWithResource with an explicit client, for callers
+/// that layer per-server headers or private-IP policies on top of the
+/// default client.
+#[allow(clippy::too_many_arguments)] // mirrors Go's 9-positional-param signature
+pub(crate) async fn exchange_code_for_token_with_client(
+    client: &reqwest::Client,
+    token_endpoint: &str,
+    code: &str,
+    code_verifier: &str,
+    client_id: &str,
+    client_secret: &str,
+    redirect_uri: &str,
+    resource_url: &str,
+    auth_method: &str,
+) -> Result<OAuthToken> {
+    let mut data = FormParams::new();
+    data.set("grant_type", "authorization_code");
+    data.set("code", code);
+    data.set("redirect_uri", redirect_uri);
+    data.set("client_id", client_id);
+    data.set("code_verifier", code_verifier);
+    if !resource_url.is_empty() {
+        data.set("resource", resource_url);
+    }
+    let (basic_id, basic_secret) =
+        arrange_client_auth(&mut data, client_id, client_secret, auth_method)?;
+
+    let mut req = client
+        .post(token_endpoint)
+        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(data.encode())
+        .build()
+        .map_err(|e| anyhow!("failed to create token request: {e}"))?;
+    if auth_method == "client_secret_basic" {
+        set_client_basic_auth(&mut req, &basic_id, &basic_secret);
+    }
+
+    let resp = client
+        .execute(req)
+        .await
+        .map_err(|e| anyhow!("failed to exchange code for token: {e}"))?;
+
+    if resp.status() != reqwest::StatusCode::OK {
+        let status = resp.status();
+        let err_body = resp.bytes().await.unwrap_or_default();
+        let body = truncate_error_body(&err_body);
+        return Err(anyhow!(
+            "token exchange failed with status {}: {}",
+            status.as_u16(),
+            body
+        ));
+    }
+
+    let bytes = resp.bytes().await?;
+    let mut token = parse_token_response(&bytes)
+        .map_err(|e| anyhow!("failed to decode token response: {e}"))?;
+    token.client_id = client_id.to_string();
+    token.client_secret = client_secret.to_string();
+    token.token_endpoint_auth_method = auth_method.to_string();
+
+    Ok(token)
+}
+
+/// Go `RefreshAccessToken` (oauthflow.go:441): uses a refresh token to
+/// obtain a new access token without user interaction.
+pub(crate) async fn refresh_access_token(
+    token_endpoint: &str,
+    refresh_token: &str,
+    client_id: &str,
+    client_secret: &str,
+) -> Result<OAuthToken> {
+    refresh_access_token_with_client(
+        &default_http_client(),
+        token_endpoint,
+        refresh_token,
+        client_id,
+        client_secret,
+        "",
+    )
+    .await
+}
+
+/// Go `RefreshAccessTokenWithClient` (oauthflow.go:446).
+pub(crate) async fn refresh_access_token_with_client(
+    client: &reqwest::Client,
+    token_endpoint: &str,
+    refresh_token: &str,
+    client_id: &str,
+    client_secret: &str,
+    auth_method: &str,
+) -> Result<OAuthToken> {
+    let mut data = FormParams::new();
+    data.set("grant_type", "refresh_token");
+    data.set("refresh_token", refresh_token);
+    // client_id is always sent, even when empty (Go sets it unconditionally).
+    data.set("client_id", client_id);
+    let (basic_id, basic_secret) =
+        arrange_client_auth(&mut data, client_id, client_secret, auth_method)?;
+
+    let mut req = client
+        .post(token_endpoint)
+        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(data.encode())
+        .build()
+        .map_err(|e| anyhow!("failed to create refresh request: {e}"))?;
+    if auth_method == "client_secret_basic" {
+        set_client_basic_auth(&mut req, &basic_id, &basic_secret);
+    }
+
+    let resp = client
+        .execute(req)
+        .await
+        .map_err(|e| anyhow!("failed to refresh token: {e}"))?;
+
+    if resp.status() != reqwest::StatusCode::OK {
+        let status = resp.status();
+        let err_body = resp.bytes().await.unwrap_or_default();
+        let body = truncate_error_body(&err_body);
+        return Err(anyhow!(
+            "token refresh failed with status {}: {}",
+            status.as_u16(),
+            body
+        ));
+    }
+
+    let bytes = resp.bytes().await?;
+    let mut token = parse_token_response(&bytes)
+        .map_err(|e| anyhow!("failed to decode refresh response: {e}"))?;
+    // Preserve the refresh token if the server didn't issue a new one.
+    if token.refresh_token.is_empty() {
+        token.refresh_token = refresh_token.to_string();
+    }
+
+    // Preserve client credentials so subsequent refreshes work.
+    token.client_id = client_id.to_string();
+    token.client_secret = client_secret.to_string();
+    token.token_endpoint_auth_method = auth_method.to_string();
+
+    Ok(token)
+}
+
+/// Reads a non-200 body and truncates it to the error-message cap. Go
+/// bounds the read itself with io.LimitReader; reqwest reads then
+/// truncates (module-header deviation note).
+fn truncate_error_body(bytes: &[u8]) -> String {
+    let capped = &bytes[..bytes.len().min(MAX_ERROR_BODY_BYTES)];
+    String::from_utf8_lossy(capped).into_owned()
+}
+
+/// Go `RegisterClient` (oauthflow.go:303): performs dynamic client
+/// registration.
+pub(crate) async fn register_client(
+    auth_metadata: &AuthorizationServerMetadata,
+    redirect_uri: &str,
+    scopes: &[String],
+) -> Result<(String, String, String)> {
+    register_client_with_client(&default_http_client(), auth_metadata, redirect_uri, scopes).await
+}
+
+/// Go `RegisterClientWithClient` (oauthflow.go:311): RegisterClient with
+/// an explicit client. The returned authMethod is the token endpoint auth
+/// method to use afterwards. A response that omits
+/// token_endpoint_auth_method is client_secret_basic (RFC 7591), not
+/// confirmation of the method we asked for.
+pub(crate) async fn register_client_with_client(
+    client: &reqwest::Client,
+    auth_metadata: &AuthorizationServerMetadata,
+    redirect_uri: &str,
+    scopes: &[String],
+) -> Result<(String, String, String)> {
+    if auth_metadata.registration_endpoint.is_empty() {
+        return Err(anyhow!(
+            "authorization server does not support dynamic client registration"
+        ));
+    }
+
+    let mut auth_method = select_token_endpoint_auth_method(
+        &auth_metadata.token_endpoint_auth_methods_supported,
+    )?;
+
+    let mut req_body = serde_json::Map::new();
+    req_body.insert("redirect_uris".into(), serde_json::json!([redirect_uri]));
+    req_body.insert("client_name".into(), serde_json::json!("docker-agent"));
+    req_body.insert(
+        "grant_types".into(),
+        serde_json::json!(["authorization_code", "refresh_token"]),
+    );
+    req_body.insert("response_types".into(), serde_json::json!(["code"]));
+    if !auth_method.is_empty() {
+        req_body.insert(
+            "token_endpoint_auth_method".into(),
+            serde_json::Value::String(auth_method.clone()),
+        );
+    }
+    if !scopes.is_empty() {
+        req_body.insert("scope".into(), serde_json::json!(scopes.join(" ")));
+    }
+    let body_bytes = serde_json::to_vec(&serde_json::Value::Object(req_body))
+        .map_err(|e| anyhow!("failed to marshal registration request: {e}"))?;
+
+    let req = client
+        .post(&auth_metadata.registration_endpoint)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body_bytes)
+        .build()
+        .map_err(|e| anyhow!("failed to create registration request: {e}"))?;
+
+    let resp = client
+        .execute(req)
+        .await
+        .map_err(|e| anyhow!("failed to register client: {e}"))?;
+
+    if resp.status() != reqwest::StatusCode::CREATED && resp.status() != reqwest::StatusCode::OK {
+        let status = resp.status();
+        let err_body = resp.bytes().await.unwrap_or_default();
+        let body = truncate_error_body(&err_body);
+        return Err(anyhow!(
+            "client registration failed with status {}: {}",
+            status.as_u16(),
+            body
+        ));
+    }
+
+    let bytes = resp.bytes().await?;
+    #[derive(serde::Deserialize)]
+    struct RegisterResponse {
+        #[serde(default)]
+        client_id: String,
+        #[serde(default)]
+        client_secret: String,
+        #[serde(default)]
+        token_endpoint_auth_method: String,
+    }
+    let resp_body: RegisterResponse = serde_json::from_slice(&bytes)
+        .map_err(|e| anyhow!("failed to decode registration response: {e}"))?;
+
+    if resp_body.client_id.is_empty() {
+        return Err(anyhow!("registration response missing client_id"));
+    }
+    if !resp_body.token_endpoint_auth_method.is_empty() {
+        auth_method = resp_body.token_endpoint_auth_method;
+    } else {
+        // RFC 7591: an omitted method on the registration response is
+        // client_secret_basic, even when the request asked for post or none.
+        auth_method = "client_secret_basic".to_string();
+    }
+    if !supported_client_auth_method(&auth_method) {
+        return Err(anyhow!("unsupported token endpoint auth method {auth_method:?}"));
+    }
+    Ok((resp_body.client_id, resp_body.client_secret, auth_method))
+}
+
+/// Go `selectTokenEndpointAuthMethod` (oauthflow.go:383): picks a method
+/// both sides can use. An omitted list means only client_secret_basic
+/// (RFC 8414). A list that does not include post, basic, or none is an
+/// error: do not pretend it is post.
+pub(crate) fn select_token_endpoint_auth_method(supported: &[String]) -> Result<String> {
+    if supported.is_empty() {
+        return Ok("client_secret_basic".to_string());
+    }
+    for want in ["client_secret_post", "client_secret_basic", "none"] {
+        if supported.iter().any(|m| m == want) {
+            return Ok(want.to_string());
+        }
+    }
+    Err(anyhow!(
+        "authorization server advertises no usable token endpoint auth method ({})",
+        supported.join(", ")
+    ))
+}
+
+/// Go `supportedClientAuthMethod` (oauthflow.go:397): reports methods this
+/// client can actually send. Empty is the legacy client_secret_post stored
+/// on tokens from before the field existed.
+pub(crate) fn supported_client_auth_method(method: &str) -> bool {
+    matches!(method, "" | "client_secret_post" | "client_secret_basic" | "none")
 }
 
 #[cfg(test)]
