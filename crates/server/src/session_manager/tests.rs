@@ -1,12 +1,11 @@
 //! Ports of `pkg/server/session_workingdir_test.go` (all five top-level
 //! tests plus their subtests), the `CreateSession` tests of
 //! `pkg/server/session_models_test.go` (`_KeepsModelOverrides`,
-//! `_CarriesTitle`), the fork tests of
-//! `pkg/server/session_manager_test.go` (`TestForkSession_*` +
-//! `TestUserMessageOrdinalToItemIndex`) and the
-//! `TestApplyAgentSwitchCommands_*` tests of the same file. The
-//! `applyStoredOverrides` tests in session_models_test.go belong to the
-//! runtime-construction slice, not to CreateSession.
+//! `_CarriesTitle`), the fork tests and `TestApplyStoredOverrides` of
+//! `pkg/server/session_manager_test.go` / `session_models_test.go`, and the
+//! `TestApplyAgentSwitchCommands_*` tests of the same file. Additive
+//! `apply_run_model_override` cases (Go has no direct test) cover the
+//! RunSession model-switch contract.
 //!
 //! Test-harness deviations (docs/port/server.md §5):
 //! - Go's `require.ErrorIs(err, ErrSentinel)` becomes
@@ -20,7 +19,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -39,8 +38,9 @@ use crate::api::Message as ApiMessage;
 use crate::seams::{CommandMatch, CommandResolver, ServerRuntime};
 
 use super::{
-    abs_path, is_session_error, new_session_manager, user_message_ordinal_to_item_index,
-    with_command_resolver, with_session_working_dir_root, SessionError, SessionManager,
+    abs_path, apply_run_model_override, apply_stored_overrides, is_session_error,
+    new_session_manager, user_message_ordinal_to_item_index, with_command_resolver,
+    with_session_working_dir_root, ActiveRuntimes, SessionError, SessionManager,
     SessionManagerOpt,
 };
 
@@ -1529,4 +1529,329 @@ async fn apply_agent_switch_commands_rolls_back_on_batch_failure() {
         "runtime must be restored to the pre-batch agent"
     );
     assert_eq!(rt.set_calls(), ["planner", "nonexistent", "root"]);
+}
+
+// ---------------------------------------------------------------------------
+// applyRunModelOverride / applyStoredOverrides tests — Go
+// TestApplyStoredOverrides (session_models_test.go:1137) + additive
+// apply_run_model_override cases (Go has no direct test yet).
+// ---------------------------------------------------------------------------
+
+/// Go `modelSwitchingRuntime` (session_models_test.go:30-127), minimal
+/// port: `CurrentAgentName` ("root"), `SupportsModelSwitching` (true),
+/// `SetAgentModel` recording overrides ("" deletes) with a settable error.
+/// The `availableModels*`/`setAgentModelDelay` channel machinery (lock-
+/// contention tests) is not needed by these cases and is dropped.
+/// Deviation: the `supports_switching` flag exists because Rust's trait
+/// method is always callable — Go's "unsupported" fake simply lacks the
+/// method (compile-time guarantee); the flag + call recording pin the
+/// same no-call property at runtime.
+struct ModelSwitchingRuntime {
+    inner: StdMutex<ModelSwitchingState>,
+}
+
+#[derive(Default)]
+struct ModelSwitchingState {
+    current_agent: String,
+    supports_switching: bool,
+    overrides: BTreeMap<String, String>,
+    set_calls: Vec<(String, String)>,
+    set_err: Option<String>,
+}
+
+impl ModelSwitchingRuntime {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: StdMutex::new(ModelSwitchingState {
+                current_agent: "root".to_string(),
+                supports_switching: true,
+                ..ModelSwitchingState::default()
+            }),
+        })
+    }
+
+    fn set_set_err(&self, msg: &str) {
+        self.inner.lock().unwrap().set_err = Some(msg.to_string());
+    }
+
+    fn set_supports_switching(&self, yes: bool) {
+        self.inner.lock().unwrap().supports_switching = yes;
+    }
+
+    fn overrides(&self) -> BTreeMap<String, String> {
+        self.inner.lock().unwrap().overrides.clone()
+    }
+
+    fn set_calls(&self) -> Vec<(String, String)> {
+        self.inner.lock().unwrap().set_calls.clone()
+    }
+}
+
+#[async_trait]
+impl Runtime for ModelSwitchingRuntime {
+    fn current_agent_info(&self, ctx: &Context) -> CurrentAgentInfo {
+        CurrentAgentInfo {
+            name: self.current_agent_name(ctx),
+            ..CurrentAgentInfo::default()
+        }
+    }
+    fn current_agent_name(&self, _ctx: &Context) -> String {
+        self.inner.lock().unwrap().current_agent.clone()
+    }
+    fn set_current_agent(&self, _ctx: &Context, agent_name: &str) -> Result<()> {
+        self.inner.lock().unwrap().current_agent = agent_name.to_string();
+        Ok(())
+    }
+    fn supports_model_switching(&self) -> bool {
+        self.inner.lock().unwrap().supports_switching
+    }
+    fn set_agent_model(&self, _ctx: &Context, agent_name: &str, model_ref: &str) -> Result<()> {
+        let mut st = self.inner.lock().unwrap();
+        st.set_calls
+            .push((agent_name.to_string(), model_ref.to_string()));
+        if let Some(msg) = &st.set_err {
+            return Err(Error::Other(anyhow::anyhow!("{}", msg)));
+        }
+        // Go: SetAgentModel with "" deletes the override.
+        if model_ref.is_empty() {
+            st.overrides.remove(agent_name);
+            return Ok(());
+        }
+        st.overrides
+            .insert(agent_name.to_string(), model_ref.to_string());
+        Ok(())
+    }
+    async fn current_agent_tools(&self, _ctx: &Context) -> Result<Vec<Tool>> {
+        Ok(Vec::new())
+    }
+    async fn restart_toolset(&self, _ctx: &Context, _name: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn emit_startup_info(&self, _ctx: &Context, _sess: &SharedSession, _events: &EventSink) {
+    }
+    fn emit_agent_info(&self, _ctx: &Context, _events: &EventSink) {}
+    fn reset_startup_info(&self) {}
+    fn run_stream(&self, _ctx: &Context, _sess: SharedSession) -> mpsc::UnboundedReceiver<Event> {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        rx
+    }
+    async fn run(&self, _ctx: &Context, _sess: SharedSession) -> Result<Vec<Message>> {
+        Ok(Vec::new())
+    }
+    fn resume(&self, _ctx: &Context, _req: ResumeRequest) {}
+    fn resume_elicitation(
+        &self,
+        _ctx: &Context,
+        _action: ElicitationAction,
+        _content: serde_json::Map<String, serde_json::Value>,
+        _elicitation_id: Option<&str>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn session_store(&self) -> Arc<dyn Store> {
+        Arc::new(InMemorySessionStore::new())
+    }
+    async fn summarize(
+        &self,
+        _ctx: &Context,
+        _sess: &SharedSession,
+        _additional_prompt: &str,
+        _events: &EventSink,
+    ) {
+    }
+    async fn update_session_title(
+        &self,
+        _ctx: &Context,
+        _sess: &SharedSession,
+        _title: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn close(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl ServerRuntime for ModelSwitchingRuntime {}
+
+/// A session seeded with model state — Go builds these by assigning
+/// `sess.ModelOverrides`/`sess.CustomModelsUsed` literals in tests.
+fn session_with_model_state(overrides: &[(&str, &str)], custom: &[&str]) -> SharedSession {
+    let mut s = Session::new();
+    for (agent, model) in overrides {
+        s.agent_model_overrides
+            .insert((*agent).to_string(), (*model).to_string());
+    }
+    s.custom_models_used = custom.iter().map(|m| (*m).to_string()).collect();
+    Arc::new(RwLock::new(s))
+}
+
+// Go TestApplyStoredOverrides/"no-op when no overrides" (:1140).
+#[tokio::test]
+async fn apply_stored_overrides_noop_when_no_overrides() {
+    let fake = ModelSwitchingRuntime::new();
+    apply_stored_overrides(&Context::background(), "sess", &*fake, &BTreeMap::new());
+    assert!(fake.overrides().is_empty());
+    assert!(fake.set_calls().is_empty());
+}
+
+// Go TestApplyStoredOverrides/"no-op when runtime does not support
+// switching" (:1149). Go's fakeRuntime lacks SetAgentModel entirely (the
+// call would not compile); the Rust fake records calls instead, pinning
+// the same no-call property.
+#[tokio::test]
+async fn apply_stored_overrides_noop_when_runtime_does_not_support_switching() {
+    let fake = ModelSwitchingRuntime::new();
+    fake.set_supports_switching(false);
+    let overrides = BTreeMap::from([("root".to_string(), "openai/gpt-4o".to_string())]);
+    apply_stored_overrides(&Context::background(), "sess", &*fake, &overrides);
+    assert!(fake.overrides().is_empty());
+    assert!(
+        fake.set_calls().is_empty(),
+        "SetAgentModel must not be called on a non-switching runtime"
+    );
+}
+
+// Go TestApplyStoredOverrides/"applies each override on the runtime"
+// (:1158).
+#[tokio::test]
+async fn apply_stored_overrides_applies_each_override() {
+    let fake = ModelSwitchingRuntime::new();
+    let overrides = BTreeMap::from([
+        ("root".to_string(), "openai/gpt-4o".to_string()),
+        ("researcher".to_string(), "anthropic/claude-sonnet-4-0".to_string()),
+    ]);
+    apply_stored_overrides(&Context::background(), "sess", &*fake, &overrides);
+    let applied = fake.overrides();
+    assert_eq!(applied["root"], "openai/gpt-4o");
+    assert_eq!(applied["researcher"], "anthropic/claude-sonnet-4-0");
+}
+
+// Go TestApplyStoredOverrides/"runtime errors are swallowed (logged) so
+// the session still loads" (:1172).
+#[tokio::test]
+async fn apply_stored_overrides_swallows_runtime_errors() {
+    let fake = ModelSwitchingRuntime::new();
+    fake.set_set_err("model not in config anymore");
+    let overrides = BTreeMap::from([("root".to_string(), "gone/model".to_string())]);
+    // Reaching this point without a Result is the assertion (Go
+    // require.NotPanics); nothing is applied.
+    apply_stored_overrides(&Context::background(), "sess", &*fake, &overrides);
+    assert!(fake.overrides().is_empty());
+}
+
+// --- additive: applyRunModelOverride (no direct Go test yet) ---------------
+
+// Empty ref: Go returns the noop undo without touching the runtime or
+// session.
+#[tokio::test]
+async fn apply_run_model_override_empty_ref_returns_noop() {
+    let fake = ModelSwitchingRuntime::new();
+    let sess = session_with_model_state(&[], &[]);
+    let rs = ActiveRuntimes::new(fake.clone(), None, None, None, Some(sess.clone()));
+
+    let undo = apply_run_model_override(&Context::background(), &rs, "").unwrap();
+    undo.run(&Context::background());
+
+    assert!(fake.set_calls().is_empty());
+    assert!(fake.overrides().is_empty());
+    assert!(sess.read().unwrap().agent_model_override("root").is_none());
+}
+
+// Unsupported runtime: Go returns (noop, ErrModelSwitchingNotSupported);
+// the session must not be mutated.
+#[tokio::test]
+async fn apply_run_model_override_unsupported_switching_errors() {
+    let fake = ModelSwitchingRuntime::new();
+    fake.set_supports_switching(false);
+    let sess = session_with_model_state(&[("root", "old/model")], &["old/model"]);
+    let rs = ActiveRuntimes::new(fake.clone(), None, None, None, Some(sess.clone()));
+
+    let err = apply_run_model_override(&Context::background(), &rs, "openai/gpt-4o").unwrap_err();
+    assert!(is_session_error(&err, SessionError::ModelSwitchingNotSupported));
+    assert_eq!(err.to_string(), "model switching not supported by this runtime");
+    assert!(fake.set_calls().is_empty());
+    assert_eq!(
+        sess.read().unwrap().agent_model_override("root"),
+        Some("old/model"),
+        "session model state must be untouched"
+    );
+}
+
+// Success path + undo: the runtime is pinned, the session override is
+// updated, and undo restores the runtime's previous override (or "" when
+// there was none) plus the full session model state.
+#[tokio::test]
+async fn apply_run_model_override_success_then_undo_restores_state() {
+    let fake = ModelSwitchingRuntime::new();
+    // Pre-existing runtime override so the undo has something to roll
+    // back to (Go: hadPrev == true).
+    fake.inner
+        .lock()
+        .unwrap()
+        .overrides
+        .insert("root".to_string(), "old/model".to_string());
+    let sess = session_with_model_state(&[("root", "old/model")], &["old/model"]);
+    let rs = ActiveRuntimes::new(fake.clone(), None, None, None, Some(sess.clone()));
+
+    let undo = apply_run_model_override(&Context::background(), &rs, "openai/gpt-4o").unwrap();
+
+    assert_eq!(fake.overrides()["root"], "openai/gpt-4o");
+    assert_eq!(
+        sess.read().unwrap().agent_model_override("root"),
+        Some("openai/gpt-4o")
+    );
+    assert!(sess.read().unwrap().custom_models_used.contains(&"openai/gpt-4o".to_string()));
+
+    undo.run(&Context::background());
+
+    assert_eq!(
+        fake.overrides()["root"], "old/model",
+        "undo must roll the runtime back to the previous override"
+    );
+    let (ov, cm) = sess.read().unwrap().model_state_snapshot();
+    assert_eq!(ov, BTreeMap::from([("root".to_string(), "old/model".to_string())]));
+    assert_eq!(cm, vec!["old/model".to_string()]);
+    assert_eq!(
+        fake.set_calls(),
+        [
+            ("root".to_string(), "openai/gpt-4o".to_string()),
+            ("root".to_string(), "old/model".to_string()),
+        ]
+    );
+}
+
+// Undo with no previous override: Go's rollback is "" (SetAgentModel with
+// "" clears the override).
+#[tokio::test]
+async fn apply_run_model_override_undo_rolls_back_to_empty_without_prev() {
+    let fake = ModelSwitchingRuntime::new();
+    let sess = session_with_model_state(&[], &[]);
+    let rs = ActiveRuntimes::new(fake.clone(), None, None, None, Some(sess.clone()));
+
+    let undo = apply_run_model_override(&Context::background(), &rs, "openai/gpt-4o").unwrap();
+    assert_eq!(sess.read().unwrap().agent_model_override("root"), Some("openai/gpt-4o"));
+
+    undo.run(&Context::background());
+
+    assert!(fake.overrides().is_empty(), "undo's \"\" rollback must clear the override");
+    let (ov, cm) = sess.read().unwrap().model_state_snapshot();
+    assert!(ov.is_empty());
+    assert!(cm.is_empty());
+}
+
+// Runtime error: Go returns (noop, err) before mutating the session; the
+// error propagates and the session override is untouched.
+#[tokio::test]
+async fn apply_run_model_override_runtime_error_leaves_session_untouched() {
+    let fake = ModelSwitchingRuntime::new();
+    fake.set_set_err("model not in config anymore");
+    let sess = session_with_model_state(&[], &[]);
+    let rs = ActiveRuntimes::new(fake.clone(), None, None, None, Some(sess.clone()));
+
+    let err =
+        apply_run_model_override(&Context::background(), &rs, "openai/gpt-4o").unwrap_err();
+    assert_eq!(err.to_string(), "model not in config anymore");
+    assert!(sess.read().unwrap().agent_model_override("root").is_none());
+    assert!(fake.overrides().is_empty());
 }

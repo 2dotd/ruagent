@@ -24,7 +24,7 @@
 //!   recall marker on a recalled message is not persisted (see
 //!   `recall_session`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Once, RwLock};
@@ -54,9 +54,9 @@ use crate::seams::{
 use crate::session_release::{RELEASE_STREAM_WAIT, await_stream_idle, release_runtime};
 use crate::source_loader::SourceLoader;
 
-/// Go sentinel errors (session_manager.go:1003-1008, 1252-1257, 955 and
-/// 2475). `ErrModelSwitchingNotSupported` joins this enum with the
-/// model-switch callers in a later slice.
+/// Go sentinel errors (session_manager.go:1003-1008, 1252-1257, 955, 2469
+/// and 2475). `ErrModelSwitchingNotSupported` rides here as
+/// [`SessionError::ModelSwitchingNotSupported`].
 #[derive(Debug, Clone, Eq, thiserror::Error)]
 pub enum SessionError {
     /// Go `ErrSessionBusy`.
@@ -83,6 +83,9 @@ pub enum SessionError {
     /// the ordinal Go appends via ` at ordinal %d`.
     #[error("fork user-message index falls inside a sub-session at ordinal {0}")]
     ForkInSubSession(i64),
+    /// Go `ErrModelSwitchingNotSupported` (session_manager.go:2469).
+    #[error("model switching not supported by this runtime")]
+    ModelSwitchingNotSupported,
 }
 
 impl PartialEq for SessionError {
@@ -1707,6 +1710,127 @@ impl SessionManager {
     fn command_resolver(&self) -> &dyn CommandResolver {
         static NO_COMMANDS: NoCommandResolver = NoCommandResolver;
         self.command_resolver.as_deref().unwrap_or(&NO_COMMANDS)
+    }
+}
+
+/// Go's `undo func(context.Context)` returned by
+/// [`apply_run_model_override`]: a one-shot rollback of the pre-turn model
+/// state (FnOnce — it consumes the captured snapshot; Go's undo is invoked
+/// once per turn on the abort path). Newtype so `Result` stays Debug
+/// (Go's plain func value needs no such wrapper).
+#[allow(dead_code)] // consumed by RunSession (slice 2e)
+pub(crate) struct UndoModelSwitch(Box<dyn FnOnce(&Context) + Send>);
+
+impl std::fmt::Debug for UndoModelSwitch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UndoModelSwitch(_)")
+    }
+}
+
+#[allow(dead_code)] // consumed by RunSession (slice 2e)
+impl UndoModelSwitch {
+    /// Go's `undo(ctx)`.
+    pub(crate) fn run(self, ctx: &Context) {
+        (self.0)(ctx)
+    }
+}
+
+/// Go `applyRunModelOverride` (session_manager.go:2234): pins the runtime to
+/// `model_ref` for the current agent for a single RunSession turn and
+/// returns the undo closure restoring the pre-turn model state. Go is a
+/// method on SessionManager that never touches the receiver; like its
+/// companion [`apply_stored_overrides`], a free fn.
+///
+/// `rs.session` is cloned out via [`ActiveRuntimes::session_handle`] — Go
+/// reads the bare `*Session` field under `modelSwitch`; the Rust slot is a
+/// StdMutex and the lock is never held across a runtime call.
+#[allow(dead_code)] // consumed by RunSession (slice 2e)
+pub(crate) fn apply_run_model_override(
+    ctx: &Context,
+    rs: &ActiveRuntimes,
+    model_ref: &str,
+) -> Result<UndoModelSwitch> {
+    // Go: `noop := func(context.Context) {}` returned on the two early paths.
+    let noop = UndoModelSwitch(Box::new(|_| {}));
+    if model_ref.is_empty() {
+        return Ok(noop);
+    }
+    if !rs.runtime.supports_model_switching() {
+        return Err(Error::Other(
+            SessionError::ModelSwitchingNotSupported.into(),
+        ));
+    }
+
+    let agent_name = rs.runtime.current_agent_name(ctx);
+    let sess = rs.session_handle();
+
+    // Go: previousOverrides/previousCustomModels stay nil when sess is nil
+    // and undo skips ReplaceModelState in that case; the empty defaults are
+    // never observed (undo's session branch is gated on the same Option).
+    let (previous_overrides, previous_custom_models) = match &sess {
+        Some(s) => s.read().unwrap_or_else(|e| e.into_inner()).model_state_snapshot(),
+        None => (BTreeMap::new(), Vec::new()),
+    };
+    // Go: `prevOverride, hadPrev := previousOverrides[agentName]`.
+    let (prev_override, had_prev) = match previous_overrides.get(&agent_name) {
+        Some(v) => (v.clone(), true),
+        None => (String::new(), false),
+    };
+
+    // Go returns (noop, err) here: the caller aborts the turn and never
+    // calls undo, so propagating without a session mutation is equivalent.
+    rs.runtime.set_agent_model(ctx, &agent_name, model_ref)?;
+
+    if let Some(s) = &sess {
+        s.write()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_agent_model_override(&agent_name, model_ref);
+    }
+
+    let rt = Arc::clone(&rs.runtime);
+    Ok(UndoModelSwitch(Box::new(move |ctx: &Context| {
+        // Go: rollback = prevOverride when hadPrev, else "" (SetAgentModel
+        // with "" clears the override).
+        let rollback = if had_prev { prev_override } else { String::new() };
+        if let Err(rb_err) = rt.set_agent_model(ctx, &agent_name, &rollback) {
+            tracing::error!(
+                agent = %agent_name,
+                error = %rb_err,
+                "Failed to roll back runtime model override"
+            );
+        }
+        if let Some(s) = sess {
+            s.write()
+                .unwrap_or_else(|e| e.into_inner())
+                .replace_model_state(previous_overrides, previous_custom_models);
+        }
+    })))
+}
+
+/// Go `applyStoredOverrides` (session_manager.go:2328): re-applies the
+/// persisted per-agent model overrides on a freshly-built runtime
+/// (runtimeForSession). Per-entry failures are swallowed with a warn — a
+/// stale override must not block the session from loading.
+#[allow(dead_code)] // consumed by runtimeForSession (slice 2f)
+pub(crate) fn apply_stored_overrides(
+    ctx: &Context,
+    session_id: &str,
+    run: &dyn ServerRuntime,
+    overrides: &BTreeMap<String, String>,
+) {
+    if overrides.is_empty() || !run.supports_model_switching() {
+        return;
+    }
+    for (agent_name, model_ref) in overrides {
+        if let Err(err) = run.set_agent_model(ctx, agent_name, model_ref) {
+            tracing::warn!(
+                session_id,
+                agent = %agent_name,
+                model = %model_ref,
+                error = %err,
+                "Failed to apply stored model override"
+            );
+        }
     }
 }
 
