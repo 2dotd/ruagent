@@ -21,23 +21,30 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
 use ruagent_config::latest::{
-    AgentConfig, BudgetConfig, Config, InlineSkill, ModelConfig, ProviderConfig, Toolset,
+    parse_model_ref, AgentConfig, BudgetConfig, Config, InlineSkill, ModelConfig,
+    ProviderConfig, Toolset,
 };
 use ruagent_config::versions::VersionRegistrar;
+use ruagent_configload::config::effective::{
+    effective_compaction_model_ref, effective_title_model_ref,
+};
 use ruagent_configload::config::requirements::{requires, Feature};
 use ruagent_configload::config::{
-    apply_model_overrides, load as load_config, merge_agent_hooks, merge_global_providers,
-    merge_hooks, DynSource, LoadOptions as ConfigLoadOptions, RuntimeConfig,
+    apply_model_override_policy, apply_model_overrides, load as load_config, merge_agent_hooks,
+    merge_global_providers, merge_hooks, DynSource, LoadOptions as ConfigLoadOptions,
+    RuntimeConfig,
 };
 use ruagent_core::tools::ToolSet;
 use ruagent_core::{Context, Result};
 use ruagent_model::provider::factory::Registry;
 use ruagent_model::provider::options::Opt as ModelOpt;
+use ruagent_model::provider::{options, ModelProvider};
 use ruagent_platform::environment::{DynProvider, Provider};
-use ruagent_platform::modelsdev::Store;
+use ruagent_platform::modelsdev::{new_id, Store};
 use ruagent_runtime::team::Team;
 use ruagent_tools::capabilities::{Mergeable, MergeSibling};
 use ruagent_tools::graph;
@@ -983,6 +990,267 @@ pub(crate) async fn fork_skill_tool_sets(
     Ok((result, warnings))
 }
 
+// ---- model factory cluster (teamloader.go:714-875) ------------------------
+
+/// Go `defaultMaxTokens` (teamloader.go:44): the fallback ceiling when
+/// neither the model config nor the models.dev store supplies one.
+const DEFAULT_MAX_TOKENS: i64 = 32_000;
+
+/// Bridges the platform env provider (context-aware) to the model crate's
+/// mirror `environment::Provider` trait used by the provider registry —
+/// same pattern as `rag::seams::PlatformEnv`.
+struct ModelEnvBridge {
+    ctx: Context,
+    inner: DynProvider,
+}
+
+#[async_trait]
+impl ruagent_model::config::environment::Provider for ModelEnvBridge {
+    async fn get(&self, name: &str) -> Option<String> {
+        self.inner.get(&self.ctx, name).await
+    }
+}
+
+/// Port of Go `agentModelFactory` (teamloader.go:714): builds the provider
+/// for one [`ModelConfig`]. Max tokens resolve from the model config, then
+/// the models.dev store, then [`DEFAULT_MAX_TOKENS`]; the gateway,
+/// encrypted-config, structured-output, providers, store and caller options
+/// are layered on top (later options win).
+///
+/// Deviation: Go returns a closure; Rust exposes it as a helper fn with the
+/// same parameters — an async closure borrowing `ctx` does not return
+/// cleanly, and the factory captures nothing mutable, so per-call
+/// evaluation is equivalent (`RuntimeConfig::models_dev_store` is
+/// OnceLock-cached, so the store and its error are stable across calls).
+#[allow(dead_code)]
+async fn build_model_provider(
+    ctx: &Context,
+    cfg: &Config,
+    agent: &AgentConfig,
+    run_config: &RuntimeConfig,
+    registry: &Arc<Registry>,
+    model_opts: &[ModelOpt],
+    model: &ModelConfig,
+) -> anyhow::Result<Arc<dyn ModelProvider>> {
+    let store = run_config.models_dev_store().ok();
+    let mut max_tokens = DEFAULT_MAX_TOKENS;
+    if let Some(mt) = model.max_tokens {
+        max_tokens = mt;
+    } else if let Some(store) = &store {
+        // Go ignores store-lookup failures silently — the default stands.
+        if let Ok(m) = store.get_model(&new_id(&model.provider, &model.model)) {
+            max_tokens = m.limit.output;
+        }
+    }
+    let mut opts = vec![
+        options::with_gateway(run_config.models_gateway.clone()),
+        options::with_encrypted_config(run_config.encrypted_config.clone()),
+        options::with_structured_output(agent.structured_output.clone()),
+        options::with_providers(cfg.providers.clone()),
+        options::with_max_tokens(max_tokens),
+    ];
+    if let Some(store) = store {
+        opts.push(options::with_models_dev_store(store));
+    }
+    opts.extend_from_slice(model_opts);
+    // The registry map is a HashMap; `latest::Config` holds a BTreeMap.
+    let models: HashMap<String, ModelConfig> =
+        cfg.models.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let env =
+        Arc::new(ModelEnvBridge {
+            ctx: ctx.clone(),
+            inner: run_config.env_provider(),
+        }) as Arc<dyn ruagent_model::config::environment::Provider>;
+    registry
+        .new_with_models(ctx, model, Some(&models), env, opts)
+        .await
+        .map_err(anyhow::Error::new)
+}
+
+/// Port of Go `getModelsForAgent` (teamloader.go:740): the ordered provider
+/// list for the agent's comma-separated `model` refs. `auto` (via
+/// `auto_model_fn`) is a best-effort selection.
+///
+/// Staged port: `pub(crate)` + `#[allow(dead_code)]` until the `Load` body
+/// calls it. `dmr_fallback_selectors` (the first-available selectors that
+/// fell back to Docker Model Runner) marks best-effort selections in Go —
+/// it feeds only the `AutoModelFallbackError` wrapping noted below.
+///
+/// The 8-parameter signature mirrors Go `getModelsForAgent` 1:1; the
+/// `too_many_arguments` lint is suppressed the same way as
+/// `fork_skill_tool_sets`.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) async fn get_models_for_agent(
+    ctx: &Context,
+    cfg: &Config,
+    agent: &AgentConfig,
+    auto_model_fn: &dyn Fn() -> ModelConfig,
+    dmr_fallback_selectors: &BTreeSet<String>,
+    run_config: &RuntimeConfig,
+    registry: &Arc<Registry>,
+    model_opts: &[ModelOpt],
+) -> anyhow::Result<Vec<Arc<dyn ModelProvider>>> {
+    let mut models: Vec<Arc<dyn ModelProvider>> = Vec::new();
+
+    for name in agent.model.split(',') {
+        let mut model_cfg = match cfg.models.get(name) {
+            Some(m) => m.clone(),
+            None => {
+                if name == "auto" {
+                    auto_model_fn()
+                } else {
+                    anyhow::bail!("model '{name}' not found in configuration");
+                }
+            }
+        };
+        model_cfg.name = name.to_string();
+        apply_model_override_policy(cfg, &agent.name, name, &mut model_cfg);
+        // TODO(port): Go wraps failures of `auto` and dmr-fallback selectors
+        // (`isAutoModel`) in `config.AutoModelFallbackError`
+        // (pkg/config/auto.go — not ported yet; it shows concise
+        // "no model is currently available" guidance from the cloud-provider
+        // hints). The cause propagates unchanged until it lands.
+        let _ = dmr_fallback_selectors;
+        models.push(
+            build_model_provider(ctx, cfg, agent, run_config, registry, model_opts, &model_cfg)
+                .await?,
+        );
+    }
+
+    Ok(models)
+}
+
+/// Port of Go `getFallbackModelsForAgent` (teamloader.go:784): the fallback
+/// providers from the agent's fallback config, using the same resolution as
+/// primary models (named model, inline provider/model format).
+///
+/// Staged port: `pub(crate)` + `#[allow(dead_code)]` until the `Load` body
+/// calls it. Go returns a nil slice when no fallbacks are declared; Rust an
+/// empty vec.
+#[allow(dead_code)]
+pub(crate) async fn get_fallback_models_for_agent(
+    ctx: &Context,
+    cfg: &Config,
+    agent: &AgentConfig,
+    run_config: &RuntimeConfig,
+    registry: &Arc<Registry>,
+    model_opts: &[ModelOpt],
+) -> anyhow::Result<Vec<Arc<dyn ModelProvider>>> {
+    let mut fallback_models: Vec<Arc<dyn ModelProvider>> = Vec::new();
+
+    // Go `a.GetFallbackModels()` (latest/types.go:1109).
+    let refs: Vec<String> = agent
+        .fallback
+        .as_ref()
+        .map(|f| f.models.clone())
+        .unwrap_or_default();
+    for name in refs {
+        let mut model_cfg = match cfg.models.get(&name) {
+            Some(m) => m.clone(),
+            None => {
+                // Try parsing as inline provider/model format (e.g.
+                // "openai/gpt-4o").
+                match parse_model_ref(&name) {
+                    Ok(parsed) => parsed,
+                    Err(_) => anyhow::bail!(
+                        "fallback model '{name}' not found in configuration and is not a valid provider/model format"
+                    ),
+                }
+            }
+        };
+        model_cfg.name = name.clone();
+        fallback_models.push(
+            build_model_provider(ctx, cfg, agent, run_config, registry, model_opts, &model_cfg)
+                .await
+                .map_err(|e| e.context(format!("failed to create fallback model '{name}'")))?,
+        );
+    }
+
+    Ok(fallback_models)
+}
+
+/// Port of Go `getTitleModelForAgent` (teamloader.go:815): the dedicated
+/// title-generation model for the agent, if any. Precedence is resolved by
+/// `effective_title_model_ref` (the `title_model` of the first of the
+/// agent's configured models that sets it). Returns `None` when none set
+/// one.
+///
+/// Staged port: `pub(crate)` + `#[allow(dead_code)]` until the `Load` body
+/// calls it.
+#[allow(dead_code)]
+pub(crate) async fn get_title_model_for_agent(
+    ctx: &Context,
+    cfg: &Config,
+    agent: &AgentConfig,
+    run_config: &RuntimeConfig,
+    registry: &Arc<Registry>,
+    model_opts: &[ModelOpt],
+) -> anyhow::Result<Option<Arc<dyn ModelProvider>>> {
+    let title_ref = effective_title_model_ref(cfg, agent);
+    if title_ref.is_empty() {
+        return Ok(None);
+    }
+
+    let mut model_cfg = match cfg.models.get(&title_ref) {
+        Some(m) => m.clone(),
+        None => match parse_model_ref(&title_ref) {
+            Ok(parsed) => parsed,
+            Err(_) => anyhow::bail!(
+                "title model '{title_ref}' not found in configuration and is not a valid provider/model format"
+            ),
+        },
+    };
+    model_cfg.name = title_ref.clone();
+
+    let model = build_model_provider(ctx, cfg, agent, run_config, registry, model_opts, &model_cfg)
+        .await
+        .map_err(|e| e.context(format!("failed to create title model '{title_ref}'")))?;
+    Ok(Some(model))
+}
+
+/// Port of Go `getCompactionModelForAgent` (teamloader.go:846): the
+/// dedicated compaction (summary-generation) model for an agent, if any.
+/// Precedence is resolved by `effective_compaction_model_ref`: agent-level
+/// wins, then model-level, then the provider-level default. Returns `None`
+/// when none set one. The value may be a named model or an inline
+/// "provider/model" spec.
+///
+/// Staged port: `pub(crate)` + `#[allow(dead_code)]` until the `Load` body
+/// calls it.
+#[allow(dead_code)]
+pub(crate) async fn get_compaction_model_for_agent(
+    ctx: &Context,
+    cfg: &Config,
+    agent: &AgentConfig,
+    run_config: &RuntimeConfig,
+    registry: &Arc<Registry>,
+    model_opts: &[ModelOpt],
+) -> anyhow::Result<Option<Arc<dyn ModelProvider>>> {
+    let compaction_ref = effective_compaction_model_ref(cfg, agent);
+    if compaction_ref.is_empty() {
+        return Ok(None);
+    }
+
+    let mut model_cfg = match cfg.models.get(&compaction_ref) {
+        Some(m) => m.clone(),
+        None => match parse_model_ref(&compaction_ref) {
+            Ok(parsed) => parsed,
+            Err(_) => anyhow::bail!(
+                "compaction model '{compaction_ref}' not found in configuration and is not a valid provider/model format"
+            ),
+        },
+    };
+    model_cfg.name = compaction_ref.clone();
+
+    let model =
+        build_model_provider(ctx, cfg, agent, run_config, registry, model_opts, &model_cfg)
+            .await
+            .map_err(|e| {
+                e.context(format!("failed to create compaction model '{compaction_ref}'"))
+            })?;
+    Ok(Some(model))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -996,7 +1264,9 @@ mod tests {
     use ruagent_configload::config::{new_bytes_source, EncryptedConfigSource, Source};
     use ruagent_core::tools::Tool;
     use ruagent_core::Context;
+    use ruagent_model::provider::providers::new_default_registry;
     use ruagent_platform::environment::MapEnvProvider;
+    use ruagent_platform::modelsdev::{Limit, Model};
     use std::any::{Any, TypeId};
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -2831,5 +3101,796 @@ mod tests {
         let startable =
             graph::as_::<StartableToolSet>(&built[0]).expect("built set is startable-wrapped");
         assert_eq!(tool_names(startable.inner()).await, vec!["plain"]);
+    }
+
+    // ---- model factory cluster (teamloader.go:714-875) --------------------
+
+    fn cluster_env() -> DynProvider {
+        Arc::new(MapEnvProvider::new([
+            ("OPENAI_API_KEY", "dummy"),
+            ("ANTHROPIC_API_KEY", "dummy"),
+        ]))
+    }
+
+    fn cluster_run_config(store: Option<Arc<Store>>) -> RuntimeConfig {
+        let mut rc = RuntimeConfig::default();
+        rc.env_provider_override = Some(cluster_env());
+        rc.models_dev_store_override = store;
+        rc
+    }
+
+    fn cluster_cfg(yaml: &str) -> Config {
+        serde_yaml::from_str(yaml).expect("latest config yaml")
+    }
+
+    /// `modelsdev.NewDatabaseStore` with `openai/known` capped at 8192 output
+    /// tokens (Go teamloader_test.go:268-270).
+    fn cluster_store() -> Arc<Store> {
+        Arc::new(
+            Store::new().with_model(
+                new_id("openai", "known"),
+                Model {
+                    limit: Limit {
+                        output: 8192,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+        )
+    }
+
+    /// Go `TestAgentModelTokenLimits` (teamloader_test.go:252).
+    ///
+    /// Adapted (A): Go drives the full `Load` and reads the wired agent's
+    /// models; the Rust port drives the cluster fns directly and reads each
+    /// provider's base config. Go's `assert.Same(store, ...)` becomes
+    /// `models_dev_store().is_some()` — the 8192 assertions already prove
+    /// the test store is the one threaded through the options.
+    #[tokio::test]
+    async fn agent_model_token_limits() {
+        let data = r#"models:
+  primary:
+    provider: openai
+    model: known
+    max_tokens: 0
+    title_model: openai/unknown
+    compaction_model: openai/known
+agents:
+  root:
+    model: primary
+    fallback:
+      models: [openai/known]
+"#;
+        let store = cluster_store();
+        for with_override in [false, true] {
+            let cfg = cluster_cfg(data);
+            let agent = cfg.agents.lookup("root").unwrap().clone();
+            let run_config = cluster_run_config(Some(store.clone()));
+            let registry = new_default_registry();
+            let model_opts: Vec<ModelOpt> = if with_override {
+                vec![options::with_max_tokens(42)]
+            } else {
+                vec![]
+            };
+            let want: Vec<i64> = if with_override {
+                vec![42, 42, 42, 42]
+            } else {
+                // primary (max_tokens: 0), fallback (store 8192),
+                // title (absent from store -> default), compaction (store).
+                vec![0, 8192, 32_000, 8192]
+            };
+
+            let ctx = Context::background();
+            let mut models: Vec<Arc<dyn ModelProvider>> = get_models_for_agent(
+                &ctx,
+                &cfg,
+                &agent,
+                // No "auto" ref in the config; the fn is never called.
+                &|| ModelConfig::default(),
+                &BTreeSet::new(),
+                &run_config,
+                &registry,
+                &model_opts,
+            )
+            .await
+            .expect("primary models");
+            let fallbacks =
+                get_fallback_models_for_agent(&ctx, &cfg, &agent, &run_config, &registry, &model_opts)
+                    .await
+                    .expect("fallback models");
+            assert_eq!(fallbacks.len(), 1);
+            models.extend(fallbacks);
+            models.push(
+                get_title_model_for_agent(&ctx, &cfg, &agent, &run_config, &registry, &model_opts)
+                    .await
+                    .expect("title model build")
+                    .expect("title model present"),
+            );
+            models.push(
+                get_compaction_model_for_agent(
+                    &ctx,
+                    &cfg,
+                    &agent,
+                    &run_config,
+                    &registry,
+                    &model_opts,
+                )
+                .await
+                .expect("compaction model build")
+                .expect("compaction model present"),
+            );
+            assert_eq!(models.len(), 4);
+            for (i, m) in models.iter().enumerate() {
+                let opts = &m.base_config().model_options;
+                assert_eq!(opts.max_tokens(), want[i], "model {i}, override={with_override}");
+                assert!(
+                    opts.models_dev_store().is_some(),
+                    "store threaded through, model {i}, override={with_override}"
+                );
+            }
+        }
+    }
+
+    /// Go `TestTitleModelResolution/named title model`
+    /// (teamloader_test.go:299).
+    ///
+    /// Adapted (A): the `root.TitleModels(ctx)` ordering assertions (title
+    /// model first, agent model as fallback) belong to the AgentBuilder
+    /// wiring and stay deferred; this test covers `getTitleModelForAgent`
+    /// resolution and construction only.
+    #[tokio::test]
+    async fn title_model_named() {
+        let cfg = cluster_cfg(
+            r#"models:
+  primary:
+    provider: anthropic
+    model: claude-sonnet-5-5
+    title_model: fast
+  fast:
+    provider: openai
+    model: gpt-4o-mini
+agents:
+  root:
+    model: primary
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let title = get_title_model_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .expect("title model")
+        .expect("dedicated title model");
+        assert_eq!(title.id().to_string(), "openai/gpt-4o-mini");
+    }
+
+    /// Go `TestTitleModelResolution/inline title model`
+    /// (teamloader_test.go:322).
+    #[tokio::test]
+    async fn title_model_inline() {
+        let cfg = cluster_cfg(
+            r#"models:
+  primary:
+    provider: anthropic
+    model: claude-sonnet-5-5
+    title_model: openai/gpt-4o-mini
+agents:
+  root:
+    model: primary
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let title = get_title_model_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .expect("title model")
+        .expect("dedicated title model");
+        assert_eq!(title.id().to_string(), "openai/gpt-4o-mini");
+    }
+
+    /// Go `TestTitleModelResolution/no title model`
+    /// (teamloader_test.go:372). The `TitleModels` len-1 fallback assertion
+    /// is AgentBuilder wiring and stays deferred (see `title_model_named`).
+    #[tokio::test]
+    async fn title_model_none() {
+        let cfg = cluster_cfg(
+            r#"agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let title = get_title_model_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .expect("no title model resolves cleanly");
+        assert!(title.is_none());
+    }
+
+    /// New edge coverage (no direct Go test): an invalid title ref that is
+    /// neither a named model nor `provider/model` fails resolution.
+    #[tokio::test]
+    async fn title_model_invalid_ref_bails() {
+        let cfg = cluster_cfg(
+            r#"models:
+  primary:
+    provider: openai
+    model: gpt-4o
+    title_model: typo
+agents:
+  root:
+    model: primary
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let err = get_title_model_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .err()
+        .expect("expected failure");
+        assert!(
+            err.to_string()
+                .contains("title model 'typo' not found in configuration and is not a valid provider/model format"),
+            "{err}"
+        );
+    }
+
+    /// Go `TestCompactionModelResolution/named compaction model`
+    /// (teamloader_test.go:476). The `root.Model()` independence assertion
+    /// is AgentBuilder wiring and stays deferred.
+    #[tokio::test]
+    async fn compaction_model_named() {
+        let cfg = cluster_cfg(
+            r#"models:
+  primary:
+    provider: anthropic
+    model: claude-sonnet-5-5
+    compaction_model: fast
+  fast:
+    provider: openai
+    model: gpt-4o-mini
+agents:
+  root:
+    model: primary
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let compaction = get_compaction_model_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .expect("compaction model")
+        .expect("dedicated compaction model");
+        assert_eq!(compaction.id().to_string(), "openai/gpt-4o-mini");
+    }
+
+    /// Go `TestCompactionModelResolution/inline compaction model`
+    /// (teamloader_test.go:499).
+    #[tokio::test]
+    async fn compaction_model_inline() {
+        let cfg = cluster_cfg(
+            r#"models:
+  primary:
+    provider: anthropic
+    model: claude-sonnet-5-5
+    compaction_model: openai/gpt-4o-mini
+agents:
+  root:
+    model: primary
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let compaction = get_compaction_model_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .expect("compaction model")
+        .expect("dedicated compaction model");
+        assert_eq!(compaction.id().to_string(), "openai/gpt-4o-mini");
+    }
+
+    /// Go `TestCompactionModelResolution/agent-level compaction model`
+    /// (teamloader_test.go:522).
+    #[tokio::test]
+    async fn compaction_model_agent_level() {
+        let cfg = cluster_cfg(
+            r#"models:
+  fast:
+    provider: openai
+    model: gpt-4o-mini
+agents:
+  root:
+    model: anthropic/claude-sonnet-5-5
+    compaction_model: fast
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let compaction = get_compaction_model_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .expect("compaction model")
+        .expect("dedicated compaction model");
+        assert_eq!(compaction.id().to_string(), "openai/gpt-4o-mini");
+    }
+
+    /// Go `TestCompactionModelResolution/agent-level inline compaction model`
+    /// (teamloader_test.go:543).
+    #[tokio::test]
+    async fn compaction_model_agent_level_inline() {
+        let cfg = cluster_cfg(
+            r#"agents:
+  root:
+    model: anthropic/claude-sonnet-5-5
+    compaction_model: openai/gpt-4o-mini
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let compaction = get_compaction_model_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .expect("compaction model")
+        .expect("dedicated compaction model");
+        assert_eq!(compaction.id().to_string(), "openai/gpt-4o-mini");
+    }
+
+    /// Go `TestCompactionModelResolution/unknown agent-level compaction model
+    /// fails the load` (teamloader_test.go:564). Adapted (A): Go asserts the
+    /// error surfaces from `Load`; the port drives the resolver directly.
+    #[tokio::test]
+    async fn compaction_model_unknown_bails() {
+        let cfg = cluster_cfg(
+            r#"agents:
+  root:
+    model: anthropic/claude-sonnet-5-5
+    compaction_model: typo
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let err = get_compaction_model_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .err()
+        .expect("expected failure");
+        assert!(
+            err.to_string().contains("compaction model 'typo' not found"),
+            "{err}"
+        );
+    }
+
+    /// Go `TestCompactionModelResolution/agent-level compaction model
+    /// overrides model-level` (teamloader_test.go:576).
+    #[tokio::test]
+    async fn compaction_model_agent_overrides_model() {
+        let cfg = cluster_cfg(
+            r#"models:
+  primary:
+    provider: anthropic
+    model: claude-sonnet-5-5
+    compaction_model: openai/gpt-4o-mini
+agents:
+  root:
+    model: primary
+    compaction_model: openai/gpt-4o
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let compaction = get_compaction_model_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .expect("compaction model")
+        .expect("dedicated compaction model");
+        assert_eq!(compaction.id().to_string(), "openai/gpt-4o");
+    }
+
+    /// Go `TestCompactionModelResolution/provider-level compaction model is
+    /// the default` (teamloader_test.go:599).
+    #[tokio::test]
+    async fn compaction_model_provider_level_default() {
+        let cfg = cluster_cfg(
+            r#"providers:
+  myanthropic:
+    provider: anthropic
+    compaction_model: openai/gpt-4o-mini
+models:
+  primary:
+    provider: myanthropic
+    model: claude-sonnet-5-5
+agents:
+  root:
+    model: primary
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let compaction = get_compaction_model_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .expect("compaction model")
+        .expect("dedicated compaction model");
+        assert_eq!(compaction.id().to_string(), "openai/gpt-4o-mini");
+    }
+
+    /// Go `TestCompactionModelResolution/provider-level compaction model
+    /// referencing a named model` (teamloader_test.go:622).
+    #[tokio::test]
+    async fn compaction_model_provider_level_named() {
+        let cfg = cluster_cfg(
+            r#"providers:
+  myanthropic:
+    provider: anthropic
+    compaction_model: fast
+models:
+  primary:
+    provider: myanthropic
+    model: claude-sonnet-5-5
+  fast:
+    provider: openai
+    model: gpt-4o-mini
+agents:
+  root:
+    model: primary
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let compaction = get_compaction_model_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .expect("compaction model")
+        .expect("dedicated compaction model");
+        assert_eq!(compaction.id().to_string(), "openai/gpt-4o-mini");
+    }
+
+    /// Go `TestCompactionModelResolution/model-level compaction model
+    /// overrides provider-level` (teamloader_test.go:653).
+    #[tokio::test]
+    async fn compaction_model_model_overrides_provider() {
+        let cfg = cluster_cfg(
+            r#"providers:
+  myanthropic:
+    provider: anthropic
+    compaction_model: openai/gpt-4o
+models:
+  primary:
+    provider: myanthropic
+    model: claude-sonnet-5-5
+    compaction_model: openai/gpt-4o-mini
+agents:
+  root:
+    model: primary
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let compaction = get_compaction_model_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .expect("compaction model")
+        .expect("dedicated compaction model");
+        assert_eq!(compaction.id().to_string(), "openai/gpt-4o-mini");
+    }
+
+    /// Go `TestCompactionModelResolution/no compaction model`
+    /// (teamloader_test.go:676).
+    #[tokio::test]
+    async fn compaction_model_none() {
+        let cfg = cluster_cfg(
+            r#"agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let compaction = get_compaction_model_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .expect("no compaction model resolves cleanly");
+        assert!(compaction.is_none());
+    }
+
+    /// New edge coverage (no direct Go test): an unknown primary model name
+    /// fails with the Go message.
+    #[tokio::test]
+    async fn models_for_agent_unknown_model_bails() {
+        let cfg = cluster_cfg(
+            r#"agents:
+  root:
+    model: typo
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let err = get_models_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &|| ModelConfig::default(),
+            &BTreeSet::new(),
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .err()
+        .expect("expected failure");
+        assert!(
+            err.to_string().contains("model 'typo' not found in configuration"),
+            "{err}"
+        );
+    }
+
+    /// New edge coverage (no direct Go test): `auto` resolves through
+    /// `auto_model_fn` (Go teamloader.go:750-753).
+    #[tokio::test]
+    async fn models_for_agent_auto_uses_auto_model_fn() {
+        let cfg = cluster_cfg(
+            r#"agents:
+  root:
+    model: auto
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let models = get_models_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &|| ModelConfig {
+                provider: "openai".to_string(),
+                model: "gpt-4o-mini".to_string(),
+                ..Default::default()
+            },
+            &BTreeSet::new(),
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .expect("auto models");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id().to_string(), "openai/gpt-4o-mini");
+    }
+
+    /// New edge coverage (no direct Go test): a comma-separated model list
+    /// builds one provider per ref, in order (Go teamloader.go:747).
+    #[tokio::test]
+    async fn models_for_agent_comma_list() {
+        let cfg = cluster_cfg(
+            r#"models:
+  primary:
+    provider: openai
+    model: gpt-4o-mini
+  second:
+    provider: openai
+    model: gpt-5
+agents:
+  root:
+    model: primary,second
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let models = get_models_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &|| ModelConfig::default(),
+            &BTreeSet::new(),
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .expect("models");
+        let ids: Vec<String> = models.iter().map(|m| m.id().to_string()).collect();
+        assert_eq!(ids, vec!["openai/gpt-4o-mini", "openai/gpt-5"]);
+    }
+
+    /// New edge coverage (no direct Go test): an unparseable fallback ref
+    /// fails with the Go message.
+    #[tokio::test]
+    async fn fallback_model_invalid_ref_bails() {
+        let cfg = cluster_cfg(
+            r#"agents:
+  root:
+    model: openai/gpt-4o
+    fallback:
+      models: [typo]
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let err = get_fallback_models_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .err()
+        .expect("expected failure");
+        assert!(
+            err.to_string().contains(
+                "fallback model 'typo' not found in configuration and is not a valid provider/model format"
+            ),
+            "{err}"
+        );
+    }
+
+    /// New edge coverage (no direct Go test): no fallback config yields an
+    /// empty list (Go returns a nil slice; see ledger deviation).
+    #[tokio::test]
+    async fn fallback_models_empty_without_config() {
+        let cfg = cluster_cfg(
+            r#"agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+"#,
+        );
+        let agent = cfg.agents.lookup("root").unwrap().clone();
+        let run_config = cluster_run_config(None);
+        let registry = new_default_registry();
+
+        let models = get_fallback_models_for_agent(
+            &Context::background(),
+            &cfg,
+            &agent,
+            &run_config,
+            &registry,
+            &[],
+        )
+        .await
+        .expect("fallback models");
+        assert!(models.is_empty());
     }
 }

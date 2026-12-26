@@ -22,6 +22,7 @@ Owner: qw-a1 (herdr `qw-a1`).
 | `teamloader.go` `LoadWithConfig` front half (:271-379: clone, working-dir, config load, encrypted-config adoption, provider/hook merge, evaluator/hook validation, models.dev store, model overrides, strict audit, skill gate, first-available snapshot) | `src/loader.rs` `prepare_config` / `PreparedConfig` | ported (staged: `pub(crate)` until `Load` calls it) |
 | `teamloader.go` `getToolsForAgent` (:960) + `wrapToolset` (:1158) + `withToon` (:1175) | `src/loader.rs` `get_tools_for_agent` / `wrap_toolset` / `apply_toon` + `AppFilters` trait | ported (staged: `pub(crate)` until `Load` calls it; transfertask/handoff appends omitted, see deviation 6) |
 | `teamloader.go` skills helpers (`inlineSkills` :1058, `overrideWithInlineSkills` :1083, `forkSkillToolSets` :1104, `filterSkillsByName` :1189) | `src/loader.rs` `inline_skills` / `override_with_inline_skills` / `fork_skill_tool_sets` / `filter_skills_by_name` | ported (staged: `pub(crate)` until `Load` calls them) |
+| `teamloader.go` model factory cluster (`agentModelFactory` :714, `getModelsForAgent` :740, `getFallbackModelsForAgent` :784, `getTitleModelForAgent` :815, `getCompactionModelForAgent` :846; `defaultMaxTokens` :44) | `src/loader.rs` `build_model_provider` / `get_models_for_agent` / `get_fallback_models_for_agent` / `get_title_model_for_agent` / `get_compaction_model_for_agent` + `ModelEnvBridge` + `DEFAULT_MAX_TOKENS` | ported (staged: `pub(crate)` until `Load` calls it; `AutoModelFallbackError` wrapping omitted, see deviation 7) |
 | `teamloader.go` (Load pipeline, :384+) | pending (`loader`) | blocked gaps listed below |
 | `toolsets/`, `defaults/` | `src/toolsets/` (catalog only) | catalog ported earlier; rest pending |
 
@@ -75,12 +76,45 @@ Owner: qw-a1 (herdr `qw-a1`).
    - Seam-missing error messages keep Go's shape with the ruagent builder
      method named: e.g. `toolset defer needs LoadOptions::with_deferred_tools
      (e.g. deferred.New from pkg/tools/builtin/deferred)`.
+7. **Model factory cluster deviations** (teamloader.go:714-875):
+    - Go `agentModelFactory` returns a closure; Rust exposes
+      `build_model_provider` as an async helper fn with the same parameters
+      (an async closure borrowing `ctx` does not return cleanly, and the
+      factory captures nothing mutable, so per-call evaluation is
+      equivalent). Go resolves the models.dev store once outside the
+      closure; Rust calls `RuntimeConfig::models_dev_store()` per build —
+      the OnceLock cache makes the results identical.
+    - The platform env provider must bridge to the model crate's mirror
+      `environment::Provider` trait: `ModelEnvBridge` (same pattern as
+      `rag::seams::PlatformEnv`).
+    - `AutoModelFallbackError` wrapping for `auto` / dmr-fallback selector
+      failures (:768-772) omitted — `pkg/config/auto.go` is not ported
+      (configload crate); the cause propagates unchanged (`TODO(port)` in
+      `loader.rs`). `dmr_fallback_selectors` is accepted but unused until
+      the error type lands.
+    - Go returns a nil slice when no fallbacks are declared; Rust an empty
+      vec (existing nil-vs-empty pattern, deviation 2).
+    - `get_models_for_agent` keeps Go's 8 parameters → documented
+      `clippy::too_many_arguments` allow (same as `fork_skill_tool_sets`).
+    - Tests: Go drives everything through `Load` + agent wiring
+      (`TitleModel()`, `TitleModels()`, `FallbackModels()`,
+      `BaseConfig().ModelOptions`); the Rust tests drive the cluster fns
+      directly and read `base_config().model_options`. Go's
+      `assert.Same(store, …)` becomes `models_dev_store().is_some()`
+      (ModelOptions fields are private with no Arc accessor; the 8192-output
+      assertions already prove the test store is threaded through). The
+      `TitleModels(ctx)` ordering assertions (title model first, agent
+      model as fallback) are AgentBuilder wiring and stay deferred with it.
 
 ## Cross-crate gaps blocking the full `Load` port (message coordinator)
 
 - `configload`: model resolution — `ResolveFirstAvailableModels`,
   `PreferLocalDMRModels`, `ResolveModelAliases`, `ValidateContextWindows`,
-  `ValidateContextWindowCaps`, `AutoModelConfig`. (Re-verified available
+  `ValidateContextWindowCaps`, `AutoModelConfig`, and
+  `AutoModelFallbackError` (Go `pkg/config/auto.go`: error type +
+  `AvailableProviders`/`PickDMRModel`/`CloudProviderEnvVars`; blocks the
+  `getModelsForAgent` auto/dmr-fallback error wrapping and
+  `TestAutoModelFallbackError`). (Re-verified available
   2026-12-25: `load` + `LoadOptions` (flavors/versions),
   `apply_model_overrides`, `requires`/`Requirements::check`, `Feature`,
   `merge_global_providers`, `merge_agent_hooks`, `RuntimeConfig::clone_config`,
@@ -193,6 +227,13 @@ code (`#[cfg(test)]` modules).
 | `skills_filter_test.go`: TestInlineSkills_Conversion, TestInlineSkills_Empty | `loader::tests::inline_skills_{conversion,empty}` | ported (Go returns nil for empty defs, Rust an empty vec) |
 | `skills_filter_test.go`: TestOverrideWithInlineSkills_NoInlineKeepsLoaded, TestOverrideWithInlineSkills_InlineWinsOverDiscovered, TestOverrideWithInlineSkills_DropsEveryShadowedDuplicate, TestOverrideWithInlineSkills_DisjointNamesAreConcatenated, TestOverrideWithInlineSkills_NoLoadedSkills | `loader::tests::override_with_inline_skills_*` (5) | ported |
 | (adapted) `forkSkillToolSets` (:1104) | `loader::tests::fork_skill_tool_sets_builds_wraps_and_warns` | adapted (no direct Go teamloader test — only exercised through `Load`; adapted coverage: startable-wrapped built sets via `graph::as_::<StartableToolSet>`, warnings in declaration order, non-fork / toolset-less skills skipped) |
+| `teamloader_test.go` `TestAgentModelTokenLimits` (:252) | `loader::tests::agent_model_token_limits` | adapted (Go drives `Load` + agent wiring; the Rust test drives the four cluster fns directly with the same YAML/store data — max_tokens 0/8192/32000/8192 plus the `WithMaxTokens(42)` override variant, both read off `base_config().model_options`; `assert.Same(store, …)` → `models_dev_store().is_some()`) |
+| `teamloader_test.go` `TestTitleModelResolution`: named title model (:298), inline title model (:330), no title model (:378) | `loader::tests::{title_model_named, title_model_inline, title_model_none}` | adapted (resolution + construction via `get_title_model_for_agent` driven directly; the `TitleModels(ctx)` ordering/fallback assertions are AgentBuilder wiring — deferred with it) |
+| `teamloader_test.go` `TestTitleModelResolution`: first_available title model (:352) | — | deferred (needs Load-level first_available/candidate expansion before `getTitleModelForAgent` sees a concrete provider/model) |
+| `teamloader_test.go` `TestTitleModelResolutionFromSelectedCandidate`: selected candidate title selector is resolved (:405), unused fallback title selector needs no credentials (:439) | — | deferred (same Load candidate-expansion gap — `EffectiveTitleModelRef` over the unexpanded cfg cannot see selector-resolved candidates) |
+| `teamloader_test.go` `TestCompactionModelResolution` (10 subtests, :471-696) | `loader::tests::compaction_model_{named,inline,agent_level,agent_level_inline,unknown_bails,agent_overrides_model,provider_level_default,provider_level_named,model_overrides_provider,none}` | adapted (all 10 driven through `get_compaction_model_for_agent` directly; the `root.Model()` independence assertion in `named compaction model` is AgentBuilder wiring — deferred with it) |
+| `teamloader_test.go` `TestAutoModelFallbackError` (:967) | — | deferred (needs `config.AutoModelFallbackError` — `pkg/config/auto.go`, configload crate — plus `testdata/auto-model.yaml` and a docker shim on PATH) |
+| (extra) model-cluster edge cases | `loader::tests::{models_for_agent_unknown_model_bails, models_for_agent_auto_uses_auto_model_fn, models_for_agent_comma_list, fallback_model_invalid_ref_bails, fallback_models_empty_without_config, title_model_invalid_ref_bails}` | adapted (no direct Go tests — unknown/auto/comma primary refs, invalid + empty fallback refs, invalid title ref; error messages match Go 1:1) |
 | `teamloader_test.go` `TestExternalDepthContext` (:1225) + external-agent depth helpers (:1313-1400) | — | deferred (Go `context.WithValue` has no ruagent `Context` equivalent; `loadExternalAgent` needs the full `Load` + source resolver + OCI refs) |
 
 ## Validation
@@ -205,12 +246,13 @@ the coordinator/manager, Dec 2026.)
 
 ## Test count
 
-139 unit tests pass (133 from the phase-1 + cache + loader + registry modules,
+159 unit tests pass (153 from the phase-1 + cache + loader + registry modules,
 6 pre-existing servesafety/toolsets-catalog tests), 0 failed, 1 ignored
 doctest. Clippy clean for this crate (`--no-deps -- -D warnings`),
-re-verified 2026-12-26 after the skills-helpers slice (`inlineSkills` /
-`overrideWithInlineSkills` / `filterSkillsByName` / `forkSkillToolSets`;
-`fork_skill_tool_sets` carries a documented `clippy::too_many_arguments`
-allow because its 9 parameters mirror Go's signature exactly).
+re-verified 2026-12-26 after the model-factory-cluster slice
+(`agentModelFactory` / `getModelsForAgent` / `getFallbackModelsForAgent` /
+`getTitleModelForAgent` / `getCompactionModelForAgent`;
+`get_models_for_agent` carries a documented `clippy::too_many_arguments`
+allow because its 8 parameters mirror Go's signature exactly).
 (Per-module: cache 14, diff 9, expander 2, filter 16, instructions 3,
-loader 72, model_override 5, readonly 4, registry 8.)
+loader 92, model_override 5, readonly 4, registry 8.)
