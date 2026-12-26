@@ -271,6 +271,18 @@ pub struct Tool {
     pub metadata: BTreeMap<String, String>,
 }
 
+impl Tool {
+    /// Go `(*tools.Tool).DisplayName`: `cmp.Or(Annotations.Title, Name)` —
+    /// the annotation title when set, else the name.
+    pub fn display_name(&self) -> String {
+        if self.annotations.title.is_empty() {
+            self.name.clone()
+        } else {
+            self.annotations.title.clone()
+        }
+    }
+}
+
 impl std::fmt::Debug for Tool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Tool")
@@ -443,6 +455,28 @@ mod tests {
         ) -> Result<ToolCallResult> {
             Ok(ToolCallResult::success(""))
         }
+    }
+
+    #[test]
+    fn display_name_prefers_annotation_title() {
+        let t = Tool {
+            name: "read_file".into(),
+            annotations: ToolAnnotations {
+                title: "Read File".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(t.display_name(), "Read File");
+    }
+
+    #[test]
+    fn display_name_falls_back_to_name_when_title_empty() {
+        let t = Tool {
+            name: "read_file".into(),
+            ..Default::default()
+        };
+        assert_eq!(t.display_name(), "read_file");
     }
 
     #[test]
