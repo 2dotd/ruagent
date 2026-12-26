@@ -1,7 +1,8 @@
 //! Port of `pkg/server/session_manager.go` — slice 1: the manager core,
 //! event-log lifecycle, attach/detach, the delete chain and recall.
-//! Slice 2a lands [`SessionManager::create_session`] and the working-dir
-//! containment helpers; `RunSession`/`ForkSession` and the remaining
+//! Slice 2a landed [`SessionManager::create_session`] and the working-dir
+//! containment helpers; slice 2b lands [`SessionManager::fork_session`] and
+//! the ordinal-translation helper. `RunSession` and the remaining
 //! model/safety/title mutators land in later slices. The seams they need are
 //! declared in [`crate::seams`].
 //!
@@ -30,8 +31,10 @@ use std::sync::{Arc, Mutex as StdMutex, Once, RwLock};
 use std::time::Duration;
 
 use ruagent_configload::config::{RuntimeConfig, Sources};
+use ruagent_core::chat::MessageRole;
 use ruagent_core::{Context, Error, Result};
 use ruagent_runtime::runtime::{Event, QueuedMessage};
+use ruagent_runtime::session::branch;
 use ruagent_runtime::session::store::Store;
 use ruagent_runtime::session::{Message, SafetyPolicy, Session, SharedSession};
 use ruagent_runtime::sessiontitle::Generator;
@@ -49,10 +52,9 @@ use crate::seams::{
 use crate::session_release::{RELEASE_STREAM_WAIT, await_stream_idle, release_runtime};
 use crate::source_loader::SourceLoader;
 
-/// Go sentinel errors (session_manager.go:1252-1257, 955 and 2475). The
-/// remaining fork/model sentinels (`ErrForkOutOfRange`, `ErrForkInSubSession`,
-/// `ErrModelSwitchingNotSupported`) join this enum with their ForkSession /
-/// model-switch callers in later slices.
+/// Go sentinel errors (session_manager.go:1003-1008, 1252-1257, 955 and
+/// 2475). `ErrModelSwitchingNotSupported` joins this enum with the
+/// model-switch callers in a later slice.
 #[derive(Debug, Clone, Eq, thiserror::Error)]
 pub enum SessionError {
     /// Go `ErrSessionBusy`.
@@ -71,6 +73,14 @@ pub enum SessionError {
     /// the detail Go appends after the `invalid working directory: ` prefix.
     #[error("invalid working directory: {0}")]
     InvalidWorkingDir(String),
+    /// Go `ErrForkOutOfRange` (session_manager.go:1007). The payload is the
+    /// offending ordinal Go appends after the `: ` separator.
+    #[error("fork user-message index out of range: {0}")]
+    ForkOutOfRange(i64),
+    /// Go `ErrForkInSubSession` (session_manager.go:1008). The payload is
+    /// the ordinal Go appends via ` at ordinal %d`.
+    #[error("fork user-message index falls inside a sub-session at ordinal {0}")]
+    ForkInSubSession(i64),
 }
 
 impl PartialEq for SessionError {
@@ -89,6 +99,18 @@ fn err_session_not_running() -> Error {
 /// payload, so `is_session_error` matches any invalid-working-dir failure.
 fn err_invalid_working_dir(detail: impl Into<String>) -> Error {
     Error::Other(SessionError::InvalidWorkingDir(detail.into()).into())
+}
+
+/// Go `fmt.Errorf("%w: %d", ErrForkOutOfRange, ordinal)`
+/// (session_manager.go:1068, 1090).
+fn err_fork_out_of_range(ordinal: i64) -> Error {
+    Error::Other(SessionError::ForkOutOfRange(ordinal).into())
+}
+
+/// Go `fmt.Errorf("%w at ordinal %d", ErrForkInSubSession, ordinal)`
+/// (session_manager.go:1085).
+fn err_fork_in_sub_session(ordinal: i64) -> Error {
+    Error::Other(SessionError::ForkInSubSession(ordinal).into())
 }
 
 /// Go `filepath.Abs` (session_manager.go:884): an already-absolute path is
@@ -1534,6 +1556,98 @@ impl SessionManager {
         }
         Ok(resolved_path)
     }
+
+    // -----------------------------------------------------------------------
+    // Fork (session_manager.go:1010-1100).
+    // -----------------------------------------------------------------------
+
+    /// Go `ForkSession` (session_manager.go:1020): creates a new session
+    /// whose history is a deep copy of the parent up to (but excluding) the
+    /// Nth user message, with a fork-numbered title (`"<parent> (fork N)"`).
+    /// The user-message ordinal counts user-role messages in the flat list
+    /// returned by [`Session::get_all_messages`].
+    ///
+    /// The read-then-write of the session store is serialised under `mux`
+    /// (Go's `sm.mux.Lock`) to keep two concurrent forks on the same parent
+    /// from racing on the auto-numbered title.
+    ///
+    /// `_ctx`: ruagent's `Store` is ctx-free (Go threads ctx into the
+    /// store); kept for API parity.
+    pub async fn fork_session(
+        &self,
+        _ctx: &Context,
+        session_id: &str,
+        user_message_ordinal: i64,
+    ) -> Result<Session> {
+        let _mux = self.mux.lock().await;
+
+        let parent = self.session_store.get_session(session_id).await?;
+
+        let item_index = user_message_ordinal_to_item_index(&parent, user_message_ordinal)?;
+
+        let mut forked = branch::fork_session(&parent, item_index)?;
+
+        // Sibling-aware title so repeated forks of the same parent get
+        // (fork 1), (fork 2), … instead of colliding on (fork 1).
+        let siblings = self.session_store.get_sessions().await?;
+        let sibling_titles: Vec<String> = siblings.iter().map(|s| s.title_snapshot()).collect();
+        let parent_title = parent.title_state();
+        forked.set_derived_title(
+            &branch::next_fork_title(&parent_title.title, &sibling_titles),
+            parent_title,
+        );
+
+        self.session_store.add_session(&forked).await?;
+        Ok(forked)
+    }
+}
+
+/// Go `userMessageOrdinalToItemIndex` (session_manager.go:1066): maps a
+/// 0-based user-message ordinal into an index in the parent's message Item
+/// slice. Returns [`SessionError::ForkOutOfRange`] or
+/// [`SessionError::ForkInSubSession`] on invalid input.
+///
+/// Go walks a `MessagesSnapshot` rather than `s.Messages` directly because
+/// `s` is the live, shared session pointer the in-memory store hands out,
+/// which a concurrent AddMessage or compaction can still be mutating.
+/// ruagent's `Store` returns owned clones, so `parent` is already a private
+/// snapshot and the direct field walk is race-free by construction (the
+/// ported concurrency test documents this deviation).
+fn user_message_ordinal_to_item_index(s: &Session, ordinal: i64) -> Result<usize> {
+    if ordinal < 0 {
+        return Err(err_fork_out_of_range(ordinal));
+    }
+    let mut seen: i64 = 0;
+    for (i, item) in s.messages.iter().enumerate() {
+        // Go's switch on `item.IsMessage()` / `item.IsSubSession()`
+        // (session.go:230, 236): the message case wins when both are set,
+        // and a non-user message skips the whole item (no sub-session
+        // fallback), exactly like the `continue` below.
+        if let Some(message) = &item.message {
+            if message.message.role != MessageRole::User {
+                continue;
+            }
+            if seen == ordinal {
+                return Ok(i);
+            }
+            seen += 1;
+        } else if let Some(sub) = &item.sub_session {
+            let sub_count = count_user_messages(&sub.get_all_messages());
+            if sub_count > 0 && ordinal - seen < sub_count {
+                return Err(err_fork_in_sub_session(ordinal));
+            }
+            seen += sub_count;
+        }
+    }
+    Err(err_fork_out_of_range(ordinal))
+}
+
+/// Go `countUserMessages` (session_manager.go:1093): counts user-role
+/// messages in a flat list.
+fn count_user_messages(msgs: &[Message]) -> i64 {
+    msgs.iter()
+        .filter(|m| m.message.role == MessageRole::User)
+        .count() as i64
 }
 
 /// Go `RuntimeAttachment` (session_manager.go:554): the handle returned by

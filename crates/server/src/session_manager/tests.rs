@@ -19,13 +19,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ruagent_configload::config::{RunConfig, RuntimeConfig, Sources};
+use ruagent_core::chat::Message as ChatMessage;
 use ruagent_core::{Context, Error};
 use ruagent_runtime::session::store::{InMemorySessionStore, Store};
-use ruagent_runtime::session::Session;
+use ruagent_runtime::session::{Item, Message, Session};
 
 use super::{
-    abs_path, is_session_error, new_session_manager, with_session_working_dir_root, SessionError,
-    SessionManager, SessionManagerOpt,
+    abs_path, is_session_error, new_session_manager, user_message_ordinal_to_item_index,
+    with_session_working_dir_root, SessionError, SessionManager, SessionManagerOpt,
 };
 
 // ---------------------------------------------------------------------------
@@ -689,4 +690,318 @@ async fn create_session_carries_title_empty_unset() {
         .await
         .unwrap();
     assert!(created.title.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Fork tests — Go TestForkSession_* + TestUserMessageOrdinalToItemIndex
+// (session_manager_test.go:917-1130).
+// ---------------------------------------------------------------------------
+
+/// Go `require.ErrorIs(err, ErrForkOutOfRange)`.
+fn err_is_fork_out_of_range(err: &Error) -> bool {
+    is_session_error(err, SessionError::ForkOutOfRange(0))
+}
+
+/// A parent session with a title and the given message items, persisted in
+/// `store` — the Rust stand-in for Go's `parent := session.New(); parent.Title
+/// = …; parent.Messages = …; store.AddSession(ctx, parent)`.
+async fn seeded_parent(store: &Arc<dyn Store>, title: &str, messages: Vec<Item>) -> Session {
+    let mut parent = Session::new();
+    parent.title = title.to_string();
+    parent.messages = messages;
+    store.add_session(&parent).await.unwrap();
+    parent
+}
+
+/// Go `session.NewAgentMessage("root", &chat.Message{Role: Assistant, …})`.
+fn agent_msg(content: &str) -> Item {
+    Item::message(Message::agent("root", ChatMessage::assistant(content)))
+}
+
+// ---------------------------------------------------------------------------
+// Go TestForkSession_CopiesHistoryBeforeUserMessage (session_manager_test.go:917).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn fork_session_copies_history_before_user_message() {
+    let store: Arc<dyn Store> = Arc::new(InMemorySessionStore::new());
+    let parent = seeded_parent(
+        &store,
+        "Parent Title",
+        vec![
+            Item::message(Message::user("first user")),
+            agent_msg("first answer"),
+            Item::message(Message::user("second user")),
+            agent_msg("second answer"),
+        ],
+    )
+    .await;
+
+    let sm = new_test_manager(Arc::clone(&store), None).await;
+
+    // Fork BEFORE the second user message (user-message ordinal 1).
+    let forked = sm.fork_session(&Context::background(), &parent.id, 1).await.unwrap();
+
+    assert_ne!(parent.id, forked.id, "fork must have a fresh session ID");
+    assert_eq!(forked.title, "Parent Title (fork 1)");
+
+    let msgs = forked.get_all_messages();
+    assert_eq!(
+        msgs.len(),
+        2,
+        "fork must contain only the user/assistant pair before the cut point"
+    );
+    assert_eq!(msgs[0].message.content, "first user");
+    assert_eq!(msgs[1].message.content, "first answer");
+
+    // The forked session must be persisted and retrievable.
+    let loaded = store.get_session(&forked.id).await.unwrap();
+    assert_eq!(forked.id, loaded.id);
+}
+
+// ---------------------------------------------------------------------------
+// Go TestForkSession_ConcurrentWithLiveSessionMutation (session_manager_test.go:966).
+// ---------------------------------------------------------------------------
+
+/// Pins the #3590 data-race fix. Deviation (docs/port/server.md §5): Go's
+/// `InMemorySessionStore.GetSession` returns the LIVE shared `*Session`, so
+/// `ForkSession`'s index computation and copy must go through locked snapshots
+/// against a concurrent `AddMessage`; ruagent's store hands out OWNED CLONES,
+/// so that race is structurally absent. This port pins the weaker but still
+/// meaningful property under a multi-thread runtime: concurrent forks of the
+/// same parent all succeed (the manager `mux` serialises the read-then-write)
+/// while the stored session is being mutated through the store's own
+/// `add_message`, and no fork deadlocks or panics.
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_session_concurrent_with_live_session_mutation() {
+    let store: Arc<dyn Store> = Arc::new(InMemorySessionStore::new());
+    let parent = seeded_parent(
+        &store,
+        "Parent Title",
+        vec![Item::message(Message::user("first user")), agent_msg("first answer")],
+    )
+    .await;
+
+    let sm = new_test_manager(Arc::clone(&store), None).await;
+
+    let mut handles = Vec::new();
+    for _ in 0..50 {
+        let store2 = Arc::clone(&store);
+        let id = parent.id.clone();
+        handles.push(tokio::spawn(async move {
+            store2
+                .add_message(&id, &Message::user("concurrent"))
+                .await
+                .unwrap();
+        }));
+        let sm2 = Arc::clone(&sm);
+        let id2 = parent.id.clone();
+        handles.push(tokio::spawn(async move {
+            sm2.fork_session(&Context::background(), &id2, 0)
+                .await
+                .unwrap();
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    // 1 parent + 50 forks, all persisted.
+    let all = store.get_sessions().await.unwrap();
+    assert_eq!(all.len(), 51);
+}
+
+// ---------------------------------------------------------------------------
+// Go TestForkSession_TitleIncrementsAcrossSiblings (session_manager_test.go:1000).
+// ---------------------------------------------------------------------------
+
+/// Regression: repeated forks of the same parent must pick (fork 1),
+/// (fork 2), (fork 3) rather than three copies of (fork 1).
+#[tokio::test]
+async fn fork_session_title_increments_across_siblings() {
+    let store: Arc<dyn Store> = Arc::new(InMemorySessionStore::new());
+    let parent = seeded_parent(
+        &store,
+        "Original",
+        vec![
+            Item::message(Message::user("u1")),
+            agent_msg("a1"),
+            Item::message(Message::user("u2")),
+            agent_msg("a2"),
+            Item::message(Message::user("u3")),
+        ],
+    )
+    .await;
+
+    let sm = new_test_manager(Arc::clone(&store), None).await;
+
+    let fork1 = sm.fork_session(&Context::background(), &parent.id, 0).await.unwrap();
+    assert_eq!(fork1.title, "Original (fork 1)");
+
+    let fork2 = sm.fork_session(&Context::background(), &parent.id, 1).await.unwrap();
+    assert_eq!(fork2.title, "Original (fork 2)");
+
+    let fork3 = sm.fork_session(&Context::background(), &parent.id, 2).await.unwrap();
+    assert_eq!(fork3.title, "Original (fork 3)");
+
+    // Forking a fork shares the counter rather than restarting at 1.
+    let fork_of_fork = sm.fork_session(&Context::background(), &fork2.id, 0).await.unwrap();
+    assert_eq!(fork_of_fork.title, "Original (fork 4)");
+}
+
+// ---------------------------------------------------------------------------
+// Go TestForkSession_OutOfRange (session_manager_test.go:1046).
+// ---------------------------------------------------------------------------
+
+/// Covers the validation boundary: negative, past-the-end, and equal-to-count
+/// ordinals must all fail with ErrForkOutOfRange. The equal-to-count case is
+/// the regression guard for the dropped full-clone shortcut.
+#[tokio::test]
+async fn fork_session_out_of_range() {
+    let store: Arc<dyn Store> = Arc::new(InMemorySessionStore::new());
+    let parent = seeded_parent(
+        &store,
+        "",
+        vec![Item::message(Message::user("hello"))],
+    )
+    .await;
+
+    let sm = new_test_manager(Arc::clone(&store), None).await;
+
+    let err = sm
+        .fork_session(&Context::background(), &parent.id, -1)
+        .await
+        .unwrap_err();
+    assert!(err_is_fork_out_of_range(&err));
+    assert!(err.to_string().contains("out of range: -1"));
+
+    let err = sm
+        .fork_session(&Context::background(), &parent.id, 5)
+        .await
+        .unwrap_err();
+    assert!(err_is_fork_out_of_range(&err));
+
+    // Equal to the visible user-message count: previously a silent full
+    // clone, now an explicit ErrForkOutOfRange so the contract stays
+    // "anchor on a real user turn".
+    let err = sm
+        .fork_session(&Context::background(), &parent.id, 1)
+        .await
+        .unwrap_err();
+    assert!(err_is_fork_out_of_range(&err));
+}
+
+// ---------------------------------------------------------------------------
+// Go TestForkSession_DeepCopyIsolatesParent (session_manager_test.go:1073).
+// ---------------------------------------------------------------------------
+
+/// Mutating the forked session's messages does not leak back into the parent:
+/// the property that makes a fork safe to edit independently.
+#[tokio::test]
+async fn fork_session_deep_copy_isolates_parent() {
+    let store: Arc<dyn Store> = Arc::new(InMemorySessionStore::new());
+    let parent = seeded_parent(
+        &store,
+        "",
+        vec![
+            Item::message(Message::user("original")),
+            Item::message(Message::user("next")),
+        ],
+    )
+    .await;
+
+    let sm = new_test_manager(Arc::clone(&store), None).await;
+
+    let mut forked = sm.fork_session(&Context::background(), &parent.id, 1).await.unwrap();
+    assert_eq!(forked.messages.len(), 1);
+
+    forked.messages[0]
+        .message
+        .as_mut()
+        .unwrap()
+        .message
+        .content = "mutated".into();
+
+    let parent_reloaded = store.get_session(&parent.id).await.unwrap();
+    assert_eq!(
+        parent_reloaded.messages[0]
+            .message
+            .as_ref()
+            .unwrap()
+            .message
+            .content,
+        "original",
+        "mutating the fork must not affect the parent"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Go TestUserMessageOrdinalToItemIndex (session_manager_test.go:1099).
+// ---------------------------------------------------------------------------
+
+/// Only user-role messages count; system and assistant items are skipped;
+/// out-of-range ordinals are rejected. The helper is private, and this test
+/// module is a child of `session_manager`.
+#[tokio::test]
+async fn user_message_ordinal_to_item_index_translation() {
+    let mut sess = Session::new();
+    // Items 0..3: user, system, assistant, user. Ordinal 0 → item 0,
+    // ordinal 1 → item 3.
+    sess.messages = vec![
+        Item::message(Message::user("u1")),
+        Item::message(Message::system("sys")),
+        agent_msg("a1"),
+        Item::message(Message::user("u2")),
+    ];
+
+    let idx = user_message_ordinal_to_item_index(&sess, 0).unwrap();
+    assert_eq!(idx, 0);
+
+    let idx = user_message_ordinal_to_item_index(&sess, 1).unwrap();
+    assert_eq!(idx, 3, "ordinal 1 must skip past the system and assistant items");
+
+    let err = user_message_ordinal_to_item_index(&sess, 2).unwrap_err();
+    assert!(err_is_fork_out_of_range(&err));
+
+    let err = user_message_ordinal_to_item_index(&sess, -1).unwrap_err();
+    assert!(err_is_fork_out_of_range(&err));
+
+    let err = user_message_ordinal_to_item_index(&sess, 99).unwrap_err();
+    assert!(err_is_fork_out_of_range(&err));
+}
+
+// ---------------------------------------------------------------------------
+// Edge case (no direct Go test): the sub-session branch of the ordinal helper.
+// ---------------------------------------------------------------------------
+
+/// Pins `ErrForkInSubSession` (session_manager.go:1085): an ordinal that
+/// counts past the top-level user messages and lands inside a sub-session's
+/// own user messages is rejected, not silently resolved to a sub-session item.
+#[tokio::test]
+async fn user_message_ordinal_in_sub_session_rejected() {
+    let mut sub = Session::new();
+    sub.add_message(Message::user("sub-u1"));
+    sub.add_message(Message::user("sub-u2"));
+
+    let mut parent = Session::new();
+    parent.messages = vec![
+        Item::message(Message::user("u1")),
+        Item::sub_session(sub),
+    ];
+
+    // ordinal 0 → the top-level user message.
+    let idx = user_message_ordinal_to_item_index(&parent, 0).unwrap();
+    assert_eq!(idx, 0);
+
+    // ordinal 1 falls inside the sub-session (2 user messages there).
+    let err = user_message_ordinal_to_item_index(&parent, 1).unwrap_err();
+    assert!(is_session_error(&err, SessionError::ForkInSubSession(0)));
+    assert!(err
+        .to_string()
+        .contains("falls inside a sub-session at ordinal 1"));
+
+    // ordinal 3 is past everything (1 top-level + 2 sub user messages).
+    let err = user_message_ordinal_to_item_index(&parent, 3).unwrap_err();
+    assert!(err_is_fork_out_of_range(&err));
+    assert!(err.to_string().contains("out of range: 3"));
 }
