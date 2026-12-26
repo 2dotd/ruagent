@@ -27,6 +27,7 @@ pub mod diff;
 pub mod expander;
 pub mod filter;
 pub mod instructions;
+pub mod load;
 pub mod loader;
 pub mod model_override;
 pub mod readonly;

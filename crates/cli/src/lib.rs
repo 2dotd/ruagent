@@ -4,6 +4,7 @@
 pub mod cmd;
 pub mod compat;
 pub mod error;
+pub mod runner;
 pub mod selfupdate;
 
 // Layout v2 moved these modules to their owning crates. They are compiled in

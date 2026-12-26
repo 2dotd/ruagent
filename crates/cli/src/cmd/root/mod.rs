@@ -14,6 +14,7 @@ pub mod models;
 pub mod new;
 pub mod plans;
 pub mod run;
+mod run_exec;
 pub mod sandbox_cmd;
 pub mod serve;
 pub mod sessions;

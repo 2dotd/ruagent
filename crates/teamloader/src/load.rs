@@ -1,0 +1,351 @@
+//! Port of Go `LoadWithConfig` (teamloader.go:245-714), staged: the core path
+//! that turns an agent YAML into a runnable [`Team`].
+//!
+//! Ported: config preparation (:271-379, `prepare_config`), model resolution
+//! (:381-421, `resolve_models`), per-agent options, models, fallback/title/
+//! compaction models, toolsets (`get_tools_for_agent`), sub-agents, handoffs,
+//! force_handoff, routing, permissions and the `LoadResult` assembly.
+//!
+//! Not ported yet: features below fail loudly with `… is not supported yet`
+//! instead of loading a team that silently behaves differently from Go:
+//! evaluators (:424-435), `harness` agents (:503-508), external agent
+//! references in `sub_agents`/`handoffs` (OCI/URL, Go `resolveAgentRefs`),
+//! and the skills toolset half of `agentToolOptions` (:886). Agents are
+//! immutable in Rust, so they are built children-first; a cycle through
+//! `sub_agents`/`handoffs` is rejected (Go wires them after construction).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use anyhow::{anyhow, bail, Context as _};
+use ruagent_config::latest::{AgentConfig, Config};
+use ruagent_configload::config::{auto_model_config, DynSource, RuntimeConfig};
+use ruagent_core::provider::Provider;
+use ruagent_core::Context;
+use ruagent_model::provider::factory::Registry;
+use ruagent_runtime::agent::{Agent, AgentBuilder, Routing};
+use ruagent_runtime::team::Team;
+use ruagent_tools::permissions::Checker;
+
+use crate::loader::{
+    compaction_threshold_for_agent, config_name_from_source, get_compaction_model_for_agent,
+    get_fallback_models_for_agent, get_models_for_agent, get_title_model_for_agent,
+    get_tools_for_agent, prepare_config, resolve_models, LoadOptions, LoadResult,
+};
+
+/// Go `teamloader.LoadWithConfig`.
+pub async fn load_with_config(
+    ctx: &Context,
+    agent_source: &DynSource,
+    run_config: &RuntimeConfig,
+    load_opts: LoadOptions,
+) -> anyhow::Result<LoadResult> {
+    let mut prepared = prepare_config(ctx, agent_source, run_config, &load_opts).await?;
+
+    // Go wraps AutoModelConfig in a sync.OnceValue; resolving it once up front
+    // keeps the injected closure synchronous.
+    let auto_model = auto_model_config(
+        ctx,
+        &prepared.run_config.config.models_gateway,
+        &prepared.env,
+        prepared.run_config.config.default_model.as_ref(),
+        None,
+    )
+    .await;
+    let auto = move || auto_model.clone();
+    let dmr_fallback_selectors =
+        resolve_models(ctx, &mut prepared, &load_opts, &auto, None).await?;
+
+    let cfg = prepared.cfg;
+    let mut run_config = prepared.run_config;
+    reject_unsupported(&cfg)?;
+
+    let registry = load_opts.provider_registry.clone().unwrap_or_else(Registry::empty);
+    // Make model definitions available to toolset creators (Go :437-442).
+    run_config.config.models = Some(cfg.models.clone());
+    run_config.config.providers = Some(cfg.providers.clone());
+    run_config.provider_registry = Some(registry.clone());
+
+    let working_dir = run_config.config.working_dir.clone();
+    let parent_dir = Some(agent_source.parent_dir())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| working_dir.clone());
+    let config_name = config_name_from_source(&agent_source.name());
+    let expander = load_opts
+        .new_expander
+        .as_ref()
+        .map(|factory| factory(run_config.env_provider()))
+        .ok_or_else(|| anyhow!("teamloader: no expander factory configured"))?;
+
+    // Each agent's builder with everything except agent references.
+    let mut builders: BTreeMap<String, AgentBuilder> = BTreeMap::new();
+    for agent_cfg in cfg.agents.0.iter() {
+        let instruction = expander.expand(ctx, &agent_cfg.instruction, &HashMap::new()).await;
+        let mut b = Agent::builder(&agent_cfg.name, instruction)
+            .with_description(expander.expand(ctx, &agent_cfg.description, &HashMap::new()).await)
+            .with_welcome_message(
+                expander.expand(ctx, &agent_cfg.welcome_message, &HashMap::new()).await,
+            )
+            .with_add_date(agent_cfg.add_date)
+            .with_add_environment_info(agent_cfg.add_environment_info)
+            .with_add_description_parameter(agent_cfg.add_description_parameter)
+            .with_redact_secrets(agent_cfg.redact_secrets_enabled())
+            .with_safety(agent_cfg.safety.clone())
+            .with_add_prompt_files(merge_prompt_files(&agent_cfg.add_prompt_files, &load_opts.prompt_files))
+            .with_add_prompt_files_depth(clamp_i32(agent_cfg.add_prompt_files_depth))
+            .with_max_iterations(clamp_i32(agent_cfg.max_iterations))
+            .with_max_consecutive_tool_calls(clamp_i32(agent_cfg.max_consecutive_tool_calls))
+            .with_max_old_tool_call_tokens(clamp_i32(agent_cfg.max_old_tool_call_tokens))
+            .with_max_tool_result_tokens(clamp_i32(agent_cfg.max_tool_result_tokens))
+            .with_num_history_items(clamp_i32(agent_cfg.num_history_items))
+            .with_session_compaction(agent_cfg.session_compaction_enabled())
+            .with_commands(expander.expand_commands(ctx, agent_cfg.commands.clone()).await)
+            .with_structured_output(agent_cfg.structured_output.clone());
+        if let Some(hooks) = &agent_cfg.hooks {
+            b = b.with_hooks(hooks.clone());
+        }
+        if let Some(rt) = &cfg.runtime {
+            b = b.with_stream_idle_timeout(rt.stream_idle_timeout);
+        }
+
+        let models = get_models_for_agent(
+            ctx,
+            &cfg,
+            agent_cfg,
+            &auto,
+            &dmr_fallback_selectors,
+            &run_config,
+            &registry,
+            &load_opts.model_opts,
+        )
+        .await
+        .context("failed to get models")?;
+        for m in models {
+            b = b.with_model(m as Arc<dyn Provider>);
+        }
+        if !agent_cfg.get_fallback_models().is_empty() {
+            let fallbacks = get_fallback_models_for_agent(
+                ctx,
+                &cfg,
+                agent_cfg,
+                &run_config,
+                &registry,
+                &load_opts.model_opts,
+            )
+            .await
+            .context("failed to get fallback models")?;
+            for m in fallbacks {
+                b = b.with_fallback_model(m as Arc<dyn Provider>);
+            }
+            b = b
+                .with_fallback_retries(clamp_i32(agent_cfg.get_fallback_retries()))
+                .with_fallback_cooldown(agent_cfg.get_fallback_cooldown().to_std());
+        }
+        if let Some(m) =
+            get_title_model_for_agent(ctx, &cfg, agent_cfg, &run_config, &registry, &load_opts.model_opts)
+                .await
+                .context("failed to get title model")?
+        {
+            b = b.with_title_model(m as Arc<dyn Provider>);
+        }
+        if let Some(m) = get_compaction_model_for_agent(
+            ctx,
+            &cfg,
+            agent_cfg,
+            &run_config,
+            &registry,
+            &load_opts.model_opts,
+        )
+        .await
+        .context("failed to get compaction model")?
+        {
+            b = b.with_compaction_model(m as Arc<dyn Provider>);
+        }
+        match compaction_threshold_for_agent(&cfg, agent_cfg) {
+            (_, Some(tokens)) => b = b.with_compaction_threshold_tokens(tokens),
+            (Some(fraction), None) => b = b.with_compaction_threshold(fraction),
+            (None, None) => {}
+        }
+
+        let (tool_sets, warnings) = get_tools_for_agent(
+            ctx,
+            agent_cfg,
+            &parent_dir,
+            &run_config,
+            &config_name,
+            &load_opts,
+            expander.as_ref(),
+        )
+        .await
+        .with_context(|| format!("agent {}", agent_cfg.name))?;
+        b = b.with_tool_sets(tool_sets).with_load_time_warnings(warnings);
+
+        builders.insert(agent_cfg.name.clone(), b);
+    }
+
+    let agents = link_agents(&cfg, builders)?;
+
+    let agent_default_models = cfg
+        .agents
+        .0
+        .iter()
+        .filter(|a| a.harness.is_none() && !a.model.is_empty())
+        .map(|a| (a.name.clone(), a.model.clone()))
+        .collect();
+    let agent_configs: HashMap<String, AgentConfig> =
+        cfg.agents.0.iter().map(|a| (a.name.clone(), a.clone())).collect();
+    let agent_budgets = cfg
+        .agents
+        .0
+        .iter()
+        .filter(|a| !a.budgets.is_empty())
+        .map(|a| (a.name.clone(), a.budgets.clone()))
+        .collect();
+    let runtime_safety = cfg.runtime.as_ref().map(|r| r.safety.clone()).unwrap_or_default();
+
+    let team = Team::new(agents)
+        .with_permissions(Checker::new(cfg.permissions.as_ref()))
+        .with_agent_configs(agent_configs)
+        .with_runtime_safety(runtime_safety);
+
+    Ok(LoadResult {
+        team: Some(Arc::new(team)),
+        models: cfg.models.clone(),
+        providers: cfg.providers.clone(),
+        provider_registry: registry,
+        agent_default_models,
+        budget: cfg.budget.clone(),
+        budgets: cfg.budgets.clone(),
+        agent_budgets,
+        encrypted_config: run_config.config.encrypted_config.clone(),
+    })
+}
+
+/// Features of the full Go `Load` that this staged port does not build yet.
+fn reject_unsupported(cfg: &Config) -> anyhow::Result<()> {
+    if !cfg.evaluators.is_empty() {
+        bail!("evaluators are not supported yet in ruagent");
+    }
+    let local: HashSet<&str> = cfg.agents.names().collect();
+    for a in cfg.agents.0.iter() {
+        if a.harness.is_some() {
+            bail!("agent '{}': harness agents are not supported yet in ruagent", a.name);
+        }
+        let refs = a.sub_agents.iter().chain(a.handoffs.iter());
+        let refs = refs.chain((!a.force_handoff.is_empty()).then_some(&a.force_handoff));
+        for r in refs {
+            if !local.contains(r.as_str()) {
+                bail!(
+                    "agent '{}': '{}' is not an agent in this file; external agent references are not supported yet in ruagent",
+                    a.name,
+                    r
+                );
+            }
+        }
+        if let Some(routing) = &a.routing {
+            for name in &routing.allowed_agents {
+                if !local.contains(name.as_str()) {
+                    bail!(
+                        "agent '{}': routing.allowed_agents references unknown local agent '{}'",
+                        a.name,
+                        name
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Builds every agent after the agents it references (Go :606-656 wires them
+/// after construction; Rust agents are immutable once built).
+fn link_agents(
+    cfg: &Config,
+    mut builders: BTreeMap<String, AgentBuilder>,
+) -> anyhow::Result<Vec<Arc<Agent>>> {
+    let by_name: HashMap<&str, &AgentConfig> =
+        cfg.agents.0.iter().map(|a| (a.name.as_str(), a)).collect();
+    let mut built: HashMap<String, Arc<Agent>> = HashMap::new();
+
+    fn visit(
+        name: &str,
+        by_name: &HashMap<&str, &AgentConfig>,
+        builders: &mut BTreeMap<String, AgentBuilder>,
+        built: &mut HashMap<String, Arc<Agent>>,
+        stack: &mut Vec<String>,
+    ) -> anyhow::Result<Arc<Agent>> {
+        if let Some(a) = built.get(name) {
+            return Ok(a.clone());
+        }
+        if stack.iter().any(|s| s == name) {
+            stack.push(name.to_string());
+            bail!(
+                "agent references form a cycle ({}); cyclic sub_agents/handoffs are not supported yet in ruagent",
+                stack.join(" -> ")
+            );
+        }
+        let cfg = by_name[name];
+        stack.push(name.to_string());
+        let mut resolve = |names: &[String]| -> anyhow::Result<Vec<Arc<Agent>>> {
+            names.iter().map(|n| visit(n, by_name, builders, built, stack)).collect()
+        };
+        let subs = resolve(&cfg.sub_agents)?;
+        let handoffs = resolve(&cfg.handoffs)?;
+        let force = if cfg.force_handoff.is_empty() {
+            None
+        } else {
+            resolve(std::slice::from_ref(&cfg.force_handoff))?.pop()
+        };
+        stack.pop();
+
+        let mut b = builders
+            .remove(name)
+            .ok_or_else(|| anyhow!("agent '{name}' is defined more than once"))?;
+        if !subs.is_empty() {
+            b = b.with_sub_agents(subs);
+        }
+        if !handoffs.is_empty() {
+            b = b.with_handoffs(handoffs);
+        }
+        if let Some(target) = force {
+            b = b.with_force_handoff(target);
+        }
+        if let Some(r) = &cfg.routing {
+            b = b.with_routing(Routing {
+                allowed_agents: r.allowed_agents.clone(),
+                default_agent: r.default_agent.clone(),
+            });
+        }
+        let agent = b.build();
+        built.insert(name.to_string(), agent.clone());
+        Ok(agent)
+    }
+
+    // Team order follows the file order, like Go's `agents` slice.
+    let mut agents = Vec::with_capacity(cfg.agents.0.len());
+    for a in cfg.agents.0.iter() {
+        let mut stack = Vec::new();
+        agents.push(visit(&a.name, &by_name, &mut builders, &mut built, &mut stack)?);
+    }
+    Ok(agents)
+}
+
+/// Go `slices.Concat(agentConfig.AddPromptFiles, loadOpts.promptFiles)` with
+/// first-occurrence de-duplication.
+fn merge_prompt_files(agent: &[String], cli: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    agent
+        .iter()
+        .chain(cli)
+        .filter(|f| seen.insert(f.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn clamp_i32(v: i64) -> i32 {
+    v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+#[cfg(test)]
+#[path = "load_tests.rs"]
+mod tests;

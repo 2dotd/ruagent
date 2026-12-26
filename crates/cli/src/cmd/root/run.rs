@@ -309,10 +309,7 @@ impl RunCmd {
         let mut rc = RuntimeConfig::from(&self.runtime);
         gateway_pre_run(&mut rc, &userconfig::load)?;
         self.validate(ctx)?;
-        Err(CliError::not_implemented(
-            if self.flags.exec { "run --exec" } else { "run" },
-            "agent execution requires ruagent-runtime",
-        ))
+        self.exec_local(ctx, &rc)
     }
 
     /// Validation performed by Go `runRunCommand` before any backend work.

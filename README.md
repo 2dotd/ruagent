@@ -4,7 +4,7 @@
 
 The port aims for **fidelity, not a redesign**. It keeps docker-agent's package boundaries, interfaces, config format and wire formats, and translates Go idioms into idiomatic Rust. Wherever Rust forces a difference (ownership, no `nil`, no cyclic crates), the difference is written down with its reason in that crate's port notes.
 
-> **Status: work in progress.** Large parts of the library are ported and tested, but **you cannot run an agent end to end yet**: `ruagent run --exec` stops with `not implemented yet`. See [Project status](#project-status).
+> **Status: work in progress.** Large parts of the library are ported and tested. `ruagent run` runs local agent files end to end (no TUI yet). See [Project status](#project-status).
 
 ---
 
@@ -40,7 +40,7 @@ The reference implementation has about 359,000 lines of Go (not counting tests) 
 
 **What does not work yet**
 
-- Running an agent: `ruagent run --exec` and the interactive TUI. The runtime pieces exist, but the end-to-end run loop is not wired together yet.
+- The interactive TUI (`ruagent run` uses a plain prompt loop instead), evaluators, harness agents, external agent references, `--remote`, `--session`, `--sandbox`.
 - `ruagent models` and `ruagent doctor`, which wait on the model catalog and credential checks.
 - Some providers and features are still partial. The [porting notes](#documentation-map) for each crate list exactly which Go files and tests are still pending.
 
@@ -100,8 +100,6 @@ docker compose run --rm ruagent version        # any other ruagent command
 - Inside the container `localhost` is the container itself. To reach a model server on your machine, use `base_url: http://host.docker.internal:<port>/v1`.
 - The image runs as a non-root user and includes `git` and CA certificates.
 
-> Running agents is not ported yet, so `run` currently stops with `not implemented yet`. The Docker setup is ready for when it lands.
-
 ## The `ruagent` command
 
 `ruagent` mirrors docker-agent's command line: the same command names, flags and help groups.
@@ -146,10 +144,12 @@ ruagent completion zsh     # shell completion script
 
 `ruagent models` and `ruagent doctor` exist but report `not implemented yet`.
 
-`ruagent run` already validates its flags and the agent file, but it then stops with:
+`ruagent run` runs an agent file:
 
-```text
-Error: run --exec: not implemented yet (agent execution requires ruagent-runtime)
+```bash
+ruagent run agent.yaml "Write a haiku about Rust"   # one message, then exit
+echo "Hello" | ruagent run agent.yaml -              # message from stdin
+ruagent run agent.yaml                               # interactive prompt loop
 ```
 
 `ruagent serve <api|a2a|acp|ag-ui|ahp|chat|mcp>` parses its flags and runs its safety checks (loopback binding, authentication), but the servers are not fully wired to a running agent yet.
