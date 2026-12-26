@@ -21,18 +21,18 @@ use crate::error::{Error, Result};
 /// Go `chatgpt.ProviderName`.
 const CHATGPT_PROVIDER: &str = "chatgpt";
 
-type Providers = BTreeMap<String, ProviderConfig>;
+pub(crate) type Providers = BTreeMap<String, ProviderConfig>;
 
 /// Go `modelEnvVars`: required names plus those whose value must be an
 /// explicit credential (ChatGPT login is not an acceptable source).
 #[derive(Default)]
-struct ModelEnvVars {
-    names: BTreeSet<String>,
+pub(crate) struct ModelEnvVars {
+    pub(crate) names: BTreeSet<String>,
     explicit: BTreeSet<String>,
 }
 
 impl ModelEnvVars {
-    async fn value(&self, ctx: &Context, env: &dyn Provider, name: &str) -> String {
+    pub(crate) async fn value(&self, ctx: &Context, env: &dyn Provider, name: &str) -> String {
         if self.explicit.contains(name) {
             let v = env.get(&without_chatgpt_login(ctx), name).await.unwrap_or_default();
             return v.trim().to_string();
@@ -71,7 +71,7 @@ pub async fn check_required_env_vars(
     Ok(())
 }
 
-async fn gather_missing_env_vars(
+pub(crate) async fn gather_missing_env_vars(
     ctx: &Context,
     cfg: &latest::Config,
     models_gateway: &str,
@@ -221,7 +221,7 @@ fn or<'a>(a: &'a str, b: &'a str) -> &'a str {
 }
 
 /// Go `addEnvVarsForModelConfig`.
-async fn add_for_model_config(
+pub(crate) async fn add_for_model_config(
     ctx: &Context,
     model: &ModelConfig,
     custom: &Providers,

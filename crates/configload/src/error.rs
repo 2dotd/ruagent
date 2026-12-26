@@ -27,6 +27,10 @@ pub enum Error {
     GatewayAuthentication,
     #[error(transparent)]
     RequiredEnv(#[from] ruagent_platform::environment::RequiredEnvError),
+    /// Go `*firstAvailableMissingEnvError`: no `first_available` candidate has
+    /// credentials configured. The payload is the full multi-line message.
+    #[error("{0}")]
+    FirstAvailableMissingEnv(String),
 }
 
 impl Error {
@@ -41,6 +45,9 @@ impl Error {
                 Error::Message(format!("{prefix}: {ERR_SOURCE_FETCH_FAILED}: {d}"))
             }
             Error::TooLarge(m) => Error::TooLarge(format!("{prefix}: {m}")),
+            Error::FirstAvailableMissingEnv(m) => {
+                Error::FirstAvailableMissingEnv(format!("{prefix}: {m}"))
+            }
             e => Error::Message(format!("{prefix}: {e}")),
         }
     }
@@ -53,6 +60,16 @@ impl Error {
     /// `errors.Is(err, configsize.ErrTooLarge)`.
     pub fn is_too_large(&self) -> bool {
         matches!(self, Error::TooLarge(_))
+    }
+
+    /// Go `MissingModelCredentials() bool` (cmd/root setup offer, ACP
+    /// preflight): true when the failure means model credentials are
+    /// missing. Go carries it as a method on the unexported
+    /// `firstAvailableMissingEnvError` (the CLI keys on it through an
+    /// interface); `RequiredEnvError` carries the same signal as a field
+    /// instead, mirroring Go, so only this variant self-classifies here.
+    pub fn missing_model_credentials(&self) -> bool {
+        matches!(self, Error::FirstAvailableMissingEnv(_))
     }
 
     pub(crate) fn too_large(prefix: impl std::fmt::Display) -> Self {
