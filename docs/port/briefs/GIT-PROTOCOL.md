@@ -59,7 +59,7 @@ Don't relay a member's claim ("porting X", "drafting Y") without checking. Each 
 
 ```sh
 git -C <member tree> status -s --untracked-files=all -- <its paths>
-find <its paths> -newermt '-30 minutes' -type f | head    # any file touched in the last 30 min?
+find <its paths> -mmin -30 -type f | head    # any file touched in the last 30 min? (-mmin works with both BSD find and bfs; -newermt does not)
 ```
 
 No file touched in 30 min, or nothing written since the task started: the member is **stalled**. Look at its pane and restart it on the smallest slice (one leaf file + its Go tests → READY → push). If its session is broken, tell the coordinator.
