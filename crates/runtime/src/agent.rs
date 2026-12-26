@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use rand::Rng;
 use ruagent_core::provider::Provider;
 use ruagent_core::tools::{Tool, ToolSet};
@@ -30,9 +31,10 @@ mod workspace;
 type OverrideModels = Arc<Vec<Arc<dyn Provider>>>;
 
 /// Go's working-dir factory (`agent.go:68`): builds a fresh agent for a
-/// workspace directory. W4a keeps Go's synchronous signature; the async
-/// `BoxFuture` migration for teamloader lands in W4b (see workspace.rs).
-pub type WorkingDirFactory = Arc<dyn Fn(&Context, String) -> Result<Arc<Agent>> + Send + Sync>;
+/// workspace directory. Async so teamloader's toolset creation can await;
+/// the `'static` future takes an owned `Context` (cheap `Arc` clone).
+pub type WorkingDirFactory =
+    Arc<dyn Fn(Context, String) -> BoxFuture<'static, Result<Arc<Agent>>> + Send + Sync>;
 
 /// Go `agent.Routing` (agent.go:762): the routing targets of an agent's
 /// `before_agent_run` / `after_agent_complete` control hooks.

@@ -7,8 +7,8 @@
 //!   production teamloader factory already builds with the right name).
 //! - Go's factory may return `(nil, nil)`; Rust factories return `Result`, so
 //!   only the same-agent case of the guard is representable.
-//! - W4a keeps Go's synchronous factory signature; W4b migrates to an async
-//!   `BoxFuture` factory for teamloader's async toolset creation.
+//! - The factory is async (`BoxFuture<'static, ...>`) and takes an owned
+//!   `Context`: teamloader's toolset creation awaits inside it.
 
 use std::sync::Arc;
 
@@ -21,7 +21,11 @@ impl Agent {
     /// Go `Agent.ForWorkingDir` (workspace.go:13): builds an independent agent
     /// for `dir`, reusing provider clients and snapshotting runtime model and
     /// harness-effort overrides.
-    pub fn for_working_dir(self: Arc<Self>, ctx: &Context, dir: String) -> Result<Arc<Agent>> {
+    pub async fn for_working_dir(
+        self: Arc<Self>,
+        ctx: &Context,
+        dir: String,
+    ) -> Result<Arc<Agent>> {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -31,7 +35,7 @@ impl Agent {
                 self.name
             )));
         };
-        let rebuilt = factory(ctx, dir).map_err(|e| {
+        let rebuilt = factory(ctx.clone(), dir).await.map_err(|e| {
             // Go wraps with %w + ErrorIs; the flattened message keeps the
             // factory's text (established deviation pattern).
             Error::Other(anyhow::anyhow!(
@@ -98,10 +102,12 @@ mod tests {
     /// `require.Same(t, t.Context(), ctx)`).
     struct CtxMarker;
 
-    #[test]
-    fn for_working_dir_requires_factory() {
+    #[tokio::test]
+    async fn for_working_dir_requires_factory() {
+        let ctx = Context::background();
         let err = Agent::new("root", "")
-            .for_working_dir(&Context::background(), "/tmp/ws".into())
+            .for_working_dir(&ctx, "/tmp/ws".into())
+            .await
             .unwrap_err();
         assert!(
             err.to_string().contains("no working directory factory"),
@@ -109,8 +115,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn for_working_dir_snapshots_runtime_overrides() {
+    #[tokio::test]
+    async fn for_working_dir_snapshots_runtime_overrides() {
         let model = FakeProvider::new("test/base");
         let override_ = FakeProvider::new("test/override");
         let harness = HarnessConfig {
@@ -127,8 +133,12 @@ mod tests {
         let d = dirs.clone();
         let m = model.clone();
         let ha = harness.clone();
-        let factory: WorkingDirFactory =
-            Arc::new(move |ctx: &Context, dir: String| -> Result<Arc<Agent>> {
+        let factory: WorkingDirFactory = Arc::new(move |ctx: Context, dir: String| {
+            let d = d.clone();
+            let m = m.clone();
+            let ha = ha.clone();
+            let h = h.clone();
+            Box::pin(async move {
                 assert!(
                     ctx.value::<CtxMarker>().is_some(),
                     "factory did not receive the caller context"
@@ -136,11 +146,12 @@ mod tests {
                 d.lock().unwrap().push(dir);
                 let f = h.get().expect("factory installed before use").clone();
                 Ok(Agent::builder("root", "")
-                    .with_model(m.clone())
-                    .with_harness(Some(ha.clone()))
+                    .with_model(m)
+                    .with_harness(Some(ha))
                     .with_working_dir_factory(f)
                     .build())
-            });
+            })
+        });
         // `.unwrap()` would need `Debug` on the factory type; `is_ok` suffices.
         assert!(
             holder.set(factory.clone()).is_ok(),
@@ -161,6 +172,7 @@ mod tests {
         let rebuilt = original
             .clone()
             .for_working_dir(&ctx, "workspace".into())
+            .await
             .unwrap();
         assert!(!Arc::ptr_eq(&rebuilt, &original));
         assert_eq!(original.name(), rebuilt.name());
@@ -172,26 +184,28 @@ mod tests {
         assert!(Arc::ptr_eq(&rebuilt.model().unwrap(), &model_dyn));
         assert!(Arc::ptr_eq(&original.model().unwrap(), &override_dyn));
         assert_eq!(original.harness().unwrap().effort, "high");
-        let nested = rebuilt.for_working_dir(&ctx, "nested".into()).unwrap();
+        let nested = rebuilt
+            .for_working_dir(&ctx, "nested".into())
+            .await
+            .unwrap();
         assert!(Arc::ptr_eq(&nested.model().unwrap(), &model_dyn));
         assert_eq!(nested.harness().unwrap().effort, "max");
         assert_eq!(dirs.lock().unwrap().as_slice(), ["workspace", "nested"]);
     }
 
-    #[test]
-    fn for_working_dir_factory_failures() {
+    #[tokio::test]
+    async fn for_working_dir_factory_failures() {
         let ctx = Context::background();
         // Factory error. Go: ErrorIs(failure); Rust flattens into the message.
         let original = Agent::builder("root", "")
-            .with_working_dir_factory(Arc::new(
-                |_ctx: &Context, _dir: String| -> Result<Arc<Agent>> {
-                    Err(Error::Config("tool creation failed".into()))
-                },
-            ))
+            .with_working_dir_factory(Arc::new(|_ctx: Context, _dir: String| {
+                Box::pin(async { Err(Error::Config("tool creation failed".into())) })
+            }))
             .build();
         let err = original
             .clone()
             .for_working_dir(&ctx, "workspace".into())
+            .await
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("creating workspace"), "got: {msg}");
@@ -202,10 +216,10 @@ mod tests {
         // the receiver itself, so it reads the agent from a OnceLock holder.
         let holder: Arc<OnceLock<Arc<Agent>>> = Arc::new(OnceLock::new());
         let h = holder.clone();
-        let returning_self: WorkingDirFactory =
-            Arc::new(move |_ctx: &Context, _dir: String| -> Result<Arc<Agent>> {
-                Ok(h.get().expect("agent installed before use").clone())
-            });
+        let returning_self: WorkingDirFactory = Arc::new(move |_ctx: Context, _dir: String| {
+            let h = h.clone();
+            Box::pin(async move { Ok(h.get().expect("agent installed before use").clone()) })
+        });
         let original = Agent::builder("root", "")
             .with_working_dir_factory(returning_self)
             .build();
@@ -213,6 +227,7 @@ mod tests {
         let err = original
             .clone()
             .for_working_dir(&ctx, "workspace".into())
+            .await
             .unwrap_err();
         assert!(
             err.to_string().contains("must return a new agent"),
@@ -224,39 +239,39 @@ mod tests {
         let err = original
             .clone()
             .for_working_dir(&ctx, "workspace".into())
+            .await
             .unwrap_err();
         assert!(matches!(err, Error::Cancelled), "got: {err}");
     }
 
-    #[test]
-    fn tool_opts_clear_working_dir_factory() {
+    #[tokio::test]
+    async fn tool_opts_clear_working_dir_factory() {
         // Edge extra: Go opts.go clears workingDirFactory in WithToolSets /
         // WithTools / WithOwnedToolSets; a stale factory would rebuild
         // toolsets the caller just replaced.
-        let factory: WorkingDirFactory =
-            Arc::new(|_ctx: &Context, _dir: String| -> Result<Arc<Agent>> {
-                unreachable!("factory must be cleared by toolset options")
-            });
+        let factory: WorkingDirFactory = Arc::new(|_ctx: Context, _dir: String| {
+            Box::pin(async { unreachable!("factory must be cleared by toolset options") })
+        });
         let ctx = Context::background();
 
         let a = Agent::builder("root", "")
             .with_working_dir_factory(factory.clone())
             .with_tool_sets([StaticToolSet::new(vec![]) as Arc<dyn ToolSet>])
             .build();
-        assert!(a.for_working_dir(&ctx, "d".into()).is_err());
+        assert!(a.for_working_dir(&ctx, "d".into()).await.is_err());
 
         let a = Agent::builder("root", "")
             .with_working_dir_factory(factory.clone())
             .with_tools([Tool::default()])
             .build();
-        assert!(a.for_working_dir(&ctx, "d".into()).is_err());
+        assert!(a.for_working_dir(&ctx, "d".into()).await.is_err());
 
         let owned = StartableToolSet::new(StaticToolSet::new(vec![]), StartableOpts::default());
         let a = Agent::builder("root", "")
             .with_working_dir_factory(factory)
             .with_owned_tool_sets([owned])
             .build();
-        assert!(a.for_working_dir(&ctx, "d".into()).is_err());
+        assert!(a.for_working_dir(&ctx, "d".into()).await.is_err());
     }
 
     struct ClosingToolSet {
