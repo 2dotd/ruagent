@@ -6,6 +6,7 @@ pub mod api;
 pub mod eventlog;
 pub mod idempotency;
 pub mod listen;
+pub mod remote;
 pub mod seams;
 pub mod security;
 pub mod session_manager;
