@@ -21,21 +21,43 @@ use ruagent_support::paths::clean;
 use super::{git_run, Error, GitRun};
 
 const WORKTREE_INCLUDE: &str = ".worktreeinclude";
-const MAX_INCLUDE_WARNINGS: usize = 20;
-const MAX_INCLUDE_WARNING_BYTES: usize = 512;
-const MAX_DESTINATION_CHECKS: usize = 64;
+pub(super) const MAX_INCLUDE_WARNINGS: usize = 20;
+pub(super) const MAX_INCLUDE_WARNING_BYTES: usize = 512;
+pub(super) const MAX_DESTINATION_CHECKS: usize = 64;
+
+/// Go `checkDestinationPaths` takes the ignore-check function as a parameter
+/// (only ever `checkIgnoredPaths`); the port keeps that seam as a trait
+/// object so the include tests can inject counting or failing checks 1:1
+/// (Go: the `check` func value). The boxed future borrows the check,
+/// context, dir, and the NUL-separated paths for the duration of the call.
+pub(super) type CheckFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<HashMap<String, bool>, Error>> + Send + 'a>,
+>;
+
+pub(super) trait IgnoreCheck {
+    fn check<'a>(&'a self, ctx: &'a Context, dir: &'a Path, paths: &'a [u8]) -> CheckFuture<'a>;
+}
+
+/// Production check: Go `checkIgnoredPaths`.
+pub(super) struct IgnoredPathsCheck;
+
+impl IgnoreCheck for IgnoredPathsCheck {
+    fn check<'a>(&'a self, ctx: &'a Context, dir: &'a Path, paths: &'a [u8]) -> CheckFuture<'a> {
+        Box::pin(async move { check_ignored_paths(ctx, dir, paths).await })
+    }
+}
 
 /// Go `includeWarnings`: collects copy warnings under a fixed budget.
-struct IncludeWarnings {
-    entries: Vec<String>,
+pub(super) struct IncludeWarnings {
+    pub(super) entries: Vec<String>,
     omitted: usize,
-    protected: usize,
-    cancelled: String,
-    check_limit: String,
+    pub(super) protected: usize,
+    pub(super) cancelled: String,
+    pub(super) check_limit: String,
 }
 
 impl IncludeWarnings {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             entries: Vec::new(),
             omitted: 0,
@@ -47,7 +69,7 @@ impl IncludeWarnings {
 
     /// Go `add`: count messages beyond the budget (3 slots are reserved for
     /// the summary lines `result` appends).
-    fn add(&mut self, message: String) {
+    pub(super) fn add(&mut self, message: String) {
         if self.entries.len() >= MAX_INCLUDE_WARNINGS - 3 {
             self.omitted += 1;
             return;
@@ -66,8 +88,10 @@ impl IncludeWarnings {
     /// the context is done.
     fn note_cancelled(&mut self, ctx: &Context) -> bool {
         if ctx.is_cancelled() {
-            self.cancelled =
-                format!("{WORKTREE_INCLUDE}: copying cancelled: {}", Error::Cancelled);
+            self.cancelled = format!(
+                "{WORKTREE_INCLUDE}: copying cancelled: {}",
+                Error::Cancelled
+            );
             return true;
         }
         false
@@ -75,14 +99,15 @@ impl IncludeWarnings {
 
     /// Go `result`: append the summary lines (protected / cancelled /
     /// check-limit / omitted) within the entry budget.
-    fn result(&mut self) -> Vec<String> {
+    pub(super) fn result(&mut self) -> Vec<String> {
         if !self.check_limit.is_empty() && self.entries.len() == MAX_INCLUDE_WARNINGS - 3 {
             self.entries.pop();
             self.omitted += 1;
         }
         if self.protected == 1 {
-            self.entries
-                .push(format!("{WORKTREE_INCLUDE}: skipped a file protected by {AGENTS_IGNORE_FILE}"));
+            self.entries.push(format!(
+                "{WORKTREE_INCLUDE}: skipped a file protected by {AGENTS_IGNORE_FILE}"
+            ));
         } else if self.protected > 1 {
             self.entries.push(format!(
                 "{WORKTREE_INCLUDE}: skipped {} files protected by {AGENTS_IGNORE_FILE}",
@@ -257,18 +282,14 @@ fn command_error(subcommand: &str, run: &GitRun) -> Error {
     if run.stderr.is_empty() {
         Error::Git(format!("git {subcommand}: {base}"))
     } else {
-        Error::Git(format!(
-            "git {subcommand}: {}: {}",
-            base,
-            run.stderr.trim()
-        ))
+        Error::Git(format!("git {subcommand}: {}: {}", base, run.stderr.trim()))
     }
 }
 
 /// Go `checkIgnoredPaths`: which of the NUL-separated `paths` git reports as
 /// ignored in `dir`. Exit status 1 ("nothing ignored") is success with an
 /// empty set — gitBytes discards stdout on any error, so exit 1 yields none.
-async fn check_ignored_paths(
+pub(super) async fn check_ignored_paths(
     ctx: &Context,
     dir: &Path,
     paths: &[u8],
@@ -302,14 +323,14 @@ async fn check_ignored_paths(
 /// `dir` in bounded batches (at most `MAX_DESTINATION_CHECKS` git calls).
 /// Failing batches are bisected; a single-name batch that still fails is
 /// marked `failed`. The first failing batch first inspects each name's
-/// destination ancestors for symlinks / non-directories. Deviation: Go takes
-/// the check function as a parameter (only ever `checkIgnoredPaths`); the
-/// port inlines it — an async fn cannot satisfy the generic `Fn` bound with
-/// borrowed-argument lifetimes.
-async fn check_destination_paths(
+/// destination ancestors for symlinks / non-directories. Go takes the check
+/// function as a parameter (only ever `checkIgnoredPaths`); the port keeps
+/// that seam as [`IgnoreCheck`] so the tests inject fakes 1:1.
+pub(super) async fn check_destination_paths(
     ctx: &Context,
     dir: &Path,
     paths: &[u8],
+    check: &(dyn IgnoreCheck + Sync),
     warnings: &mut IncludeWarnings,
 ) -> (HashSet<String>, HashSet<String>) {
     let mut ignored: HashSet<String> = HashSet::new();
@@ -326,8 +347,7 @@ async fn check_destination_paths(
     // Go: bytes.Split(bytes.TrimSuffix(paths, NUL), NUL)
     let trimmed = paths.strip_suffix(&[0u8][..]).unwrap_or(paths);
     let names: Vec<Vec<u8>> = trimmed.split(|b| *b == 0).map(|n| n.to_vec()).collect();
-    let mut queue: VecDeque<PendingBatch> =
-        VecDeque::from(vec![PendingBatch { names, err: None }]);
+    let mut queue: VecDeque<PendingBatch> = VecDeque::from(vec![PendingBatch { names, err: None }]);
 
     let mut calls = 0usize;
     let mut inspect_ancestors = true;
@@ -339,7 +359,7 @@ async fn check_destination_paths(
             input.push(0);
         }
         calls += 1;
-        let checked = check_ignored_paths(ctx, dir, &input).await;
+        let checked = check.check(ctx, dir, &input).await;
         if ctx.is_cancelled() {
             return (ignored, failed);
         }
@@ -478,7 +498,9 @@ fn parent_traverse(path: &Path) -> io::Result<u32> {
     let mut traverse = 0o011u32;
     // Go's first step is filepath.Dir(path); for the filesystem root that
     // is the root itself.
-    let mut current: PathBuf = resolved.parent().map_or_else(|| resolved.clone(), Path::to_path_buf);
+    let mut current: PathBuf = resolved
+        .parent()
+        .map_or_else(|| resolved.clone(), Path::to_path_buf);
     loop {
         let info = std::fs::metadata(&current)?;
         traverse &= std_perm_bits(&info) & 0o011;
@@ -594,7 +616,13 @@ fn open_directory(root: &Dir, parts: &[&str], create: bool) -> io::Result<(Dir, 
 /// the destination root, rejecting symlinks and non-directories along the
 /// way and masking mode bits the source's parents do not traverse-permit.
 /// `src_path` is the path `src` was opened from (Go: `src.Name()`).
-async fn copy_included_file(ctx: &Context, src: &Dir, src_path: &Path, dst: &Dir, rel: &str) -> io::Result<()> {
+pub(super) async fn copy_included_file(
+    ctx: &Context,
+    src: &Dir,
+    src_path: &Path,
+    dst: &Dir,
+    rel: &str,
+) -> io::Result<()> {
     if !is_local(rel) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -612,7 +640,10 @@ async fn copy_included_file(ctx: &Context, src: &Dir, src_path: &Path, dst: &Dir
     let (src_dir, src_inside) = open_directory(src, &parts[..parts.len() - 1], false)?;
     let info = src_dir.symlink_metadata(name)?;
     if !info.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
     }
     // Go: O_RDONLY|nonblockFlag — O_NONBLOCK keeps a FIFO in the tree from
     // blocking the open. cap-std exposes it through the same hidden wrapper
@@ -647,6 +678,8 @@ async fn copy_included_file(ctx: &Context, src: &Dir, src_path: &Path, dst: &Dir
     // reader: in}) — a cancellation check between reads.
     let mut copy_err: Option<io::Error> = None;
     let mut buf = vec![0u8; 32 * 1024];
+    #[cfg(test)]
+    let mut chunks_done = 0usize;
     loop {
         if ctx.is_cancelled() {
             copy_err = Some(context_canceled());
@@ -663,6 +696,14 @@ async fn copy_included_file(ctx: &Context, src: &Dir, src_path: &Path, dst: &Dir
         if let Err(e) = std::io::Write::write_all(&mut out, &buf[..n]) {
             copy_err = Some(e);
             break;
+        }
+        // Go: contextReader checks ctx.Err() between reads — the test seam
+        // fires from the same between-chunk position.
+        #[cfg(test)]
+        {
+            chunks_done += 1;
+            let dest_len = out.metadata().map(|m| m.len()).unwrap_or(0);
+            copy_trigger::between_chunks(ctx, rel, chunks_done, dest_len);
         }
     }
     if copy_err.is_none() && ctx.is_cancelled() {
@@ -693,6 +734,14 @@ async fn copy_included_file(ctx: &Context, src: &Dir, src_path: &Path, dst: &Dir
     if let Some(e) = copy_err {
         let _ = dst_dir.remove_file(name);
         return Err(e);
+    }
+    // Test seam: Go's contextReader keeps consulting ctx.Err() after the
+    // copy loop, so between-files tests observe a completed copy before the
+    // next loop check cancels.
+    #[cfg(test)]
+    {
+        let dest_len = out.metadata().map(|m| m.len()).unwrap_or(0);
+        copy_trigger::completed(ctx, rel, dest_len);
     }
     Ok(())
 }
@@ -739,8 +788,7 @@ pub(crate) async fn copy_included_files(
             Ok(Some(m)) => matchers.push(m),
             Ok(None) => {}
             Err(e) => {
-                return warnings
-                    .warn(format!("reading {AGENTS_IGNORE_FILE}: {e}"));
+                return warnings.warn(format!("reading {AGENTS_IGNORE_FILE}: {e}"));
             }
         }
     }
@@ -821,7 +869,7 @@ pub(crate) async fn copy_included_files(
     }
 
     let (ignored_in_dest, failed_in_dest) =
-        check_destination_paths(ctx, dest, &ignored, &mut warnings).await;
+        check_destination_paths(ctx, dest, &ignored, &IgnoredPathsCheck, &mut warnings).await;
     if warnings.note_cancelled(ctx) {
         return warnings.result();
     }
@@ -845,7 +893,9 @@ pub(crate) async fn copy_included_files(
         #[cfg(windows)]
         let separator = '\\';
         if rel.ends_with(separator) {
-            warnings.add(format!("{WORKTREE_INCLUDE}: skipped nested repository {rel:?}"));
+            warnings.add(format!(
+                "{WORKTREE_INCLUDE}: skipped nested repository {rel:?}"
+            ));
             continue;
         }
         let leaf = base_name(&rel);
@@ -873,4 +923,102 @@ pub(crate) async fn copy_included_files(
         }
     }
     warnings.result()
+}
+
+/// Test seam (cfg(test)): Go instruments the copy loop through a
+/// `contextReader` that calls `ctx.Err()` between reads, letting tests
+/// observe the partial destination and cancel mid-copy. Rust's
+/// [`Context::is_cancelled`] has no hook, so this counter-based trigger
+/// arms per fixture and fires from the same between-chunk / after-success
+/// positions. Production builds contain none of it.
+///
+/// Deviation from Go: the seam is global static state (Rust tests share a
+/// process and run in parallel; Go's `contextReader` wrappers are per-test
+/// values), so several triggers may be armed at once and each guard removes
+/// only its own entry. Tests must arm unique `rel` values or their copies
+/// cross-fire.
+#[cfg(test)]
+pub(in crate::worktree) mod copy_trigger {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+    use ruagent_core::context::Context;
+
+    struct Trigger {
+        id: usize,
+        /// Only fire for copies of this relative path.
+        rel: String,
+        /// Fire once this many chunks are written; `usize::MAX` restricts
+        /// firing to the completion hook.
+        after_chunks: usize,
+        fired: bool,
+    }
+
+    type Slot = Mutex<Vec<Trigger>>;
+
+    fn slot() -> &'static Slot {
+        static SLOT: OnceLock<Slot> = OnceLock::new();
+        SLOT.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    fn lock() -> MutexGuard<'static, Vec<Trigger>> {
+        slot().lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+    static OBSERVED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Arms the trigger for copies of `rel`; the guard disarms on drop
+    /// (Go: the test's cancel func, restored by t.Cleanup).
+    pub(in crate::worktree) fn arm(rel: &str, after_chunks: usize) -> Guard {
+        let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+        lock().push(Trigger {
+            id,
+            rel: rel.to_owned(),
+            after_chunks,
+            fired: false,
+        });
+        Guard { id }
+    }
+
+    pub(in crate::worktree) struct Guard {
+        id: usize,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            lock().retain(|trigger| trigger.id != self.id);
+        }
+    }
+
+    /// Destination bytes written when the trigger fired. With several
+    /// triggers armed at once this is last-writer-wins (Go asserts per
+    /// test); the ports that read it fire at most one trigger each.
+    pub(in crate::worktree) fn observed() -> usize {
+        OBSERVED.load(Ordering::Acquire)
+    }
+
+    fn maybe_fire(ctx: &Context, rel: &str, dest_len: u64, cond: impl Fn(&Trigger) -> bool) {
+        let mut guard = lock();
+        let Some(trigger) = guard
+            .iter_mut()
+            .find(|t| t.rel == rel && !t.fired && cond(t))
+        else {
+            return;
+        };
+        trigger.fired = true;
+        drop(guard);
+        OBSERVED.store(dest_len as usize, Ordering::Release);
+        ctx.cancel.cancel();
+    }
+
+    /// Between-chunk hook: fires once `chunks_done >= after_chunks`.
+    pub(super) fn between_chunks(ctx: &Context, rel: &str, chunks_done: usize, dest_len: u64) {
+        maybe_fire(ctx, rel, dest_len, |t| chunks_done >= t.after_chunks);
+    }
+
+    /// After-success hook: fires when a copy of `rel` completes cleanly.
+    pub(super) fn completed(ctx: &Context, rel: &str, dest_len: u64) {
+        maybe_fire(ctx, rel, dest_len, |_| true);
+    }
 }
