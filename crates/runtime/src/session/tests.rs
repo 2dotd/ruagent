@@ -1942,3 +1942,289 @@ fn all_message_count_concurrent() {
     let c = child.lock().unwrap();
     assert_eq!(c.get_all_messages().len(), c.all_message_count());
 }
+
+// Ports of `pkg/session/clone_test.go` (6 of 8 `func Test`s). N/A in Rust,
+// documented in the ledger: TestClone_NilSession (Go's nil-receiver guard —
+// Rust has no nil sessions) and TestClone_DeepCopiesEvalFields (Rust Session
+// has no Evals/EvalResult fields; the evaluation variants are deferred).
+// Go's Clone() (branch.go:72-163) is a field-by-field deep copy with clone
+// helpers; Rust's derived Clone over Session/Item's owned fields is the same
+// guarantee, so no `clone_session` wrapper is needed — `.clone()` is the port.
+
+// Go `TestClone_CopiesScalarFields` (clone_test.go:19).
+#[test]
+fn clone_copies_scalar_fields() {
+    let mut orig = Session {
+        id: "sess-1".into(),
+        origin: "run".into(),
+        title: "title".into(),
+        tools_approved: true,
+        non_interactive: true,
+        hide_tool_results: true,
+        working_dir: "/work".into(),
+        send_user_message: true,
+        max_iterations: 7,
+        max_consecutive_tool_calls: 3,
+        max_old_tool_call_tokens: 99,
+        max_tool_result_tokens: 44,
+        starred: true,
+        input_tokens: 11,
+        output_tokens: 22,
+        cost: 1.5,
+        permissions: Some(PermissionsConfig {
+            allow: vec!["a".into()],
+            ask: vec!["k".into()],
+            deny: vec!["d".into()],
+        }),
+        agent_model_overrides: BTreeMap::from([("root".into(), "openai/gpt-4o".into())]),
+        custom_models_used: vec!["openai/gpt-4o".into()],
+        attached_files: vec!["/abs/path.txt".into()],
+        excluded_tools: vec!["run_skill".into()],
+        disable_structured_output: true,
+        agent_name: "root".into(),
+        parent_id: "parent".into(),
+        delegation_lineage: vec!["coordinator".into()],
+        ..Session::new()
+    };
+    orig.add_message(Message::user("hello"));
+
+    let mut clone = orig.clone();
+
+    // Unlike BranchSession, Clone keeps the original identity and history.
+    assert_eq!(clone.id, "sess-1");
+    assert_eq!(clone.origin, "run");
+    assert_eq!(clone.title, "title");
+    assert!(clone.tools_approved);
+    assert!(clone.non_interactive);
+    assert!(clone.hide_tool_results);
+    assert_eq!(clone.working_dir, "/work");
+    assert_eq!(clone.max_iterations, 7);
+    assert_eq!(clone.max_consecutive_tool_calls, 3);
+    assert_eq!(clone.max_old_tool_call_tokens, 99);
+    assert_eq!(clone.max_tool_result_tokens, 44);
+    assert!(clone.starred);
+    assert_eq!(clone.input_tokens, 11);
+    assert_eq!(clone.output_tokens, 22);
+    assert!((clone.cost - 1.5).abs() < 1e-9);
+    assert!(clone.disable_structured_output);
+    assert_eq!(clone.agent_name, "root");
+    assert_eq!(clone.parent_id, "parent");
+    assert_eq!(clone.delegation_lineage, vec!["coordinator"]);
+    clone.delegation_lineage[0] = "mutated".into();
+    assert_eq!(orig.delegation_lineage, vec!["coordinator"]);
+    assert_eq!(clone.get_last_user_message_content(), "hello");
+    let perms = clone.permissions.as_ref().unwrap();
+    assert_eq!(perms.allow, vec!["a"]);
+    assert_eq!(perms.ask, vec!["k"]);
+    assert_eq!(perms.deny, vec!["d"]);
+}
+
+// Go `TestClone_DeepCopiesMessagesAndConfig` (clone_test.go:122). Adaptation:
+// Go's `map[string]any` tool parameters are `serde_json::Value` objects here;
+// the derived Clone deep-copies them (Go buys the same with cloneMessage and
+// friends). `assert.NotSame`-style pointer identity has no Rust counterpart.
+#[test]
+fn clone_deep_copies_messages_and_config() {
+    use ruagent_core::tools::{Tool, ToolAnnotations};
+
+    let mut orig = Session {
+        id: "sess-1".into(),
+        permissions: Some(PermissionsConfig {
+            allow: vec!["a".into()],
+            ask: vec!["k".into()],
+            ..Default::default()
+        }),
+        agent_model_overrides: BTreeMap::from([("root".into(), "m1".into())]),
+        custom_models_used: vec!["m1".into()],
+        attached_files: vec!["/abs/a.txt".into()],
+        ..Session::new()
+    };
+    orig.add_message(Message {
+        message: ChatMessage {
+            role: MessageRole::User,
+            multi_content: vec![MessagePart {
+                kind: Some(MessagePartType::ImageUrl),
+                text: String::new(),
+                image_url: Some(MessageImageUrl {
+                    url: "http://orig".into(),
+                    detail: None,
+                }),
+                file: None,
+                document: None,
+            }],
+            tool_definitions: vec![Tool {
+                name: "read_file".into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                }),
+                output_schema: serde_json::json!({ "type": "string" }),
+                annotations: ToolAnnotations {
+                    destructive_hint: Some(true),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let mut clone = orig.clone();
+
+    // Mutate the clone's deep-copied structures; the original must not change.
+    clone.permissions.as_mut().unwrap().allow[0] = "mutated".into();
+    clone.permissions.as_mut().unwrap().ask[0] = "mutated".into();
+    *clone.agent_model_overrides.get_mut("root").unwrap() = "mutated".into();
+    clone.custom_models_used[0] = "mutated".into();
+    clone.attached_files[0] = "/abs/mutated.txt".into();
+    let cloned = &mut clone.messages[0].message.as_mut().unwrap().message;
+    cloned.multi_content[0].image_url.as_mut().unwrap().url = "http://mutated".into();
+    let tool = &mut cloned.tool_definitions[0];
+    tool.parameters["type"] = serde_json::json!("mutated");
+    tool.parameters["properties"]["path"]["type"] = serde_json::json!("mutated");
+    tool.output_schema["type"] = serde_json::json!("mutated");
+    *tool.annotations.destructive_hint.as_mut().unwrap() = false;
+
+    let orig_part = &orig.messages[0]
+        .message
+        .as_ref()
+        .unwrap()
+        .message
+        .multi_content[0];
+    let orig_tool = &orig.messages[0]
+        .message
+        .as_ref()
+        .unwrap()
+        .message
+        .tool_definitions[0];
+
+    assert_eq!(orig.permissions.as_ref().unwrap().allow, vec!["a"]);
+    assert_eq!(orig.permissions.as_ref().unwrap().ask, vec!["k"]);
+    assert_eq!(orig.agent_model_overrides["root"], "m1");
+    assert_eq!(orig.custom_models_used, vec!["m1"]);
+    assert_eq!(orig.attached_files, vec!["/abs/a.txt"]);
+    assert_eq!(orig_part.image_url.as_ref().unwrap().url, "http://orig");
+    assert_eq!(orig_tool.parameters["type"], serde_json::json!("object"));
+    assert_eq!(
+        orig_tool.parameters["properties"]["path"]["type"],
+        serde_json::json!("string")
+    );
+    assert_eq!(orig_tool.output_schema["type"], serde_json::json!("string"));
+    assert_eq!(orig_tool.annotations.destructive_hint, Some(true));
+}
+
+// Go `TestClone_AppendingDoesNotAffectOriginal` (clone_test.go:185).
+#[test]
+fn clone_appending_does_not_affect_original() {
+    let mut orig = Session::new();
+    orig.add_message(Message::user("first"));
+
+    let mut clone = orig.clone();
+    clone.add_message(Message::user("second"));
+
+    assert_eq!(orig.message_count(), 1);
+    assert_eq!(clone.message_count(), 2);
+    assert_eq!(orig.get_last_user_message_content(), "first");
+    assert_eq!(clone.get_last_user_message_content(), "second");
+}
+
+// Go `TestClone_PreservesSubSessionAndSummary` (clone_test.go:199). The Go
+// `assert.NotSame` has no Rust counterpart (owned values are never shared);
+// the mutation tests pin the same independence.
+#[test]
+fn clone_preserves_sub_session_and_summary() {
+    let mut sub = Session::new();
+    sub.add_message(Message::user("sub message"));
+    let mut done = cm(MessageRole::Assistant, "done");
+    done.cost = 0.05;
+    sub.add_message(Message {
+        message: done,
+        ..Default::default()
+    });
+    let sub_id = sub.id.clone();
+
+    let mut orig = Session::new();
+    orig.add_message(Message::user("first"));
+    orig.add_live_sub_session(sub);
+    orig.messages.push(Item {
+        summary: "a summary".into(),
+        cost: 0.25,
+        ..Default::default()
+    });
+
+    let clone = orig.clone();
+    assert_eq!(clone.messages.len(), 3);
+
+    assert_eq!(
+        clone.messages[0].message.as_ref().unwrap().message.content,
+        "first"
+    );
+    let child = clone.messages[1].sub_session.as_ref().unwrap();
+    assert_eq!(child.get_last_user_message_content(), "sub message");
+    assert_eq!(clone.messages[2].summary, "a summary");
+    assert!((clone.messages[2].cost - 0.25).abs() < 1e-9);
+
+    // Clone preserves identity, including the live-attached provenance of an
+    // AddLiveSubSession child: the child reported its own cost through its own
+    // TokenUsageEvents, so the clone must keep excluding it from the embedded
+    // roll-up — same ID, same live identity, same accounting.
+    assert_eq!(child.id, sub_id);
+    assert!(
+        clone.embedded_sub_session_cost().abs() < 1e-9,
+        "a live-attached child must stay excluded from the clone's embedded cost"
+    );
+    assert!(
+        (clone.total_cost() - 0.30).abs() < 1e-9,
+        "the total still counts the live child"
+    );
+}
+
+// Go `TestClone_PreservesItemValueFields` (clone_test.go:233): guards against
+// a clone that rebuilds items field-by-field and silently drops the per-item
+// Cost / FirstKeptEntry that can ride alongside a message.
+#[test]
+fn clone_preserves_item_value_fields() {
+    let mut orig = Session::new();
+    orig.messages.push(Item {
+        message: Some(Message::user("hello")),
+        cost: 0.5,
+        first_kept_entry: 3,
+        ..Default::default()
+    });
+
+    let clone = orig.clone();
+    assert_eq!(clone.messages.len(), 1);
+    assert_eq!(
+        clone.messages[0].message.as_ref().unwrap().message.content,
+        "hello"
+    );
+    assert!((clone.messages[0].cost - 0.5).abs() < 1e-9);
+    assert_eq!(clone.messages[0].first_kept_entry, 3);
+}
+
+// Go `TestClone_DeepCopiesErrorItem` (clone_test.go:252): guards against the
+// clone sharing the *Error pointer with the original. Rust's owned
+// Option<Error> makes sharing impossible; the test still pins independence.
+#[test]
+fn clone_deep_copies_error_item() {
+    let mut orig = Session::new();
+    orig.add_error(Error {
+        message: "boom".into(),
+        code: "model_error".into(),
+        agent_name: "root".into(),
+        ..Default::default()
+    });
+
+    let mut clone = orig.clone();
+    assert_eq!(clone.messages.len(), 1);
+    assert!(clone.messages[0].error.is_some());
+    assert_eq!(clone.messages[0].error.as_ref().unwrap().message, "boom");
+
+    clone.messages[0].error.as_mut().unwrap().message = "mutated".into();
+    assert_eq!(
+        orig.messages[0].error.as_ref().unwrap().message,
+        "boom",
+        "Error must be deep-copied"
+    );
+}

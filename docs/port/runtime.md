@@ -110,7 +110,7 @@ Error texts: `ERR_UNSUPPORTED` "operation not supported by this runtime", "steer
 - Cancellation during a tool batch: like Go, the stream's reason stays the last turn's ("continue") because the loop exits at the next cancellation check.
 - **clippy/fmt**: `cargo clippy -p ruagent-runtime --all-targets` is clean for every file touched by the session-title wave; pre-existing warnings remain in `modelpicker.rs`, `runtime/event.rs`, `runtime/fallback.rs`, `toolexec/permissions.rs`, `testutil.rs` (and one pre-existing `MutexGuard`-across-await in `sessiontitle.rs` tests).
 
-## Test ledger (436 passing)
+## Test ledger (442 passing)
 
 Gate rule (coordinator): for every ported Go `_test.go`, count the `func Test`s
 (and table subcases) and list the matching Rust tests below; a module with
@@ -125,6 +125,7 @@ fewer tests than Go is not done.
 | working_dir_test.go (8 `func Test`s) | session/working_dir.rs (8) | 8/8 ported (see "Working-dir test parity" below); Go's "nil parent from lookup" failure subcase unrepresentable (`Lookup` returns `Result<Session>`); the two store-dependent tests use the SQLite store (Rust's in-memory store keeps sub-sessions embedded in the parent) |
 | session_attributes_test.go (5) + store_attributes_test.go (7) | session/tests.rs (5) + session/store.rs (7) | 12/12 ported 1:1 (see "Session attributes parity" below); `Summary.attributes`, direct-SQL SQLite summaries, and the nullable legacy `attributes` column landed with this slice |
 | own_message_count_test.go (9 `func Test`s) + all_message_count_test.go (8) | session/tests.rs (17) | 17/17 ported (see "Message-count parity" below); `message_count` and `all_message_count` landed with this slice, and `get_all_messages` now recurses into a malformed System-message-plus-sub-session's sub-session (Go `getAllMessages` semantics) |
+| clone_test.go (8 `func Test`s) | session/tests.rs (6) | 6/8 ported 1:1 (see "Clone parity" below); 2 N/A: `TestClone_NilSession` (Go nil-receiver guard; Rust has no nil sessions) and `TestClone_DeepCopiesEvalFields` (Rust `Session` has no Evals/EvalResult fields — the evaluation variants are deferred). No production change: Rust's derived `Clone` on `Session`/`Item`'s owned fields is the same deep-copy guarantee as Go's field-by-field `Clone()` (branch.go:72-163) |
 | store_test.go, store_memory_test.go (core cases) | session/store.rs | partial: + title ownership/refinement suite (both stores), migration-034 legacy freeze (+ freeze-once gate), origin roundtrip/`get_session_by_origin`, agent-model-overrides trio; see "Store test parity" below for the `store_*_test.go` audit |
 | team tests | team.rs | ported |
 | agent_test.go `TestSafety`, opts_test.go `TestWithStructuredOutput` (field half) | agent.rs: safety, structured_output_field + edge scalar_opt_defaults, scalar_opt_setters_roundtrip | 1:1 (2/2 Go tests + 2 edge extras). `TestStructuredOutputTool_CompiledOnceAndResetByOpt` deferred with the builtin structuredoutput port (see Deviations); the other 2 opts_test.go funcs cover `StartableToolSet` (tools crate, already ported) |
@@ -261,6 +262,16 @@ Deviations:
 - The two Go benchmarks (`BenchmarkOwnMessageCount`, `BenchmarkAllMessageCount`) are not ported — benchmarks, not tests; the crate has no benchmark harness.
 - Go's `OwnMessageCount` filters superseded stream retries (`StreamRetryHistory.Skip`); the Rust port keeps the established `ConversationItems`-is-identity mapping (mod.rs:238) — retry history is not ported yet, and no test in either file sets `RetryOf`, so both sides agree on every ported case.
 - Go's random-session helpers stamp a random ID that no count reads — the Rust ports omit it.
+
+## Clone parity (`pkg/session/clone_test.go` → `session/tests.rs`)
+
+Gate counts (8 Go `func Test`s → 6 Rust tests):
+
+| Go file (func Tests) | Rust tests | Status |
+|---|---|---|
+| clone_test.go (8) | `clone_copies_scalar_fields`, `clone_deep_copies_messages_and_config`, `clone_appending_does_not_affect_original`, `clone_preserves_sub_session_and_summary`, `clone_preserves_item_value_fields`, `clone_deep_copies_error_item` (session/tests.rs) | 6/8 ported. `TestClone_NilSession` (clone_test.go:13) N/A — Go's nil-receiver guard; Rust has no nil sessions. `TestClone_DeepCopiesEvalFields` (clone_test.go:82) N/A — Rust `Session` has no Evals/EvalResult/EvaluationUsageHistory fields (evaluation variants deferred). Adaptations: Go's pointer-identity assertions (`assert.NotSame`) have no Rust counterpart — owned values are never shared, so each port asserts independence via mutation instead; Go's `map[string]any` tool parameters are `serde_json::Value` objects here (the derived `Clone` deep-copies them) |
+
+Production: none needed. Go's `Clone()` (branch.go:72-163) is a field-by-field deep copy with `cloneMessage`/`cloneInstructionContext`/`cloneEvaluations` helpers and recursive sub-session `Clone()` calls that preserve child identity; Rust's `#[derive(Clone)]` on `Session`/`Item` (all fields owned, no interior pointers) gives the same guarantee structurally — `.clone()` is the port, no `clone_session` wrapper. The live-attached provenance (`live_attached`) rides along in the derive, so `embedded_sub_session_cost` keeps excluding live children of a clone (pinned by `clone_preserves_sub_session_and_summary`).
 
 ## Sessiontitle test parity (`pkg/sessiontitle/{generator,routed_cap}_test.go` → `sessiontitle.rs`)
 
