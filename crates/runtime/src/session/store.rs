@@ -8,7 +8,7 @@
 //! - rusqlite is synchronous: calls run under a `Mutex<Connection>` and are
 //!   short, so they are not moved to `spawn_blocking`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -95,6 +95,8 @@ pub trait Store: Send + Sync {
     async fn get_session(&self, id: &str) -> Result<Session>;
     async fn get_sessions(&self) -> Result<Vec<Session>>;
     async fn get_session_summaries(&self) -> Result<Vec<Summary>>;
+    /// Deletes the session and its descendant sub-sessions (Go
+    /// `Store.DeleteSession` subtree semantics).
     async fn delete_session(&self, id: &str) -> Result<()>;
     /// Metadata only; creates the session lazily if missing.
     async fn update_session(&self, s: &Session) -> Result<()>;
@@ -232,12 +234,51 @@ impl Store for InMemorySessionStore {
         Ok(self.get_sessions().await?.iter().map(summarize).collect())
     }
     async fn delete_session(&self, id: &str) -> Result<()> {
-        self.sessions
-            .lock()
-            .unwrap()
-            .remove(id)
-            .map(|_| ())
-            .ok_or_else(|| err_not_found(id))
+        if id.is_empty() {
+            return Err(err_empty_id());
+        }
+        let mut g = self.sessions.lock().unwrap();
+        if !g.contains_key(id) {
+            return Err(err_not_found(id));
+        }
+        // Go InMemorySessionStore.DeleteSession (store.go:251-320): map
+        // parent_id links and embedded sub-session links over every stored
+        // session, then BFS-delete the target's subtree. The scratchpad,
+        // todo-list and generated-media pruning that follows is N/A — those
+        // stores are not ported.
+        let mut children: HashMap<String, Vec<String>> = HashMap::new();
+        let mut stack: Vec<&Session> = g.values().collect();
+        let mut visited: HashSet<String> = HashSet::new();
+        while let Some(sess) = stack.pop() {
+            if !visited.insert(sess.id.clone()) {
+                continue;
+            }
+            children
+                .entry(sess.parent_id.clone())
+                .or_default()
+                .push(sess.id.clone());
+            for item in &sess.messages {
+                if let Some(sub) = &item.sub_session {
+                    children
+                        .entry(sess.id.clone())
+                        .or_default()
+                        .push(sub.id.clone());
+                    stack.push(sub);
+                }
+            }
+        }
+        let mut pending = vec![id.to_string()];
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(cur) = pending.pop() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(kids) = children.get(&cur) {
+                pending.extend(kids.iter().cloned());
+            }
+            g.remove(&cur);
+        }
+        Ok(())
     }
     async fn update_session(&self, s: &Session) -> Result<()> {
         let mut g = self.sessions.lock().unwrap();
@@ -1060,15 +1101,32 @@ impl Store for SqliteSessionStore {
         })
     }
     async fn delete_session(&self, id: &str) -> Result<()> {
+        if id.is_empty() {
+            return Err(err_empty_id());
+        }
         self.run(|c| {
+            // Go deleteSessionTreeTx (store.go:1183-1225): one transaction
+            // deletes the recursive parent_id subtree. Go leans on the
+            // sessions.parent_id FK (ON DELETE CASCADE) for descendant rows;
+            // this schema has no such FK, so the CTE deletes them explicitly.
+            // session_items rows cascade through their own FK. Generated-media,
+            // scratchpad and todo pruning is N/A — those tables are not
+            // ported.
             let n = c
-                .execute("DELETE FROM sessions WHERE id = ?1", params![id])
+                .execute(
+                    "WITH RECURSIVE subtree(id) AS (
+                         SELECT id FROM sessions WHERE id = ?1
+                       UNION
+                         SELECT sessions.id FROM sessions
+                         JOIN subtree ON sessions.parent_id = subtree.id
+                     )
+                     DELETE FROM sessions WHERE id IN (SELECT id FROM subtree)",
+                    params![id],
+                )
                 .map_err(sql_err)?;
             if n == 0 {
                 return Err(err_not_found(id));
             }
-            c.execute("DELETE FROM sessions WHERE parent_id = ?1", params![id])
-                .map_err(sql_err)?;
             Ok(())
         })
     }
@@ -1545,6 +1603,157 @@ mod tests {
             assert!(st.get_session(&s.id).await.is_err(), "{name}");
             assert!(st.delete_session(&s.id).await.is_err(), "{name}");
         }
+    }
+
+    // Ports of `pkg/session/delete_subtree_test.go`. The generated-media
+    // manifest/blob pruning and the scratchpad/todo pruning are N/A: those
+    // stores are not ported (ledger: docs/port/runtime.md). Go's
+    // `TestDeleteSessionCanceledBeforeMutation` is N/A too — the Rust `Store`
+    // trait has no context parameter, so there is no cancellation point.
+
+    // Go `TestDeleteSessionRemovesSubtreeAndStoredMedia`
+    // (delete_subtree_test.go:13). Go enables `PRAGMA foreign_keys = ON` for
+    // the SQLite store; the Rust store sets it at open (`from_connection`).
+    // Media assertions dropped (N/A).
+    #[tokio::test]
+    async fn delete_session_removes_subtree() {
+        for (name, st) in stores() {
+            for (id, parent) in [
+                ("root", ""),
+                ("child", "root"),
+                ("grandchild", "child"),
+                ("kept", ""),
+            ] {
+                let mut s = Session::new().with_id(id).with_parent_id(parent);
+                s.add_message(Message::user("history"));
+                st.add_session(&s).await.unwrap();
+            }
+            st.delete_session("root").await.unwrap();
+            for id in ["root", "child", "grandchild"] {
+                let err = st.get_session(id).await.unwrap_err();
+                assert!(is_not_found(&err), "{name}/{id}: {err}");
+            }
+            assert!(st.get_session("kept").await.is_ok(), "{name}");
+            let err = st.delete_session("root").await.unwrap_err();
+            assert!(is_not_found(&err), "{name}: re-delete: {err}");
+        }
+    }
+
+    // Go `TestSQLiteDeleteSubtreeRollback` (delete_subtree_test.go:62): a
+    // trigger aborting DELETE on sessions leaves the whole tree (and its
+    // media, N/A) untouched. SQLite-only, like Go.
+    #[tokio::test]
+    async fn sqlite_delete_subtree_rollback() {
+        let st = SqliteSessionStore::in_memory().unwrap();
+        st.add_session(&Session::new().with_id("root"))
+            .await
+            .unwrap();
+        st.add_session(&Session::new().with_id("child").with_parent_id("root"))
+            .await
+            .unwrap();
+        st.run(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER block_delete BEFORE DELETE ON sessions
+                 BEGIN SELECT RAISE(ABORT, 'delete blocked'); END",
+            )
+            .map_err(sql_err)
+        })
+        .unwrap();
+        let err = st.delete_session("root").await.unwrap_err();
+        assert!(err.to_string().contains("delete blocked"), "{err}");
+        assert!(st.get_session("root").await.is_ok());
+        assert!(st.get_session("child").await.is_ok());
+    }
+
+    // Go `TestDeleteSessionPrunesEmbeddedGrandchildMedia`
+    // (delete_subtree_test.go:84): the grandchild is reachable only through
+    // the embedded sub-session link. Media pruning is N/A; the session-side
+    // assertions pin that deleting the root removes the embedded subtree.
+    // Deviation: Go's stores register sub-sessions as standalone entries
+    // (in-memory `AddSubSession` stores the child in the map), while the Rust
+    // in-memory store embeds only (documented gap — the child is not
+    // retrievable by id there), so the child/grandchild lookups are asserted
+    // for the SQLite store only.
+    #[tokio::test]
+    async fn delete_session_prunes_embedded_subtree() {
+        for (name, st) in stores() {
+            let root = Session::new().with_id("root");
+            st.add_session(&root).await.unwrap();
+            let mut child = Session::new().with_id("child").with_parent_id("root");
+            let grandchild = Session::new().with_id("grandchild").with_parent_id("child");
+            child.add_sub_session(grandchild);
+            st.add_sub_session("root", &child).await.unwrap();
+            st.delete_session("root").await.unwrap();
+            let err = st.get_session("root").await.unwrap_err();
+            assert!(is_not_found(&err), "{name}: {err}");
+            if name == "sqlite" {
+                for id in ["child", "grandchild"] {
+                    let err = st.get_session(id).await.unwrap_err();
+                    assert!(is_not_found(&err), "{name}/{id}: {err}");
+                }
+            }
+        }
+    }
+
+    // Go `TestDeleteSessionConcurrentUnrelatedChildRegistration`
+    // (delete_subtree_test.go:105): deleting unrelated sessions while
+    // children are being registered under another root must not touch the
+    // root or its children. In-memory only, like Go. Deviations: Go's
+    // in-memory store registers sub-sessions as standalone entries, so its
+    // final check is `GetSession(child)`; the Rust in-memory store embeds
+    // only, so the port checks the root survives with all 100 children
+    // embedded. Go's `AddLiveSubSession` prelude has no store-API
+    // counterpart (the Rust store snapshots at `add_session`), so the race
+    // starts from a bare root. `multi_thread` flavor: Go runs the two loops
+    // in parallel goroutines; a current-thread runtime would serialize the
+    // tasks and defeat the point.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_session_concurrent_unrelated_child_registration() {
+        let store = Arc::new(InMemorySessionStore::new());
+        store
+            .add_session(&Session::new().with_id("unrelated"))
+            .await
+            .unwrap();
+        let delete_ids: Vec<String> = (0..100).map(|i| format!("delete-{i}")).collect();
+        for id in &delete_ids {
+            store
+                .add_session(&Session::new().with_id(id.as_str()))
+                .await
+                .unwrap();
+        }
+
+        let registrar = {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                for i in 0..100 {
+                    let child = Session::new().with_id(format!("child-{i}"));
+                    store.add_sub_session("unrelated", &child).await.unwrap();
+                }
+            })
+        };
+        let deleter = {
+            let store = Arc::clone(&store);
+            let delete_ids = delete_ids.clone();
+            tokio::spawn(async move {
+                for id in &delete_ids {
+                    store.delete_session(id).await.unwrap();
+                }
+            })
+        };
+        registrar.await.unwrap();
+        deleter.await.unwrap();
+
+        for id in &delete_ids {
+            let err = store.get_session(id).await.unwrap_err();
+            assert!(is_not_found(&err), "{id}");
+        }
+        let root = store.get_session("unrelated").await.unwrap();
+        let embedded = root
+            .messages
+            .iter()
+            .filter(|m| m.sub_session.is_some())
+            .count();
+        assert_eq!(embedded, 100, "root survives with all children embedded");
     }
 
     #[tokio::test]
