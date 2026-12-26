@@ -6,7 +6,7 @@ Repo root: `/Users/votiendat/WorkSpace/research_agent/ruagent` (shared tree, bra
 
 ## 0. Gate first (always)
 
-Push nothing until all of these pass for the crate (inside the member's worktree if it has one):
+Push nothing until all of these pass for the crate (inside the member's worktree if it has one). For a worktree, run cargo from inside it (`cd .wt/<agent> && cargo ...`); with `--manifest-path` from the repo root, Cargo ignores the worktree's `.cargo/config.toml` and builds a duplicate `target/` there:
 
 - `cargo test -p <crate>`: all green, doctests included
 - `cargo clippy -p <crate> --all-targets --no-deps -- -D warnings`: passes for the whole crate (`--no-deps` so another team's warnings in a dependency don't block you), not just the files you touched (fix old warnings in the crate in a separate `fix(<crate>): clippy` commit first)
