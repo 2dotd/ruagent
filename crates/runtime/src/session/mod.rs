@@ -15,10 +15,15 @@ pub mod branch;
 pub mod safety;
 pub mod store;
 pub mod title;
+pub mod working_dir;
 
 pub use branch::{branch_session, fork_session, generate_branch_title, generate_fork_title, next_fork_title};
 pub use safety::{PermissionsConfig, SafetyPolicy};
 pub use title::{TitleOrder, TitleSource, TitleState, MAX_AUTO_TITLE_ATTEMPTS, AUTO_TITLE_REFINEMENT_TURN};
+pub use working_dir::{
+    capture_local_working_dir, is_working_dir_unavailable, resolve_working_dir, Lookup,
+    ERR_WORKING_DIR_UNAVAILABLE,
+};
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
