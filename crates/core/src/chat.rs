@@ -316,6 +316,10 @@ pub struct Message {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub multi_content: Vec<MessagePart>,
+    /// User message delivered by a tool (background job, MCP event, webhook,
+    /// or schedule) rather than written by the user (Go `Recall`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recall: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reasoning_content: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -656,6 +660,36 @@ mod tests {
     fn message_content_always_serialized_even_when_empty() {
         let v = serde_json::to_value(Message::assistant("")).unwrap();
         assert_eq!(v, serde_json::json!({"role":"assistant","content":""}));
+    }
+
+    #[test]
+    fn message_recall_follows_go_omitempty() {
+        // Go: Recall bool `json:"recall,omitempty"` (pkg/chat/chat.go:65).
+        let plain = Message::user("hi");
+        assert!(serde_json::to_value(&plain).unwrap().get("recall").is_none());
+
+        let m = Message {
+            role: MessageRole::User,
+            content: "done".into(),
+            recall: true,
+            ..Default::default()
+        };
+        let s = serde_json::to_string(&m).unwrap();
+        assert!(s.contains(r#""recall":true"#));
+        assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), m);
+
+        // Messages stored before the field existed deserialize with recall=false.
+        let legacy = serde_json::json!({"role": "user", "content": "hi"});
+        assert!(!serde_json::from_value::<Message>(legacy).unwrap().recall);
+
+        // An explicit false is accepted and omitted again on re-serialization.
+        let explicit_false: Message =
+            serde_json::from_value(serde_json::json!({"recall": false})).unwrap();
+        assert!(!explicit_false.recall);
+        assert!(serde_json::to_value(&explicit_false)
+            .unwrap()
+            .get("recall")
+            .is_none());
     }
 
     #[test]

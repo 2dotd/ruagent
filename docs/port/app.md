@@ -90,7 +90,15 @@ Coordinated via herdr-link `mgr-a` (supersedes `hl-f5d0d5f9`). Each blocks the l
    missing, so Run's recall stamp stays blocked. Concretely blocks
    `TestApp_WithRecallFlagsUserMessages`'s `msgs[0].Message.Recall` assertion
    (ported 2026-12-26 without it — the queue-entry half of that test lands 1:1
-   via `QueuedMessage.recall`).
+   via `QueuedMessage.recall`). **Update 2026-12-26 (Step 1, `qw-a2` worktree)**:
+   field landed — `chat::Message.recall` between `multi_content` and
+   `reasoning_content` (mirrors Go field order; Go `pkg/chat/chat.go:63-65`
+   `Recall bool json:"recall,omitempty"`) + test
+   `message_recall_follows_go_omitempty`. Go's `pkg/chat/*_test.go` contain **no**
+   recall cases to port (grep-verified). Cross-crate blocker cleared; what remains
+   is app-side only: the Run stamp wiring (`app.go:655`
+   `msg.Message.Recall = runtime.IsRecall(ctx)`) + `TestApp_WithRecallFlagsUserMessages`'s
+   Run-half assertion — unported follow-up, no longer cross-crate PENDING.
 10. **goldmark/markdown renderer + embedded export assets** → `export` module pending.
 11. **`Session::allowed_directories`** absent from `crates/runtime` (Go
     `session.Session.AllowedDirectories`, `session.go:1407` — trivial: `working_dir`
@@ -239,7 +247,9 @@ method + impls), `fork_session`/`branch_session` + `generate_fork_title`/
 - **Run slice (2026-12-26)**:
   - Go's `Run(ctx, cancel, message, attachments)` folds `cancel` into `ctx.cancel`
     (the Rust Context bundles both) and drops the attachments parameter (PENDING #6);
-    `msg.Message.Recall = runtime.IsRecall(ctx)` has no target field yet (PENDING #9).
+    `msg.Message.Recall = runtime.IsRecall(ctx)` — target field landed
+    (`chat::Message.recall`, Step 1 in `qw-a2`); the stamp call itself is not
+    wired yet (unported follow-up, PENDING #9 residual).
     Go's `maybeStartAutoTitle`/`maybeRefineTitle`/title-reset branch are no-ops while
     `titleGen` is unset (title flow, PENDING #3) — the calls are skipped, documented
     in `forward_run_stream_events`.
@@ -460,3 +470,18 @@ Gate green 2026-12-26 (`cargo test --offline -p ruagent-app` + `cargo clippy --o
   warnings. Transient red mid-slice: `ruagent-mcp` broke under another agent's
   in-flight edit (blocked the shared dep graph for ~2 min); its owner fixed it,
   gate re-run green — nothing touched on my side. READY sent to `mgr-a`.
+- 2026-12-26: Step 1 (PENDING #9 field, `qw-a2` worktree) — `chat::Message.recall`
+  landed in `crates/core/src/chat.rs` (between `multi_content` and
+  `reasoning_content`, mirroring Go field order; Go `pkg/chat/chat.go:63-65`
+  `Recall bool json:"recall,omitempty"`, `#[serde(default, skip_serializing_if =
+  "is_false")]`) + test `message_recall_follows_go_omitempty` (default omits the
+  key, `true` round-trips on the wire, missing key deserializes `false` for
+  pre-recall sessions, explicit `false` is accepted and omitted again). Go's
+  `pkg/chat/*_test.go` contain no recall cases to port (grep-verified). Workspace
+  sweep confirmed no exhaustive `chat::Message` literals (all constructions use
+  `..Default::default()`), so the additive field breaks no dependent crate.
+  Gate: `cargo test --offline -p ruagent-core` 109 passed (+1), clippy zero
+  warnings. Pre-existing workspace red observed, NOT from this slice and not
+  touched: worktree-base `ruagent-tui` calls `tools::Tool::display_name` while
+  the base `ruagent-core` lacks it — shared-tree `main` has both (the core
+  method landed after the worktree base); flagged to `mgr-a`.
