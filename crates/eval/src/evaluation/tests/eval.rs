@@ -516,7 +516,7 @@ fn assert_order(transcript: &str, order: &[&str]) {
     let mut last = None;
     for s in order {
         let idx = transcript.find(s).unwrap_or_else(|| panic!("missing {s:?} in {transcript}"));
-        assert!(last.map_or(true, |l| idx > l), "{s:?} out of order in {transcript}");
+        assert!(last.is_none_or(|l| idx > l), "{s:?} out of order in {transcript}");
         last = Some(idx);
     }
 }

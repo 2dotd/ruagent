@@ -514,3 +514,120 @@ fn test_eval_structured_output_supports_all_json_schema_types() {
         assert_eq!(session_from_events(&events, "value", &[]).get_last_assistant_message_content(), value);
     }
 }
+
+/// Port of Go `TestSessionFromEventsRuntimeParallelGuards`
+/// (save_replay_test.go): a live LocalRuntime run with two parallel tool
+/// calls behind evaluator tool-guard hooks, in both result interleavings.
+/// The runtime tool_guard hook lane, team evaluators and modelsdev pricing
+/// are deferred (docs/port/eval.md), so the events are hand-built in the
+/// exact runtime shapes — guard `evaluation_usage` before each `tool_call`,
+/// priced `token_usage` per stream (cumulative cost), full `Evaluation`
+/// records. The eval-owned contract is the `SessionFromEvents`
+/// reconstruction: tool replay, total cost 0.53 (0.01+0.02 model at
+/// `Cost{Input: 100}`/1M + 0.25+0.25 guard requests) and the guard records
+/// surviving the round trips.
+#[tokio::test]
+async fn test_session_from_events_runtime_parallel_guards() {
+    // Go `evaluator.ObserveUsage(UsageRecord{Model: name, Usage: &Usage{InputTokens: 10}, Cost: new(0.25)})`.
+    let guard_evaluation = |id: &str, model: &str| Evaluation {
+        id: id.into(),
+        evaluator: "safety".into(),
+        agent_name: "root".into(),
+        model: model.into(),
+        usage: Some(Usage { input_tokens: 10, output_tokens: 0, ..Default::default() }),
+        cost: Some(0.25),
+        created_at: "2026-09-22T12:00:00Z".into(),
+    };
+    let eval_event = |id: &str, model: &str| {
+        ev(json!({"type": "evaluation_usage", "evaluation": serde_json::to_value(guard_evaluation(id, model)).unwrap()}))
+    };
+    // Runtime `token_usage` semantics: per-stream tokens, `usage.cost` the
+    // cumulative session total at emission, `last_message.Cost` this message.
+    let usage = |input: f64, output: f64, cost: f64, msg_cost: f64| {
+        ev(json!({"type": "token_usage", "agent_name": "root", "usage": {
+            "input_tokens": input, "output_tokens": output, "cost": cost,
+            "last_message": {"input_tokens": input, "output_tokens": output, "Cost": msg_cost, "Model": "test/model"},
+        }}))
+    };
+
+    for early_result in [false, true] {
+        // Go subtests "results B then A" (guard B released after call A) and
+        // "result A before guard B" (tool A answers before guard B runs).
+        let label = if early_result { "result A before guard B" } else { "results B then A" };
+        let mut events = vec![
+            ev(json!({"type": "user_message"})),
+            usage(100.0, 50.0, 0.01, 0.01), // stream 1 (tool calls only)
+            eval_event("eval-A", "tool-A"), // guard runs before each call
+            replay_tool("A"),
+        ];
+        if early_result {
+            events.push(result_event("A", "result-A"));
+            events.push(eval_event("eval-B", "tool-B"));
+            events.push(replay_tool("B"));
+            events.push(result_event("B", "result-B"));
+        } else {
+            events.push(eval_event("eval-B", "tool-B"));
+            events.push(replay_tool("B"));
+            events.push(result_event("B", "result-B"));
+            events.push(result_event("A", "result-A"));
+        }
+        events.push(ev(json!({"type": "agent_choice", "agent_name": "root", "content": "Done."})));
+        events.push(usage(200.0, 25.0, 0.53, 0.02)); // stream 2, cumulative
+        events.push(ev(json!({"type": "stream_stopped"})));
+
+        let sess = session_from_events(&events, "runtime", &strings(&["Run both tools."]));
+        // Go: assert.InDelta(t, 0.53, live.TotalCost(), 1e-12).
+        assert!((sess.total_cost() - 0.53).abs() < 1e-12, "{label}");
+        let want_evals = [guard_evaluation("eval-A", "tool-A"), guard_evaluation("eval-B", "tool-B")];
+        let records: Vec<&Evaluation> = sess.items().iter().filter_map(|i| i.evaluation()).collect();
+        assert_eq!(records, want_evals.iter().collect::<Vec<_>>(), "{label}");
+        let want = want_results(&[("A", "result-A"), ("B", "result-B")]);
+        for (name, restored, with_evaluations) in replay_round_trips(&sess).await {
+            assert_tool_replay(&restored, &want);
+            // Go: _, _, cost := restored.TokensAndCost(); InDelta(live.TotalCost()).
+            // The scalar session cost survives in every copy, SQLite included.
+            assert!((restored.tokens_and_cost().2 - 0.53).abs() < 1e-12, "{label}/{name}");
+            if with_evaluations {
+                assert!((restored.total_cost() - 0.53).abs() < 1e-12, "{label}/{name}");
+                let restored_records: Vec<&Evaluation> = restored.items().iter().filter_map(|i| i.evaluation()).collect();
+                assert_eq!(restored_records, want_evals.iter().collect::<Vec<_>>(), "{label}/{name}");
+            }
+        }
+    }
+}
+
+/// Port of Go `TestEvalStructuredOutputFromRuntime`
+/// (structured_output_test.go): a LocalRuntime run in structured-output tool
+/// mode streams a single `__structured_output__` call (accepted,
+/// `{"answer":"ok"}`) with usage {100, 50} priced at $0.01 (modelsdev
+/// `Cost{Input: 100}` per 1M tokens). The runtime structured-output lane is
+/// deferred (docs/port/eval.md), so the events are hand-built in the runtime
+/// shape — the same approach Go's own `outputEvents` helper takes for its
+/// non-runtime variants. The eval-owned contract is `parseContainerEvents`
+/// plus the `SessionFromEvents` reconstruction round trips.
+#[tokio::test]
+async fn test_eval_structured_output_from_runtime() {
+    let mut events = output_events("accepted", "root", r#"{"answer":"ok"}"#, false);
+    events.push(ev(json!({"type": "token_usage", "agent_name": "root", "usage": {
+        "input_tokens": 100.0, "output_tokens": 50.0, "cost": 0.01,
+        "last_message": {"input_tokens": 100.0, "output_tokens": 50.0, "Cost": 0.01, "Model": "test/model"},
+    }})));
+    events.push(ev(json!({"type": "stream_stopped"})));
+
+    let (response, cost, tokens, calls) = parse_container_events(&events);
+    // Go: JSONEq {"answer":"ok"}, InDelta(live.TotalCost() = 0.01), Positive(tokens), calls == [ToolName].
+    assert_eq!(serde_json::from_str::<Value>(&response).unwrap(), json!({"answer": "ok"}));
+    assert!((cost - 0.01).abs() < 1e-12);
+    assert!(tokens > 0);
+    assert_eq!(calls, vec![STRUCTURED_OUTPUT_TOOL_NAME.to_string()]);
+
+    let sess = session_from_events(&events, "runtime", &strings(&["Answer me"]));
+    assert_eq!(sess.get_last_assistant_message_content(), response);
+    assert!((sess.total_cost() - 0.01).abs() < 1e-12);
+    let want = want_results(&[("accepted", r#"{"answer":"ok"}"#)]);
+    for (name, restored, _) in replay_round_trips(&sess).await {
+        assert_eq!(restored.get_last_assistant_message_content(), response, "{name}");
+        assert!((restored.total_cost() - 0.01).abs() < 1e-12, "{name}");
+        assert_tool_replay(&restored, &want);
+    }
+}

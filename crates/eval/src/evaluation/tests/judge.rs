@@ -214,11 +214,15 @@ async fn test_create_judge_model_known_provider() {
         let judge = create_judge_model(&Context::background(), model, &rc).await.unwrap();
         assert!(judge.is_some(), "{model}");
     }
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 5);
-    assert!(seen.iter().all(|s| s.structured_output.as_deref() == Some("judge_response")));
-    assert_eq!((seen[0].provider.as_str(), seen[0].model.as_str()), ("anthropic", "claude-opus-4-5-20251101"));
-    assert!(seen[0].gateway.is_empty(), "no gateway unless configured");
+    {
+        // Scoped so the guard drops before the awaits below (the fake
+        // registry locks the same mutex inside its factory).
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 5);
+        assert!(seen.iter().all(|s| s.structured_output.as_deref() == Some("judge_response")));
+        assert_eq!((seen[0].provider.as_str(), seen[0].model.as_str()), ("anthropic", "claude-opus-4-5-20251101"));
+        assert!(seen[0].gateway.is_empty(), "no gateway unless configured");
+    }
 
     // The empty default registry reports the unknown provider.
     let err = create_judge_model(&Context::background(), "anthropic/x", &RuntimeConfig::default())

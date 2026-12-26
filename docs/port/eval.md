@@ -73,7 +73,7 @@ Deps (all at or below `runtime`): core, config, support, platform, model, runtim
 - `ruagent-configload`: `config::load(ctx, &dyn Source, opts{flavors, versions}) -> latest::Config`, `sources::resolve`, `merge_global_providers` with validation, and a `RuntimeConfig` type; then `eval::runtime_config` becomes thin adapters.
 - `pkg/evaluator` + `evaluator/provider` port (wave owner TBD): implement `eval::Evaluator`/`EvaluatorFactory` or replace them.
 
-## Test ledger (157 Go test funcs: 119 ported, 33 adapted, 5 skipped)
+## Test ledger (157 Go test funcs: 119 ported, 36 adapted, 2 skipped)
 
 Rust tests live in `crates/eval/src/evaluation/tests/`; prefix `tests::<module>::`. 181 Rust tests pass (Go ports plus edge cases and unit tests for `gofmt`, `tabwriter`, `reference`).
 
@@ -180,7 +180,7 @@ Rust tests live in `crates/eval/src/evaluation/tests/`; prefix `tests::<module>:
 | TestJudgeBackendValidation | judge::test_judge_backend_validation | ported |
 | TestJudgeBackendConcurrencyAndOrder | judge::test_judge_backend_concurrency_and_order | ported |
 | main_test.go TestMain | — | skipped: Go temp-HOME harness; Rust tests only use temp dirs |
-| mock_script_test.go TestMockCLI | — | skipped: tests the POSIX fake-CLI fixture, replaced by `FakeRunner` |
+| mock_script_test.go TestMockCLI | container::test_mock_cli | adapted: fixture driven through the production `TokioCommandRunner`; literal argv, exit codes 7/9, stdout/stderr split and the `exec` switch pinned 1:1 (cfg(unix)) |
 | progress_lifecycle_test.go TestRunnerProgressCancellationWaitsForWorker | progress::test_runner_progress_cancellation_waits_for_worker | adapted: multi-thread tokio instead of synctest |
 | TestRunnerProgressJoinsFinalWrite | progress::test_runner_progress_joins_final_write | adapted: multi-thread tokio + blocking writer |
 | progress_test.go TestProgressRunCancellation | progress::test_progress_run_cancellation | adapted: `start_paused` virtual time |
@@ -200,7 +200,7 @@ Rust tests live in `crates/eval/src/evaluation/tests/`; prefix `tests::<module>:
 | TestSessionFromEventsEvaluationDeniesUsageOnlyTurn | replay::test_session_from_events_evaluation_denies_usage_only_turn | ported |
 | save_replay_test.go TestSessionFromEventsParallelToolReplay | replay::test_session_from_events_parallel_tool_replay | adapted: SQLite copy checked without evaluation items |
 | TestSessionFromEventsEvaluationFlushBoundaries | replay::test_session_from_events_evaluation_flush_boundaries | ported |
-| TestSessionFromEventsRuntimeParallelGuards | — | skipped: needs `LocalRuntime` loop with evaluator tool-guard hooks and modelsdev pricing (not ported in runtime) |
+| TestSessionFromEventsRuntimeParallelGuards | replay::test_session_from_events_runtime_parallel_guards | adapted: hand-built LocalRuntime-shape events (tool_guard lane + modelsdev pricing deferred in runtime); both interleavings, cost 0.53, guard records survive round trips |
 | TestSessionFromEventsRepeatedEvaluationDoesNotSplitNextResponse | replay::test_session_from_events_repeated_evaluation_does_not_split_next_response | ported |
 | save_test.go TestSaveWithCustomFilename | save::test_save_with_custom_filename | adapted: `save_in(dir, …)` instead of `t.Chdir` |
 | TestSaveRunSessions | save::test_save_run_sessions | ported |
@@ -234,7 +234,7 @@ Rust tests live in `crates/eval/src/evaluation/tests/`; prefix `tests::<module>:
 | TestEvalStructuredOutputDoesNotDuplicateResponses | replay::test_eval_structured_output_does_not_duplicate_responses | ported |
 | TestEvalStructuredOutputFinalTurn | replay::test_eval_structured_output_final_turn | ported |
 | TestEvalStructuredOutputAttributionAndCorrelation | replay::test_eval_structured_output_attribution_and_correlation | ported |
-| TestEvalStructuredOutputFromRuntime | — | skipped: needs `LocalRuntime` with tool-mode structured output (not ported in runtime) |
+| TestEvalStructuredOutputFromRuntime | replay::test_eval_structured_output_from_runtime | adapted: hand-built runtime-shape events (structured-output lane deferred); parseContainerEvents + reconstruction round trips at priced cost 0.01 |
 | TestEvalStructuredOutputSupportsAllJSONSchemaTypes | replay::test_eval_structured_output_supports_all_json_schema_types | ported |
 
 Extra Rust edge-case tests: semver edge cases, unicode assertions, reasons text, env-var forwarding of empty/unknown names, exact container argv, container failure messages, start errors, Tokio runner stdin/env/dir/cancel, build dedup under concurrency, build failures, working dir and base image precedence, load/sort/repeat/`--only`/unknown-field rejection, full `run_single_eval` scoring, pre-build error counting, `EvalSession` null/zero-value round trip, nothing-comparable baseline, input-id keys, tabwriter/reference/gofmt units.

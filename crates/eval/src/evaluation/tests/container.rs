@@ -522,9 +522,12 @@ async fn tokio_runner_interrupts_on_cancel() {
         tokio::time::sleep(Duration::from_millis(200)).await;
         cancel.cancel();
     });
+    // The background sleep must not inherit the output pipes: it would hold
+    // the write end open after the trap exits sh, stalling wait_with_output
+    // for its full 30s — past wait_delay (10s) and this test's budget.
     let out = tokio::time::timeout(
         Duration::from_secs(5),
-        runner.run(&ctx, Command::new("sh", ["-c", "trap 'echo interrupted; exit 0' INT; sleep 30 & wait"])),
+        runner.run(&ctx, Command::new("sh", ["-c", "trap 'echo interrupted; exit 0' INT; sleep 30 >/dev/null 2>&1 & wait"])),
     )
     .await
     .unwrap()
@@ -566,4 +569,55 @@ async fn tokio_runner_passes_stdin_env_and_dir() {
         runner.run(&Context::background(), Command::new("definitely-not-a-real-binary-xyz", Vec::<String>::new())).await,
         Err(CommandError::Start(_))
     ));
+}
+
+/// Port of Go `TestMockCLI` (mock_script_test.go): the POSIX fake-CLI fixture
+/// the Go container tests build `docker`/`sbx` from — a `testdata/cli`
+/// launcher that sources a sidecar `.script`, symlinked under both names.
+/// Go skips it on Windows ("POSIX shell fixture"); the port drives the same
+/// fixture through the production [`TokioCommandRunner`] — the path that
+/// actually spawns docker/sbx — pinning literal argv passthrough, the
+/// stdout/stderr split, exit-code propagation and the `exec` switch.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_mock_cli() {
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    // Go: filepath.Join(t.TempDir(), "space ' $dir") — hostile path components.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("space ' $dir");
+    std::fs::create_dir(&dir).unwrap();
+    // Go `testdata/cli`: `#!/bin/sh` + `. "$0.script"`.
+    let launcher = dir.join("cli");
+    std::fs::write(&launcher, "#!/bin/sh\n. \"$0.script\"\n").unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Go `writeMockCLI`: sidecar script + symlink; `docker` and `sbx` share one launcher.
+    std::fs::write(dir.join("docker.script"), r#"printf '<%s>\n' "$@"; printf diagnostic >&2; exit 7"#).unwrap();
+    std::fs::write(dir.join("sbx.script"), "exec /bin/sh -c 'printf alternate; exit 9'").unwrap();
+    let (first, second) = (dir.join("docker"), dir.join("sbx"));
+    symlink(&launcher, &first).unwrap();
+    symlink(&launcher, &second).unwrap();
+    // Go: assert.True(t, os.SameFile(a, b)) — both names are the same file.
+    let a = std::fs::metadata(&first).unwrap();
+    let b = std::fs::metadata(&second).unwrap();
+    assert_eq!((a.ino(), a.dev()), (b.ino(), b.dev()));
+
+    let runner = TokioCommandRunner::default();
+    // Go sets cmd.Env = ["PATH=" + dir]; the runner merges env (no env_clear),
+    // and both scripts use shell builtins / absolute paths, so this only
+    // mirrors Go's intent.
+    let env = vec![("PATH".to_string(), dir.to_string_lossy().into_owned())];
+    // Go: exec.CommandContext(ctx, first, "", "two words", "$(echo literal)") + CombinedOutput.
+    let mut cmd = Command::new(first.to_string_lossy().as_ref(), ["", "two words", "$(echo literal)"]);
+    cmd.env = env.clone();
+    let out = runner.run(&Context::background(), cmd).await.unwrap();
+    // Go: ExitError.ExitCode() == 7; combined output "<>\n<two words>\n<$(echo literal)>\ndiagnostic".
+    assert_eq!(out.code, Some(7));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "<>\n<two words>\n<$(echo literal)>\n");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "diagnostic");
+    // Go: sbx via cmd.Output(); the sidecar `exec`s a different script.
+    let mut cmd = Command::new(second.to_string_lossy().as_ref(), Vec::<String>::new());
+    cmd.env = env;
+    let out = runner.run(&Context::background(), cmd).await.unwrap();
+    assert_eq!(out.code, Some(9));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "alternate");
 }
