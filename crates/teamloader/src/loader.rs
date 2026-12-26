@@ -15,6 +15,7 @@
 //! | `inlineSkills` (:1058), `overrideWithInlineSkills` (:1083), `forkSkillToolSets` (:1104), `filterSkillsByName` (:1189) | [`inline_skills`], [`override_with_inline_skills`], [`fork_skill_tool_sets`], [`filter_skills_by_name`] |
 //! | `checkResolvedModels` (strict.go:17) | [`check_resolved_models`] |
 //! | `disposalRegistry` (:1399) + `disposeCreatedTools` (:1415) | [`DisposalRegistry`], [`dispose_created_tools`] |
+//! | `externalDepthKey`/`maxExternalDepth` (:1315, :1384), `externalDepthFromContext` (:1386), `contextWithExternalDepth` (:1393) | `ExternalDepth`, `MAX_EXTERNAL_DEPTH`, `external_depth_from_context`, `context_with_external_depth` |
 //!
 //! The full `Load` / `LoadWithConfig` pipeline stays blocked on the sibling
 //! crates listed in `docs/port/teamloader.md`; these are the portable parts
@@ -1409,6 +1410,34 @@ pub(crate) async fn dispose_created_tools(
         Ok(result) => result,
         Err(_elapsed) => Err(deadline_exceeded()),
     }
+}
+
+/// Go `maxExternalDepth` (:1315): the maximum nesting depth for loading
+/// external agents. Staged: the consumer is `loadExternalAgent`
+/// (:1313-1356), blocked on the full `Load`.
+#[allow(dead_code)]
+const MAX_EXTERNAL_DEPTH: usize = 10;
+
+/// Go `externalDepthKey` (:1384): the unique context key type tracking
+/// external-agent loading depth. Go separates the key type from the `int`
+/// value; ruagent's `Context` is keyed by `TypeId`, so this newtype plays
+/// both roles.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+struct ExternalDepth(usize);
+
+/// Go `externalDepthFromContext` (:1386): the depth, 0 when unset.
+#[allow(dead_code)]
+fn external_depth_from_context(ctx: &Context) -> usize {
+    ctx.value::<ExternalDepth>().map(|d| d.0).unwrap_or(0)
+}
+
+/// Go `contextWithExternalDepth` (:1393). A later value of the same type
+/// shadows the earlier one — the same key-shadowing `context.WithValue`
+/// gives (see [`Context::with_value`]).
+#[allow(dead_code)]
+fn context_with_external_depth(ctx: &Context, depth: usize) -> Context {
+    ctx.with_value(ExternalDepth(depth))
 }
 
 #[cfg(test)]
@@ -4467,5 +4496,28 @@ agents:
         dispose_created_tools(&Context::background(), &[])
             .await
             .expect("dispose");
+    }
+
+    // ---- external-agent depth context ---------------------------------------
+
+    /// Go `TestExternalDepthContext` (teamloader_test.go:1225, 3 assertions).
+    ///
+    /// Ported 1:1 (P): a pure context round-trip — no `Load`, no
+    /// `loadExternalAgent`. Go's nested-override case relies on context-key
+    /// shadowing; [`Context::with_value`] is documented "a later value of
+    /// the same type shadows the earlier one" — same semantics.
+    #[test]
+    fn external_depth_context() {
+        // Default depth is 0
+        let ctx = Context::background();
+        assert_eq!(external_depth_from_context(&ctx), 0);
+
+        // Setting depth works
+        let ctx = context_with_external_depth(&ctx, 3);
+        assert_eq!(external_depth_from_context(&ctx), 3);
+
+        // Nested overrides
+        let ctx = context_with_external_depth(&ctx, 7);
+        assert_eq!(external_depth_from_context(&ctx), 7);
     }
 }
