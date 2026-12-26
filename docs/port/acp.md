@@ -24,7 +24,8 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | acp-go-sdk `extensions.go` | `sdk::extensions` | done (13 tests) |
 | acp-go-sdk `agent_gen.go` (agent-side dispatch), `client_gen.go` (client side) | `sdk::agent`, `sdk::client` | done (9 + 2 tests) |
 | `agent.go`, `run.go`, `registry.go` | `agent`, `run`, `registry` | todo |
-| `authentication.go`, `commands.go`, `configuration.go`, `content.go`, `delete.go`, `elicitation*.go`, `filesystem.go`, `lifecycle.go`, `list.go`, `mcp.go`, `outcome.go`, `replay.go`, `resume.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tracing.go`, `usage.go` | one module per file, same names | todo |
+| `authentication.go`, `commands.go`, `configuration.go`, `content.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `list.go`, `mcp.go`, `outcome.go`, `replay.go`, `resume.go`, `steering.go`, `terminal*.go`, `toolcall.go`, `tool_lifecycle.go`, `tracing.go`, `usage.go` | one module per file, same names | todo |
+| `filesystem.go` (pure path functions only) | `filesystem` | done (10 tests) — `FilesystemToolset` agent/session layer + tool wiring pending |
 | `tool_name.go` | `tool_name` | done (3 tests) |
 | `message_ids.go` | `message_ids` | done (7 tests) |
 | `pathcase_caseinsensitive.go`, `pathcase_unix.go` | `pathcase` | done (2 tests) |
@@ -352,12 +353,12 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | filesystem_policy_test.go | TestFilesystemPostEditSkipsFailedEdit | | pending |
 | filesystem_policy_test.go | TestFilesystemPolicyAllowsUnignoredPaths | | pending |
 | filesystem_policy_test.go | TestFilesystemPolicyExpandsHomeDirectory | | pending |
-| filesystem_test.go | TestResolvePath | | pending |
-| filesystem_test.go | TestResolvePath_AdditionalDirectories | | pending |
+| filesystem_test.go | TestResolvePath | `filesystem::filesystem_tests::resolve_path_table` | ported |
+| filesystem_test.go | TestResolvePath_AdditionalDirectories | `filesystem::filesystem_tests::resolve_path_additional_directories` | ported |
 | filesystem_test.go | TestNormalizePathForComparison | `pathcase::pathcase_tests::normalize_path_for_comparison` + `case_variants_converge` | ported |
-| filesystem_test.go | TestResolvePath_SymlinkEscape | | pending |
-| filesystem_test.go | TestResolvePath_SymlinkWithinWorkingDir | | pending |
-| filesystem_test.go | TestResolvePath_NonExistentPathWithSymlinkAncestor | | pending |
+| filesystem_test.go | TestResolvePath_SymlinkEscape | `filesystem::filesystem_tests::resolve_path_symlink_escape` | ported (cfg(unix), mirrors the Go windows skip) |
+| filesystem_test.go | TestResolvePath_SymlinkWithinWorkingDir | `filesystem::filesystem_tests::resolve_path_symlink_within_working_dir` | ported (cfg(unix)) |
+| filesystem_test.go | TestResolvePath_NonExistentPathWithSymlinkAncestor | `filesystem::filesystem_tests::resolve_path_non_existent_path_with_symlink_ancestor` | ported (cfg(unix)) |
 | filesystem_test.go | TestFilesystemToolset_ReadFileForwardsLineRange | | pending |
 | filesystem_test.go | TestFilesystemToolset_ReadFileRejectsInvalidRange | | pending |
 | filesystem_test.go | TestFilesystemToolset_EditFileRejectsEmptyOldText | | pending |
@@ -626,6 +627,47 @@ is full Unicode case folding — they differ only for exotic non-ASCII
 components (e.g. U+0130, contextual Greek final sigma); ASCII and common
 scripts fold identically, which is what the traversal checks rely on.
 
-pkg/acp totals so far: **12 tests** (`tool_name` 3 + `message_ids` 7 +
-`pathcase` 2), passing under `cargo test --offline -p ruagent-acp`;
-`cargo clippy --all-targets --no-deps -- -D warnings` clean.
+### `src/filesystem.rs` — `pkg/acp/filesystem.go` (pure path functions) — 10 tests (`filesystem_tests.rs`)
+
+The Go file's `FilesystemToolset` (agent/session layer, tool interception)
+stays pending; the pure path resolution functions port 1:1, including the
+Go-stdlib `filepath` semantics they depend on (`Clean`/`Join`/`Rel`/`Dir`/
+`Base`/`IsAbs`/`Abs` via `internal/filepathlite`, `EvalSymlinks` via
+`walkSymlinks` in `path/filepath/symlink.go`):
+
+| Go (filesystem.go / filesystem_test.go) | Rust |
+| --- | --- |
+| `resolvePath` (95-99) | `resolve_path` — exercised by every `TestResolvePath*` port |
+| `resolvePathInRoots` (126-169) | `resolve_path_in_roots` — `resolve_path_table` (Go `TestResolvePath`, all 9 cases), `resolve_path_additional_directories` |
+| `pathWithinRoot` (172-183) | `path_within_root` — `path_within_root_boundaries` (sibling trap `/ab` vs `/a`, cleaning, root, rel-error paths, case folding) |
+| `evalSymlinksAllowMissing` (188-214) | `eval_symlinks_allow_missing` — `eval_symlinks_allow_missing_edges` (missing descendants, dangling symlink → `CannotResolveSymlink`, relative symlink targets, `/`) |
+| `filepath.EvalSymlinks` / `walkSymlinks` | `eval_symlinks` — `eval_symlinks_not_directory` (ENOTDIR case), symlink-ancestor test |
+| `errors.New("working directory is not configured")` guard | `resolve_path_working_dir_not_configured` |
+| `filepath.Clean`/`Join`/`Rel`/`Dir`/`Base`/`IsAbs` | `clean`, `join_paths`, `rel`, `dir`, `base`, `is_abs` — `golden_lexical_helpers_match_go`: 130 vectors generated by `scripts/filesystem_golden` (Go stdlib on this platform) and spliced programmatically |
+
+Port notes: typed errors `FsPathError`/`FsSymlinkError` mirror the Go
+`fmt.Errorf` messages (tests assert substrings like
+`escapes the working directory`); `FsSymlinkError::is_not_found` stands in
+for Go's `os.IsNotExist`. `abs_path` uses `std::env::current_dir` (Go's
+`os.Getwd` prefers a matching `$PWD` — same result unless `$PWD` lies).
+Porting gotchas found against the golden vectors / real filesystems:
+Go's `Clean` `..`-backtrack pops the byte *and* keeps popping while the
+popped byte is not a separator (`out.index(out.w)` after `out.w--` —
+checking `out[len-1]` instead leaves a trailing separator); `walkSymlinks`
+must track `vol` separately from `dest` (a relative symlink target with no
+component to replace resets `dest = vol`, e.g. macOS `/var -> private/var`
+is a *relative* link) and the component loop must advance `start = end` on
+every iteration including `continue` (Go's for-post-statement).
+Windows: `clean`/`join`/`rel`/`dir`/`base`/`is_abs`/`volume_name_len`/
+`post_clean` are ported from `internal/filepathlite/path_windows.go`
+(UNC/drive volumes, dual separators) but are construction-verified only —
+`walkSymlinks` on windows deviates (falls back to `std::fs::canonicalize`;
+Go uses handle-based resolution), and `same_word` folds ASCII only vs Go's
+Unicode `strings.EqualFold`. Symlink tests are `cfg(unix)`, mirroring Go's
+`runtime.GOOS == "windows"` skips. `tempfile` added to dev-dependencies
+(already a workspace dep, in the lock).
+
+pkg/acp totals so far: **22 tests** (`tool_name` 3 + `message_ids` 7 +
+`pathcase` 2 + `filesystem` 10), passing under
+`cargo test --offline -p ruagent-acp`; `cargo clippy --all-targets
+--no-deps -- -D warnings` clean.
