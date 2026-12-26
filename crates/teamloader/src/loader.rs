@@ -38,9 +38,11 @@ use ruagent_configload::config::effective::{
 };
 use ruagent_configload::config::requirements::{requires, Feature, Requirements};
 use ruagent_configload::config::{
-    apply_model_override_policy, apply_model_overrides, load as load_config, merge_agent_hooks,
-    merge_global_providers, merge_hooks, DynSource, LoadOptions as ConfigLoadOptions,
-    RuntimeConfig,
+    apply_model_override_policy, apply_model_overrides, check_required_env_vars,
+    load as load_config, merge_agent_hooks, merge_global_providers, merge_hooks,
+    prefer_local_dmr_models, resolve_first_available_models, resolve_model_aliases,
+    validate_context_window_caps, validate_context_windows, DmrModelLister, DynSource,
+    LoadOptions as ConfigLoadOptions, RuntimeConfig,
 };
 use ruagent_core::tools::ToolSet;
 use ruagent_core::{Context, Result};
@@ -460,12 +462,12 @@ pub(crate) struct PreparedConfig {
 /// store, apply model overrides, run the strict-mode audit, snapshot the
 /// `first_available` selectors.
 ///
-/// Stops before :384 (`ResolveFirstAvailableModels` and the rest of the
-/// model-resolution pipeline), which is blocked on the sibling gaps in
-/// `docs/port/teamloader.md`. Deviations: Go's otel span attributes
-/// (:305-310) are skipped, and the `gateway.Prefetch` kick-off (:364-366)
-/// is deferred — it is a latency-only optimization whose consumer (toolset
-/// creation) lives in the blocked-back half.
+/// Continues in [`resolve_models`] (teamloader.go:381-421, the model
+/// resolution stage), staged alongside it until the `Load` body lands.
+/// Deviations: Go's otel span attributes (:305-310) are skipped, and the
+/// `gateway.Prefetch` kick-off (:364-366) is deferred — it is a latency-only
+/// optimization whose consumer (toolset creation) lives in the blocked-back
+/// half.
 #[allow(dead_code)]
 pub(crate) async fn prepare_config(
     ctx: &Context,
@@ -609,6 +611,111 @@ pub(crate) async fn prepare_config(
         models_store,
         first_available_selectors,
     })
+}
+
+// ---- resolve_models (teamloader.go:381-421, the model-resolution stage) ----
+
+/// Port of Go `LoadWithConfig`'s model-resolution stage
+/// (teamloader.go:381-421): resolve `first_available` selectors into concrete
+/// definitions (:384), prefer already-pulled DMR models for fallback
+/// selectors (:393), resolve model aliases (:395-397), validate context
+/// windows and caps (:398-403), assemble the evaluator opts (:405-409),
+/// check required env vars (:410) and run the strict resolved-model check
+/// (:417-421).
+///
+/// Returns Go's `dmrFallbackSelectors` (:393) — the selector names with no
+/// usable local DMR model — consumed later by `getModelsForAgent` (:510,
+/// :760), which is not ported yet.
+///
+/// Staged port: `pub(crate)` + `#[allow(dead_code)]` until the `Load` body
+/// calls it (see `docs/port/teamloader.md`). Deviations:
+/// - Go hardcodes `dmrmodels.ListModels` at :393 and inside the `autoModel`
+///   seam (:413-415); here the lister arrives as
+///   `Option<&dyn DmrModelLister>` (`None` = side-effect-free, per
+///   configload's injection contract). When the `Load` body lands, its call
+///   site passes an adapter over
+///   `ruagent_model::provider::dmr::dmrmodels::list_models`.
+/// - Go's `autoModel` is a `sync.OnceValue` lazily wrapping
+///   `config.AutoModelConfig`; the seam stays a plain injected closure (as
+///   in `check_resolved_models`) until the call site wires it.
+/// - Go's `map[string]bool` selector snapshot is held as a `BTreeSet`
+///   ([`PreparedConfig`]); it is re-mapped for `check_resolved_models`'
+///   committed signature.
+#[allow(dead_code)]
+pub(crate) async fn resolve_models(
+    ctx: &Context,
+    prepared: &mut PreparedConfig,
+    load_opts: &LoadOptions,
+    auto_model: &dyn Fn() -> ModelConfig,
+    dmr_lister: Option<&dyn DmrModelLister>,
+) -> anyhow::Result<BTreeSet<String>> {
+    // Resolve `first_available` model selectors into concrete provider/model
+    // definitions now that the environment is available, so the rest of the
+    // pipeline sees regular model definitions.
+    resolve_first_available_models(
+        ctx,
+        &mut prepared.cfg,
+        &prepared.run_config.config.models_gateway,
+        &prepared.env,
+        &load_opts.model_opts,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!(e))?;
+
+    // For selectors that fell back to Docker Model Runner, prefer a model the
+    // user already pulled over forcing an on-demand pull of the default.
+    let dmr_fallback_selectors = prefer_local_dmr_models(
+        ctx,
+        &mut prepared.cfg,
+        &prepared.first_available_selectors,
+        dmr_lister,
+    )
+    .await;
+
+    if let Some(store) = prepared.models_store.as_ref() {
+        resolve_model_aliases(&mut prepared.cfg, store);
+    }
+    validate_context_windows(&prepared.cfg).map_err(|e| anyhow::anyhow!("{e}"))?;
+    validate_context_window_caps(
+        ctx,
+        &prepared.cfg,
+        prepared.models_store.as_deref(),
+        &prepared.env,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    // The evaluator opts combine the runtime gateway/encrypted-config with
+    // the load and runtime evaluator options (Go :405-409).
+    let mut evaluator_opts = vec![
+        options::with_gateway(prepared.run_config.config.models_gateway.clone()),
+        options::with_encrypted_config(prepared.run_config.config.encrypted_config.clone()),
+    ];
+    evaluator_opts.extend_from_slice(&load_opts.model_opts);
+    evaluator_opts.extend_from_slice(&prepared.run_config.config.evaluator_options);
+    check_required_env_vars(
+        ctx,
+        &prepared.cfg,
+        &prepared.run_config.config.models_gateway,
+        &prepared.env,
+        &evaluator_opts,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!(e))?;
+
+    if load_opts.strict {
+        // Go reads the `firstAvailableSelectors` map directly; the snapshot
+        // is held as a BTreeSet (values unused), so re-map it for the
+        // check_resolved_models signature.
+        let selectors: BTreeMap<String, bool> = prepared
+            .first_available_selectors
+            .iter()
+            .map(|name| (name.clone(), true))
+            .collect();
+        check_resolved_models(&prepared.cfg, &selectors, load_opts, auto_model)?;
+    }
+
+    Ok(dmr_fallback_selectors)
 }
 
 // ---- getToolsForAgent / wrapToolset / withToon (teamloader.go:960, 1158, 1175) ----
@@ -4547,6 +4654,230 @@ agents:
             .expect_err("expected rejection");
         let loc = "agents.root.model (auto → openai/gpt-4o-mini)";
         assert_eq!(err.to_string().matches(loc).count(), 2, "{err}");
+    }
+
+    // ---- resolve_models (teamloader.go:381-421, the model-resolution stage) ----
+    //
+    // Go has no direct tests for this stage — every Go test drives it through
+    // `Load` (ledgered deferred). These adaptations drive the staged fn
+    // directly with hermetic inputs: one per leg, plus the ordering
+    // guarantees the stage provides.
+
+    /// Assemble the `PreparedConfig` `resolve_models` consumes: hermetic
+    /// empty env, no models.dev store (the nil-store path skips alias
+    /// resolution, like Go), and the given selector snapshot.
+    fn prepared_stage(cfg_yaml: &str, selectors: &[&str]) -> PreparedConfig {
+        let run_config = test_runtime_config();
+        let env = run_config.env_provider();
+        PreparedConfig {
+            cfg: cluster_cfg(cfg_yaml),
+            run_config,
+            env,
+            models_store: None,
+            first_available_selectors: selectors.iter().map(|name| (*name).to_string()).collect(),
+        }
+    }
+
+    /// Stub for Go's `dmrmodels.ListModels` behind the `DmrModelLister` seam
+    /// (Go wires the real lister at teamloader.go:393; the stub keeps these
+    /// tests from shelling out to `docker model`).
+    struct StubDmrLister(Vec<String>);
+
+    #[async_trait]
+    impl DmrModelLister for StubDmrLister {
+        async fn list(&self, _ctx: &Context) -> Result<Vec<String>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// A plain config with no selectors: nothing resolves, nothing is
+    /// preferred local, context windows are valid, and the only model has a
+    /// custom base URL so no credential is needed (the same shape Go's
+    /// context_window_test.go uses for its passing subtests).
+    #[tokio::test]
+    async fn resolve_models_happy_path_changes_nothing() {
+        let ctx = Context::background();
+        let mut prepared = prepared_stage(
+            r#"models:
+  m:
+    provider: openai
+    model: custom
+    base_url: https://provider.example.test/v1
+agents:
+  root:
+    model: m
+    instruction: hi
+"#,
+            &[],
+        );
+        let load_opts = LoadOptions::new();
+        let auto = || ModelConfig::default();
+        let fallbacks = resolve_models(&ctx, &mut prepared, &load_opts, &auto, None)
+            .await
+            .expect("plain config resolves");
+        assert!(fallbacks.is_empty());
+        // The models section is untouched: no selector, no DMR preference.
+        assert_eq!(
+            prepared.cfg.models.get("m").expect("model m").model,
+            "custom"
+        );
+    }
+
+    /// Go teamloader.go:388-393 — a selector that fell back to DMR prefers a
+    /// model the user already pulled (here under a non-default tag, matched
+    /// on the repository) over forcing an on-demand pull of the default.
+    #[tokio::test]
+    async fn resolve_models_prefers_pulled_dmr_model() {
+        let ctx = Context::background();
+        let mut prepared = prepared_stage(
+            r#"models:
+  pick:
+    provider: dmr
+    model: ai/qwen3
+agents:
+  root:
+    model: pick
+    instruction: hi
+"#,
+            &["pick"],
+        );
+        let lister = StubDmrLister(vec!["ai/qwen3:Q4_K_M".to_string()]);
+        let load_opts = LoadOptions::new();
+        let auto = || ModelConfig::default();
+        let fallbacks = resolve_models(&ctx, &mut prepared, &load_opts, &auto, Some(&lister))
+            .await
+            .expect("DMR preference resolves");
+        assert!(fallbacks.is_empty(), "{fallbacks:?}");
+        assert_eq!(
+            prepared.cfg.models.get("pick").expect("pick").model,
+            "ai/qwen3:Q4_K_M"
+        );
+    }
+
+    /// The returned set names selectors with no usable local model (Go
+    /// teamloader.go:390-392), so a later initialization failure surfaces a
+    /// "no model available" fallback rather than an opaque pull error; the
+    /// configured default is kept.
+    #[tokio::test]
+    async fn resolve_models_reports_dmr_selectors_without_local_model() {
+        let ctx = Context::background();
+        let mut prepared = prepared_stage(
+            r#"models:
+  pick:
+    provider: dmr
+    model: ai/qwen3
+agents:
+  root:
+    model: pick
+    instruction: hi
+"#,
+            &["pick"],
+        );
+        let lister = StubDmrLister(Vec::new());
+        let load_opts = LoadOptions::new();
+        let auto = || ModelConfig::default();
+        let fallbacks = resolve_models(&ctx, &mut prepared, &load_opts, &auto, Some(&lister))
+            .await
+            .expect("empty local list resolves");
+        assert_eq!(fallbacks, BTreeSet::from(["pick".to_string()]));
+        assert_eq!(
+            prepared.cfg.models.get("pick").expect("pick").model,
+            "ai/qwen3"
+        );
+    }
+
+    /// Go teamloader.go:398 — context windows are validated inside the
+    /// stage; a model-level `context_size` on a non-DMR provider is rejected
+    /// before any provider is built (Go context_window_test.go's shapes
+    /// drive the same validation through `Load`).
+    #[tokio::test]
+    async fn resolve_models_rejects_invalid_context_window() {
+        let ctx = Context::background();
+        let mut prepared = prepared_stage(
+            r#"models:
+  m:
+    provider: openai
+    model: custom
+    base_url: https://provider.example.test/v1
+    provider_opts:
+      context_size: 8192
+agents:
+  root:
+    model: m
+    instruction: hi
+"#,
+            &[],
+        );
+        let load_opts = LoadOptions::new();
+        let auto = || ModelConfig::default();
+        let err = resolve_models(&ctx, &mut prepared, &load_opts, &auto, None)
+            .await
+            .expect_err("expected context-window rejection");
+        assert!(
+            err.to_string().contains("only used by the dmr provider"),
+            "{err}"
+        );
+    }
+
+    /// Go teamloader.go:410 — `CheckRequiredEnvVars` runs inside the stage
+    /// before the strict resolved-model check (:419), so a missing
+    /// credential surfaces here. (The fn itself is covered by the configload
+    /// port; this pins the stage wiring.)
+    #[tokio::test]
+    async fn resolve_models_rejects_missing_model_credentials() {
+        let ctx = Context::background();
+        let mut prepared = prepared_stage(
+            r#"models:
+  main:
+    provider: openai
+    model: gpt-4o
+agents:
+  root:
+    model: main
+    instruction: hi
+"#,
+            &[],
+        );
+        let load_opts = LoadOptions::new();
+        let auto = || ModelConfig::default();
+        let err = resolve_models(&ctx, &mut prepared, &load_opts, &auto, None)
+            .await
+            .expect_err("expected missing-credential failure");
+        assert!(err.to_string().contains("OPENAI_API_KEY"), "{err}");
+    }
+
+    /// Go `TestLoadStrict_ResolvesAutoModelProvider` (strict_test.go:118) at
+    /// stage level: only the anthropic registry is registered and `auto`
+    /// lands on openai, so the strict resolved-model check (:419) rejects —
+    /// and everything before it passes (`auto` contributes no env
+    /// requirement), pinning the stage ordering.
+    #[tokio::test]
+    async fn resolve_models_strict_check_runs_after_env_check() {
+        let ctx = Context::background();
+        let mut prepared = prepared_stage(
+            r#"agents:
+  root:
+    model: auto
+    instruction: hi
+"#,
+            &[],
+        );
+        let load_opts = LoadOptions::new()
+            .with_provider_registry(Some(anthropic_only_registry()))
+            .with_strict(std::iter::empty());
+        let auto = || ModelConfig {
+            provider: "openai".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            ..Default::default()
+        };
+        let err = resolve_models(&ctx, &mut prepared, &load_opts, &auto, None)
+            .await
+            .expect_err("expected strict rejection");
+        assert!(
+            err.to_string()
+                .contains("provider \"openai\" at agents.root.model (auto → openai/gpt-4o-mini)"),
+            "{err}"
+        );
     }
 
     // ---- DisposalRegistry / dispose_created_tools ---------------------------

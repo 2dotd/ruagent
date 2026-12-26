@@ -17,10 +17,11 @@ Owner: qw-a1 (herdr `qw-a1`).
 | `registry.go` | `src/registry.rs` | ported (async creators) |
 | `cache.go` | `src/cache.rs` | ported (`resolve_cache_path` + `build_agent_cache` against `platform::cache`) |
 | `skill_loading.go` | `src/skill_loading.rs` | ported (const) |
-| `strict.go` `checkResolvedModels` (:17) | `src/loader.rs` `check_resolved_models` | ported (staged: `pub(crate)`; the `Load` call site (teamloader.go:419) stays deferred until the `Load` back half — the fn takes Go's injected `autoModel` closure as a param; `auto_model_config` has landed in configload) |
+| `strict.go` `checkResolvedModels` (:17) | `src/loader.rs` `check_resolved_models` | ported (staged: `pub(crate)`; the call site landed with the model-resolution stage — `resolve_models` runs it under `load_opts.strict` (teamloader.go:419); only the `Load` body itself stays deferred — the fn takes Go's injected `autoModel` closure as a param; `auto_model_config` has landed in configload) |
 | `teamloader.go` `disposalRegistry` (:1399) + `disposeCreatedTools` (:1415) | `src/loader.rs` `DisposalRegistry` / `dispose_created_tools` | ported (staged: `pub(crate)`; only consumer is `agentToolOptions` (:887), waiting on the skillstool gap. Go's `context.WithTimeout(context.WithoutCancel(ctx), 5s)` → `Context::without_cancel` + `tokio::time::timeout`; `Cargo.toml` gains `tokio` (features `time`) as a prod dep for the budget) |
 | `teamloader.go` (pure helpers: `compactionThresholdForAgent` :876, `configUsesCatalogRefs` :1216, `configNameFromSource` :1240; `loadOptions` seam :46-232, `LoadResult` :208, `inheritOptions` :1363; `expander.go` `WithExpander` :29) | `src/loader.rs` | ported (`LoadResult.team` pending pipeline) |
 | `teamloader.go` `LoadWithConfig` front half (:271-379: clone, working-dir, config load, encrypted-config adoption, provider/hook merge, evaluator/hook validation, models.dev store, model overrides, strict audit, skill gate, first-available snapshot) | `src/loader.rs` `prepare_config` / `PreparedConfig` | ported (staged: `pub(crate)` until `Load` calls it) |
+| `teamloader.go` model-resolution stage (:381-421: `ResolveFirstAvailableModels`, `PreferLocalDMRModels`, `ResolveModelAliases`, `ValidateContextWindows`, `ValidateContextWindowCaps`, `CheckRequiredEnvVars`, strict `checkResolvedModels` call) | `src/loader.rs` `resolve_models` | ported (staged: `pub(crate)` until `Load` calls it; returns Go's `dmrFallbackSelectors` for the not-yet-wired `getModelsForAgent` consumers (:510/:760); deviations 8 — hardcoded `dmrmodels.ListModels` → `Option<&dyn DmrModelLister>` seam, `autoModel` `sync.OnceValue` → injected closure) |
 | `teamloader.go` `getToolsForAgent` (:960) + `wrapToolset` (:1158) + `withToon` (:1175) | `src/loader.rs` `get_tools_for_agent` / `wrap_toolset` / `apply_toon` + `AppFilters` trait | ported (staged: `pub(crate)` until `Load` calls it; transfertask/handoff appends omitted, see deviation 6) |
 | `teamloader.go` skills helpers (`inlineSkills` :1058, `overrideWithInlineSkills` :1083, `forkSkillToolSets` :1104, `filterSkillsByName` :1189) | `src/loader.rs` `inline_skills` / `override_with_inline_skills` / `fork_skill_tool_sets` / `filter_skills_by_name` | ported (staged: `pub(crate)` until `Load` calls them) |
 | `teamloader.go` model factory cluster (`agentModelFactory` :714, `getModelsForAgent` :740, `getFallbackModelsForAgent` :784, `getTitleModelForAgent` :815, `getCompactionModelForAgent` :846; `defaultMaxTokens` :44) | `src/loader.rs` `build_model_provider` / `get_models_for_agent` / `get_fallback_models_for_agent` / `get_title_model_for_agent` / `get_compaction_model_for_agent` + `ModelEnvBridge` + `DEFAULT_MAX_TOKENS` | ported (staged: `pub(crate)` until `Load` calls it; `AutoModelFallbackError` wrapping omitted, see deviation 7) |
@@ -89,10 +90,12 @@ Owner: qw-a1 (herdr `qw-a1`).
       `environment::Provider` trait: `ModelEnvBridge` (same pattern as
       `rag::seams::PlatformEnv`).
     - `AutoModelFallbackError` wrapping for `auto` / dmr-fallback selector
-      failures (:768-772) omitted — `pkg/config/auto.go` is not ported
-      (configload crate); the cause propagates unchanged (`TODO(port)` in
-      `loader.rs`). `dmr_fallback_selectors` is accepted but unused until
-      the error type lands.
+      failures (:768-772) omitted — the type has since landed in configload
+      (`AutoModelFallbackError`, auto.rs:140, re-verified 2026-12-26) but
+      the wrapping is not wired yet; the cause propagates unchanged
+      (`TODO(port)` in `loader.rs`). `dmr_fallback_selectors` is accepted
+      but unused until the wrapping lands — `resolve_models` now produces
+      it from the stage.
     - Go returns a nil slice when no fallbacks are declared; Rust an empty
       vec (existing nil-vs-empty pattern, deviation 2).
     - `get_models_for_agent` keeps Go's 8 parameters → documented
@@ -106,6 +109,29 @@ Owner: qw-a1 (herdr `qw-a1`).
       assertions already prove the test store is threaded through). The
       `TitleModels(ctx)` ordering assertions (title model first, agent
       model as fallback) are AgentBuilder wiring and stay deferred with it.
+8. **`resolve_models` stage deviations** (teamloader.go:381-421):
+    - Go hardcodes `dmrmodels.ListModels` in `PreferLocalDMRModels` (:393)
+       and in the `autoModel` seam (:413-415); Rust takes a
+       `dmr_lister: Option<&dyn DmrModelLister>` param (`None` =
+       side-effect-free, per configload's injection contract). The `Load`
+       body's call site passes an adapter over
+       `ruagent_model::provider::dmr::dmrmodels::list_models`.
+    - Go's `autoModel` is a `sync.OnceValue` lazily wrapping
+       `config.AutoModelConfig`; the seam stays a plain injected closure
+       (same pattern as `check_resolved_models`) until the call site wires
+       it.
+    - Go's `map[string]bool` selector snapshot is held as a `BTreeSet`
+       (`PreparedConfig`) and re-mapped for `check_resolved_models`'
+       committed signature.
+    - The stage returns Go's `dmrFallbackSelectors` (:393); its only
+       consumer (`getModelsForAgent` :510/:760) is not wired to it yet, so
+       the return value is documentation-only until then.
+    - Tests: Go has no direct tests for this stage (every Go test drives
+       it through `Load`); the six Rust tests drive the staged fn directly
+       with hermetic inputs — one per leg (no-op happy path, DMR-preferred
+       pull, DMR no-local report, context-window rejection, missing
+       credentials, strict resolved-model rejection), the last also pinning
+       the :410→:419 ordering.
 
 ## Cross-crate gaps blocking the full `Load` port (message coordinator)
 
@@ -120,12 +146,14 @@ Owner: qw-a1 (herdr `qw-a1`).
   `apply_model_overrides`, `requires`/`Requirements::check`, `Feature`,
   `merge_global_providers`, `merge_agent_hooks`, `RuntimeConfig::clone_config`,
   `Source`/`DynSource`/`EncryptedConfigSource`, `models_dev_store` — all
-  consumed by `prepare_config` (:271-379), which is ported), the remaining
-  blockers start at teamloader.go:384 — the `Load` back half itself.
-  `checkResolvedModels` (strict.go:17) is ported as `check_resolved_models`
-  — only its `Load` call site (teamloader.go:419, fed by `auto_model_config`)
-  stays deferred; the seam takes Go's injected `autoModel` closure as a param
-  (Go wraps the call in a `sync.OnceValue`).
+  consumed by `prepare_config` (:271-379), which is ported), and the
+  model-resolution stage (teamloader.go:381-421) is ported too —
+  `resolve_models` (staged `pub(crate)` until `Load` calls it) — so the
+  remaining blockers start at teamloader.go:423: evaluator construction and
+  the `Load` body itself. `checkResolvedModels` (strict.go:17) is ported as
+  `check_resolved_models` and runs inside `resolve_models` under
+  `load_opts.strict`; the seam takes Go's injected `autoModel` closure as a
+  param (Go wraps the call in a `sync.OnceValue`).
 - ~~`model`: `dmrmodels`~~ DONE — ported at
   `crates/model/src/provider/dmr/dmrmodels/` (docker/list/resolve/unload);
   `provider::factory::Registry` (new/empty/has/types) and
@@ -235,7 +263,7 @@ code (`#[cfg(test)]` modules).
 | `teamloader.go` `LoadWithConfig` front half (:271-379, exercised through `Load` in Go) | `loader::tests::prepare_*` (11: `prepare_loads_minimal_config`, `prepare_working_dir_override`, `prepare_adopts_encrypted_config_from_source`, `prepare_applies_model_overrides`, `prepare_strict_rejects_provider_missing_from_registry`, `prepare_strict_rejects_everything_unsupported_at_once`, `prepare_strict_passes_when_everything_is_enabled`, `prepare_strict_unsupported_provider_wins_over_missing_credentials`, `prepare_snapshots_first_available_selectors`, `prepare_invalid_yaml_errors`, `prepare_merges_global_providers`) | adapted (Go drives the front half through `Load`; the Rust tests drive `prepare_config` directly with the same config shapes — strict YAML mirrors `strict_test.go` `strictYAML`, first_available mirrors `teamloader_test.go` selector tests) |
 | `strict_test.go`: TestLoadStrict_RejectsEverythingUnsupportedAtOnce (:53), TestLoadStrict_PassesWhenEverythingIsEnabled (:68), TestLoadNonStrict_UnknownToolsetIsOnlyAWarning (:94), TestLoadStrict_UnsupportedProviderWinsOverMissingCredentials (:199) | `loader::tests::{prepare_strict_rejects_everything_unsupported_at_once, prepare_strict_passes_when_everything_is_enabled, get_tools_for_agent_unknown_toolset_is_only_a_warning, prepare_strict_unsupported_provider_wins_over_missing_credentials}` | adapted (Go drives the full `Load`, but the strict audit runs at teamloader.go:347 — inside the ported `prepare_config` front half — so the three audit tests drive `prepare_config` with `strictYAML` + the `strictTestOpts` registries; Go's `require.ErrorAs` becomes an anyhow `downcast_ref::<UnsupportedError>`. The warning test drives `get_tools_for_agent` — registry.go:51's "unknown toolset type: %s" is 1:1 and teamloader.go:975-980 surfaces it as a creation warning, ≙ Go's `DrainWarnings`. Passes-when-enabled keeps only the audit-pass leg (team construction stays with `Load`); unsupported-provider-wins-over-credentials is structural — the credential check (`CheckRequiredEnvVars`, :410) stays in the deferred back half) |
 | `strict_test.go` TestLoadExternalAgent_InheritsLoaderOptions (:139, 2 subtests) | — | deferred (needs the `Load` external-agent flow: sub_agents resolution + `loadExternalAgent` + inheritOptions at load time; option inheritance itself is pinned by `inherit_options_copies_shared_fields_only`) |
-| `strict_test.go` `TestLoadStrict_ResolvesAutoModelProvider` (:118) | `loader::tests::check_resolved_models_rejects_auto_landing_on_unregistered_provider` | adapted (Go drives full `Load` with only OPENAI_API_KEY set so `auto` lands on openai against the anthropic-only registry; the Rust test drives `check_resolved_models` directly with an injected `auto_model` closure — Go's own injection seam, teamloader.go:413 — standing in for `AutoModelConfig`, which has since landed in configload as `auto_model_config`; the seam stays a plain closure until the `Load` call site wires it) |
+| `strict_test.go` `TestLoadStrict_ResolvesAutoModelProvider` (:118) | `loader::tests::check_resolved_models_rejects_auto_landing_on_unregistered_provider` | adapted (Go drives full `Load` with only OPENAI_API_KEY set so `auto` lands on openai against the anthropic-only registry; the Rust test drives `check_resolved_models` directly with an injected `auto_model` closure — Go's own injection seam, teamloader.go:413 — standing in for `AutoModelConfig`, which has since landed in configload as `auto_model_config`; the seam stays a plain closure until the `Load` call site wires it; a stage-level mirror, `resolve_models_strict_check_runs_after_env_check`, additionally drives the same rejection through `resolve_models` and pins the :410→:419 ordering) |
 | `strict_test.go` `TestLoadStrict_ChecksResolvedFirstAvailable` (:221, 2 subtests) | `loader::tests::check_resolved_models_checks_resolved_first_available` | adapted (drives the fn directly with the post-resolution model entry — `Load` expands first_available before the check runs; subtest 1 anthropic registered → passes, subtest 2 openai unregistered → rejected with the `models.pick (first_available → …)` location) |
 | — (new edge coverage, no direct Go test) | `loader::tests::check_resolved_models_skips_harness_agents`, `…_skips_providerless_first_available`, `…_records_each_auto_occurrence` | extra (harness agents skip auto resolution strict.go:35; providerless/missing first_available names skip :24-27; each `auto` occurrence in a comma list records its own location :37-45) |
 | `teamloader.go` `disposalRegistry`/`disposeCreatedTools` — no direct Go test (workspace_disposal/failure tests drive them through `Load`, row above) | `loader::tests::disposal_registry_wraps_and_records_owners`, `…_propagates_creation_error`, `dispose_created_tools_closes_every_owner`, `…_empty_is_ok` | extra (owner wrapping + recording + `Has` delegation :1405; inner-failure propagation with nothing recorded :1406; every owner's `Closer` closed exactly once :1415; empty rollback. The 5s budget-exceeded branch is not directly tested — Go has no test for it either and a 5s-hang mock would slow the suite) |
@@ -266,7 +294,7 @@ code (`#[cfg(test)]` modules).
 | `teamloader_test.go` Load-level opts/merges: TestLoadWithConfig_CachePathTraversal (:1241), TestLoadWithConfig_WithWorkingDirDoesNotLeak (:1272), TestLoadWithConfigModelOverridePolicyMatrix (:1313), TestWithPromptFiles (:1026), TestWithPromptFilesMergesWithConfig (:1072), TestWithPromptFilesDeduplicates (:1104), TestLoadWithConfig_GlobalProviders (:1668), TestLoadWithConfig_GlobalHooks (:1781), TestLoadWithConfig_MergesAgentGlobalAndCLIHooks (:1807), TestWithModelOptions_TransportWrapperReachesAgentModel (:1930), TestLoadWithConfig_WithWorkingDirIsConcurrencySafe (:1983), TestLoadWithConfig_SharedRuntimeConfigIsConcurrencySafe (:2049), TestLoadCapturesEncryptedConfigFromSource (:2099), TestLoadExplicitEncryptedConfigWins (:2122) | — | deferred (Load-driven; the direct seams are ported + tested: cache traversal via `cache::tests::resolve_cache_path_*`, working-dir override via `prepare_working_dir_override`, provider/hook merges via `prepare_merges_global_providers`, prompt-files opt on the builder (`with_prompt_files`), encrypted-config adoption via `prepare_adopts_encrypted_config_from_source`) |
 | `anthropic_speed_test.go`: TestLoadWithConfig_AppliesUserConfigAnthropicSpeed, TestLoadWithConfig_RejectsInvalidUserConfigAnthropicSpeed | — | deferred (Load + anthropic `provider_opts.speed` handling in the model crate; `AutoModelConfig`/`AutoModelFallbackError` have landed in configload — re-verified 2026-12-26) |
 | `config_versions_test.go` TestConfigVersionsAndExternalInheritance | — | deferred (Load + legacy version register + external-agent inheritance — `resolveAgentRefs`/`loadExternalAgent` gaps) |
-| `context_window_test.go`: TestLoadValidatesEffectiveContextWindows, TestLoadValidatesInlineCompactionContextWindows, TestLoadValidatesEnvironmentModelContextWindowCap, TestLoadContextWindowOptionalCandidates | — | deferred (the first three need `ValidateContextWindows`/`ValidateContextWindowCaps` — both landed in configload, re-verified 2026-12-26; driving them directly would be an adaptation slice — the fourth needs Load-level first_available candidate expansion, only the selected candidate is constructed) |
+| `context_window_test.go`: TestLoadValidatesEffectiveContextWindows, TestLoadValidatesInlineCompactionContextWindows, TestLoadValidatesEnvironmentModelContextWindowCap, TestLoadContextWindowOptionalCandidates | — | deferred (the Go tests drive `Load` end-to-end — provider-construction errors and catalogue caps via `ModelsDevStoreOverride`; the stage-level wiring landed as `resolve_models`, with `resolve_models_rejects_invalid_context_window` covering the `ValidateContextWindows` leg at stage level; `ValidateContextWindowCaps` against a real store, and the fourth test's Load-level first_available candidate expansion, stay deferred) |
 | `context_window_test.go` TestAuxiliaryModelContextWindowValidation (3 kinds × 3 declarations) | — | deferred (drives `getFallbackModelsForAgent`/`getTitleModelForAgent`/`getCompactionModelForAgent` — all ported — but asserts context-window validation errors from `pkg/model/provider/context_window.go`, which `ruagent-model` has not ported; the provider factory builds without that check today) |
 | `evaluators_test.go`: TestLoadEvaluatorsIntegration, TestLoadEvaluatorsStrictBeforeCredentials, TestLoadBindsEmptyEvaluatorScope, TestLoadEvaluatorsInheritedHooksPreflight, TestLoadIgnoresUnusedGlobalProviderAuth, TestLoadValidatesInheritedHooks, TestLoadLayaEvaluatorExample, TestLoadEvaluatorsThroughGateway, TestImportedEvaluatorGatewayScope, TestEvaluatorPreflightEffectiveOptions (10) | — | deferred (Load + runtime evaluators gaps — `with_evaluators`/`WithEvaluators`/preflight wiring; evaluator preflight itself lives in configload/runtime) |
 | `main_test.go` TestMain | — | n/a (harness only: temp-home isolation + fake MCP catalog seeding; no test case) |
@@ -285,7 +313,7 @@ the coordinator/manager, Dec 2026.)
 
 ## Test count
 
-174 unit tests pass (168 from the phase-1 + cache + loader + registry modules,
+180 unit tests pass (174 from the phase-1 + cache + loader + registry modules,
 6 pre-existing servesafety/toolsets-catalog tests), 0 failed, 1 ignored
 doctest. Clippy clean for this crate (`--no-deps -- -D warnings`),
 re-verified 2026-12-26 after the model-factory-cluster slice
@@ -305,6 +333,9 @@ slice (4 adapted tests: 3 `prepare_config` strict-audit + 1
 `TestLoadExternalAgent_InheritsLoaderOptions` stays deferred, on the
 `Load` external-agent flow), plus the ledger de-stale after configload
 landed 100% (every function the old gaps bullet listed is exported —
-re-verified by grep 2026-12-26).
+re-verified by grep 2026-12-26) — then the model-resolution-stage slice
+(`resolve_models` ← teamloader.go:381-421: 6 tests driving the staged fn
+directly, one per leg plus the :410→:419 ordering pin; the stage's `Load`
+call site still pending), re-verified 2026-12-26.
 (Per-module: cache 14, diff 9, expander 2, filter 16, instructions 3,
-loader 107, model_override 5, readonly 4, registry 8.)
+loader 113, model_override 5, readonly 4, registry 8.)
