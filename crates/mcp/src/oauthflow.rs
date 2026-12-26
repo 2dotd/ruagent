@@ -1,6 +1,6 @@
-//! Partial port of `pkg/tools/mcp/oauthflow/types.go`: `OAuthToken` only.
-//! The rest of the oauthflow subpackage (server, flows, traces) lands in
-//! wave-1b-4; `AuthorizationServerMetadata` lands with wave-1b-2 (discovery).
+//! Port of `pkg/tools/mcp/oauthflow/types.go`: `OAuthToken` and
+//! `AuthorizationServerMetadata`. The rest of the oauthflow subpackage
+//! (server, flows, traces) lands in wave-1b-4.
 //!
 //! Deviations from Go (docs/port/mcp.md):
 //! - `ExpiresAt time.Time` becomes `expires_at: Option<f64>` (epoch seconds,
@@ -65,6 +65,42 @@ impl OAuthToken {
     }
 }
 
+/// Go `oauthflow.AuthorizationServerMetadata` (RFC 8414), aliased into
+/// package mcp by oauth_helpers.go:24. Decoded from the well-known
+/// metadata documents during authorization-server discovery.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AuthorizationServerMetadata {
+    #[serde(default)]
+    pub issuer: String,
+    #[serde(default)]
+    pub authorization_endpoint: String,
+    #[serde(default)]
+    pub token_endpoint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub registration_endpoint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revocation_endpoint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub introspection_endpoint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub jwks_uri: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes_supported: Vec<String>,
+    /// Go's tag has no omitempty here (types.go:53): always serialized.
+    #[serde(default)]
+    pub response_types_supported: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_modes_supported: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant_types_supported: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub token_endpoint_auth_methods_supported: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revocation_endpoint_auth_methods_supported: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub code_challenge_methods_supported: Vec<String>,
+}
+
 /// Wall clock in epoch seconds (Go `time.Now().Add(...)` comparisons).
 pub(crate) fn now_epoch_secs() -> f64 {
     SystemTime::now()
@@ -95,5 +131,49 @@ mod tests {
         assert!(OAuthToken { expires_at: Some(now + 10.0), ..Default::default() }.is_expired());
         // Outside the margin does not.
         assert!(!OAuthToken { expires_at: Some(now + 60.0), ..Default::default() }.is_expired());
+    }
+
+    /// Go `TestOAuthTokenClientCredentials_JSONRoundTrip` (oauth_test.go:353).
+    /// Go's `ExpiresAt` is `time.Date(2025, 6, 1, 0, 0, 0, 0, UTC)` =
+    /// epoch 1748736000; the epoch-f64 representation round-trips through
+    /// serde, and the Go test only asserts the credential fields.
+    #[test]
+    fn oauth_token_client_credentials_json_round_trip() {
+        let token = OAuthToken {
+            access_token: "at".to_string(),
+            token_type: "Bearer".to_string(),
+            refresh_token: "rt".to_string(),
+            expires_in: 3600,
+            expires_at: Some(1748736000.0),
+            client_id: "cid".to_string(),
+            client_secret: "csec".to_string(),
+            auth_server: "https://auth.example.com".to_string(),
+            ..Default::default()
+        };
+
+        let data = serde_json::to_string(&token).unwrap();
+        let got: OAuthToken = serde_json::from_str(&data).unwrap();
+
+        assert_eq!(got.client_id, "cid");
+        assert_eq!(got.client_secret, "csec");
+        assert_eq!(got.auth_server, "https://auth.example.com");
+    }
+
+    /// Go `TestOAuthTokenClientCredentials_OmittedWhenEmpty`
+    /// (oauth_test.go:390): the omitempty tags keep tokens without client
+    /// credentials from leaking empty fields.
+    #[test]
+    fn oauth_token_client_credentials_omitted_when_empty() {
+        let token = OAuthToken {
+            access_token: "at".to_string(),
+            token_type: "Bearer".to_string(),
+            ..Default::default()
+        };
+
+        let data = serde_json::to_string(&token).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&data).unwrap();
+
+        assert!(raw.get("client_id").is_none(), "client_id should be omitted when empty");
+        assert!(raw.get("client_secret").is_none(), "client_secret should be omitted when empty");
     }
 }

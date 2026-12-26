@@ -6,6 +6,7 @@ pub mod client;
 pub mod content;
 pub mod creator;
 pub mod gateway;
+pub mod oauth;
 pub mod oauthflow;
 pub mod prompts;
 pub mod remote;
@@ -18,7 +19,7 @@ pub mod toolset;
 pub use ruagent_tools::interactive;
 
 pub use client::McpClient;
-/// Go package-level alias `type OAuthToken = oauthflow.OAuthToken`
-/// (oauth_helpers.go:21).
+/// Go package-level aliases (oauth_helpers.go:21,24).
+pub use oauthflow::AuthorizationServerMetadata;
 pub use oauthflow::OAuthToken;
 pub use toolset::Toolset;

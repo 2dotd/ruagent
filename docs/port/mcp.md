@@ -27,7 +27,9 @@ client features; server feature only for in-process test servers).
 | `builtin/mcpcatalog` | `mcp::tools::builtin::mcpcatalog` | after toolset |
 | `tokenstore.go` | `mcp::tokenstore` | **done** (wave-1b-1; `keyringstore/` deferred — factory seam only, ownership flagged to coordinator) |
 | `oauthflow/types.go` (`OAuthToken`) | `mcp::oauthflow` | **done** (wave-1b-1; rest of oauthflow wave-1b-4) |
-| `oauth*.go`, `pending_oauth.go`, rest of `oauthflow/`, `keyringstore/` | `mcp::oauth`, `mcp::keyringstore` | deferred (wave-1b-2..4) |
+| `oauthflow/types.go` (`AuthorizationServerMetadata`) | `mcp::oauthflow::AuthorizationServerMetadata` (aliased at crate root, as oauth_helpers.go:24) | **done** (wave-1b-2) |
+| `oauth.go` helper surface (RFC 7235 parsing, RFC 9728 PRM fetch, RFC 8414 discovery, scope selection) | `mcp::oauth` | **done** (wave-1b-2; `oauthTransport` + flow drivers wave-1b-3) |
+| `oauth_login.go`, `pending_oauth.go`, rest of `oauthflow/`, `keyringstore/` | `mcp::oauthflow`, `mcp::keyringstore` | deferred (wave-1b-3..4; keyringstore ownership flagged to coordinator) |
 | `events*.go`, `tasks*.go`, `skills*.go`, `apps.go`, `sse_body.go` (experimental extensions) | — | deferred (off by default in Go) |
 | `session_remote.go`, `NewSessionToolsetCommand` (session-owned connections) | — | deferred |
 | legacy `sse` transport | — | deferred: rmcp 3 has no legacy SSE client |
@@ -147,7 +149,8 @@ Legend: ✅ ported · 🔁 adapted · ⏳ pending (scope in progress) · ⏸ def
 | remote_test.go (33) | see per-test table below | ✅/🔁 16 Go accounted (15 Rust tests incl. `creator::tests::remote_toolset_from_config`) · ⏸ 17 (OAuth/backoff/enrich/unix/upstream) |
 | gateway_test.go (10) | see per-test table below | ✅/🔁 all 10 accounted |
 | tokenstore_factory_test.go (4), tokenstore_context_test.go (3) | see per-test table below | ✅ all 7 accounted (wave-1b-1) |
-| oauth_test.go, oauth_login_test.go, protected_resource_metadata_test.go, pending_oauth_test.go, keyringstore, rest of oauthflow | — | ⏸ OAuth wave-1b-2..4 |
+| oauth_test.go (15 of 73), protected_resource_metadata_test.go (5 of 7) | see per-test table below | ✅/🔁 all 20 accounted (wave-1b-2) · ⏸ 58 oauth + 2 PRM (wave-1b-3/4) |
+| oauth_login_test.go, pending_oauth_test.go, keyringstore, rest of oauthflow | — | ⏸ OAuth wave-1b-4 + keyringstore |
 | events*_test.go, tasks_test.go, skills_test.go, sse_body_test.go, standalone_sse_test.go | — | ⏸ experimental extensions |
 | session_remote_test.go, session_stdio_test.go | — | ⏸ session-owned connections |
 
@@ -214,6 +217,46 @@ Rust-only addition: `oauthflow::tests::is_expired_matches_go_semantics` (zero-ex
 Serialization: Go package tests run serially; Rust runs in parallel → shared static test mutex +
 `reset_default_store` guard (port of Go `resetDefaultStore` incl. `t.Cleanup` restore semantics).
 Lazy default resolution keeps every other test in the crate off the process-wide store.
+
+#### oauth.go helpers → oauth_test.go subset (15 of 73) + protected_resource_metadata_test.go (5 of 7) → 20 Rust + 1 Rust-only (wave-1b-2)
+
+Test servers: axum mux on an ephemeral loopback port stands in for Go's
+`httptest.Server`; Go's `srv.Client()` ↔ `reqwest::Client::new()`; handlers that embed the
+server URL receive the bound origin via a router factory (Go closures capture `srv.URL`).
+
+| Go test | Rust test | Status |
+|---|---|---|
+| TestOAuthTokenClientCredentials_JSONRoundTrip (oauth_test.go:353) | `oauthflow::tests::oauth_token_client_credentials_json_round_trip` | 🔁 Go asserts the credential fields; epoch-f64 `ExpiresAt` round-trips through serde |
+| TestOAuthTokenClientCredentials_OmittedWhenEmpty (oauth_test.go:390) | `oauthflow::tests::oauth_token_client_credentials_omitted_when_empty` | ✅ |
+| TestExtractServerMessage (oauth_test.go:967) | `oauth::tests::extract_server_message` | ✅ (400-byte cap truncates at a char boundary, not mid-rune like Go's byte slice) |
+| TestResourceMetadataFromWWWAuth_PrefersResourceMetadataParam (oauth_test.go:1136) | `resource_metadata_from_www_auth_prefers_resource_metadata_param` | ✅ |
+| TestResourceMetadataFromWWWAuth_FallsBackToLegacyResourceParam (oauth_test.go:1147) | `resource_metadata_from_www_auth_falls_back_to_legacy_resource_param` | ✅ |
+| TestMetadataDiscoveryURLs (oauth_test.go:1326) | `metadata_discovery_urls` | ✅ |
+| TestGetAuthorizationServerMetadata_RFC8414PathAware (oauth_test.go:1393) | `get_authorization_server_metadata_rfc8414_path_aware` | 🔁 axum stands in for httptest |
+| TestGetAuthorizationServerMetadata_AppendFormStillWorks (oauth_test.go:1428) | `get_authorization_server_metadata_append_form_still_works` | 🔁 |
+| TestGetAuthorizationServerMetadata_NonFatalCandidateStatus (oauth_test.go:1457) | `get_authorization_server_metadata_non_fatal_candidate_status` | 🔁 |
+| TestGetAuthorizationServerMetadata_AllUnreachableSurfacesError (oauth_test.go:1489) | `get_authorization_server_metadata_all_unreachable_surfaces_error` | 🔁 |
+| TestGetAuthorizationServerMetadata_All404FallsBackToDefaults (oauth_test.go:1507) | `get_authorization_server_metadata_all_404_falls_back_to_defaults` | 🔁 |
+| TestSelectDCRScopes (oauth_test.go:3315) | `select_dcr_scopes` | ✅ |
+| TestChallengeScopesFromWWWAuth (oauth_test.go:3367) | `challenge_scopes_from_www_auth` | ✅ |
+| TestResourceMetadataFromWWWAuth_IgnoresQuotedValueFalsePositive (oauth_test.go:3429) | `resource_metadata_from_www_auth_ignores_quoted_value_false_positive` | ✅ |
+| TestParseAuthParams_MultiChallenge (oauth_test.go:3472) | `parse_auth_params_multi_challenge` | ✅ incl. the token68 `=`-padding limitation pin (Go asserts the misread key `ywxhzgrpbjpvcgvuc2vzyw1l` is empty + Len 2) |
+| TestFetchProtectedResourceMetadata (protected_resource_metadata_test.go:20) | `fetch_protected_resource_metadata` | 🔁 Go's wantErr `invalid character` ↔ serde_json `line 1 column N`; assertions use anyhow `Debug` (full cause chain) to mirror Go's `err.Error()` chain walk |
+| TestFetchProtectedResourceMetadata_RuntimeFallbackDisabled (prm_test:116) | `fetch_protected_resource_metadata_runtime_fallback_disabled` | ✅ |
+| TestFetchProtectedResourceMetadata_FallbackCandidatesTriedInOrderAfter404 (prm_test:152) | `fetch_protected_resource_metadata_fallback_candidates_tried_in_order_after_404` | ✅ order + methods recorded via `Arc<Mutex<Vec>>` (Go's plain slices are safe because its requests are sequential) |
+| TestFetchProtectedResourceMetadata_FallbackHardStopsAndExhaustion (prm_test:201) | `fetch_protected_resource_metadata_fallback_hard_stops_and_exhaustion` | 🔁 same decode-error wording deviation |
+| TestFetchProtectedResourceMetadata_NotFoundIsHardError (prm_test:308) | `fetch_protected_resource_metadata_not_found_is_hard_error` | ✅ |
+
+Deferred from these two files to wave-1b-3: `TestHandleManagedOAuthFlow_ProtectedResourceMetadataHardErrorStopsFlow`
+(prm_test:347) and `TestHandleUnmanagedOAuthFlow_ProtectedResourceMetadataHardErrorStopsFlow` (prm_test:379) —
+both drive `oauthTransport`. Also deferred: `tokenCoversConfiguredScopes` (transport method,
+1b-3) and the `callbackRedirectURLFrom`/`callbackPortFrom` accessors (no direct Go tests;
+oauth_login consumers land 1b-4).
+
+Rust-only addition: `oauth::tests::consume_quoted_string_handles_backslash_escapes`
+(backslash-escape semantics have no direct Go test; Rust's char-wise handling keeps a
+backslash-escaped multi-byte rune intact where Go's byte-wise copy would split it —
+strictly safer, documented in the module header).
 
 ### New edge-case tests (Rust only, planned)
 
