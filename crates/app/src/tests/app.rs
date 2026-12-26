@@ -39,17 +39,19 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ruagent_core::context::Context;
+use ruagent_core::Result;
 use ruagent_hooks::builtins::{AutoInjector, SnapshotController, SnapshotInfo};
 use ruagent_hooks::config::Config;
 use ruagent_runtime::runtime::event::{AgentContext, Usage};
 use ruagent_runtime::runtime::message_queue::with_recall;
 use ruagent_runtime::runtime::{ElicitationAction, Event, Runtime};
 use ruagent_runtime::session::store::{InMemorySessionStore, Store};
-use ruagent_runtime::session::{Message, SafetyPolicy, Session};
+use ruagent_runtime::session::{Message, SafetyPolicy, Session, TitleSource};
+use ruagent_runtime::sessiontitle::Source;
 use ruagent_tui::messages::Attachment;
 use tokio_util::sync::CancellationToken;
 
-use crate::app::{App, Opt};
+use crate::app::{App, Opt, TitleGeneratingError};
 use crate::mock::MockRuntime;
 use crate::stream_guard::StreamGuard;
 use crate::tests::support::{new_app, test_session, wait_until};
@@ -1154,4 +1156,107 @@ fn plain_text_transcript_and_session_store() {
     );
 
     ctx.cancel.cancel();
+}
+
+/// A generator that must never run: the tests below start or supersede the
+/// job before generation can happen (Go uses `recordingTitleGenerator` for
+/// the app_test.go error paths).
+struct NeverTitleGenerator;
+
+#[async_trait]
+impl Source for NeverTitleGenerator {
+    async fn generate(&self, _ctx: &Context, _id: &str, _messages: &[String]) -> Result<String> {
+        unreachable!("the job must be superseded or refused before generating")
+    }
+}
+
+/// Port of Go `TestApp_UpdateSessionTitle`'s "supersedes in-flight auto
+/// title generation" subtest (app_test.go:550): a successful manual title
+/// cancels and removes the in-flight job. DEVIATION (ledger): Go's sibling
+/// "no session" subtest builds `&App{session: nil}` — unreachable in Rust
+/// (the session field is non-nullable), skipped as in the other ports.
+#[test]
+fn app_update_session_title_supersedes_in_flight_title_job() {
+    let ctx = Context::background();
+    let sess = test_session();
+    let app = App::new(
+        &ctx,
+        Arc::new(MockRuntime::new()),
+        Arc::clone(&sess),
+        vec![Opt::with_title_generator(Arc::new(NeverTitleGenerator))],
+    );
+    // Go: _, job := app.startTitleJob(ctx, sess, true, false)
+    //     require.NotNil(t, job)
+    let (_job_ctx, job) = app
+        .start_title_job(&ctx, &sess, true, false)
+        .expect("the job must start");
+    // Go: err := app.UpdateSessionTitle(ctx, "New Title")
+    //     require.NoError(t, err)
+    app.update_session_title(&ctx, "New Title")
+        .expect("the title update must succeed");
+    // Go: assert.Equal(t, "New Title", sess.TitleSnapshot())
+    assert_eq!(
+        sess.read().expect("session lock poisoned").title_snapshot(),
+        "New Title"
+    );
+    // Go: assert.Equal(t, session.TitleSourceManual, sess.TitleState().Source)
+    assert_eq!(
+        sess.read().expect("session lock poisoned").title_state().source,
+        TitleSource::Manual
+    );
+    // Go: assert.False(t, app.IsTitleGenerating())
+    assert!(!app.is_title_generating());
+    // Edge (not in Go): the superseded job's cancel fired.
+    assert!(
+        job.cancel.is_cancelled(),
+        "the superseded job must be cancelled"
+    );
+}
+
+/// Port of Go `TestApp_RegenerateSessionTitle` (app_test.go:706):
+/// regeneration is refused without a generator ("title regeneration not
+/// available") and while a job is in flight (ErrTitleGenerating).
+/// DEVIATION (ledger): Go's "no session" subtest builds
+/// `&App{session: nil}` — unreachable in Rust (the session field is
+/// non-nullable), skipped as in the other ports.
+#[test]
+fn app_regenerate_session_title() {
+    let ctx = Context::background();
+    // Go: t.Run("returns error when no title generator is available", ...)
+    let sess = test_session();
+    let app = App::new(
+        &ctx,
+        Arc::new(MockRuntime::new()),
+        Arc::clone(&sess),
+        Vec::<Opt>::new(),
+    );
+    let err = app
+        .regenerate_session_title(&ctx)
+        .expect_err("without a generator, regeneration must be refused");
+    assert!(
+        err.to_string().contains("title regeneration not available"),
+        "unexpected error: {err}"
+    );
+    // Go: t.Run("returns ErrTitleGenerating when already generating", ...)
+    let generating_sess = test_session();
+    let generating_app = App::new(
+        &ctx,
+        Arc::new(MockRuntime::new()),
+        Arc::clone(&generating_sess),
+        vec![Opt::with_title_generator(Arc::new(NeverTitleGenerator))],
+    );
+    // Go: _, job := app.startTitleJob(ctx, sess, true, true)
+    //     require.NotNil(t, job)
+    let (_job_ctx, _job) = generating_app
+        .start_title_job(&ctx, &generating_sess, true, true)
+        .expect("the job must start");
+    // Go: err := app.RegenerateSessionTitle(ctx)
+    //     require.ErrorIs(t, err, ErrTitleGenerating)
+    let err = generating_app
+        .regenerate_session_title(&ctx)
+        .expect_err("a job already in flight must refuse regeneration");
+    assert!(
+        err.downcast_ref::<TitleGeneratingError>().is_some(),
+        "regenerate must fail with ErrTitleGenerating (got {err})"
+    );
 }

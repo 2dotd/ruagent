@@ -10,3 +10,4 @@ mod queue_session;
 mod reliable_subscriber;
 mod run;
 mod support;
+mod title;

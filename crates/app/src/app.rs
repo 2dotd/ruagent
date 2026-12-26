@@ -35,7 +35,8 @@ use ruagent_runtime::runtime::modelcatalog;
 use ruagent_runtime::runtime::{
     ElicitationAction, ERR_UNSUPPORTED, Event, EventSink, PermissionsInfo, Runtime,
 };
-use ruagent_runtime::session::{store::Store, Message, Session, SharedSession};
+use ruagent_runtime::session::{store::Store, Message, Session, SharedSession, TitleSource, TitleState};
+use ruagent_runtime::sessiontitle;
 use ruagent_support::shellpath;
 use ruagent_tools::status::ToolsetStatus;
 use ruagent_tui::messages::Attachment;
@@ -187,6 +188,29 @@ impl<T> Channel<T> {
     }
 }
 
+/// Go `activeTitleJob` (app.go:45): one in-flight title generation.
+pub(crate) struct ActiveTitleJob {
+    /// Go `cancel context.CancelFunc` — the job-scoped cancel; the job ctx
+    /// outlives its parent via `WithoutCancel` (see [`App::start_title_job`]).
+    pub(crate) cancel: CancellationToken,
+    /// Go `showSpin`: a visible (spinner) job — its completion clears the
+    /// spinner even when nothing was persisted.
+    pub(crate) show_spin: bool,
+    /// Go `manual`: a user-initiated job; only manual jobs supersede other
+    /// jobs (and only auto ones).
+    pub(crate) manual: bool,
+    /// Go `version`: the session title version when the job started — the
+    /// persist must still match it, and the completion event compares
+    /// against it.
+    pub(crate) version: i64,
+}
+
+/// Go `ErrTitleGenerating` (app.go:2079): returned when a title is requested
+/// while a job is already in flight for the session.
+#[derive(Debug, thiserror::Error)]
+#[error("title generation in progress, please wait")]
+pub struct TitleGeneratingError;
+
 /// Go `App`.
 pub struct App {
     /// Go `operation atomic.Uint64`.
@@ -213,6 +237,13 @@ pub struct App {
     pub(crate) throttle_duration_ms: AtomicU64,
     exit_after_first_response: bool,
     read_only: bool,
+    /// Go `titleGen` (nil for remote runtimes): the local title generator.
+    title_gen: Option<Arc<dyn sessiontitle::Source>>,
+    /// Go `titleJobs` guarded by `titleMu`: in-flight title jobs per session.
+    /// Go also holds `titleMu` around the `UpdateSessionTitle` persist; the
+    /// Rust persist path takes no lock (matching the pre-existing pattern —
+    /// ledger DEVIATIONS), so this lock only guards the map.
+    title_jobs: Mutex<HashMap<String, Arc<ActiveTitleJob>>>,
     /// Go `eventGeneration atomic.Uint64`.
     event_generation: Arc<AtomicU64>,
     /// Go `streamGuard` (set via `WithStreamGuard`): the embedder's lock,
@@ -254,6 +285,10 @@ pub enum Opt {
     QueuedMessages(Vec<String>),
     /// Go `WithReadOnly`.
     ReadOnly,
+    /// Go `WithTitleGenerator`. DEVIATION (ledger): Go normalizes a typed-nil
+    /// `*sessiontitle.Generator` to a nil interface here; `Arc<dyn Source>`
+    /// has no typed nil, so callers pass `None` (no Opt) instead.
+    WithTitleGenerator(Arc<dyn sessiontitle::Source>),
     /// Go `WithStreamGuard`.
     StreamGuard(Arc<dyn StreamGuard>),
     /// Go `WithSnapshotController`.
@@ -283,6 +318,11 @@ impl Opt {
     pub fn snapshot_controller(controller: Arc<dyn SnapshotController>) -> Self {
         Opt::SnapshotController(controller)
     }
+    /// Go `WithTitleGenerator` (typed-nil normalization has no Rust
+    /// equivalent — see the variant doc).
+    pub fn with_title_generator(gen: Arc<dyn sessiontitle::Source>) -> Self {
+        Opt::WithTitleGenerator(gen)
+    }
 
     fn apply(self, app: &mut App) {
         match self {
@@ -301,6 +341,7 @@ impl Opt {
             Opt::ExitAfterFirstResponse => app.exit_after_first_response = true,
             Opt::QueuedMessages(msgs) => app.queued_messages = msgs,
             Opt::ReadOnly => app.read_only = true,
+            Opt::WithTitleGenerator(gen) => app.title_gen = Some(gen),
             Opt::StreamGuard(guard) => app.stream_guard = Some(guard),
             Opt::SnapshotController(controller) => app.snapshot_controller = Some(controller),
         }
@@ -329,6 +370,8 @@ impl App {
             throttle_duration_ms: AtomicU64::new(DEFAULT_THROTTLE_DURATION.as_millis() as u64),
             exit_after_first_response: false,
             read_only: false,
+            title_gen: None,
+            title_jobs: Mutex::new(HashMap::new()),
             event_generation: Arc::new(AtomicU64::new(0)),
             stream_guard: None,
             run_cancel: Mutex::new(None),
@@ -1083,20 +1126,32 @@ impl App {
     /// - Go's `a.session == nil` guard ("no active session") has no target —
     ///   the session field is non-nullable (same deviation as
     ///   `TestApp_NewSession_WithNilSession`).
-    /// - Go's in-flight title-job cancel branch (`titleJobs` map) belongs to
-    ///   the title flow (PENDING #3) — the map does not exist here, so there
-    ///   is nothing to cancel; the persist-before-cancel ordering comment is
-    ///   kept for when the flow lands.
+    /// - Go holds `titleMu` around the persist and the in-flight job cancel;
+    ///   the Rust persist takes no lock (pre-existing pattern) and the
+    ///   cancel runs right after a successful persist — a new job started in
+    ///   that window would be cancelled a beat late.
     pub fn update_session_title(&self, ctx: &Context, title: &str) -> anyhow::Result<()> {
         let sess = self.session();
         // Go: persist BEFORE cancelling any in-flight job so a failed save
         // never strands a running initial title spinner without a
-        // completion event (the cancel branch itself is PENDING #3).
+        // completion event.
         Self::block_on(self.runtime.update_session_title(ctx, &sess, title))
             .map_err(|err| anyhow::anyhow!("failed to update session title: {err}"))?;
-        let (st, session_id) = {
+        // Go: `if job := a.titleJobs[sess.ID]; job != nil { job.cancel();
+        // delete(a.titleJobs, sess.ID) }` — the manual title supersedes any
+        // in-flight auto job.
+        let session_id = sess.read().expect("session lock poisoned").id.clone();
+        if let Some(job) = self
+            .title_jobs
+            .lock()
+            .expect("title jobs lock poisoned")
+            .remove(&session_id)
+        {
+            job.cancel.cancel();
+        }
+        let st = {
             let sess = sess.read().expect("session lock poisoned");
-            (sess.title_state(), sess.id.clone())
+            sess.title_state()
         };
         // Go: runtime.SessionTitleVersioned(sess.ID, st.Title, st.Version, st.Source).
         // The event carries no agent context in Go; root-scope it here.
@@ -1110,6 +1165,293 @@ impl App {
                 source: st.source.as_str().to_string(),
             },
         );
+        Ok(())
+    }
+
+    // --- title-job core (Go app.go activeTitleJob/startTitleJob/
+    // finishTitleJob/maybeStartAutoTitle/maybeRefineTitle/
+    // RegenerateSessionTitle)
+
+    /// Go `IsTitleGenerating` (app.go:2108): true while a visible (spinner)
+    /// title job runs for the current session. Go's `a.session == nil` guard
+    /// is unreachable — the Rust session is non-nullable.
+    pub fn is_title_generating(&self) -> bool {
+        let session_id = self.session().read().expect("session lock poisoned").id.clone();
+        self.has_active_spinner_title_job(&session_id)
+    }
+
+    /// Go `hasActiveSpinnerTitleJob` (app.go:2116).
+    fn has_active_spinner_title_job(&self, session_id: &str) -> bool {
+        self.title_jobs
+            .lock()
+            .expect("title jobs lock poisoned")
+            .get(session_id)
+            .is_some_and(|job| job.show_spin)
+    }
+
+    /// Go `startTitleJob` (app.go:2124): registers the session's in-flight
+    /// title job. `None` when an existing job wins — a non-manual request
+    /// over any job, or a manual request over a previous manual job; a
+    /// manual request over a previous auto job cancels it and takes over.
+    pub(crate) fn start_title_job(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        show_spin: bool,
+        manual: bool,
+    ) -> Option<(Context, Arc<ActiveTitleJob>)> {
+        let (session_id, version) = {
+            let sess = sess.read().expect("session lock poisoned");
+            (sess.id.clone(), sess.title_state().version)
+        };
+        let mut jobs = self.title_jobs.lock().expect("title jobs lock poisoned");
+        if let Some(prev) = jobs.get(&session_id) {
+            // Go: `if !manual || prev.manual { return nil, nil }`
+            if !manual || prev.manual {
+                return None;
+            }
+            prev.cancel.cancel();
+        }
+        // Go: `ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))`
+        // — the job ctx outlives the caller's (a manual edit must not strand
+        // the spinner), but the job carries its own cancel.
+        let mut job_ctx = ctx.without_cancel();
+        let cancel = CancellationToken::new();
+        job_ctx.cancel = cancel.clone();
+        let job = Arc::new(ActiveTitleJob {
+            cancel,
+            show_spin,
+            manual,
+            version,
+        });
+        jobs.insert(session_id, Arc::clone(&job));
+        Some((job_ctx, job))
+    }
+
+    /// Go `finishTitleJob` (app.go:2193): persists a non-empty title (manual
+    /// → `save_manual_title` against the job's starting version; auto →
+    /// `save_auto_title` against the claim), removes the job, and emits the
+    /// completion event. DEVIATIONS (ledger): Go holds `titleMu` across the
+    /// persist; the Rust persist runs without it (matching
+    /// `update_session_title`'s pattern) — the check-and-remove under the
+    /// jobs lock is atomic, so only the owning job persists.
+    #[allow(clippy::await_holding_lock)] // the persist needs &mut Session across the store await; Go holds titleMu here too
+    async fn finish_title_job(
+        self: &Arc<Self>,
+        ctx: &Context,
+        sess: &SharedSession,
+        job: &Arc<ActiveTitleJob>,
+        claim: TitleState,
+        title: String,
+    ) {
+        let session_id = sess.read().expect("session lock poisoned").id.clone();
+        {
+            let mut jobs = self.title_jobs.lock().expect("title jobs lock poisoned");
+            // Go: `if a.titleJobs[sess.ID] != job { a.titleMu.Unlock();
+            // return }` — a superseded job never persists (and never
+            // cancels: the replacing job owns the session now).
+            match jobs.get(&session_id) {
+                Some(stored) if Arc::ptr_eq(stored, job) => {}
+                _ => return,
+            }
+            jobs.remove(&session_id);
+        }
+        let mut state = TitleState::default();
+        let mut applied = false;
+        let mut persist_err: Option<String> = None;
+        // Go: `if strings.TrimSpace(title) != ""` — only a non-empty title
+        // persists.
+        if !title.trim().is_empty() {
+            let store = self.runtime.session_store();
+            let mut guard = sess.write().expect("session lock poisoned");
+            let result = if job.manual {
+                guard
+                    .save_manual_title(Some(store.as_ref()), &title, job.version)
+                    .await
+            } else {
+                guard.save_auto_title(Some(store.as_ref()), claim, &title).await
+            };
+            match result {
+                Ok((new_state, did_apply)) => {
+                    state = new_state;
+                    applied = did_apply;
+                }
+                Err(err) => persist_err = Some(err.to_string()),
+            }
+        }
+        if let Some(err) = persist_err {
+            // Go: slog.ErrorContext(ctx, "Failed to persist title", ...).
+            tracing::error!(session_id = %session_id, error = %err, "Failed to persist title");
+        }
+        if applied && state.version > job.version {
+            // Go: runtime.SessionTitleVersioned(sess.ID, st.Title,
+            // st.Version, st.Source) — Rust carries the versioned state on
+            // the single SessionTitle variant.
+            self.send_event(
+                ctx,
+                Event::SessionTitle {
+                    ctx: AgentContext::new(""),
+                    session_id: session_id.clone(),
+                    title: state.title,
+                    version: state.version,
+                    source: state.source.as_str().to_string(),
+                },
+            );
+            self.maybe_refine_title(ctx, sess);
+        } else if job.show_spin
+            && sess.read().expect("session lock poisoned").title_state().version == job.version
+        {
+            // Go: runtime.SessionTitle(sess.ID, "") — clears the spinner.
+            self.send_event(
+                ctx,
+                Event::SessionTitle {
+                    ctx: AgentContext::new(""),
+                    session_id,
+                    title: String::new(),
+                    version: 0,
+                    source: String::new(),
+                },
+            );
+        }
+        // Go: `defer job.cancel()` — runs last, after the events.
+        job.cancel.cancel();
+    }
+
+    /// Go `maybeStartAutoTitle` (app.go:2142): when a title attempt is
+    /// eligible, registers a background job and generates. DEVIATIONS
+    /// (ledger):
+    /// - Rust's `Attempt::generate` takes `&mut Session` across the claim and
+    ///   the provider I/O (Go's Session locks internally per operation), so
+    ///   the job thread holds the session WRITE lock across generation —
+    ///   message adds block until the title finishes. Splitting
+    ///   claim/IO/save inside the runtime is the follow-up that removes it.
+    /// - `prepare` runs twice (the eligibility gate here, the attempt inside
+    ///   the job thread): the `Attempt<'a>` borrow of the borrowed `Source`
+    ///   cannot cross the thread boundary. The inner prepare re-checks
+    ///   eligibility against the current state; an attempt that became
+    ///   ineligible mid-flight completes empty (spinner cleared), matching
+    ///   the generation-failure path.
+    #[allow(clippy::await_holding_lock)] // ledger DEVIATION: the job thread holds the write lock across Attempt::generate (claim + provider IO)
+    fn maybe_start_auto_title(self: &Arc<Self>, ctx: &Context, sess: &SharedSession) {
+        // Go: `if a.titleGen == nil { return }`
+        let Some(gen) = self.title_gen.clone() else {
+            return;
+        };
+        // Go: `attempt := sessiontitle.Prepare(sess, a.titleGen);
+        //     if attempt == nil { return }`
+        let show_spin = match sessiontitle::prepare(
+            &sess.read().expect("session lock poisoned"),
+            Some(gen.as_ref()),
+        ) {
+            // Go: `attempt.Start.Source == session.TitleSourceUnset`
+            Some(attempt) => attempt.start().source == TitleSource::Unset,
+            None => return,
+        };
+        let Some((job_ctx, job)) = self.start_title_job(ctx, sess, show_spin, false) else {
+            return;
+        };
+        // Go: `go func() { claim, title := attempt.Generate(ctx, sess,
+        //     a.SessionStore()); a.finishTitleJob(ctx, sess, job, claim,
+        //     title) }()`
+        let this = Arc::clone(self);
+        let sess = Arc::clone(sess);
+        std::thread::Builder::new()
+            .name("title-job".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("title job runtime");
+                rt.block_on(async move {
+                    let store = this.runtime.session_store();
+                    let mut guard = sess.write().expect("session lock poisoned");
+                    // DEVIATION (ledger): re-prepare under the write lock —
+                    // the outer attempt cannot cross the thread boundary.
+                    let Some(attempt) = sessiontitle::prepare(&guard, Some(gen.as_ref())) else {
+                        drop(guard);
+                        this.finish_title_job(
+                            &job_ctx,
+                            &sess,
+                            &job,
+                            TitleState::default(),
+                            String::new(),
+                        )
+                        .await;
+                        return;
+                    };
+                    let (claim, title) =
+                        attempt.generate(&job_ctx, &mut guard, Some(store.as_ref())).await;
+                    drop(guard);
+                    this.finish_title_job(&job_ctx, &sess, &job, claim, title).await;
+                });
+            })
+            .expect("spawn title job thread");
+    }
+
+    /// Go `maybeRefineTitle` (app.go:2162): catches the refinement turn when
+    /// steer or follow-up messages reached it mid-stream, or when the initial
+    /// title job was still running.
+    fn maybe_refine_title(self: &Arc<Self>, ctx: &Context, sess: &SharedSession) {
+        // Go: `if sess.TitleState().Source == session.TitleSourceAuto`
+        if sess.read().expect("session lock poisoned").title_state().source == TitleSource::Auto {
+            self.maybe_start_auto_title(ctx, sess);
+        }
+    }
+
+    /// Go `RegenerateSessionTitle` (app.go:2169): supersedes automatic
+    /// generation but never another manual request. DEVIATIONS (ledger):
+    /// Go's `a.session == nil` ("no active session") is unreachable — the
+    /// Rust session is non-nullable; Go's slog failure line maps to tracing.
+    pub fn regenerate_session_title(self: &Arc<Self>, ctx: &Context) -> anyhow::Result<()> {
+        // Go: `if a.titleGen == nil { return errors.New("title regeneration
+        // not available") }`
+        let Some(gen) = self.title_gen.clone() else {
+            return Err(anyhow::anyhow!("title regeneration not available"));
+        };
+        // Go: `ctx, job := a.startTitleJob(a.ensureEventContext(ctx), sess,
+        //     true, true)`
+        let ctx = self.ensure_event_context(ctx);
+        let sess = self.session();
+        let Some((job_ctx, job)) = self.start_title_job(&ctx, &sess, true, true) else {
+            // Go: ErrTitleGenerating
+            return Err(anyhow::Error::new(TitleGeneratingError));
+        };
+        // Go: `conversation, _ := sess.TitleConversationMessages()`
+        let (conversation, _) = sess
+            .read()
+            .expect("session lock poisoned")
+            .title_conversation_messages();
+        let messages = sessiontitle::build_initial_messages(&conversation);
+        // Go: `go func() { title, err := a.titleGen.Generate(ctx, sess.ID,
+        //     sessiontitle.BuildInitialMessages(conversation)); ...
+        //     a.finishTitleJob(ctx, sess, job, session.TitleState{}, title)
+        // }()`
+        let this = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("title-regen".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("title regeneration runtime");
+                rt.block_on(async move {
+                    let session_id = sess.read().expect("session lock poisoned").id.clone();
+                    let title = match gen.generate(&job_ctx, &session_id, &messages).await {
+                        Ok(title) => title,
+                        Err(err) => {
+                            // Go: slog "Failed to regenerate session title";
+                            // title = "".
+                            tracing::error!(
+                                session_id = %session_id,
+                                error = %err,
+                                "Failed to regenerate session title"
+                            );
+                            String::new()
+                        }
+                    };
+                    this.finish_title_job(&job_ctx, &sess, &job, TitleState::default(), title)
+                        .await;
+                });
+            })
+            .expect("spawn title regeneration thread");
         Ok(())
     }
 
@@ -1712,9 +2054,7 @@ impl App {
     /// Go `Run`: runs the agent loop with a new user message.
     ///
     /// DEVIATIONS (ledger): Go's `cancel context.CancelFunc` parameter folds
-    /// into `ctx.cancel` (the Rust Context bundles both). Go's
-    /// `a.maybeStartAutoTitle` is a no-op while `titleGen` is unset (the
-    /// title flow is not ported), so the call is skipped.
+    /// into `ctx.cancel` (the Rust Context bundles both).
     pub fn run(self: &Arc<Self>, ctx: &Context, message: &str, attachments: &[Attachment]) {
         let ctx = self.operation_context(ctx);
         let ctx = self.ensure_event_context(&ctx);
@@ -1758,7 +2098,8 @@ impl App {
                         .expect("session lock poisoned")
                         .add_message(msg);
                     let stream = this.runtime.run_stream(&ctx, Arc::clone(&sess));
-                    // Go: a.maybeStartAutoTitle(ctx, sess) — title flow PENDING.
+                    // Go: a.maybeStartAutoTitle(ctx, sess)
+                    this.maybe_start_auto_title(&ctx, &sess);
                     this.forward_run_stream_events(&ctx, sess, stream, None).await;
                 });
             })
@@ -1792,7 +2133,8 @@ impl App {
                         .expect("session lock poisoned")
                         .add_message(msg);
                     let stream = this.runtime.run_stream(&ctx, Arc::clone(&sess));
-                    // Go: a.maybeStartAutoTitle(ctx, sess) — title flow PENDING.
+                    // Go: a.maybeStartAutoTitle(ctx, sess)
+                    this.maybe_start_auto_title(&ctx, &sess);
                     this.forward_run_stream_events(&ctx, sess, stream, None).await;
                 });
             })
@@ -1863,7 +2205,7 @@ impl App {
     /// every runtime expressible on the trait today behaves as unmirrored
     /// (skip = false), so the pass-through is exact for them.
     async fn forward_run_stream_events(
-        &self,
+        self: &Arc<Self>,
         ctx: &Context,
         sess: SharedSession,
         mut ch: mpsc::UnboundedReceiver<Event>,
@@ -1878,10 +2220,11 @@ impl App {
         // receipt of StreamStopped) as the terminal signal, and may drop the
         // event under back-pressure. Only a root-session stop counts — a
         // sub-session (delegation/fork) stop leaves the root stream running.
-        // Go's `isRootStart` tracking feeds only the title-reset branch,
-        // which is dead while `titleGen` is unset (title flow PENDING), so
-        // the tracking is omitted.
+        // `isRootStart` (the FIRST root StreamStarted) arms the title-reset
+        // branch once per stream.
         let mut saw_root_stop = false;
+        let mut saw_root_start = false;
+        let mut is_root_start = false;
         let mut saw_root_error = false;
         let mut agent_name = String::new();
 
@@ -1893,6 +2236,14 @@ impl App {
                     agent_name = name.to_string();
                 }
                 match &event {
+                    // Go: only the first root start arms the title-reset
+                    // branch (`if !sawRootStart { sawRootStart = true;
+                    // isRootStart = true }`).
+                    Event::StreamStarted { .. } if !saw_root_start => {
+                        saw_root_start = true;
+                        is_root_start = true;
+                    }
+                    Event::StreamStarted { .. } => {}
                     Event::StreamStopped { .. } => {
                         // Tracked here — before the cancellation/filter
                         // checks below — so a filter that vetoes a genuine
@@ -1929,15 +2280,36 @@ impl App {
             }
 
             self.send_event(&ctx, event);
-            // Go's title-reset branch (`isRootStart && a.titleGen != nil
-            // && ...`): dead while the title flow is unported (PENDING).
+            // Go: `if isRootStart && a.titleGen != nil
+            // && !a.hasActiveSpinnerTitleJob(sess.ID) && sess.TitleSnapshot() == "" {
+            //     a.sendEvent(ctx, runtime.SessionTitle(sess.ID, "")) }`
+            if is_root_start
+                && self.title_gen.is_some()
+                && !self.has_active_spinner_title_job(&session_id)
+                && sess
+                    .read()
+                    .expect("session lock poisoned")
+                    .title_snapshot()
+                    .is_empty()
+            {
+                self.send_event(
+                    &ctx,
+                    Event::SessionTitle {
+                        ctx: AgentContext::new(""),
+                        session_id: session_id.clone(),
+                        title: String::new(),
+                        version: 0,
+                        source: String::new(),
+                    },
+                );
+            }
         }
 
         if !saw_root_stop {
             self.synthesize_stream_stopped(&ctx, &session_id, &agent_name, saw_root_error);
         }
-        // Go: a.maybeRefineTitle(ctx, sess) — title flow PENDING (no-op
-        // while `titleGen` is unset).
+        // Go: a.maybeRefineTitle(ctx, sess)
+        self.maybe_refine_title(&ctx, &sess);
     }
 
     /// Go `synthesizeStreamStopped`: sends a StreamStopped for `session_id`
