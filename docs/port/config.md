@@ -80,6 +80,13 @@ Owner: `qw-g4` (parity audit). Ports docker-agent `pkg/config` (versioned schema
 | TestHookMatcherConfigs_UnmarshalYAML | `latest::hooks::tests::hook_matcher_configs_unmarshal_yaml` | ported |
 | TestHookDefinitions_UnmarshalJSON | `latest::hooks::tests::hook_definitions_unmarshal_json` | ported |
 | TestHookDefinitions_MarshalAsList | `latest::hooks::tests::hook_definitions_marshal_as_list` | ported |
+| TestHooksConfig_TurnStart_YAMLRoundTrip (`hooks_yaml_test.go`) | `latest::hooks::tests::hooks_config_turn_start_yaml_round_trip` | ported |
+| TestHookDefinition_Args_YAMLRoundTrip | `latest::hooks::tests::hook_definition_args_yaml_round_trip` | ported |
+| TestHookDefinition_BuiltinTypeAccepted | `latest::hooks::tests::hook_definition_builtin_type_accepted` | ported (all 4 subcases) |
+| TestHooksConfig_IsEmptyConsidersTurnStart | `latest::hooks::tests::hooks_config_is_empty_considers_turn_start` | ported |
+| TestHooksConfig_OnErrorAndOnMaxIterations_YAMLRoundTrip | `latest::hooks::tests::hooks_config_on_error_and_on_max_iterations_yaml_round_trip` | ported |
+| TestHooksConfig_BeforeAndAfterLLMCall_YAMLRoundTrip | `latest::hooks::tests::hooks_config_before_and_after_llm_call_yaml_round_trip` | ported |
+| TestHooksConfig_ToolInputTransformAndToolGuard_YAML | `latest::hooks::tests::hooks_config_tool_input_transform_and_tool_guard_yaml` | ported (incl. preempt_yolo rejections + malformed entries) |
 | TestBudgetConfigValidate | `latest::methods::tests::budget_config_validate` | ported (all 6 rows) |
 | TestConfigValidateRejectsNegativeBudget | `latest::methods::tests::config_validate_rejects_negative_budget` | ported |
 | TestNamedBudgetValidationNamesTheBudget | `latest::methods::tests::named_budget_validation_names_the_budget` | ported |
@@ -131,6 +138,14 @@ Owner: `qw-g4` (parity audit). Ports docker-agent `pkg/config` (versioned schema
 | TestAutoInjectedIdentityIsNotConfigurable | `latest::flex::tests::auto_injected_identity_is_not_configurable` | ported (strict rejects; lenient ignores; `#[serde(skip)]` mirrors Go's runtime-only marker) |
 | TestModelConfig_ExpandEnv | `latest::methods::tests::model_config_expand_env` | ported (all 5 subtests; nil-receiver/nil-expander rows adapted) |
 | TestEffectiveCallTimeout | `latest::lifecycle::tests::effective_call_timeout` | ported (all 4 assertions) |
+| TestLifecycleConfig_DefaultsAreNil (`lifecycle_test.go`) | `latest::lifecycle::tests::lifecycle_config_defaults_are_nil` | ported (A: Go validates inside `yaml.Unmarshal`; Rust parses then `Toolset::validate` via a shared helper) |
+| TestLifecycleConfig_RoundTrips | `latest::lifecycle::tests::lifecycle_config_round_trips` | ported (profile/required/30s/60s/restart/5/backoff 1s/32s/2/0.2; `InDelta` → 1e-9) |
+| TestLifecycleConfig_ProfileDefaults | `latest::lifecycle::tests::lifecycle_config_profile_defaults` | ported (strict→true, resilient/best-effort/""→false; Go nil-receiver "" row → `is_required(None)` + empty-profile row) |
+| TestLifecycleConfig_ExplicitRequiredOverridesProfile | `latest::lifecycle::tests::lifecycle_config_explicit_required_overrides_profile` | ported |
+| TestLifecycleConfig_RejectsBadProfile | `latest::lifecycle::tests::lifecycle_config_rejects_bad_profile` | ported (error text contains "profile") |
+| TestLifecycleConfig_RejectsBadRestart | `latest::lifecycle::tests::lifecycle_config_rejects_bad_restart` | ported (contains "restart") |
+| TestLifecycleConfig_RejectsBadJitter | `latest::lifecycle::tests::lifecycle_config_rejects_bad_jitter` | ported (contains "jitter") |
+| TestLifecycleConfig_RejectsOnNonMcpLsp | `latest::lifecycle::tests::lifecycle_config_rejects_on_non_mcp_lsp` | ported (contains "lifecycle") |
 | TestToolsetMaxOutputBytesValidation | `latest::validate::tests::toolset_max_output_bytes_validation` | ported (all 7 rows; adapted: Rust derived Toolset decoder does not validate — errors surface from `Toolset::validate`/`validate_decoded`/`Config::validate`) |
 | TestToolsetMaxOutputBytesRoundTrip | `latest::flex::tests::toolset_max_output_bytes_round_trip` | ported (3 rows × json/yaml) |
 | TestDocumentedEventContracts (`pkg/hooks/events/contracts_test.go`) | `hook_events::tests::documented_event_contract_table` | adapted (Go asserts docker-agent's docs table matches `All()`; ruagent has no user-facing hooks doc, so the rendered table is pinned against a golden string transcribed from contracts.go — same drift protection for name/order/Sequential/CanBlock/FailClosed/Context/Rewrite; pre-existing `lookup_known_and_unknown` pins count=32 + flags) |
@@ -151,4 +166,4 @@ Owner: `qw-g4` (parity audit). Ports docker-agent `pkg/config` (versioned schema
 | TestSchemaMatchesGoTypes | — | blocked (Go reflection over struct tags vs schema file; no Rust reflection equivalent) |
 | TestHCLBlockRulesCoverSchemaMaps | — | blocked (HCL not ported) |
 
-Totals (in progress): 98 Go tests ported/adapted (`latest/*` ×93 as listed above, `pkg/hooks/events` ×1, `examples_test.go` ×2, `schema_test.go` ×2). Deferred per mgr-g 2026-12-26 (production ports outside test-only scope): `pkg/config/hcl` (21 — HCL production not ported), `pkg/config/httprelay` (4 — production not ported), `examples_test.go` ×2 (HCL-match, canonical-providers), `schema_test.go` ×9 (agent-schema.json + JSON-schema validator), `examples_test.go` ×1 skipped (live models.dev, same as Go default). `pkg/config/legacy` has no Go tests; `legacy::tests` (10) pins the document-based port and the Go migration/versions tests are tracked in the configload area.
+Totals (in progress): 113 Go tests ported/adapted (`latest/*` ×108 as listed above, `pkg/hooks/events` ×1, `examples_test.go` ×2, `schema_test.go` ×2). Deferred per mgr-g 2026-12-26 (production ports outside test-only scope): `pkg/config/hcl` (21 — HCL production not ported), `pkg/config/httprelay` (4 — production not ported), `examples_test.go` ×2 (HCL-match, canonical-providers), `schema_test.go` ×9 (agent-schema.json + JSON-schema validator), `examples_test.go` ×1 skipped (live models.dev, same as Go default). `pkg/config/legacy` has no Go tests; `legacy::tests` (10) pins the document-based port and the Go migration/versions tests are tracked in the configload area. Config-root schema tests (`types_test`, `hooks_yaml_test`, `evaluators_test`, `lifecycle_test`) are tracked in this ledger per mgr-g 2026-12-26 assignment; `hooks_yaml_test.go`'s `TestMergeHooksIncludesEveryEvent` targets root-pkg `MergeHooks` (ported as configload `merge_hooks`) and is tracked as adapted in the configload ledger.

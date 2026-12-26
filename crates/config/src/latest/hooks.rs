@@ -682,4 +682,237 @@ mod tests {
         let out = serde_yaml::to_string(&cfg).expect("marshal");
         assert!(out.contains("stop:\n- type: command\n"), "{out:?}");
     }
+
+    /// Port of Go TestHooksConfig_TurnStart_YAMLRoundTrip
+    /// (pkg/config/hooks_yaml_test.go): the turn_start key parses into
+    /// HooksConfig.turn_start and round-trips back out via YAML marshaling.
+    #[test]
+    fn hooks_config_turn_start_yaml_round_trip() {
+        const SRC: &str = "turn_start:\n  - type: builtin\n    command: add_date\n  - type: command\n    command: ./scripts/inject-context.sh\n    timeout: 5\n";
+        let cfg: HooksConfig = crate::strict::from_slice(SRC.as_bytes()).expect("parse");
+        assert_eq!(cfg.turn_start.len(), 2);
+        assert_eq!(cfg.turn_start[0].r#type, "builtin");
+        assert_eq!(cfg.turn_start[0].command, "add_date");
+        assert_eq!(cfg.turn_start[1].r#type, "command");
+        assert_eq!(cfg.turn_start[1].timeout, 5);
+        let out = serde_yaml::to_string(&cfg).expect("marshal");
+        assert!(out.contains("turn_start:"), "{out:?}");
+    }
+
+    /// Port of Go TestHookDefinition_Args_YAMLRoundTrip
+    /// (pkg/config/hooks_yaml_test.go): args decodes into HookDefinition.args
+    /// (builtins like add_prompt_files receive per-hook parameters without
+    /// polluting command).
+    #[test]
+    fn hook_definition_args_yaml_round_trip() {
+        const SRC: &str = "turn_start:\n  - type: builtin\n    command: add_prompt_files\n    args:\n      - GUIDELINES.md\n      - PROJECT.md\n";
+        let cfg: HooksConfig = crate::strict::from_slice(SRC.as_bytes()).expect("parse");
+        assert_eq!(cfg.turn_start.len(), 1);
+        assert_eq!(cfg.turn_start[0].args, vec!["GUIDELINES.md", "PROJECT.md"]);
+    }
+
+    /// Port of Go TestHookDefinition_BuiltinTypeAccepted
+    /// (pkg/config/hooks_yaml_test.go): "builtin" passes validation and
+    /// anything outside {command, builtin} is rejected with a descriptive
+    /// error. All 4 subcases.
+    #[test]
+    fn hook_definition_builtin_type_accepted() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "builtin accepted",
+                "turn_start:\n  - type: builtin\n    command: add_date\n",
+                "",
+            ),
+            (
+                "command accepted",
+                "turn_start:\n  - type: command\n    command: echo hi\n",
+                "",
+            ),
+            (
+                "unknown type rejected",
+                "turn_start:\n  - type: webhook\n    command: https://example.com\n",
+                "unsupported hook type 'webhook'",
+            ),
+            (
+                "builtin without name rejected",
+                "turn_start:\n  - type: builtin\n",
+                "command must name the builtin to invoke",
+            ),
+        ];
+        for (name, src, want) in cases {
+            let cfg: HooksConfig = crate::strict::from_slice(src.as_bytes())
+                .unwrap_or_else(|e| panic!("case {name}: unexpected parse error: {e}"));
+            let res = cfg.validate();
+            if want.is_empty() {
+                assert!(res.is_ok(), "case {name}: {res:?}");
+            } else {
+                let e = res.expect_err(&format!("case {name}: expected error")).to_string();
+                assert!(e.contains(want), "case {name}: {e:?} lacks {want:?}");
+            }
+        }
+    }
+
+    /// Port of Go TestHooksConfig_IsEmptyConsidersTurnStart
+    /// (pkg/config/hooks_yaml_test.go): the event slice participates in the
+    /// is_empty check (otherwise the runtime's executor builder would
+    /// short-circuit even when only turn_start is configured).
+    #[test]
+    fn hooks_config_is_empty_considers_turn_start() {
+        let cfg = HooksConfig {
+            turn_start: HookDefinitions(vec![HookDefinition {
+                r#type: "builtin".into(),
+                command: "add_date".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        assert!(!HooksConfig::is_empty(Some(&cfg)));
+        assert!(HooksConfig::is_empty(Some(&HooksConfig::default())));
+    }
+
+    /// Port of Go TestHooksConfig_OnErrorAndOnMaxIterations_YAMLRoundTrip
+    /// (pkg/config/hooks_yaml_test.go): the two structured-error events parse
+    /// into their dedicated slices and is_empty considers them.
+    #[test]
+    fn hooks_config_on_error_and_on_max_iterations_yaml_round_trip() {
+        const SRC: &str = "on_error:\n  - type: command\n    command: ./scripts/log-error.sh\n    timeout: 5\non_max_iterations:\n  - type: command\n    command: ./scripts/page-oncall.sh\n";
+        let cfg: HooksConfig = crate::strict::from_slice(SRC.as_bytes()).expect("parse");
+        assert_eq!(cfg.on_error.len(), 1);
+        assert_eq!(cfg.on_max_iterations.len(), 1);
+        assert_eq!(cfg.on_error[0].command, "./scripts/log-error.sh");
+        assert_eq!(cfg.on_max_iterations[0].command, "./scripts/page-oncall.sh");
+
+        // Either field alone keeps is_empty false.
+        let only_error = HooksConfig {
+            on_error: cfg.on_error.clone(),
+            ..Default::default()
+        };
+        assert!(!HooksConfig::is_empty(Some(&only_error)));
+        let only_max = HooksConfig {
+            on_max_iterations: cfg.on_max_iterations.clone(),
+            ..Default::default()
+        };
+        assert!(!HooksConfig::is_empty(Some(&only_max)));
+    }
+
+    /// Port of Go TestHooksConfig_BeforeAndAfterLLMCall_YAMLRoundTrip
+    /// (pkg/config/hooks_yaml_test.go): the two LLM-call lifecycle events
+    /// parse into their dedicated slices and is_empty considers them.
+    #[test]
+    fn hooks_config_before_and_after_llm_call_yaml_round_trip() {
+        const SRC: &str = "before_llm_call:\n  - type: command\n    command: ./scripts/audit-llm-call.sh\nafter_llm_call:\n  - type: command\n    command: ./scripts/check-response.sh\n    timeout: 5\n";
+        let cfg: HooksConfig = crate::strict::from_slice(SRC.as_bytes()).expect("parse");
+        assert_eq!(cfg.before_llm_call.len(), 1);
+        assert_eq!(cfg.after_llm_call.len(), 1);
+        assert_eq!(cfg.before_llm_call[0].command, "./scripts/audit-llm-call.sh");
+        assert_eq!(cfg.after_llm_call[0].command, "./scripts/check-response.sh");
+
+        let only_before = HooksConfig {
+            before_llm_call: cfg.before_llm_call.clone(),
+            ..Default::default()
+        };
+        assert!(!HooksConfig::is_empty(Some(&only_before)));
+        let only_after = HooksConfig {
+            after_llm_call: cfg.after_llm_call.clone(),
+            ..Default::default()
+        };
+        assert!(!HooksConfig::is_empty(Some(&only_after)));
+    }
+
+    /// Port of Go TestHooksConfig_ToolInputTransformAndToolGuard_YAML
+    /// (pkg/config/hooks_yaml_test.go): the two pre-approval tool events parse
+    /// as tool-matched entries and reject preempt_yolo, which is meaningless
+    /// on events that always run before approval.
+    #[test]
+    fn hooks_config_tool_input_transform_and_tool_guard_yaml() {
+        const SRC: &str = "tool_input_transform:\n  - matcher: shell\n    hooks:\n      - type: builtin\n        command: redact_secrets\ntool_guard:\n  - matcher: \"*\"\n    hooks:\n      - type: command\n        command: ./scripts/guard.sh\n";
+        let cfg: HooksConfig = crate::strict::from_slice(SRC.as_bytes()).expect("parse");
+        cfg.validate().expect("tool events valid");
+
+        assert_eq!(cfg.tool_input_transform.len(), 1);
+        assert_eq!(cfg.tool_input_transform[0].matcher, "shell");
+        assert_eq!(cfg.tool_input_transform[0].hooks[0].command, "redact_secrets");
+        assert_eq!(cfg.tool_guard.len(), 1);
+        assert_eq!(cfg.tool_guard[0].hooks[0].command, "./scripts/guard.sh");
+
+        assert!(!HooksConfig::is_empty(Some(&HooksConfig {
+            tool_input_transform: cfg.tool_input_transform.clone(),
+            ..Default::default()
+        })));
+        assert!(!HooksConfig::is_empty(Some(&HooksConfig {
+            tool_guard: cfg.tool_guard.clone(),
+            ..Default::default()
+        })));
+
+        // preempt_yolo is rejected on both new events.
+        let hooks = cfg.tool_guard[0].hooks.clone();
+        let bad_input = HooksConfig {
+            tool_input_transform: HookMatcherConfigs(vec![HookMatcherConfig {
+                hooks: hooks.clone(),
+                preempt_yolo: Some(true),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let e = bad_input
+            .validate()
+            .expect_err("tool_input_transform preempt_yolo")
+            .to_string();
+        assert!(
+            e.contains("hooks.tool_input_transform[0]: preempt_yolo is only valid on pre_tool_use"),
+            "{e:?}"
+        );
+        let bad_guard = HooksConfig {
+            tool_guard: HookMatcherConfigs(vec![HookMatcherConfig {
+                hooks,
+                preempt_yolo: Some(true),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let e = bad_guard
+            .validate()
+            .expect_err("tool_guard preempt_yolo")
+            .to_string();
+        assert!(
+            e.contains("hooks.tool_guard[0]: preempt_yolo is only valid on pre_tool_use"),
+            "{e:?}"
+        );
+
+        // Only pre_tool_use accepts the legacy lane option.
+        let mut legacy = HooksConfig {
+            pre_tool_use: HookMatcherConfigs(vec![HookMatcherConfig {
+                hooks: cfg.tool_guard[0].hooks.clone(),
+                preempt_yolo: Some(true),
+                ..Default::default()
+            }]),
+            post_tool_use: HookMatcherConfigs(vec![HookMatcherConfig {
+                hooks: cfg.tool_guard[0].hooks.clone(),
+                preempt_yolo: Some(true),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let e = legacy.validate().expect_err("legacy post_tool_use").to_string();
+        assert!(e.contains("preempt_yolo is only valid on pre_tool_use"), "{e:?}");
+        legacy.post_tool_use = HookMatcherConfigs::default();
+        legacy.validate().expect("pre_tool_use alone");
+
+        // Malformed entries are still caught on the new events.
+        let malformed = HooksConfig {
+            tool_guard: HookMatcherConfigs(vec![HookMatcherConfig {
+                matcher: "*".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let e = malformed
+            .validate()
+            .expect_err("empty hooks")
+            .to_string();
+        assert!(
+            e.contains("hooks.tool_guard[0]: at least one hook is required"),
+            "{e:?}"
+        );
+    }
 }
