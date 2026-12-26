@@ -26,7 +26,7 @@ pub mod ctx;
 pub mod approval;
 // pub mod adapter;
 pub mod error;
-// pub mod executor_wrapper;
+pub mod executor_wrapper;
 pub mod gourl;
 pub mod jsonrpc;
 pub mod pushsender;

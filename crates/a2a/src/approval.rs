@@ -160,6 +160,15 @@ pub struct ResumeTicket {
 }
 
 impl ResumeTicket {
+    /// Build a fresh ticket (Go `&resumeTicket{run: run, response: fr}`).
+    pub fn new(run: Arc<PausedRun>, response: FunctionResponse) -> Self {
+        Self {
+            run,
+            response,
+            used: AtomicBool::new(false),
+        }
+    }
+
     /// Go `ticket.used.Store(true)` when the executor takes the run.
     pub fn mark_used(&self) {
         self.used.store(true, Ordering::SeqCst);
@@ -749,7 +758,9 @@ impl ApprovalRegistry {
 
     /// Go `pausedRun.cancelAndDrain`, as a registry method: it closes the
     /// runtime through the registry, counting it as live until it returns.
-    async fn cancel_and_drain(&self, run: &Arc<PausedRun>) {
+    /// `pub(crate)`: `executor_wrapper` runs it for a resume ticket the
+    /// inner executor never took (Go's defer).
+    pub(crate) async fn cancel_and_drain(&self, run: &Arc<PausedRun>) {
         run.cancel.cancel();
         let events = run.events.lock().unwrap().take();
         if let Some(mut events) = events {
@@ -834,7 +845,7 @@ impl ApprovalRegistry {
 /// `function_response` whose payload does not decode to
 /// `{id: string, name: string, response: object}`. Raw and URL parts always
 /// convert.
-fn parts_convertible(parts: &[Part]) -> bool {
+pub(crate) fn parts_convertible(parts: &[Part]) -> bool {
     parts.iter().all(part_convertible)
 }
 
@@ -852,7 +863,7 @@ fn part_convertible(part: &Part) -> bool {
 }
 
 /// Go `functionResponse`: returns the FunctionResponse addressed to call_id.
-fn function_response(parts: &[Part], call_id: &str) -> Option<FunctionResponse> {
+pub(crate) fn function_response(parts: &[Part], call_id: &str) -> Option<FunctionResponse> {
     parts.iter().find_map(|part| {
         let PartContent::Data(data) = &part.content else {
             return None;

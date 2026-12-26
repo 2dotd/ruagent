@@ -127,19 +127,55 @@ tests are inline in `crates/a2a/src/approval.rs` (`mod tests`).
 | `TestValidateReply` (16 `t.Run` subcases) | `tests::validate_reply_cases` (same 16: 15 loop cases + the "null part" subcase pinned at the wire layer — Rust `Part` cannot be null, the codec rejects the message at decode time; well-formed-message parse asserted alongside) |
 | `TestResumeDecision` (3 table + 1 explicit `t.Run` = 4 subcases) | `tests::resume_decision_cases` (same 4; `#[test]`, sync) |
 | `TestDecodeToolArgs` (7 table cases) | covered by reference: `crates/runtime/src/toolapproval.rs` `tests::decode_args_cases` (not duplicated; `""` shares the trim→empty branch its `"  "` case asserts) |
-| `TestInputRequiredEvent`, `TestInputRequiredEvent_MalformedArgsStillSurfacesCall` | deferred → `executor_wrapper` (asserts the executor emits INPUT_REQUIRED with long-running call IDs — wrapper behaviour, not registry) |
+| `TestInputRequiredEvent`, `TestInputRequiredEvent_MalformedArgsStillSurfacesCall` | deferred → `adapter` (re-mapped during the Module 5 port: `inputRequiredEvent` is `approval.go:554`, an ADK-shaped event yielded at `adapter.go:280` — the wrapper never builds INPUT_REQUIRED events. Assertions land on the adapter's emitted event: author, long-running call IDs, function-call part with decoded / nil args) |
 | `TestApprovalInterceptor_ActivatesExtensionOnlyWhenEnabled`, `TestApprovalInterceptor_CancelResult` | deferred → `server` (interceptor wiring) |
 | `TestServer_ToolApproval_{Approve,Reject,Cancel,DisabledDeniesInsteadOfParking}` | deferred → `server` + `adapter` harness (live client↔server round trips) |
 | `approval_flow_test.go` ×19 `TestServer_ToolApproval_*` | deferred → `server` (end-to-end flows: approve/reject/cancel, expiry, shutdown-during-pause, restart, invalid decision, null part, unscopable grant) |
 
 Extra (no Go counterpart): none — every Go test maps 1:1, is covered by reference, or is
-a documented server-dependent deferral above (6 + 1 + 8 = 15).
+a documented deferral above (6 + 1 + 8 = 15).
 
 Validation state: `cargo test -p ruagent-a2a` → **93 passed, 0 failed** (87 prior +
 6 approval); `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
 
 Post-gate cleanup (httpsec seam switch, after `fbe5019`): provisional seam + 3 tests
 removed → **90 passed, 0 failed**; clippy clean. See Seams below.
+
+### Module 5 — `executor_wrapper` (13 Rust vs 6 Go funcs; no subcases)
+
+| Go (`pkg/a2a/executor_wrapper_test.go`) | Rust (`crates/a2a/src/executor_wrapper.rs` `mod tests`) |
+|---|---|
+| `TestFixArtifactEvents_NilParts` | `tests::fix_artifact_events_nil_parts` (Rust `Artifact.parts` cannot be nil — `fix_artifact_item` is structurally a no-op; the test pins the wire shape the fix defended: `"parts":[]` always emitted, never omitted) |
+| `TestFixArtifactEvents_WithParts` | `tests::fix_artifact_events_with_parts` |
+| `TestFixArtifactEvents_NonArtifactEvent` | `tests::fix_artifact_events_non_artifact_event` (Go `assert.Same` identity → structural equality of the same event) |
+| `TestFixArtifactEvents_ErrorPassthrough` | `tests::fix_artifact_events_error_passthrough` (`require.ErrorIs` → kind + message; `A2aError` has no `PartialEq`) |
+| `TestFixArtifactEvents_StopsSourceWhenConsumerStops` | `tests::stops_source_when_consumer_stops` (wrapper level: the disabled-path emit closure IS the production `fixArtifactEvents`; the synchronous emit chain reproduces Go's pull-style bool — channels are push/eager, so a receiver-level test cannot) |
+| `TestExecutorWrapper_Cancel` | `tests::executor_wrapper_cancel` (`testApprovals` = disabled registry → pure delegation; the inner fake emits the single Canceled update Go's ADK executor relies on) |
+
+Go's helpers `sourceOf` + `collect` → `tests::fix_artifact_events` (test-only mirror of the
+iterator adapter; production applies the same fix inside the wrapper's emit closures).
+
+Edge cases (no Go counterpart in this file — the enabled-registry paths the
+disabled-registry tests cannot reach):
+
+| Rust test | Pins |
+|---|---|
+| `tests::cancel_marks_canceling_and_runs_hooks` | enabled `Cancel`: `mark_canceling` before the inner runs + `BeforeCancelEvent`/`AfterCancelEvent` hooks |
+| `tests::execute_expired_resume_emits_failed` | `takeResume` failure: single FAILED event carrying `APPROVAL_EXPIRED_REASON`; inner never runs |
+| `tests::execute_resume_taken_keeps_run_alive` | reply resumes the parked run; ticket handed to the inner executor; a used ticket is not drained (Go's defer) |
+| `tests::execute_resume_unused_ticket_drains_run` | unused ticket → `cancel_and_drain` (run token cancelled, registry emptied) |
+| `tests::final_event_suppressed_while_canceling` | gating race: the Canceled write wins, the final event is suppressed, the `AfterFinalEvent` hook still fires |
+| `tests::is_final_status_matches_go` | `isFinalStatus` = terminal ∪ INPUT_REQUIRED (deliberately ≠ pushsender's terminal-only `is_final`) |
+| `tests::cleanup_delegates_to_inner` | `Cleanup` settles bookkeeping (no-ops with nothing parked) and always delegates |
+
+Wire fidelity: Go's `Artifact.Parts` / `Message.Parts` carry `json:"parts"` with no
+`omitempty` (always emitted); Rust `types.rs` has plain `#[serde(default)]` on both fields
+(verified during this port — no change was needed, and no existing test depended on the
+omission), pinned by `fix_artifact_events_nil_parts`.
+
+Validation state: `cargo test -p ruagent-a2a` → **103 passed, 0 failed** (90 prior +
+13 executor_wrapper); `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings`
+→ clean.
 
 ## Deviations
 
@@ -217,8 +253,7 @@ removed → **90 passed, 0 failed**; clippy clean. See Seams below.
   (`parts_convertible` mirrors the converter's error cases — empty text, undecodable
   `function_response` payload) and decodes DataParts directly. The converter is a 1:1
   reshape of `{id, name, response}`. `inputRequiredEvent` (ADK-shaped) is not ported: the
-  adapter produces the INPUT_REQUIRED status update directly (lands with
-  `executor_wrapper`/`adapter`).
+  adapter produces the INPUT_REQUIRED status update directly (lands with `adapter`).
 - **approval: resume ticket + task info passed explicitly**: Go plumbs them through context
   values (`withResume`/`withTaskInfo`); `ResumeTicket` travels as an argument (task info
   already has its `ctx::Ctxt` slot).
@@ -239,6 +274,35 @@ removed → **90 passed, 0 failed**; clippy clean. See Seams below.
   `clippy::result_large_err` allow: `A2aError` is the crate's standard protocol error and
   the `server` module will return it from every handler; boxing at the boundary would churn
   all call sites for no gain.
+
+- **executor_wrapper: no ADK executor** — Go wraps `adka2a.Executor` (ADK SDK); Rust has no
+  ADK counterpart. `AgentExecutor` is the seam trait, merging Go's `a2asrv.AgentExecutor` +
+  `a2asrv.AgentExecutionCleaner` (this port has a single executor chain — adapter → wrapper
+  → server — so Go's optional-cleaner detection has no consumer). The `adapter` module
+  implements it over the ruagent runtime; `ExecutorWrapper` holds an `Arc<dyn AgentExecutor>`
+  and implements the trait itself (Go's interface assertions ≙ the impl).
+- **executor_wrapper: emit closures instead of iterators** — Go's `Execute`/`Cancel` return
+  `iter.Seq2[Event, error]`; Rust passes `&mut Emit` (`dyn FnMut(Result<StreamResponse,
+  A2aError>) -> bool + Send`, mirroring Go's `yield` bool — `false` = consumer stopped). An
+  `Err` item is Go's `(nil, err)` yield. Each layer wraps the layer below's emit in its own
+  closure (fix / gating / hooks), exactly like Go's iterator chain.
+- **executor_wrapper: ctx plumbing → explicit fields** — Go's `withTaskInfo`/`withResume`
+  context values become `Execution` fields (`exec_ctx`, `cancel` token ≙ Go's ctx
+  cancellation, `resume` ticket); `ExecutorContext` implements `TaskInfoProvider` (Go has
+  the assertion). `RelatedTasks`/`ServiceParams` are omitted (no `pkg/a2a` consumer reads
+  them; the `server` module adds them back if the a2asrv handler port needs them); `User`
+  (`*a2asrv.User`) narrows to the caller name (crate convention: `Ctxt::call_user`,
+  `PausedRun::user`).
+- **executor_wrapper: `fixArtifactEvents` is structurally a no-op** — Go replaces nil
+  `Parts` with an empty slice; Rust's `Vec<Part>` cannot be nil and the wire layer rejects
+  null parts, so `fix_artifact_item` has nothing to replace. The wire shape it defended
+  (`"parts":[]` always emitted) lives in `types.rs`' serde attributes and the ported tests.
+  Go's `slices.Contains(parts, nil)` guard in `takeResume` is unreachable for the same
+  reason (same documented pattern as `validate_reply`'s null-part subcase).
+- **executor_wrapper: abandoned executions** — dropping the `execute` future without
+  signalling skips the unused-ticket drain (Go's defer never runs either when the goroutine
+  is killed); the registry's expiry sweep (`ApprovalRegistry::evict_expired`) is the safety
+  net.
 
 ## Seams (upstream APIs pending — notices sent)
 
