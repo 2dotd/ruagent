@@ -21,10 +21,10 @@ Protocol revision pinned: **v1.1.0** (`PROTOCOL_VERSION`), supported negotiation
 | `ahptypes` test suite (`ahptypes_test.go`, `chat_source_test.go`, `roundtrip_fixture_test.go`) + 113-fixture corpus | `types/tests.rs` (loader), corpus at `crates/serve/testdata/ahphost/types-round-trips/` | done |
 | `pkg/ahphost/internal/wire` (`wire.go`) | `wire.rs` | done |
 | `pkg/ahphost/server.go` (JSON-RPC server assembly, httpsec middleware) | `server.rs` | pending (httpsec seam → qw-c3; WS upgrade seam) |
-| `pkg/ahphost/protocol/` (engine, hub, dispatch, replay) | `protocol.rs` + `hub.rs` | pending |
+| `pkg/ahphost/protocol/` (engine: `jsonrpc.go`, `hub.go`, `conn.go`, `server.go`) | `protocol/{jsonrpc,hub,conn,server}.rs` | done |
 | `pkg/ahphost/chats/` (conversation mirror, reducers, chatMirror harness) | `chats.rs` | pending (needs `Conversation` seam over `ruagent_runtime::Runtime`) |
-| `pkg/ahphost/agents/`, `terminals/`, `files/`, `trust/`, `translate/`, `telemetry/` | same-named modules | pending (build order: wire → protocol → ahptest → trust → translate → telemetry → terminals → files → agents → chats → server) |
-| `pkg/ahphost/ahptest/` harness (in-memory transport) | `ahptest.rs` | pending (test-only seam; no real network) |
+| `pkg/ahphost/agents/`, `terminals/`, `files/`, `trust/`, `translate/`, `telemetry/` | same-named modules | pending (assignments: qw-f3 `reduce/` → `translate/` → `terminals/` → `agents/` → `chats/` → `server.rs`; qw-f2 `trust/` + `telemetry/`; qw-f4 `files/`) |
+| `pkg/ahphost/ahptest/` harness (in-memory transport) | ported inside `protocol/tests.rs` (`MemTransport` + `TestClient` + `Notes`) — no standalone module; no real network | done |
 
 ## Seam traits / cross-ledger dependencies
 
@@ -127,6 +127,71 @@ ancestor + symlink resolution (tempdir symlinks), `trim_partial_rune`
 (`ToSlash`, drive paths, `to_file_path` backslash form) are `cfg`-guarded and
 untestable on this host — documented, not ported-verified.
 
+### Slice 1c — `protocol/` (engine): `jsonrpc.go`, `hub.go`, `conn.go`, `server.go` + `server_test.go` (10 tests) + `internal/ahptest` harness
+
+Rust: `protocol/{mod,jsonrpc,hub,conn,server}.rs` + `protocol/tests.rs`
+(harness ported **inside** `tests.rs`, not as a standalone `ahptest.rs`:
+`MemTransport` = in-memory duplex `Transport`, `TestClient` = driver task
+routing JSON-RPC responses by id and `"action"` notifications into one
+event queue, `Notes` fixture with `Note`/`LeadingNote`/`ReleasableNote`).
+
+**Seams (mgr-f approved):**
+
+- **S-1** injectable `hub::RootReducer` (default `noop_root_reducer()`);
+- **S-2** `conn::Transport` async trait abstracting the WebSocket — the axum
+  upgrade adapter lands with the server slice; Go's `SetReadLimit` is the
+  transport's job (`MAX_MESSAGE_BYTES` documented for the adapter);
+- **S-3** `server::Ctx` carries the client id only;
+- **S-4** plain sync closers (`Server::closers`, drained on `Close`);
+- **`ActionKind`** trait (`server.rs`): `on_action::<A>` keys the rule map on
+  `A::action_type().as_wire()`; implemented for `ChatIsReadChangedAction`
+  (wire key `chat/isReadChanged`), so later feature slices register with
+  their own generated action types.
+
+**Deviation D-6** — `resume` snapshots are cloned (still encoded under the
+hub lock). **D-7** — `Rule.Effect` is an `Fn()` closure drained synchronously
+on the dispatching task (Go runs effects inline under the hub lock too).
+
+**Compile-fix renames (Rust-language necessities, verified empirically):**
+
+| Go | Rust | Why |
+|---|---|---|
+| `Hub.Do` | `Hub::r#do` | `do` is a reserved keyword |
+| `Hub.drop` | `Hub::remove_peer` | an inherent method named `drop` is unreachable through method-call syntax — rustc resolves `.drop()` to `Drop::drop` and rejects with E0040 (reproduced in a standalone probe) |
+| `running sync.WaitGroup` | `TokioMutex<JoinSet<()>>` | the drain holds the guard across `join_next().await`; a `std` guard is not `Send`, so the future could not be `tokio::spawn`ed. `concurrently` is `async` as a result |
+| `queries chan struct{}` | `Arc<Semaphore>` | `try_acquire_owned` needs an owned `Arc` permit |
+| (tracing) | message last, bare-identifier field names | ruagent convention; Go's slog positional args have no direct analogue |
+
+**Harness race found and fixed:** `initialize_rejects_unsupported_version`
+first failed only under full-suite load: the host writes the error response
+then closes (`close_after_flush` → sentinel → `Transport::close`). The test
+driver's `select!` between `host_rx.recv()` and a close notice picks
+**randomly among ready branches**, so a response written just before the
+close could be dropped unread → 5 s timeout. Fix: the driver ends only when
+the channel drains (`recv() → None` after the host drops the transport);
+tokio mpsc delivers every buffered frame before `None`, so a close can never
+outrun a written response. Lesson recorded for the later `server.rs` slice's
+own test harness.
+
+| Go test (`server_test.go`) | Rust test (`protocol/tests.rs`) |
+|---|---|
+| `TestInitializeSnapshotsAndAddsWhatFeaturesFill` | `initialize_snapshots_and_adds_what_features_fill` |
+| `TestInitializeRejectsUnsupportedVersion` | `initialize_rejects_unsupported_version` |
+| `TestCommandsRequireInitialize` | `commands_require_initialize` |
+| `TestCommandsKnowTheirCaller` | `commands_know_their_caller` |
+| `TestActionRulesValidateThenApply` | `action_rules_validate_then_apply` |
+| `TestFollowersDispatchAfterTheCause` | `followers_dispatch_after_the_cause` |
+| `TestReleasableChannelGoesWithItsLastSubscriber` | `releasable_channel_goes_with_its_last_subscriber` |
+| `TestReconnectReplaysMissedActions` | `reconnect_replays_missed_actions` |
+| `TestReconnectFallsBackToSnapshots` | `reconnect_falls_back_to_snapshots` |
+| `TestQueriesDoNotHoldUpWhatFollows` | `queries_do_not_hold_up_what_follows` |
+
+Harness constants mirror `ahptest.go`: `WaitTimeout` 5 s, `Tick` 10 ms,
+`ClientID` "c1"; channels `ahp-chat:/leader|follower|watched`; root
+`ahp-root://` always present. Go gives every subscription its own event
+queue; the port's tests filter by origin channel, so one queue per client is
+equivalent (documented in `tests.rs` module doc).
+
 ### Slices 2+ — `pkg/ahphost` (pending)
 
 Full Go census for the remaining modules (to be filled per slice as ports land):
@@ -164,6 +229,14 @@ harness plumbing, not test cases.
   non-ASCII escaped); `clean`/`dir`/`base` reimplement `filepath.Clean`/`Dir`/`Base`
   lexically (Go implements `Dir` as `Clean(Join(path, ".."))`, same here). Drive-letter
   roots are preserved for Windows.
+- **D-6 — `protocol` resume snapshots are cloned.** Go hands `hub.resume` borrowed
+  snapshot state; the port clones each `SnapshotState` (encoding still happens under
+  the hub lock, so wire output is unchanged). Needed because the hub lock is not
+  reentrant across the clone/encode boundary in async Rust.
+- **D-7 — `protocol` effects are `Fn()` closures.** Go `Rule.Effect` closures capture
+  whatever they like; the port stores them as `Arc<dyn Fn() + Send + Sync>` and drains
+  them synchronously on the dispatching task, in apply order, after the echo — the
+  same observable ordering as Go's inline execution under the hub lock.
 - **Lenient decode parity.** Go decoding is lenient (`unknown_members.go`): missing fields
   decode to zero values without error; only type mismatches error. Every generated field
   carries `#[serde(default)]`; `Extra map[string]json.RawMessage` becomes
@@ -178,12 +251,18 @@ harness plumbing, not test cases.
   symlink): `cargo test` → **27 passed; 0 failed** (incl. the 113-fixture
   `round_trip_corpus`), and `cargo clippy --all-targets --no-deps -- -D warnings` →
   **zero warnings**.
-- **Repo gate (blocked, not by ahphost):** `cargo test -p ruagent-serve` cannot run while
-  upstream crates fail to compile from other agents' WIP — currently `ruagent-model`
-  (`crates/model/src/provider/bedrock/types.rs` uses `base64` without the dependency),
-  earlier `chatserver/` (qw-f2) and `agui/` (`serde_json::RawValue`). Reported to the
-  coordinator; re-run both gates in-repo as soon as those land:
-  `cargo test -p ruagent-serve`, `cargo clippy -p ruagent-serve --all-targets --no-deps -- -D warnings`.
+- **Repo gate — `types/` + `wire/`: gated and pushed** by the coordinator as `8ea5138`
+  (41 tests; `testdata/ahphost/{LICENSE,README.md,types-round-trips/}` included,
+  `reducers/` held back for the reduce slice).
+- **Repo gate — `protocol/`: GREEN.** Committed slice wires `protocol` + `types` +
+  `wire` in `ahphost/mod.rs` (telemetry/trust stay uncommitted for their own slice).
+  `cargo test -p ruagent-serve` → 340 passed,
+  0 failed, 4 ignored (incl. the 10 protocol tests); `cargo clippy -p ruagent-serve
+  --all-targets --no-deps -- -D warnings` → zero warnings. The protocol tests pass
+  deterministically (the close/response race and the `Conn → PeerKey → Arc<Conn>`
+  cycle are fixed — see slice 1c). Earlier transient blockers (`ruagent-model`
+  bedrock, `crates/server` session_manager, `agui/version.rs`, `ahphost/telemetry/`
+  WIP) resolved on their own; reported to the coordinator as they arose.
   (Never `--workspace`; never set `CARGO_TARGET_DIR` — shared `target/` only, disk-full
   constraint.)
 - No `git` operations (forbidden by assignment); changes stay uncommitted in the working

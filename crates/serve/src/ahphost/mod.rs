@@ -1,5 +1,5 @@
 //! Port of `pkg/ahphost`.
 
-// pub mod protocol; // WIP: un-declare until protocol/ compiles cleanly
+pub mod protocol;
 pub mod types;
 pub mod wire;
