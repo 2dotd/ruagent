@@ -10,7 +10,7 @@
 //! store is reached through the small [`ModelStore`] trait.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ use super::event::{AgentDetails, Event, EventSink, Usage};
 use super::fallback::FallbackExecutor;
 use super::hooks::HookDispatcher;
 use super::message_queue::{
-    InMemoryMessageQueue, MessageQueue, QueueStatus, QueuedMessage,
+    InMemoryMessageQueue, MessageQueue, QueueStatus, QueuedMessage, RecallHandler,
     DEFAULT_FOLLOW_UP_QUEUE_CAPACITY, DEFAULT_STEER_QUEUE_CAPACITY,
 };
 use super::resume::{ElicitationAction, ResumeRequest};
@@ -98,6 +98,12 @@ pub(crate) struct Inner {
     pub(crate) startup_info_emitted: AtomicBool,
     pub(crate) pause: Mutex<Option<CancellationToken>>,
     pub(crate) active_compactions: Mutex<HashSet<String>>,
+    /// Go `activeRootStreams`: tracks top-level RunStream loops. Recalls use
+    /// this to preserve mid-turn steering while the parent stream is still
+    /// active (runtime.go).
+    pub(crate) active_root_streams: AtomicI32,
+    /// Go `recallHandler`, guarded by Go's `recallMu`.
+    pub(crate) recall_handler: RwLock<Option<RecallHandler>>,
     pub(crate) now: Clock,
 }
 
@@ -226,6 +232,8 @@ impl LocalRuntimeBuilder {
                 startup_info_emitted: AtomicBool::new(false),
                 pause: Mutex::new(None),
                 active_compactions: Mutex::new(HashSet::new()),
+                active_root_streams: AtomicI32::new(0),
+                recall_handler: RwLock::new(None),
                 now,
             }),
         })
@@ -455,6 +463,39 @@ impl LocalRuntime {
     /// Go `CancelFollowUp`.
     pub fn cancel_follow_up(&self, id: &str) -> bool {
         self.inner.follow_up_queue.cancel(id)
+    }
+
+    /// Go `SetRecallHandler`: registers an embedder-owned wake-up path for
+    /// tool recalls. When unset, recalls fall back to the steer queue and
+    /// are consumed by the next active RunStream.
+    pub fn set_recall_handler(&self, handler: Option<RecallHandler>) {
+        *self.inner.recall_handler.write().unwrap() = handler;
+    }
+
+    /// Go `LocalRuntime.recall`: delivers a tool-produced recall. While a
+    /// root stream is active it steers mid-turn; otherwise the embedder
+    /// handler (when set) wakes an idle UI/session. Deviation: Go keeps this
+    /// private (its caller is the `processToolCalls` recall path, not
+    /// ported); it is public here so embedders can reach the handler path
+    /// until that call site lands.
+    pub fn recall(&self, ctx: &Context, mut msg: QueuedMessage) -> Result<()> {
+        msg.recall = true;
+        if self.inner.active_root_streams.load(Ordering::SeqCst) > 0 {
+            return self.steer(ctx, msg);
+        }
+        let guard = self.inner.recall_handler.read().unwrap();
+        let Some(handler) = guard.clone() else {
+            // Steer under the read lock so a concurrent set_recall_handler
+            // cannot miss the message (Go holds recallMu.RLock across Steer).
+            return self.steer(ctx, msg);
+        };
+        drop(guard);
+        if !handler(ctx.clone(), msg) {
+            return Err(Error::Other(anyhow::anyhow!(
+                "recall handler rejected message"
+            )));
+        }
+        Ok(())
     }
 
     /// Go `SetAgentModel` for inline provider instances: an empty list

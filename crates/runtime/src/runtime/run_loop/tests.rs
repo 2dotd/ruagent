@@ -3,7 +3,7 @@
 //! `overflow_compaction_test.go`, `agent_delegation_test.go` and
 //! `pre_tool_use_approval_test.go`, plus edge cases Go doesn't cover.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ use crate::agent::Agent;
 use crate::modelerrors::{to_error, ContextOverflowError};
 use crate::runtime::hooks::{HookDispatcher, HookResult, Input};
 use crate::runtime::local::{ModelCost, ModelDefinition, ModelStore};
+use crate::runtime::message_queue::{is_recall, with_recall, InMemoryMessageQueue, MessageQueue};
 use crate::runtime::{Event, LocalRuntime, QueuedMessage, ResumeRequest, Runtime};
 use crate::session::{SafetyPolicy, Session, SharedSession};
 use crate::team::Team;
@@ -514,6 +515,87 @@ fn queues_report_full() {
     assert_eq!(rt.steer(&ctx, QueuedMessage::default()).unwrap_err().to_string(), "steer queue full");
     assert!(rt.toggle_pause(&ctx).unwrap());
     assert!(!rt.toggle_pause(&ctx).unwrap());
+}
+
+// Go TestRecallUsesSteerWhileRootStreamActive (runtime_test.go): while a
+// root stream is active, a recall steers into the live queue and the
+// embedder handler is not consulted.
+#[test]
+fn recall_uses_steer_while_root_stream_active() {
+    let p = FakeProvider::with_scripts("p/m", vec![]);
+    let q = Arc::new(InMemoryMessageQueue::new(1));
+    let rt = LocalRuntime::builder(Team::new(vec![Agent::builder("root", "")
+        .with_model(p)
+        .build()]))
+    .with_session_compaction(false)
+    .with_steer_queue(q.clone())
+    .build()
+    .unwrap();
+    rt.inner.active_root_streams.store(1, Ordering::SeqCst);
+    let called = Arc::new(AtomicBool::new(false));
+    let seen = called.clone();
+    rt.set_recall_handler(Some(Arc::new(move |_: Context, _: QueuedMessage| {
+        seen.store(true, Ordering::SeqCst);
+        true
+    })));
+    let ctx = Context::background();
+    rt.recall(
+        &ctx,
+        QueuedMessage {
+            content: "job finished".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !called.load(Ordering::SeqCst),
+        "handler must not run while a root stream is active"
+    );
+    let got = q.dequeue(&ctx).expect("recall steered into the queue");
+    assert_eq!(
+        got,
+        QueuedMessage {
+            content: "job finished".into(),
+            recall: true,
+            ..Default::default()
+        }
+    );
+}
+
+// Go TestRecallHandlerReceivesRecallProvenance (runtime_test.go): with no
+// root stream active the recall goes to the embedder handler carrying the
+// recall provenance flag; also pins Go `WithRecall`/`IsRecall`.
+#[test]
+fn recall_handler_receives_recall_provenance() {
+    let p = FakeProvider::with_scripts("p/m", vec![]);
+    let rt = runtime(Agent::builder("root", "").with_model(p).build());
+    let got: Arc<Mutex<Option<QueuedMessage>>> = Arc::new(Mutex::new(None));
+    let sink = got.clone();
+    rt.set_recall_handler(Some(Arc::new(move |_: Context, msg: QueuedMessage| {
+        *sink.lock().unwrap() = Some(msg);
+        true
+    })));
+    let ctx = Context::background();
+    rt.recall(
+        &ctx,
+        QueuedMessage {
+            content: "job finished".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        got.lock().unwrap().clone(),
+        Some(QueuedMessage {
+            content: "job finished".into(),
+            recall: true,
+            ..Default::default()
+        })
+    );
+
+    let ctx = with_recall(&ctx, true);
+    assert!(is_recall(&ctx));
+    assert!(!is_recall(&with_recall(&ctx, false)));
 }
 
 // Compaction: threshold trigger before the model call.

@@ -11,6 +11,7 @@
 //! receiver closes once every sink clone is dropped, after StreamStopped.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -26,7 +27,7 @@ use super::agent_delegation::{
 use super::event::{Event, EventSink, MessageUsage};
 use super::fallback::IdleStreamRetryAllowance;
 use super::hooks;
-use super::local::{compute_message_cost, LocalRuntime, ModelDefinition};
+use super::local::{compute_message_cost, Inner, LocalRuntime, ModelDefinition};
 use super::loop_steps::*;
 use super::message_queue::QueuedMessage;
 use super::session_compaction::added_context_tokens;
@@ -146,6 +147,21 @@ impl Emitter for SinkEmitter {
     }
 }
 
+/// Holds a root-stream slot; the decrement runs on drop, mirroring Go's
+/// `defer r.activeRootStreams.Add(-1)` inside the stream goroutine
+/// (loop.go) — including when the loop panics.
+struct RootStreamGuard {
+    inner: Arc<Inner>,
+}
+
+impl Drop for RootStreamGuard {
+    fn drop(&mut self) {
+        self.inner
+            .active_root_streams
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl LocalRuntime {
     /// Go `runStream`; `idle_retry` enables the one-shot idle retry used by
     /// direct transfer_task children.
@@ -153,10 +169,21 @@ impl LocalRuntime {
         let (sink, rx) = EventSink::channel();
         let rt = self.clone();
         let ctx = ctx.clone();
+        // Go runStream counts root streams only; sub-sessions share the
+        // root's stream slot.
+        let root_stream = !sess.read().unwrap().is_sub_session();
+        if root_stream {
+            self.inner
+                .active_root_streams
+                .fetch_add(1, Ordering::SeqCst);
+        }
         tokio::spawn(async move {
-            let idle = idle_retry.filter(|b| *b).map(|_| {
-                IdleStreamRetryAllowance::enabled(sess.read().unwrap().parent_id.clone())
+            let _root = root_stream.then(|| RootStreamGuard {
+                inner: rt.inner.clone(),
             });
+            let idle = idle_retry
+                .filter(|b| *b)
+                .map(|_| IdleStreamRetryAllowance::enabled(sess.read().unwrap().parent_id.clone()));
             rt.run_stream_loop(&ctx, &sess, idle, &sink).await;
         });
         rx
