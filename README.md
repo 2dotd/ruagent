@@ -142,6 +142,59 @@ agents:
     instruction: You are a helpful assistant.
 ```
 
+### Custom providers
+
+To use your own endpoint (an OpenAI-compatible gateway or proxy, a self-hosted server such as vLLM, LM Studio or llama.cpp, or a native provider with your own defaults), define it under `providers:` and point models at it:
+
+```yaml
+providers:
+  my_gateway:
+    base_url: https://llm.example.com/v1     # required for OpenAI-compatible APIs
+    token_key: MY_GATEWAY_API_KEY            # name of the env var that holds the key
+    api_type: openai_chatcompletions         # or openai_responses
+    temperature: 0.2                         # defaults shared by every model below
+    max_tokens: 8192
+
+  local:
+    base_url: http://localhost:8000/v1       # no token_key: no API key is sent
+
+  my_anthropic:
+    provider: anthropic                      # native provider type (default: openai)
+    token_key: MY_ANTHROPIC_KEY
+    thinking_budget: high
+
+models:
+  coder:
+    provider: my_gateway                     # inherits all my_gateway defaults
+    model: qwen3-coder
+  reviewer:
+    provider: my_anthropic
+    model: claude-sonnet-5
+    thinking_budget: low                     # model settings override provider defaults
+
+agents:
+  root:
+    model: coder
+    instruction: You are a senior developer.
+    sub_agents: [reviewer]
+  reviewer:
+    model: reviewer
+    instruction: You review code for bugs.
+  helper:
+    model: local/llama-3.3-8b-instruct       # shorthand: <provider>/<model>
+    instruction: You answer short questions concisely.
+```
+
+| Provider field | Meaning |
+|---|---|
+| `provider` | Underlying type: `openai` (default), `anthropic`, `google`, `amazon-bedrock`, `dmr`, … |
+| `base_url` | API endpoint. Required for OpenAI-compatible providers, optional for native ones |
+| `token_key` | Name of the environment variable that holds the API key. Never put the key itself in the file |
+| `api_type` | `openai_chatcompletions` or `openai_responses`; chosen from the model name when omitted |
+| `temperature`, `max_tokens`, `top_p`, `thinking_budget`, … | Defaults inherited by every model that uses this provider |
+
+The complete, commented file is [`examples/custom-provider.yaml`](examples/custom-provider.yaml). It validates against `agent-schema.json`. The format is the same as docker-agent's [provider definitions](https://docs.docker.com/ai/docker-agent/providers/custom/).
+
 ---
 
 ## Testing

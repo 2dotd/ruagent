@@ -1,0 +1,65 @@
+# Custom providers: connect agents to your own endpoints.
+#
+# A `providers` entry defines a named provider with shared defaults
+# (endpoint, credentials, sampling). Models refer to it by name, or with the
+# shorthand `<provider>/<model>`. Model-level settings override provider defaults.
+#
+# Set the API keys before running:
+#   export MY_GATEWAY_API_KEY=...
+#   export MY_ANTHROPIC_KEY=...
+
+providers:
+  # Any OpenAI-compatible API: a gateway, a proxy, or a self-hosted server
+  # such as vLLM, LM Studio or llama.cpp.
+  my_gateway:
+    base_url: https://llm.example.com/v1
+    token_key: MY_GATEWAY_API_KEY # name of the env var, not the key itself
+    api_type: openai_chatcompletions # or openai_responses
+    temperature: 0.2
+    max_tokens: 8192
+
+  # A local server that needs no API key.
+  local:
+    base_url: http://localhost:8000/v1
+
+  # A native provider type with shared defaults.
+  my_anthropic:
+    provider: anthropic
+    token_key: MY_ANTHROPIC_KEY
+    max_tokens: 16384
+    thinking_budget: high
+
+models:
+  # Inherits base_url, token_key, temperature and max_tokens from my_gateway.
+  coder:
+    provider: my_gateway
+    model: qwen3-coder
+
+  # Overrides one provider default.
+  reviewer:
+    provider: my_anthropic
+    model: claude-sonnet-5
+    thinking_budget: low
+
+agents:
+  root:
+    model: coder
+    description: Writes code and delegates reviews
+    instruction: |
+      You are a senior developer. Write the code, then ask the reviewer
+      agent to check it before you answer.
+    sub_agents: [reviewer]
+    toolsets:
+      - type: filesystem
+      - type: shell
+
+  reviewer:
+    model: reviewer
+    description: Reviews code changes
+    instruction: You review code for bugs and unclear naming. Be specific.
+
+  # Shorthand: <provider>/<model> uses the provider's defaults directly.
+  helper:
+    model: local/llama-3.3-8b-instruct
+    description: Answers quick questions with a local model
+    instruction: You answer short questions concisely.
