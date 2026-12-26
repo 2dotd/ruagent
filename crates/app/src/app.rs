@@ -17,6 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, Once, RwLock};
 use std::time::{Duration, Instant};
 
 use ruagent_core::context::Context;
+use ruagent_core::tools::Tool;
 use ruagent_core::{Error, Result};
 use ruagent_hooks::builtins::SnapshotController;
 use ruagent_runtime::runtime::event::AgentContext;
@@ -29,8 +30,9 @@ use ruagent_runtime::runtime::modelcatalog;
 use ruagent_runtime::runtime::{
     ElicitationAction, ERR_UNSUPPORTED, Event, EventSink, PermissionsInfo, Runtime,
 };
-use ruagent_runtime::session::{Message, Session, SharedSession};
+use ruagent_runtime::session::{store::Store, Message, Session, SharedSession};
 use ruagent_support::shellpath;
+use ruagent_tools::status::ToolsetStatus;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -948,6 +950,14 @@ impl App {
             .expect("current agent model lock poisoned") = model.to_string();
     }
 
+    /// Go `SwitchAgent`: switches the currently active agent for subsequent
+    /// user messages. DEVIATION (ledger): Go is called from the Bubble Tea
+    /// event loop with no context ("a TUI-root boundary") and uses `a.ctx()`;
+    /// the Rust port passes the App's `base_ctx`.
+    pub fn switch_agent(&self, agent_name: &str) -> Result<()> {
+        self.runtime.set_current_agent(&self.base_ctx, agent_name)
+    }
+
     /// Go `SetCurrentAgentModel`: sets the model for the current agent and
     /// persists the override in the session. Errors when model switching is
     /// not supported by the runtime. An empty `model_ref` clears the
@@ -1024,6 +1034,77 @@ impl App {
         arguments: &HashMap<String, String>,
     ) -> Result<String> {
         self.runtime.execute_mcp_prompt(ctx, prompt_name, arguments)
+    }
+
+    // --- agent-tools surface (Go app.go CurrentAgentTools/ToolsetStatuses/
+    // RestartToolset/refreshAgentInfo) — ported surface-only: the Go mocks
+    // are no-ops and no `pkg/app` test exercises them.
+
+    /// Go `CurrentAgentTools`: the tools available to the current agent.
+    /// DEVIATION (ledger): the trait method is async — bridged with
+    /// [`App::block_on`] (same constraint as the store assertions).
+    pub fn current_agent_tools(&self, ctx: &Context) -> Result<Vec<Tool>> {
+        Self::block_on(self.runtime.current_agent_tools(ctx))
+    }
+
+    /// Go `CurrentAgentToolsetStatuses`: lifecycle status for each toolset
+    /// of the active agent.
+    pub fn current_agent_toolset_statuses(&self) -> Vec<ToolsetStatus> {
+        self.runtime.current_agent_toolset_statuses()
+    }
+
+    /// Go `RestartToolset`: supervisor-driven restart of the named toolset.
+    /// DEVIATION: async trait method — bridged with [`App::block_on`].
+    pub fn restart_toolset(&self, ctx: &Context, name: &str) -> Result<()> {
+        Self::block_on(self.runtime.restart_toolset(ctx, name))
+    }
+
+    /// Go `refreshAgentInfo`: pushes fresh agent and team info through the
+    /// events channel without re-running the heavier startup steps (tool
+    /// discovery, token usage). Go's callers (`CycleAgentThinkingLevel`/
+    /// `SetAgentThinkingLevel`) are blocked on PENDING #2 — the surface is
+    /// ported ahead of them.
+    pub fn refresh_agent_info(&self, ctx: &Context) {
+        let runtime = Arc::clone(&self.runtime);
+        let emit_ctx = ctx.clone();
+        self.pump_to_events(ctx, move |sink| {
+            runtime.emit_agent_info(&emit_ctx, &sink);
+        });
+    }
+
+    /// Go `UpdateSessionTitle`: persists a manual title and emits the
+    /// versioned title event. DEVIATIONS (ledger):
+    /// - Go's `a.session == nil` guard ("no active session") has no target —
+    ///   the session field is non-nullable (same deviation as
+    ///   `TestApp_NewSession_WithNilSession`).
+    /// - Go's in-flight title-job cancel branch (`titleJobs` map) belongs to
+    ///   the title flow (PENDING #3) — the map does not exist here, so there
+    ///   is nothing to cancel; the persist-before-cancel ordering comment is
+    ///   kept for when the flow lands.
+    pub fn update_session_title(&self, ctx: &Context, title: &str) -> anyhow::Result<()> {
+        let sess = self.session();
+        // Go: persist BEFORE cancelling any in-flight job so a failed save
+        // never strands a running initial title spinner without a
+        // completion event (the cancel branch itself is PENDING #3).
+        Self::block_on(self.runtime.update_session_title(ctx, &sess, title))
+            .map_err(|err| anyhow::anyhow!("failed to update session title: {err}"))?;
+        let (st, session_id) = {
+            let sess = sess.read().expect("session lock poisoned");
+            (sess.title_state(), sess.id.clone())
+        };
+        // Go: runtime.SessionTitleVersioned(sess.ID, st.Title, st.Version, st.Source).
+        // The event carries no agent context in Go; root-scope it here.
+        self.send_event(
+            ctx,
+            Event::SessionTitle {
+                ctx: AgentContext::new(""),
+                session_id,
+                title: st.title,
+                version: st.version,
+                source: st.source.as_str().to_string(),
+            },
+        );
+        Ok(())
     }
 
     // --- queue surface (Go app.go Steer/FollowUp/*Message/prepareQueuedMessage)
@@ -1682,6 +1763,18 @@ impl App {
     /// The App's session (Go `a.session`).
     pub fn session(&self) -> SharedSession {
         Arc::clone(&self.session.read().expect("session lock poisoned"))
+    }
+
+    /// Go `PlainTextTranscript`: the session's plain-text transcript.
+    pub fn plain_text_transcript(&self) -> String {
+        crate::transcript::plain_text_shared(&self.session())
+    }
+
+    /// Go `SessionStore`: the session store for browsing/loading sessions.
+    /// DEVIATION (ledger): Go returns nil when no store is configured; the
+    /// Rust trait's `session_store` always returns one.
+    pub fn session_store(&self) -> Arc<dyn Store> {
+        self.runtime.session_store()
     }
 
     /// Go `WithExitAfterFirstResponse` state.

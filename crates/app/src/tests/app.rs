@@ -7,9 +7,12 @@
 //! `TestApp_NewSession_PreservesPriorSafetyPolicy`,
 //! `TestApp_UndoLastSnapshot*`,
 //! `TestApp_SnapshotsEnabled_DoesNotRequireSession`),
-//! `app_working_dir_test.go`'s `TestApp_NewSession_PreservesSessionOptions`
+//! `app_working_dir_test.go`'s `TestApp_NewSession_PreservesSessionOptions`,
+//! `TestApp_UpdateSessionTitle` (1/3 subtests — the nil-session subtest is
+//! skipped, the title-job subtest is PENDING #3)
 //! plus edge cases (the NewSession re-emit wiring, the `RunBangCommand`
-//! smoke test) and
+//! smoke test, the agent-tools/transcript/session-store delegation smokes)
+//! and
 //! `session_lifecycle_test.go`'s `TestAppRunKeepsWorkScopedToOriginalSession`
 //! + `TestAppRunDropsCanceledWorkWaitingForStreamGuard`.
 //!
@@ -41,6 +44,7 @@ use ruagent_hooks::config::Config;
 use ruagent_runtime::runtime::event::{AgentContext, Usage};
 use ruagent_runtime::runtime::message_queue::with_recall;
 use ruagent_runtime::runtime::{ElicitationAction, Event, Runtime};
+use ruagent_runtime::session::store::{InMemorySessionStore, Store};
 use ruagent_runtime::session::{Message, SafetyPolicy, Session};
 use tokio_util::sync::CancellationToken;
 
@@ -965,5 +969,132 @@ fn run_bang_command_empty_command() {
         found,
         "the empty-command error event must arrive on the bus"
     );
+    ctx.cancel.cancel();
+}
+
+/// Port of Go `TestApp_UpdateSessionTitle`'s "updates title in session"
+/// subtest (app_test.go:516). The other two subtests do not port:
+/// "returns error when no session" builds an App with `session: nil`
+/// (non-nullable session field — DEVIATIONS, same as
+/// `TestApp_NewSession_WithNilSession`); "supersedes in-flight auto title
+/// generation" needs `startTitleJob` (title flow, PENDING #3).
+///
+/// Edge additions beyond the Go assertions: the versioned event carries the
+/// session ID, the bumped title version, and the manual source.
+#[test]
+fn app_update_session_title() {
+    let ctx = Context::background();
+    let sess = test_session();
+    let app = App::new(
+        &ctx,
+        Arc::new(MockRuntime::new()),
+        Arc::clone(&sess),
+        Vec::<Opt>::new(),
+    );
+
+    // Go: err := app.UpdateSessionTitle(ctx, "New Title")
+    app.update_session_title(&ctx, "New Title")
+        .expect("the title update must succeed");
+
+    // Go: assert.Equal(t, "New Title", sess.Title)
+    assert_eq!(
+        sess.read().expect("session lock poisoned").title_snapshot(),
+        "New Title"
+    );
+
+    // Go: event := <-events; titleEvent, ok := event.(*runtime.SessionTitleEvent)
+    // Go: assert.Equal(t, "New Title", titleEvent.Title)
+    let mut title_event = None;
+    let deadline = Instant::now() + TWO_SECONDS;
+    while title_event.is_none() && Instant::now() < deadline {
+        let Some(stamped) = app.bus_recv(Duration::from_millis(100)) else {
+            continue;
+        };
+        if let Event::SessionTitle {
+            title,
+            session_id,
+            version,
+            source,
+            ..
+        } = stamped.event
+        {
+            title_event = Some((title, session_id, version, source));
+        }
+    }
+    let (title, session_id, version, source) =
+        title_event.expect("the SessionTitle event must be emitted");
+    assert_eq!(title, "New Title");
+    // Edge: SessionTitleVersioned carries the session ID + versioned state.
+    assert_eq!(
+        session_id,
+        sess.read().expect("session lock poisoned").id,
+        "the event must carry the session ID"
+    );
+    assert_eq!(version, 1, "SetTitle bumps the title version");
+    assert_eq!(source, "manual", "a manual title carries the manual source");
+
+    ctx.cancel.cancel();
+}
+
+/// Edge-case smoke test (NOT a Go port — the Go mocks are no-ops and no
+/// `pkg/app` test exercises these surfaces): the agent-tools delegates
+/// forward to the runtime and pass its results through.
+#[test]
+fn agent_tool_surfaces_delegate() {
+    let ctx = Context::background();
+    let app = new_app(&ctx);
+
+    // Go: app.SwitchAgent("worker") → runtime.SetCurrentAgent(a.ctx(), "worker")
+    app.switch_agent("worker").expect("the mock accepts the switch");
+    // Go: app.CurrentAgentTools(ctx)
+    let tools = app
+        .current_agent_tools(&ctx)
+        .expect("the mock returns no tools");
+    assert!(tools.is_empty(), "the mock runtime has no tools");
+    // Go: app.CurrentAgentToolsetStatuses()
+    assert!(
+        app.current_agent_toolset_statuses().is_empty(),
+        "the trait default reports no toolset statuses"
+    );
+    // Go: app.RestartToolset(ctx, "shell")
+    app.restart_toolset(&ctx, "shell")
+        .expect("the mock accepts the restart");
+    // Go: app.refreshAgentInfo(ctx) — no-op emit; just must not panic.
+    app.refresh_agent_info(&ctx);
+
+    ctx.cancel.cancel();
+}
+
+/// Edge-case smoke test (NOT a Go port): `PlainTextTranscript` renders the
+/// session's messages and `SessionStore` hands out the runtime's store.
+#[test]
+fn plain_text_transcript_and_session_store() {
+    let ctx = Context::background();
+    let sess = test_session();
+    sess.write()
+        .expect("session lock poisoned")
+        .add_message(Message::user("hello transcript"));
+    let store: Arc<dyn Store> = Arc::new(InMemorySessionStore::new());
+    let app = App::new(
+        &ctx,
+        Arc::new(MockRuntime::new().with_store(Arc::clone(&store))),
+        Arc::clone(&sess),
+        Vec::<Opt>::new(),
+    );
+
+    // Go: transcript.PlainText(a.session)
+    let transcript = app.plain_text_transcript();
+    assert!(
+        transcript.contains("hello transcript"),
+        "the transcript must carry the user message (got {transcript:?})"
+    );
+    assert!(transcript.contains("## User"), "the transcript renders the role");
+
+    // Go: a.runtime.SessionStore()
+    assert!(
+        Arc::ptr_eq(&app.session_store(), &store),
+        "the App must hand out the runtime's store"
+    );
+
     ctx.cancel.cancel();
 }

@@ -455,11 +455,15 @@ impl Runtime for MockRuntime {
     async fn update_session_title(
         &self,
         _ctx: &Context,
-        _sess: &SharedSession,
-        _title: &str,
+        sess: &SharedSession,
+        title: &str,
     ) -> Result<()> {
-        // Go's mock applies `sess.SetTitle(title)`; the title-flow slice
-        // will assert through the session, so keep the mock inert.
+        // Go's mock: `sess.SetTitle(title)` — the manual-title path is
+        // asserted through the session (title + manual source + version
+        // bump).
+        sess.write()
+            .expect("session lock poisoned")
+            .set_title(title);
         Ok(())
     }
 }
