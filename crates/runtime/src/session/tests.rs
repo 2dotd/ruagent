@@ -1,6 +1,7 @@
 //! Ports of `pkg/session/{session,truncate,add_message_tool_result_cap,
-//! get_messages_tool_truncation,last_message_content}_test.go` plus the
-//! option tests of `session_options_test.go`.
+//! get_messages_tool_result_cap,get_messages_tool_truncation,
+//! last_message_content,handoff}_test.go` plus the option tests of
+//! `session_options_test.go`.
 
 use super::*;
 use crate::agent::Agent;
@@ -1174,6 +1175,133 @@ fn truncate_middle_out_compact_fallback() {
     assert!(got.contains("...") && got.starts_with("abcdefgh") && got.ends_with("abcdefgh"));
 }
 
+// Ports of `pkg/session/get_messages_tool_result_cap_test.go` (2 `func Test`s).
+
+// Go `reloadedToolExchangeItems` (get_messages_tool_result_cap_test.go:21):
+// builds a history that never passed through AddMessage — like a session
+// reconstructed from persistence (the generic API/SQLite path stores
+// messages directly) — ending in a tool result with the given payloads. The
+// assistant tool_use matches the result so sanitize_tool_calls retains it.
+fn reloaded_tool_exchange_items(
+    tool_call_id: &str,
+    content: &str,
+    multi_content: Vec<MessagePart>,
+) -> Vec<Item> {
+    vec![
+        Item::message(Message::user(format!("run {tool_call_id}"))),
+        Item::message(Message::agent(
+            "test-agent",
+            ChatMessage {
+                role: MessageRole::Assistant,
+                tool_calls: vec![ToolCall::function(
+                    tool_call_id,
+                    "test_tool",
+                    format!("{{\"input\":\"{tool_call_id}\"}}"),
+                )],
+                ..Default::default()
+            },
+        )),
+        Item::message(Message::agent(
+            "test-agent",
+            ChatMessage {
+                role: MessageRole::Tool,
+                tool_call_id: tool_call_id.into(),
+                content: content.into(),
+                multi_content,
+                ..Default::default()
+            },
+        )),
+    ]
+}
+
+// Go `toolResultMessage` (get_messages_tool_result_cap_test.go:45).
+fn tool_result_message(messages: &[ChatMessage], tool_call_id: &str) -> ChatMessage {
+    messages
+        .iter()
+        .find(|m| m.role == MessageRole::Tool && m.tool_call_id == tool_call_id)
+        .cloned()
+        .unwrap_or_else(|| panic!("tool result not found: tool_call_id={tool_call_id}"))
+}
+
+// Go TestGetMessagesMaxToolResultTokensCapsReloadedResult
+// (get_messages_tool_result_cap_test.go:63): pins the read-time backstop — a
+// tool result that entered the history without add_message (e.g. persisted by
+// the API/SQLite path and reloaded) must still reach the provider bounded —
+// Content, its duplicate text part, and inline-text documents alike — while
+// the stored history stays untouched.
+#[test]
+fn get_messages_max_tool_result_tokens_caps_reloaded_result() {
+    let oversized = "x".repeat(100_000);
+    let doc_text = "€".repeat(50_000);
+    let multi_content = vec![
+        text_part(&oversized),
+        document_part("big.md", "text/markdown", doc_text.clone(), Vec::new()),
+    ];
+
+    let s = Session::new()
+        .with_messages(reloaded_tool_exchange_items(
+            "tc",
+            &oversized,
+            multi_content,
+        ))
+        .with_max_tool_result_tokens(100);
+
+    let a = Agent::new("test-agent", "test instruction");
+    let messages = s.get_messages(&a);
+
+    let got = tool_result_message(&messages, "tc");
+    assert!(got.content.contains(TOOL_RESULT_TRUNCATION_MARKER));
+    assert!(
+        tool_result_text_tokens(&got) <= 100,
+        "aggregate must never exceed the per-result cap"
+    );
+    assert_eq!(got.multi_content.len(), 2);
+    assert_eq!(
+        got.multi_content[0].text, got.content,
+        "duplicate text part must stay in sync with Content"
+    );
+    let doc = got.multi_content[1].document.as_ref().unwrap();
+    assert_eq!(doc.name, "big.md", "document metadata must be preserved");
+    assert!(doc.source.inline_text.len() < doc_text.len());
+    // String guarantees valid UTF-8 (Go: utf8.ValidString).
+    assert_eq!(
+        doc.size as usize,
+        doc.source.inline_text.len(),
+        "size must track the kept text"
+    );
+
+    // Reading must not rewrite history: the stored message keeps the
+    // unbounded payloads.
+    let stored = stored_tool_message(&s, "tc");
+    assert_eq!(stored.content, oversized);
+    assert_eq!(stored.multi_content.len(), 2);
+    assert_eq!(stored.multi_content[0].text, oversized);
+    assert_eq!(
+        stored.multi_content[1]
+            .document
+            .as_ref()
+            .unwrap()
+            .source
+            .inline_text,
+        doc_text
+    );
+}
+
+// Go TestGetMessagesMaxToolResultTokensDefaultPreservesReloadedResult
+// (get_messages_tool_result_cap_test.go:100).
+#[test]
+fn get_messages_max_tool_result_tokens_default_preserves_reloaded_result() {
+    let oversized = "x".repeat(100_000);
+
+    let s =
+        Session::new().with_messages(reloaded_tool_exchange_items("tc", &oversized, Vec::new()));
+
+    let a = Agent::new("test-agent", "test instruction");
+    let messages = s.get_messages(&a);
+
+    assert_eq!(tool_result_message(&messages, "tc").content, oversized);
+}
+
 #[test]
 fn last_message_content_cases() {
     let s = Session::new();
@@ -2227,4 +2355,29 @@ fn clone_deep_copies_error_item() {
         "boom",
         "Error must be deep-copied"
     );
+}
+
+// Ports of `pkg/session/handoff_test.go` (1 `func Test`).
+
+// Go `TestAgentHandoffsOptInAndClone` (handoff_test.go:9). The derived
+// Clone over Session's owned fields copies `allow_agent_handoffs` /
+// `handoff_agent` like Go's field-by-field Clone (branch.go:120-121), and
+// the clone's later handoff leaves the fork's selection untouched.
+#[test]
+fn agent_handoffs_opt_in_and_clone() {
+    let mut pinned = Session::new().with_agent_name("root");
+    assert!(!pinned.allows_agent_handoffs());
+    assert!(!pinned.try_agent_handoff("other"));
+
+    let mut fork = Session::new().with_agent_name("root").with_agent_handoffs();
+    assert!(fork.allows_agent_handoffs());
+    assert!(!fork.try_agent_handoff(""));
+    assert!(fork.try_agent_handoff("other"));
+    assert_eq!(fork.agent_name, "root");
+
+    let mut clone = fork.clone();
+    assert!(clone.allows_agent_handoffs());
+    assert_eq!(clone.handoff_agent(), "other");
+    assert!(clone.try_agent_handoff("third"));
+    assert_eq!(fork.handoff_agent(), "other");
 }

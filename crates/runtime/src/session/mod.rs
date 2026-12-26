@@ -317,6 +317,14 @@ pub struct Session {
     pub excluded_tools: Vec<String>,
     #[serde(skip)]
     pub agent_name: String,
+    /// Go `allowAgentHandoffs` (session.go:491, unexported): skill forks
+    /// route handoffs locally without changing their immutable initial pin.
+    #[serde(skip)]
+    pub allow_agent_handoffs: bool,
+    /// Go `handoffAgent` (session.go:492, unexported): the session-local
+    /// agent selected by an intentional handoff.
+    #[serde(skip)]
+    pub handoff_agent: String,
     #[serde(skip)]
     pub parent_id: String,
     #[serde(skip)]
@@ -376,6 +384,8 @@ impl Session {
             attached_files: Vec::new(),
             excluded_tools: Vec::new(),
             agent_name: String::new(),
+            allow_agent_handoffs: false,
+            handoff_agent: String::new(),
             parent_id: String::new(),
             delegation_lineage: Vec::new(),
             disable_structured_output: false,
@@ -476,6 +486,42 @@ impl Session {
     pub fn with_origin(mut self, o: impl Into<String>) -> Self {
         self.origin = o.into();
         self
+    }
+    /// Go `WithAgentName` (session.go:1970-1978): pins this session to a
+    /// specific agent. When set, RunStream resolves the agent from the
+    /// session rather than the shared runtime state — required for
+    /// concurrent background agent tasks.
+    pub fn with_agent_name(mut self, name: impl Into<String>) -> Self {
+        self.agent_name = name.into();
+        self
+    }
+    /// Go `WithAgentHandoffs` (session.go:1836-1839): permits in-session
+    /// routing for an otherwise pinned skill fork.
+    pub fn with_agent_handoffs(mut self) -> Self {
+        self.allow_agent_handoffs = true;
+        self
+    }
+
+    /// Go `AllowsAgentHandoffs` (session.go:1841-1846): distinguishes
+    /// routing-enabled forks from hard-pinned background tasks.
+    pub fn allows_agent_handoffs(&self) -> bool {
+        self.allow_agent_handoffs
+    }
+
+    /// Go `HandoffAgent` (session.go:1848-1853): the session-local agent
+    /// selected by an intentional handoff.
+    pub fn handoff_agent(&self) -> &str {
+        &self.handoff_agent
+    }
+
+    /// Go `TryAgentHandoff` (session.go:1855-1864): changes only opted-in
+    /// session routing, never the initial pin.
+    pub fn try_agent_handoff(&mut self, name: &str) -> bool {
+        if !self.allow_agent_handoffs || name.is_empty() {
+            return false;
+        }
+        self.handoff_agent = name.into();
+        true
     }
 
     pub fn shared(self) -> SharedSession {
