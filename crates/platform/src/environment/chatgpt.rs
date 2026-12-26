@@ -1,8 +1,8 @@
 //! Port of `pkg/environment/chatgpt.go` (context flags + login provider).
 //!
-//! The token itself comes from ru-model's `pkg/model/provider/chatgpt` port;
-//! until that lands the default source reports "not logged in" and callers
-//! inject a real [`ChatGPTTokenSource`].
+//! The default token source reads the stored ChatGPT login from
+//! `crate::chatgpt` (Go `chatgpt.AccessToken`); tests inject their own
+//! [`ChatGPTTokenSource`] via [`ChatGPTLoginProvider::with_source`].
 
 use std::sync::Arc;
 
@@ -44,12 +44,13 @@ pub trait ChatGPTTokenSource: Send + Sync {
     async fn access_token(&self, ctx: &Context) -> Option<String>;
 }
 
-struct NotLoggedIn;
+/// Go `chatgpt.AccessToken`: the stored login, refreshed near expiry.
+struct StoreTokenSource;
 
 #[async_trait]
-impl ChatGPTTokenSource for NotLoggedIn {
-    async fn access_token(&self, _: &Context) -> Option<String> {
-        None
+impl ChatGPTTokenSource for StoreTokenSource {
+    async fn access_token(&self, ctx: &Context) -> Option<String> {
+        crate::chatgpt::access_token(ctx).await.ok()
     }
 }
 
@@ -62,7 +63,7 @@ pub struct ChatGPTLoginProvider {
 impl Default for ChatGPTLoginProvider {
     fn default() -> Self {
         ChatGPTLoginProvider {
-            source: Arc::new(NotLoggedIn),
+            source: Arc::new(StoreTokenSource),
         }
     }
 }

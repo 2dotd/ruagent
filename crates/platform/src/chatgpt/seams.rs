@@ -30,8 +30,8 @@ fn cell<T>(init: &'static OnceLock<RwLock<T>>, value: T) -> &'static RwLock<T> {
 
 /// Generic seam setter: installs `value`, returns a closure that restores
 /// the previous value exactly once (idempotent, like Go's `restore func()`).
-/// Test-only: the lib target must stay dead-code clean.
-#[cfg(test)]
+/// Used by the test-only credential path seam; kept compiled in all targets
+/// so cross-crate test builds (e.g. `cmd/root/doctor`) can reach it.
 fn install<T: Send + Sync + 'static>(
     lock: &'static RwLock<T>,
     value: T,
@@ -107,7 +107,11 @@ fn path_override_lock() -> &'static RwLock<Option<PathBuf>> {
 /// under `cargo test` behave as "not signed in" so the developer's real
 /// login is never read, refreshed over the network, or overwritten by tests
 /// (Go's `testing.Testing()` guard; see `store::credentials_path`).
-#[cfg(test)]
+///
+/// Go panics when called outside `go test`; Rust has no equivalent runtime
+/// check, so this stays exported (crates outside `chatgpt` need it from
+/// their own test builds, e.g. `cmd/root/doctor`) and is documented
+/// test-only.
 pub fn set_credentials_path_for_tests(path: impl Into<PathBuf>) -> Box<dyn Fn() + Send + Sync> {
     install(path_override_lock(), Some(path.into()))
 }

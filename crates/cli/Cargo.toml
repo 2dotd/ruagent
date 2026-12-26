@@ -36,6 +36,7 @@ axum = "0.8"
 # runregistry::Record.started_at is a time OffsetDateTime (matches
 # ruagent-support's time features).
 time = { version = "0.3", features = ["serde-human-readable"] }
+ruagent-platform.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
@@ -65,6 +66,4 @@ assert_cmd = "2"
 predicates = "3"
 wiremock = "0.6"
 # run_config_propagation_test: async ToolSet/ToolHandler stubs and a static
-# env provider for the loader fixture.
-async-trait.workspace = true
-ruagent-platform.workspace = true
+# env provider for the loader fixture (ruagent-platform is a normal dep).

@@ -37,6 +37,9 @@ pub use store::{
     load_snapshot, load_snapshot_with_fingerprint, logged_in, logout, logout_context,
     logout_if_matches_context, Credentials, CredentialsFingerprint,
 };
+/// Go `chatgpt.SetCredentialsPathForTests`: public test seam for the
+/// credentials store location (used by `cmd/root/doctor` tests).
+pub use seams::set_credentials_path_for_tests;
 pub use token::access_token;
 
 /// Go `chatgpt.ProviderName`: the built-in model provider name backed by
