@@ -5,7 +5,9 @@
 //! `pkg/server/session_manager_test.go` / `session_models_test.go`, and the
 //! `TestApplyAgentSwitchCommands_*` tests of the same file. Additive
 //! `apply_run_model_override` cases (Go has no direct test) cover the
-//! RunSession model-switch contract.
+//! RunSession model-switch contract, and `TestSendStreamEvent_
+//! CancellationUnblocks` (session_manager_test.go:238) covers the stream
+//! plumbing RunSession's forwarding loop consumes.
 //!
 //! Test-harness deviations (docs/port/server.md §5):
 //! - Go's `require.ErrorIs(err, ErrSentinel)` becomes
@@ -27,6 +29,7 @@ use ruagent_configload::config::{RunConfig, RuntimeConfig, Sources};
 use ruagent_core::chat::{Message as ChatMessage, MessageRole};
 use ruagent_core::tools::Tool;
 use ruagent_core::{Context, Error, Result};
+use ruagent_runtime::runtime::event::AgentContext;
 use ruagent_runtime::runtime::{
     CurrentAgentInfo, ElicitationAction, Event, EventSink, ResumeRequest, Runtime,
 };
@@ -38,10 +41,10 @@ use crate::api::Message as ApiMessage;
 use crate::seams::{CommandMatch, CommandResolver, ServerRuntime};
 
 use super::{
-    abs_path, apply_run_model_override, apply_stored_overrides, is_session_error,
-    new_session_manager, user_message_ordinal_to_item_index, with_command_resolver,
-    with_session_working_dir_root, ActiveRuntimes, SessionError, SessionManager,
-    SessionManagerOpt,
+    abs_path, apply_run_model_override, apply_stored_overrides, event_stream, is_session_error,
+    new_session_manager, send_stream_event, user_message_ordinal_to_item_index,
+    with_command_resolver, with_session_working_dir_root, ActiveRuntimes, SessionError,
+    SessionManager, SessionManagerOpt,
 };
 
 // ---------------------------------------------------------------------------
@@ -1854,4 +1857,47 @@ async fn apply_run_model_override_runtime_error_leaves_session_untouched() {
     assert_eq!(err.to_string(), "model not in config anymore");
     assert!(sess.read().unwrap().agent_model_override("root").is_none());
     assert!(fake.overrides().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// sendStreamEvent tests — Go TestSendStreamEvent_CancellationUnblocks
+// (session_manager_test.go:238).
+// ---------------------------------------------------------------------------
+
+// A send parked on an unattended stream must give up (false) promptly when
+// the ctx is cancelled. Go runs this under synctest with a 2s `t.Fatal`
+// guard around the goroutine's result; the Rust port keeps the same
+// wall-clock guard around the spawned send. Go's event is
+// `runtime.SessionTitle("session", "title")` (a constructor helper not
+// landed in ruagent); the variant fields are filled directly — version 0
+// and empty source are the helper's zero values.
+#[tokio::test]
+async fn send_stream_event_cancellation_unblocks() {
+    let ctx = Context::background();
+    let cancel = ctx.cancel.clone();
+    // The receive half is held but never drains: the send can only park on
+    // the rendezvous permit, exactly like Go's unattended unbuffered chan.
+    let (send, _recv) = event_stream();
+
+    let handle = tokio::spawn(async move {
+        send_stream_event(
+            &ctx,
+            &send,
+            Event::SessionTitle {
+                ctx: AgentContext::new("root"),
+                session_id: "session".to_string(),
+                title: "title".to_string(),
+                version: 0,
+                source: String::new(),
+            },
+        )
+        .await
+    });
+    cancel.cancel();
+
+    let sent = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("event send did not stop after cancellation")
+        .expect("send task panicked");
+    assert!(!sent);
 }

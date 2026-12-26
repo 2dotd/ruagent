@@ -41,6 +41,7 @@ use ruagent_runtime::sessiontitle::Generator;
 use ruagent_runtime::team::Team;
 use ruagent_support::paths;
 use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -1831,6 +1832,106 @@ pub(crate) fn apply_stored_overrides(
                 "Failed to apply stored model override"
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RunSession event plumbing: Go builds both channel pairs inline in
+// runSession (session_manager.go:1409, 1414); Rust keeps them as small
+// named halves so the forwarding loop and the HTTP consumer can move them
+// into separate tasks.
+// ---------------------------------------------------------------------------
+
+/// Go `streamChan := make(chan runtime.Event)` (session_manager.go:1409):
+/// the send half of the session event channel RunSession forwards into and
+/// returns to the caller.
+///
+/// Deviation (docs/port/server.md §5): Go's channel is unbuffered — a send
+/// completes only when a receiver actually receives. tokio mpsc has no
+/// unbuffered mode, so a capacity-1 buffer is paired with a 0-permit
+/// semaphore as a rendezvous: the receiver grants a permit right before
+/// each recv and the sender acquires one before sending, so at most one
+/// event is in flight and a send blocks until the receiver is ready.
+/// Holding the permit guarantees the buffer slot is free, so the `send`
+/// itself never suspends; the capacity-1 tokio buffer also avoids the
+/// drop-mid-send leak futures' mpsc(0) exhibited (proven in slice-2 recon).
+pub(crate) struct StreamSend {
+    tx: mpsc::Sender<Event>,
+    permits: Arc<Semaphore>,
+}
+
+/// Go `streamChan`'s receive half — what RunSession returns to the HTTP/SSE
+/// handler.
+pub(crate) struct StreamRecv {
+    rx: mpsc::Receiver<Event>,
+    permits: Arc<Semaphore>,
+}
+
+/// Builds the `streamChan` pair (channel + rendezvous permits). Go creates
+/// both halves inline with `make`; this is the single construction point.
+#[allow(dead_code)] // consumed by RunSession (slice 2e)
+pub(crate) fn event_stream() -> (StreamSend, StreamRecv) {
+    let (tx, rx) = mpsc::channel(1);
+    let permits = Arc::new(Semaphore::new(0));
+    (
+        StreamSend {
+            tx,
+            permits: Arc::clone(&permits),
+        },
+        StreamRecv { rx, permits },
+    )
+}
+
+impl StreamRecv {
+    /// Go's `<-streamChan` / `for range streamChan` in the SSE handlers:
+    /// grants the next rendezvous permit, then waits for the forwarded
+    /// event. `None` once the send half is dropped (RunSession teardown
+    /// drops `tx` last). `&mut self`: mpsc's `Receiver::recv` consumes the
+    /// slot — Go's `chan` needs no such mutation, which is the only
+    /// surface difference (docs/port/server.md §5).
+    #[allow(dead_code)] // consumed by RunSession (slice 2e)
+    pub(crate) async fn recv(&mut self) -> Option<Event> {
+        self.permits.add_permits(1);
+        self.rx.recv().await
+    }
+}
+
+/// Go `titleEvents := make(chan runtime.Event, 2)` (session_manager.go:
+/// 1414): the buffered side channel carrying SessionTitle events from the
+/// title job to the forwarding loop, so title updates never queue behind
+/// the main event stream. Capacity 2 matches Go exactly — a plain buffered
+/// mpsc is the faithful shape (no rendezvous: Go's sends here never
+/// block).
+#[allow(dead_code)] // consumed by the title job (slice 2d-4)
+pub(crate) fn title_event_channel() -> (mpsc::Sender<Event>, mpsc::Receiver<Event>) {
+    mpsc::channel(2)
+}
+
+/// Go `sendStreamEvent` (session_manager.go:1499): forwards one event into
+/// the session stream, giving up (`false`) when the ctx completes first.
+/// Go's `select { case events <- event; case <-ctx.Done() }` maps to a
+/// select over the rendezvous permit and `ctx.cancel.cancelled()`; once a
+/// permit is held the send never suspends (the buffer slot is guaranteed
+/// free), so the permit wait is the only blocking point — exactly Go's
+/// "block until a receiver arrives".
+///
+/// Also returns `false` when the receive half is gone: Go would block
+/// there forever (no receiver), but RunSession's contract cancels the
+/// stream ctx at teardown, so `false` is the closest reachable outcome.
+#[allow(dead_code)] // consumed by RunSession (slice 2e)
+pub(crate) async fn send_stream_event(ctx: &Context, stream: &StreamSend, event: Event) -> bool {
+    tokio::select! {
+        _ = ctx.cancel.cancelled() => false,
+        acquired = stream.permits.acquire() => match acquired {
+            Ok(permit) => {
+                // Hold the permit across the send: dropping it earlier
+                // would let a second sender share the single buffer slot.
+                let _hold = permit;
+                stream.tx.send(event).await.is_ok()
+            }
+            // Semaphore closed: teardown dropped every receiver-side grant.
+            Err(_) => false,
+        },
     }
 }
 
