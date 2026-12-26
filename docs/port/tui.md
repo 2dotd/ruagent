@@ -60,7 +60,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/streamcontent` | `tui::streamcontent` (`Identity`/`Tracker`/`Streams`) |
 | `pkg/tui/image` (partial) | `tui::image` (`Inline` + `RenderMarkers`/`cellSize`/`rowsFor`/FNV marker registry/`SetRenderingEnabled`; PNG loading and the terminal writer land with the image wave) |
 | `pkg/tui/messages` | `tui::messages` (`mod.rs` = re-export seam; `session.rs` = `Attachment` from `session.go:10-29` — Step 2 in `qw-a2`; the rest of the Go package (`SendMsg`, session-lifecycle messages, `edit.go`, `input.go`, …) is owned by `glm-c1` per app.md PENDING #6) |
-| `pkg/tui/components/tool` (increment 2, in progress) | `tui::components::tool` (`mod.rs` = `factory.go`, `api.rs` = `api/apitool.go`, `defaulttool.rs` = `defaulttool/render.go`, `inline_images.rs` = `inline_images.go`; batch A landed: `handoff.rs`, `codemode.rs`, `readfile.rs`, `writefile.rs`, `directorytree.rs`, `listdirectory.rs`; batch B landed: `searchfilescontent.rs`, `plantool.rs`, `transfertask.rs`, `readmultiplefiles.rs`, `todotool.rs` (component.go only — sidebar defers to the chat wave); remaining: shell, editfile + the `defaults` bundle) |
+| `pkg/tui/components/tool` (increment 2, in progress) | `tui::components::tool` (`mod.rs` = `factory.go`, `api.rs` = `api/apitool.go`, `defaulttool.rs` = `defaulttool/render.go`, `inline_images.rs` = `inline_images.go`; batch A landed: `handoff.rs`, `codemode.rs`, `readfile.rs`, `writefile.rs`, `directorytree.rs`, `listdirectory.rs`; batch B landed: `searchfilescontent.rs`, `plantool.rs`, `transfertask.rs`, `readmultiplefiles.rs`, `todotool.rs` (component.go only — sidebar defers to the chat wave); batch C landed: `shell/` (`mod.rs` = `shell.go`, `preview.rs` = `preview.go` + an `x/ansi` `hardwrap` copy); remaining: editfile + the `defaults` bundle) |
 | `github.com/docker/go-units` (`HumanSize`) | `tui::human_size` (decimal base-1000 sizes; every consumer — tool/api, dialog/file_picker, editor — lives in `crates/tui`) |
 
 ## Patterns and mapping
@@ -335,6 +335,36 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     and the live `session::Session`, neither of which exists in the Rust
     tree yet. `todotool.rs` ports `component.go` only (the `NoArgs`
     header view); the sidebar lands with the chat wave.
+45. **Shell preview highlighting uses syntect, not chroma lexers**: Go's
+    `preview.go` tokenizes with `lexers.Get(language)` (chroma). The Rust
+    tree ports no chroma lexers; `markdown/codeblock.rs` established the
+    tree-wide precedent — syntect (Sublime syntaxes) plus a
+    scope→chroma-token mapping. `shell/preview.rs` duplicates that mapping
+    table and `chroma_to_lipgloss` (markdown/ is outside this wave's file
+    scope); every interpreter language (python, javascript, bash, ruby,
+    perl) resolves in syntect's default set. Go's
+    `lipgloss.NewStyle().TabWidth(-1)` has no Rust counterpart — token
+    styling goes through `markdown::build_ansi_style` (prefix/suffix wrap
+    preserves tabs) and `command_preview` expands tabs afterwards, as Go
+    does. Caveat: lipgloss renders underlined text unstyled (the NUL-marker
+    extraction), so chroma entries with underline render color-only —
+    chroma themes rarely set it. The preview regexes spell Go's ASCII-only
+    `\w` as explicit `[0-9A-Za-z_]` classes.
+46. **`hardwrap` is a local copy in `shell/preview.rs`**: Go's
+    `commandPreview` calls `x/ansi`'s `ansi.Hardwrap`. The tree's only
+    port is `crates/leantui/src/shims/ansi.rs` (itself a port of
+    `x/ansi@v0.12.0` `wrap.go`, with the VT-parser state machine replaced
+    by an escape scanner); `tui` cannot depend on `leantui`, so the shell
+    module carries its own copy under the same deviation.
+47. **The shell theme-refresh test drives the theme directly**: Go's
+    `theme_refresh_test.go` sends `messages.ThemeChangedMsg{}`; the
+    tree's `messages` module has no such message and `Base` handles no
+    theme-change message — instead the themed spinner
+    (`Spinner::new_themed`) re-renders its styled frames inside `view()`
+    when the palette changes. The Rust test applies the themes directly
+    and re-renders; it holds `styles::test_lock()` and restores the
+    ambient theme from a Drop guard (Go's `t.Cleanup`), so a failed
+    assertion cannot leak the light theme into later tests.
 
 ## Verification against Go
 
@@ -733,6 +763,22 @@ tests (its `extract_args`/`format_files_list` helpers are `pub(super)`);
 | TestTransferTaskFallsBackToToolHeaderWhenArgumentsCannotParse | transfertask::test_transfer_task_falls_back_to_tool_header_when_arguments_cannot_parse | P |
 | TestTransferTaskCard_IconWidthIsStable | transfertask::test_transfer_task_card_icon_width_is_stable | P |
 
+### components/tool, increment 2 batch C (`src/components/tool/tests/`, 6 tests)
+
+Go source: `pkg/tui/components/tool/shell` (`preview_test.go`,
+`theme_refresh_test.go`). `shell.go` and `preview.go` carry no other Go
+tests; `shell.go`'s `formatShellOutput` (20-line tail truncation) is
+covered indirectly through `renderShell`'s result path.
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestScriptRange (16 cases) | shell::test_script_range | P (heredoc/inline recognition, source spans, per-language highlighting, boxed-preview round-trip) |
+| TestScriptRangeFallback (8 cases) | shell::test_script_range_fallback | P |
+| TestCommandPreviewFallback | shell::test_command_preview_fallback | P |
+| TestCommandPreviewWrapsANSI | shell::test_command_preview_wraps_ansi | P (CJK width + escape-free wrapped lines) |
+| TestRenderShellScript | shell::test_render_shell_script | P (`EmbeddedSessionState` hide-results path included) |
+| TestShellSpinnerDotsRefreshOnThemeChange | shell::test_shell_spinner_dots_refresh_on_theme_change | P (no `ThemeChangedMsg` in the tree — themes applied directly, RAII restore — Deviation 47) |
+
 ### messages (`src/messages/session.rs`, 2 tests)
 
 Attachment Step-2 edge tests — Go has **no** Attachment tests in
@@ -752,11 +798,17 @@ decoding (keypad/mouse escape sequences → `Key` codes), `tea.Every`,
 
 ## Validation status
 
-- `cargo test -p ruagent-tui`: 464 tests, all passing (a parallel-load
-  run once showed the 2 pre-existing timing-flaky
-  `styles::tests::theme_watcher::{concurrent_runs,run_file_changes}`
-  failures; they pass in isolation and re-runs). Suite breakdown:
-  tool 32, toolcommon 28,
+- `cargo test -p ruagent-tui`: 472 tests, all passing (batch C adds the 6
+  shell tests; 7 consecutive clean runs after them. Earlier parallel-load
+  runs showed the pre-existing timing-flaky
+  `styles::tests::theme_watcher::{concurrent_runs,run_file_changes}` and
+  one `markdown::tests::fences::source_copy_trusted_sgr_display_safety`
+  background mismatch — that test computes its expectation under
+  `styles::test_lock()` but renders outside it, so any theme-mutating
+  test can slip into the gap; the batch-C theme test holds the lock and
+  restores the theme even on panic (Deviation 47). Both pass in isolation
+  and re-runs). Suite breakdown:
+  tool 38, toolcommon 28,
   spinner 6, service 5, animation 37, tea 36, bubbles 12, types 12,
   streamcontent 5, image 3, human_size 1, ansi + lipgloss gap-fill tests
   2; rest as
