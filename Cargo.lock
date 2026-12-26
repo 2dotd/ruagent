@@ -3214,6 +3214,7 @@ dependencies = [
  "ruagent-core",
  "ruagent-hooks",
  "ruagent-model",
+ "ruagent-platform",
  "ruagent-platform-ext",
  "ruagent-runtime",
  "ruagent-server",
