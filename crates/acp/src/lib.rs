@@ -2,5 +2,7 @@
 //! transport layer of `github.com/coder/acp-go-sdk` v0.13.5 (ACP schema
 //! v0.13.5, protocol version 1) it is built on. See docs/port/acp.md.
 
+pub mod message_ids;
+pub mod pathcase;
 pub mod sdk;
 pub mod tool_name;
