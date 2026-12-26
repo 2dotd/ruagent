@@ -8,9 +8,6 @@
 //!   `chat.VisibleAssistantContent`; the cut is ported in
 //!   [`crate::sessiontitle::title_message_text`] (plain string cut, no core
 //!   support needed).
-//! - Go skips recall messages (`chat.Message.Recall`) in
-//!   `TitleConversationMessages`; `ruagent-core`'s chat message has no recall
-//!   field yet, so the filter is deferred with it.
 
 use serde::{Deserialize, Serialize};
 
@@ -399,17 +396,17 @@ impl Session {
         self.title_state()
     }
 
-    /// Go `TitleConversationMessages`: non-implicit user and assistant
-    /// messages stripped to plain visible text (tool outputs, tool calls,
-    /// schemas and reasoning excluded), plus the count of non-empty user
-    /// turns. Recall messages are skipped in Go; deferred with the recall
-    /// field (see module docs).
+    /// Go `TitleConversationMessages`: non-implicit, non-recall user and
+    /// assistant messages stripped to plain visible text (tool outputs, tool
+    /// calls, schemas, reasoning and tool-produced recalls excluded), plus
+    /// the count of non-empty user turns.
     pub fn title_conversation_messages(&self) -> (Vec<ChatMessage>, usize) {
         let mut messages = Vec::new();
         let mut user_turns = 0;
         for item in conversation_items(&self.messages) {
             let Some(m) = item.message.as_ref() else { continue };
-            if m.implicit {
+            // Go: `item.Message.Implicit || item.Message.Message.Recall`.
+            if m.implicit || m.message.recall {
                 continue;
             }
             let role = m.message.role;
@@ -436,6 +433,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::store::SqliteSessionStore;
     use super::super::Message;
     use ruagent_core::chat::MessagePartType;
     use ruagent_core::tools::ToolCall;
@@ -701,5 +699,29 @@ mod tests {
         child.set_title("x");
         child.set_derived_title("  ", TitleState::default());
         assert_eq!(child.title_state(), TitleState::default());
+    }
+
+    // Go TestTitleConversationMessages_SkipsStoredRecalls (title_test.go:74).
+    #[tokio::test]
+    async fn title_conversation_messages_skips_stored_recalls() {
+        // Go uses a temp-file SQLite store; the in-memory SQLite store
+        // exercises the same serde round-trip (message_json).
+        let store = SqliteSessionStore::in_memory().unwrap();
+        let mut sess = Session::new();
+        sess.add_message(Message::user("fix the login bug"));
+        let mut recall = Message::user("Background job job_1 finished with status completed.");
+        recall.message.recall = true;
+        sess.add_message(recall);
+        store.add_session(&sess).await.unwrap();
+
+        let loaded = store.get_session(&sess.id).await.unwrap();
+        assert!(
+            loaded.get_all_messages()[1].message.recall,
+            "recall provenance must survive persistence"
+        );
+        let (messages, turns) = loaded.title_conversation_messages();
+        assert_eq!(turns, 1, "a recall is not a user turn");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "fix the login bug");
     }
 }

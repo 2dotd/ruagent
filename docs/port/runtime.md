@@ -9,7 +9,7 @@ Deps: core, support, config, hooks, tools. Not yet wired: `crates/tools`, `crate
 |---|---|---|
 | `pkg/compaction` | `compaction` | done |
 | `pkg/session/session.go`, truncate, cap | `session` | done |
-| `pkg/session/title.go` (title provenance state machine, TitleOrder, conversation extraction) | `session::title` | done (recall filter deferred: core `chat::Message` has no `Recall` field) |
+| `pkg/session/title.go` (title provenance state machine, TitleOrder, conversation extraction) | `session::title` | done (recall filter landed with core's `chat::Message` `Recall` field) |
 | `pkg/session/branch.go` (branch/fork, title suffixes, item/sub-session clone) | `session::branch` | done |
 | `pkg/session/session.go` safety policy, PermissionsConfig, ToggleYolo | `session::safety` | done |
 | `pkg/session/store.go` | `session::store` (trait, InMemory, SQLite) | trait done; schema not yet Go-identical; title provenance + model-state columns, title-merge upsert CASE, `get_session_by_origin`, `update_title_state`, migration 2 (legacy-title freeze) done; SQLite `add_sub_session` = Go `saveSubSessionTx` (deduped parent reference, origin/parent conflict checks, `validateSubSessionItems`) |
@@ -88,7 +88,6 @@ Error texts: `ERR_UNSUPPORTED` "operation not supported by this runtime", "steer
 
 - Session is shared as `Arc<RwLock<Session>>`; no lock is held across `.await`.
 - `fork_session(&Session, usize)`: Go's nil-parent error is unrepresentable (the reference is always a valid `&Session`); an empty-item clone error is likewise impossible (`Item::default` stands in for Go's error branch).
-- Title recall filtering (`chat.Message.Recall`) deferred with the field itself (core is out of the runtime port's edit scope).
 - Store not-found errors carry the id in the message; `session::store::is_not_found` classifies them (Go's `errors.Is(ErrNotFound)`). Likewise `is_already_exists` / `is_origin_mismatch` classify Go's `ErrAlreadyExists` / `ErrOriginMismatch` (flattened messages, not error chains).
 - `SessionModelsResponse.models`: Go emits `null` for a nil slice, the Rust port emits `[]` (empty `Vec`).
 - `deliverable_input_modalities` compares with `eq_ignore_ascii_case` instead of Go's Unicode `strings.EqualFold` (modalities are ASCII).
@@ -108,7 +107,7 @@ Error texts: `ERR_UNSUPPORTED` "operation not supported by this runtime", "steer
 - Cancellation during a tool batch: like Go, the stream's reason stays the last turn's ("continue") because the loop exits at the next cancellation check.
 - **clippy/fmt**: `cargo clippy -p ruagent-runtime --all-targets` is clean for every file touched by the session-title wave; pre-existing warnings remain in `modelpicker.rs`, `runtime/event.rs`, `runtime/fallback.rs`, `toolexec/permissions.rs`, `testutil.rs` (and one pre-existing `MutexGuard`-across-await in `sessiontitle.rs` tests).
 
-## Test ledger (386 passing)
+## Test ledger (395 passing)
 
 Gate rule (coordinator): for every ported Go `_test.go`, count the `func Test`s
 (and table subcases) and list the matching Rust tests below; a module with
@@ -118,7 +117,7 @@ fewer tests than Go is not done.
 |---|---|---|
 | compaction_test.go | compaction/tests.rs (24) | ported (document-text case skipped) |
 | session_test.go, truncate_test.go, add_message_tool_result_cap_test.go | session/tests.rs | see "Session test parity" below for the full audit; + model-state primitives (snapshot independence, override delete/history, ReplaceModelState) |
-| title_test.go, branch_test.go | session/title.rs (8), session/branch.rs (8) | ported; recall-skip case deferred (no `Recall` field in core) |
+| title_test.go, branch_test.go | session/title.rs (9), session/branch.rs (8) | ported; `TestTitleConversationMessages_SkipsStoredRecalls` (title_test.go:74) → `title_conversation_messages_skips_stored_recalls` 1:1, incl. the persistence-survival assertion (Rust SQLite store round-trips `recall` through `message_json` serde; Go's temp-file store ≈ Rust `in_memory()`) |
 | session safety_policy_test.go (15 `func Test`s) | session/safety.rs (17 = 15 1:1 + 2 extra) | 1:1: `safety_policy_is_valid`, `safety_policy_normalize`, `min_safety_policy` (20 table cases), `with_safety_policy_syncs_tools_approved`, `with_tools_approved_backfills_safety_policy`, `get_safety_policy`, `set_safety_policy_mid_session`, `set_safety_policy_empty_resets_to_legacy_default`, `with_safety_policy_empty_is_no_op`, `toggle_yolo_restores_prior_mode`, `toggle_yolo_restores_restricted`, `toggle_yolo_legacy_round_trip`, `toggle_yolo_legacy_tools_approved_session`, `toggle_yolo_explicit_set_clears_memory`, `toggle_yolo_involution`; extra: `serde_uses_go_strings`, `append_permission_allow_dedupes`. Fixed `with_safety_policy` to no-op on Legacy/empty, matching Go `WithSafetyPolicy("")` (was overwriting the --yolo backfill). |
 | store_test.go, store_memory_test.go (core cases) | session/store.rs | partial: + title ownership/refinement suite (both stores), migration-034 legacy freeze (+ freeze-once gate), origin roundtrip/`get_session_by_origin`, agent-model-overrides trio; see "Store test parity" below for the `store_*_test.go` audit |
 | team tests | team.rs | ported |
