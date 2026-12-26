@@ -21,6 +21,8 @@ use ruagent_runtime::sessiontitle::Generator;
 use ruagent_runtime::team::Team;
 use tokio::sync::mpsc;
 
+use crate::mcp_apps::{mcp_app_unavailable, ReadResourceResult};
+
 /// Go `runtime.Runtime` plus the optional server-side interface Go
 /// resolves by type assertion in `session_manager.go`:
 /// `recallHandlerSetter` (line 475). The default reproduces Go's
@@ -31,6 +33,7 @@ use tokio::sync::mpsc;
 /// `AvailableModels`, `SupportsModelSwitching` and `Close`; those are on
 /// the frozen [`Runtime`] trait in `crates/runtime` (qw-d1) and are not
 /// repeated here.
+#[async_trait::async_trait]
 pub trait ServerRuntime: Runtime {
     /// Go `SetRecallHandler` (`nil` unregisters). Go's
     /// `runtime.RecallHandler` is a synchronous `func(context.Context,
@@ -38,6 +41,36 @@ pub trait ServerRuntime: Runtime {
     /// recall delivery persists through the async session store before the
     /// run starts. Documented deviation (docs/port/server.md §5).
     fn set_recall_handler(&self, _handler: Option<RecallHandler>) {}
+
+    /// Go `runtime.MCPApps.ReadMCPApp` (pkg/runtime/mcp_apps.go:25): an
+    /// optional capability of a runtime built with `WithMCPApps`. The
+    /// default reproduces Go's failed type assertion in `appRuntime`
+    /// (mcp_apps.go:22) — the runtime does not serve MCP apps.
+    async fn read_mcp_app(
+        &self,
+        _ctx: &Context,
+        _sess: Option<&SharedSession>,
+        _app_id: &str,
+    ) -> Result<ReadResourceResult> {
+        Err(mcp_app_unavailable())
+    }
+
+    /// Go `runtime.MCPApps.CallMCPAppTool` (pkg/runtime/mcp_apps.go:26):
+    /// streams the tool-call events. Go returns `<-chan Event`; the seam
+    /// carries a plain `mpsc::Receiver` (the public type that crosses the
+    /// runtime boundary). The HTTP handlers that call these two
+    /// (`readMCPApp`/`callMCPAppTool`) land with the slice-2 `Server`
+    /// router (docs/port/server.md).
+    async fn call_mcp_app_tool(
+        &self,
+        _ctx: &Context,
+        _sess: Option<&SharedSession>,
+        _app_id: &str,
+        _name: &str,
+        _args: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<mpsc::Receiver<Event>> {
+        Err(mcp_app_unavailable())
+    }
 }
 
 /// Go `runtime.RecallHandler` (pkg/runtime/message_queue.go): delivers a

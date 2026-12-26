@@ -491,8 +491,11 @@ pub(crate) struct PumpedEventLog {
 ///
 /// Go `SessionManager` (session_manager.go:102).
 pub struct SessionManager {
-    #[allow(dead_code)] // MCP-apps mode routing (slice 2)
-    mcp_apps: bool,
+    /// Go `SessionManager.mcpApps` (session_manager.go:103). Set by
+    /// [`with_mcp_apps`](crate::mcp_apps::with_mcp_apps); read by `runAgent`
+    /// (server.go:545, slice 2) to decide whether the first run opts in.
+    #[allow(dead_code)] // consumed by runAgent (slice 2)
+    pub(crate) mcp_apps: bool,
     pub(crate) runtime_sessions: SyncMap<String, Arc<ActiveRuntimes>>,
     pub(crate) deleted_sessions: SyncMap<String, Arc<ActiveRuntimes>>,
     pub(crate) event_logs: SyncMap<String, Arc<PumpedEventLog>>,
@@ -1334,7 +1337,7 @@ impl SessionManager {
     }
 
     /// Go `runtimeActive` (session_manager.go:1508).
-    fn runtime_active(&self, session_id: &str, rs: &Arc<ActiveRuntimes>) -> bool {
+    pub(crate) fn runtime_active(&self, session_id: &str, rs: &Arc<ActiveRuntimes>) -> bool {
         if rs.deleting.load(Ordering::Acquire) || rs.closing.load(Ordering::Acquire) {
             return false;
         }
