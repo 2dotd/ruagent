@@ -158,6 +158,10 @@ struct Turn {
 /// Go `functionCall`.
 struct FunctionCallState {
     id: String,
+    /// The provider's own call id from `step.start` (Go `functionCall`
+    /// state); the emitted ToolCall carries a clone, and the tests assert
+    /// the retained state mirrors the wire value.
+    #[allow(dead_code)]
     provider_id: String,
     /// The full argument object from `step.start`, used when the arguments
     /// are not streamed.
@@ -642,7 +646,7 @@ fn stream_unfinished() -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::error::Error as StdError;
 
@@ -658,13 +662,13 @@ mod tests {
 
     /// One Interactions server-sent event; its `event_type` doubles as the
     /// SSE event name.
-    type SseEvent = Value;
+    pub(crate) type SseEvent = Value;
 
-    fn interaction_created() -> SseEvent {
+    pub(crate) fn interaction_created() -> SseEvent {
         json!({"event_type": "interaction.created", "interaction": {"id": "interaction-1", "status": "in_progress"}})
     }
 
-    fn interaction_completed(status: &str, usage: Option<Value>) -> SseEvent {
+    pub(crate) fn interaction_completed(status: &str, usage: Option<Value>) -> SseEvent {
         let mut interaction = json!({"id": "interaction-1", "status": status});
         if let Some(usage) = usage {
             interaction["usage"] = usage;
@@ -672,20 +676,20 @@ mod tests {
         json!({"event_type": "interaction.completed", "interaction": interaction})
     }
 
-    fn step_start(index: i64, step: Value) -> SseEvent {
+    pub(crate) fn step_start(index: i64, step: Value) -> SseEvent {
         json!({"event_type": "step.start", "index": index, "step": step})
     }
 
-    fn step_delta(index: i64, delta: Value) -> SseEvent {
+    pub(crate) fn step_delta(index: i64, delta: Value) -> SseEvent {
         json!({"event_type": "step.delta", "index": index, "delta": delta})
     }
 
-    fn step_stop(index: i64) -> SseEvent {
+    pub(crate) fn step_stop(index: i64) -> SseEvent {
         json!({"event_type": "step.stop", "index": index})
     }
 
     /// A complete streamed text answer.
-    fn text_response_events(text: &str) -> Vec<SseEvent> {
+    pub(crate) fn text_response_events(text: &str) -> Vec<SseEvent> {
         vec![
             interaction_created(),
             step_start(0, json!({"type": "model_output"})),
@@ -698,20 +702,20 @@ mod tests {
         ]
     }
 
-    fn function_call_start(index: i64, id: &str, name: &str, arguments: Option<Value>) -> SseEvent {
+    pub(crate) fn function_call_start(index: i64, id: &str, name: &str, arguments: Option<Value>) -> SseEvent {
         step_start(
             index,
             json!({"type": "function_call", "id": id, "name": name, "arguments": arguments.unwrap_or(Value::Null)}),
         )
     }
 
-    fn arguments_delta_event(index: i64, fragment: &str) -> SseEvent {
+    pub(crate) fn arguments_delta_event(index: i64, fragment: &str) -> SseEvent {
         step_delta(index, json!({"type": "arguments_delta", "arguments": fragment}))
     }
 
     /// Go `formatSSE`: one `event:`/`data:` pair per event plus the terminal
     /// `[DONE]` marker.
-    fn format_sse(events: &[SseEvent]) -> String {
+    pub(crate) fn format_sse(events: &[SseEvent]) -> String {
         let mut out = String::new();
         for event in events {
             let data = serde_json::to_string(event).expect("event marshals");
@@ -726,7 +730,7 @@ mod tests {
     }
 
     /// SSE text → event stream (same construction as the oaistream adapter tests).
-    fn events_stream(sse: &str) -> EventStream {
+    pub(crate) fn events_stream(sse: &str) -> EventStream {
         let items: Vec<std::result::Result<Bytes, String>> =
             vec![Ok(Bytes::from(sse.to_owned()))];
         let bytes = futures::stream::iter(items);
@@ -759,7 +763,7 @@ mod tests {
         (responses, None)
     }
 
-    fn last_finish(responses: &[MessageStreamResponse]) -> Option<&FinishReason> {
+    pub(crate) fn last_finish(responses: &[MessageStreamResponse]) -> Option<&FinishReason> {
         responses
             .last()
             .and_then(|r| r.choices.first())
@@ -768,7 +772,7 @@ mod tests {
 
     /// Go `mergeToolCalls`: accumulates tool call deltas by ID, like the
     /// runtime does.
-    fn merge_tool_calls(responses: &[MessageStreamResponse]) -> Vec<BTreeMap<String, String>> {
+    pub(crate) fn merge_tool_calls(responses: &[MessageStreamResponse]) -> Vec<BTreeMap<String, String>> {
         let mut order: Vec<String> = Vec::new();
         let mut merged: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         for resp in responses {
@@ -793,16 +797,16 @@ mod tests {
     }
 
     /// Go `assert.JSONEq` parses the string side before comparing.
-    fn parse_json(s: &str) -> Value {
+    pub(crate) fn parse_json(s: &str) -> Value {
         serde_json::from_str(s).expect("valid JSON")
     }
 
-    fn b64(data: &[u8]) -> String {
+    pub(crate) fn b64(data: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(data)
     }
 
     /// Go `assert.JSONEq` under `preserve_order`: order-insensitive equality.
-    fn json_eq(a: &Value, b: &Value) -> bool {
+    pub(crate) fn json_eq(a: &Value, b: &Value) -> bool {
         match (a, b) {
             (Value::Object(x), Value::Object(y)) => {
                 x.len() == y.len()

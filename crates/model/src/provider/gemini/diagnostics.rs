@@ -9,6 +9,9 @@ pub const API_SURFACE_GEMINI_API: &str = "gemini_api";
 /// Go `apiSurfaceVertexAI`: Vertex AI backend.
 pub const API_SURFACE_VERTEX_AI: &str = "vertex_ai";
 /// Go `apiSurfaceGateway`: models gateway (not yet supported in this port).
+// The gateway backend rejects at construction, so no code path sets this
+// surface yet; the constant records the Go vocabulary for the deferred port.
+#[allow(dead_code)]
 pub const API_SURFACE_GATEWAY: &str = "gateway";
 
 /// Go `RequestShape`: summarizes a chat request without prompt, schema,
@@ -102,6 +105,10 @@ pub fn new_request_shape(
 }
 
 /// Go `(RequestShape).LogAttrs`: a flat key/value list.
+// Production seam for the structured-logger diagnostics path. The workspace
+// has no log-capture infra yet, so only the tests below consume it for now
+// (docs/port/model.md tracks the deferred e2e).
+#[allow(dead_code)]
 impl RequestShape {
     pub fn log_attrs(&self) -> Vec<(&'static str, String)> {
         vec![

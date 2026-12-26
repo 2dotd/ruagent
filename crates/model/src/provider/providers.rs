@@ -1,12 +1,13 @@
 //! Port of `pkg/model/provider/providers`: the built-in provider registry.
-//! openai, anthropic, dmr and amazon-bedrock are registered; google is
-//! added as its client lands.
+//! openai, anthropic, dmr, amazon-bedrock and google are registered. The Go
+//! registry also routes non-google `publisher` values to the Vertex AI client
+//! factory; that routing lands with the vertexai port (docs/port/model.md).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::factory::{adapt, Factory, Registry};
-use super::{anthropic, bedrock, dmr, openai};
+use super::{anthropic, bedrock, dmr, gemini, openai};
 
 /// Go `DefaultFactories`.
 pub fn default_factories() -> HashMap<String, Factory> {
@@ -18,6 +19,7 @@ pub fn default_factories() -> HashMap<String, Factory> {
     m.insert("anthropic".into(), adapt(anthropic::new_client));
     m.insert("dmr".into(), adapt(dmr::new_client));
     m.insert("amazon-bedrock".into(), adapt(bedrock::new_client));
+    m.insert("google".into(), adapt(gemini::new_client));
     m
 }
 
@@ -46,6 +48,11 @@ mod tests {
         assert!(new_default_registry().has("dmr"));
     }
 
+    #[test]
+    fn registers_google_type() {
+        assert!(new_default_registry().has("google"));
+    }
+
     #[tokio::test]
     async fn builds_openai_client_through_registry() {
         let mut cfg = ModelConfig::new("openai", "gpt-4o");
@@ -57,6 +64,23 @@ mod tests {
             .unwrap();
         assert_eq!(p.id().to_string(), "openai/gpt-4o");
         assert!(p.as_any().downcast_ref::<openai::Client>().is_some());
+    }
+
+    #[tokio::test]
+    async fn builds_google_client_through_registry() {
+        let mut cfg = ModelConfig::new("google", "gemini-test");
+        cfg.base_url = "http://127.0.0.1:1".into();
+        let env = Arc::new(MapEnvProvider::new([("GOOGLE_API_KEY", "k")]));
+        let p = new_default_registry()
+            .new_provider(&Context::background(), &cfg, env, vec![])
+            .await
+            .unwrap();
+        assert_eq!(p.id().to_string(), "google/gemini-test");
+        assert!(p.as_any().downcast_ref::<gemini::Client>().is_some());
+        // The Developer API surface exposes embeddings; rerank is deferred.
+        assert!(p.as_embedding().is_some());
+        assert!(p.as_batch_embedding().is_some());
+        assert!(p.as_reranking().is_none());
     }
 
     #[tokio::test]

@@ -1,13 +1,18 @@
 //! Port of `pkg/model/provider/gemini/client.go`: client construction
-//! (surface detection, credentials, middleware chain) and chat-request
-//! assembly. Stream dispatch and the provider trait impls land with the
-//! next slice.
+//! (surface detection, credentials, middleware chain), chat-request assembly
+//! and the Interactions SSE dispatch, plus the provider/embedding trait
+//! impls (Go `embed.go` methods).
 //!
 //! Deviations from Go:
 //! - The genai SDK client (`clientFn`) is replaced by `platform::httpclient`;
 //!   the gateway backend (`base.NewGatewayClient`) is a typed
 //!   not-supported-yet error at construction, mirroring the anthropic/openai
 //!   ports (Go's `gateway_sse_keepalive_test.go` has no Rust counterpart).
+//! - Go's `CreateChatCompletionStream` opens the SSE stream lazily on the
+//!   first `Recv`; the Rust port POSTs eagerly and wraps the body (same
+//!   deviation as the anthropic port), so HTTP errors surface from the call
+//!   itself instead of the first `Recv`. The SDK's nil-SSE-stream guard
+//!   becomes a `text/event-stream` content-type check.
 //! - `base.WrapOpenCodeSession` is not ported yet; OpenCode session-header
 //!   injection is missing until it lands (tracked in docs/port/model.md).
 //! - `adcSupported` is false on every Rust platform (no ADC seam): Vertex
@@ -19,23 +24,33 @@
 //!   Go's flat slog attrs; the fields are the same leak-free set the
 //!   diagnostics tests pin.
 
+use std::any::Any;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use ruagent_core::chat::Message;
+use ruagent_core::provider::{
+    BatchEmbeddingProvider, BatchEmbeddingResult, EmbeddingProvider, EmbeddingResult,
+    MessageStream, ModelId, Provider, RerankingProvider,
+};
 use ruagent_core::tools::Tool;
 use ruagent_core::{Context, Error, Result};
+use ruagent_support::modelerrors::{find_in_chain, StatusError};
 use serde_json::Value;
 
 use crate::config::{environment, ModelConfig};
-use crate::httpclient::{HttpClient, HttpError, HttpResult, Middleware, Next};
+use crate::httpclient::{HttpClient, HttpError, HttpResult, Middleware, Next, RetryPolicy};
 use crate::provider::catalog;
-use crate::provider::contracts::Config;
+use crate::provider::contracts::{Config, ModelProvider, RebuildProviderFn};
+use crate::provider::oaistream;
 use crate::provider::options::{self, Opt, TokenSource};
 
 use super::diagnostics::{new_request_shape, API_SURFACE_GEMINI_API, API_SURFACE_VERTEX_AI};
+use super::embed::{self, EmbedTarget};
 use super::request::{build_chat_request, ChatRequest};
+use super::stream::StreamAdapter;
 use super::thinking::WarnFlags;
+use super::wrap::{wrap_gemini_error, GeminiApiError};
 
 /// Go `geminiAPIVersion`: the Gemini Developer API version. Streamed
 /// function call arguments are only available in v1beta; Vertex AI keeps the
@@ -61,12 +76,6 @@ pub struct Client {
     pub(crate) api_version: String,
     /// Direct-path API key (`x-goog-api-key`); empty on Vertex.
     pub(crate) api_key: String,
-    /// Vertex project/location (empty on the Developer API).
-    pub(crate) project: String,
-    pub(crate) location: String,
-    /// Vertex bearer source; resolved per request by the outermost
-    /// middleware (Go `bearerTokenTransport`).
-    pub(crate) token_source: Option<TokenSource>,
     /// Go `clampWarnOnce` / `tokenBudgetWarnOnce` /
     /// `unsupportedParamsWarnOnce`.
     pub(crate) warn: WarnFlags,
@@ -318,16 +327,13 @@ impl Client {
             base_url,
             api_version,
             api_key,
-            project,
-            location,
-            token_source: if vertex { token_source } else { None },
             warn: WarnFlags::default(),
         })
     }
 
     /// Go `(c *Client).CreateChatCompletionStream`'s request assembly: the
     /// empty-messages guard, the wire body, and the request-shape
-    /// diagnostics. HTTP dispatch lands with the stream slice.
+    /// diagnostics.
     pub(crate) fn build_request(
         &self,
         messages: &[Message],
@@ -352,6 +358,214 @@ impl Client {
         );
         tracing::debug!(shape = ?shape, "Gemini request shape");
         Ok(req)
+    }
+
+    /// Go `(c *Client).embedConfig` wiring: the resolved wire inputs for the
+    /// embedding free functions. The Vertex bearer rides the http chain
+    /// (`BearerTokenMiddleware` resolves it per request, mirroring the genai
+    /// SDK wrapping `bearerTokenTransport` around every call), so `bearer`
+    /// stays `None` here.
+    pub(crate) fn embed_target(&self) -> EmbedTarget {
+        EmbedTarget {
+            base_url: self.base_url.clone(),
+            api_version: self.api_version.clone(),
+            surface: self.api_surface.clone(),
+            model: self.cfg.model_config.model.clone(),
+            api_key: (!self.api_key.is_empty()).then(|| self.api_key.clone()),
+            bearer: None,
+        }
+    }
+
+    /// Go `createInteraction`: POST the built body to
+    /// `{base_url}/{api_version}/interactions` and adapt the SSE stream.
+    /// Retries are disabled at the SDK level — the runtime owns them (Go
+    /// comment in `CreateChatCompletionStream`).
+    ///
+    /// Deviation (docs/port/model.md): Go opens the stream lazily on the
+    /// first `Recv`; this port dispatches eagerly, so HTTP errors surface
+    /// from the call itself. The SDK's nil-SSE-stream guard becomes a
+    /// `text/event-stream` content-type check.
+    async fn post_interaction(&self, ctx: &Context, req: &ChatRequest) -> Result<MessageStream> {
+        let url = format!("{}/{}/interactions", self.base_url, self.api_version);
+        let mut rb = self
+            .http
+            .inner()
+            .post(&url)
+            .header("content-type", "application/json")
+            .header("accept", "text/event-stream");
+        if !self.api_key.is_empty() {
+            rb = rb.header("x-goog-api-key", &self.api_key);
+        }
+        let built = rb
+            .body(serde_json::to_vec(&req.body)?)
+            .build()
+            .map_err(|e| Error::Provider(e.to_string()))?;
+
+        let resp = match self.http.send(ctx, built, RetryPolicy::none()).await {
+            Ok(resp) => resp,
+            // Cancellation stays a top-level Error::Cancelled, like embed.rs.
+            Err(HttpError::Cancelled) => return Err(Error::Cancelled),
+            Err(e) => return Err(Error::Provider(e.to_string())),
+        };
+
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            return Err(self.api_error(status, resp).await);
+        }
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        if !content_type.contains("text/event-stream") {
+            return Err(Error::Provider(
+                "gemini: expected an event stream response".into(),
+            ));
+        }
+
+        let events = oaistream::events_from_response(resp);
+        let adapter = StreamAdapter::new(
+            events,
+            self.cfg.model_config.model.clone(),
+            self.cfg.track_usage_enabled(),
+        );
+        Ok(adapter.into_stream())
+    }
+
+    /// Go's non-2xx path in `CreateChatCompletionStream`: the genai SDK
+    /// parses the body's `/error/message` and `wrapGeminiError` classifies
+    /// it as a `StatusError`. The Rust port reproduces that with
+    /// [`wrap_gemini_error`] and converts to [`Error::Status`]; an error
+    /// that is not an API error at all stays a plain provider error.
+    async fn api_error(&self, status: u16, resp: reqwest::Response) -> Error {
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let text = resp.text().await.unwrap_or_default();
+        let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let message = parsed
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let wrapped = wrap_gemini_error(Box::new(GeminiApiError {
+            status,
+            message,
+            retry_after,
+        }));
+        // Same field mapping as `From<StatusError> for Error` (StatusError
+        // is not Clone, and the borrowed find result cannot be moved out).
+        match find_in_chain::<StatusError>(wrapped.as_ref()) {
+            Some(se) => Error::Status {
+                status: se.status_code,
+                retry_after: (!se.retry_after.is_zero()).then_some(se.retry_after),
+                message: se.to_string(),
+            },
+            None => Error::Provider(wrapped.to_string()),
+        }
+    }
+}
+
+/// Go `Client` implements `contracts.Provider` (embed.go / client.go methods).
+#[async_trait]
+impl Provider for Client {
+    fn id(&self) -> ModelId {
+        self.cfg.id()
+    }
+
+    // Go asserts these interfaces where embeddings are consumed; the gemini
+    // client exposes both. Rerank stays unimplemented: it needs
+    // `pkg/rag/prompts/rerank.go`, which is not ported yet (docs/port/model.md).
+    fn as_embedding(&self) -> Option<&dyn EmbeddingProvider> {
+        Some(self)
+    }
+
+    fn as_batch_embedding(&self) -> Option<&dyn BatchEmbeddingProvider> {
+        Some(self)
+    }
+
+    fn as_reranking(&self) -> Option<&dyn RerankingProvider> {
+        None
+    }
+
+    async fn create_chat_completion_stream(
+        &self,
+        ctx: &Context,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<MessageStream> {
+        let req = self.build_request(messages, tools)?;
+        self.post_interaction(ctx, &req).await
+    }
+}
+
+impl ModelProvider for Client {
+    fn base_config(&self) -> &Config {
+        &self.cfg
+    }
+
+    fn set_dispatch_config(&mut self, cfg: ModelConfig) {
+        self.cfg.dispatch_config = Some(cfg);
+    }
+
+    fn set_provider_rebuilder(&mut self, rebuild: RebuildProviderFn) {
+        self.cfg.rebuild_provider = Some(rebuild);
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Go `embed.go` `CreateEmbedding` (method on `*Client`). The free function
+/// returns the contracts result type (field-identical to the core one); the
+/// conversion keeps both signatures untouched.
+#[async_trait]
+impl EmbeddingProvider for Client {
+    async fn create_embedding(&self, ctx: &Context, text: &str) -> Result<EmbeddingResult> {
+        let result = embed::create_embedding(
+            ctx,
+            &self.http,
+            &self.embed_target(),
+            &self.cfg.model_config.provider_opts,
+            text,
+        )
+        .await?;
+        Ok(EmbeddingResult {
+            embedding: result.embedding,
+            input_tokens: result.input_tokens,
+            total_tokens: result.total_tokens,
+            cost: result.cost,
+        })
+    }
+}
+
+/// Go `embed.go` `CreateBatchEmbedding` (method on `*Client`).
+#[async_trait]
+impl BatchEmbeddingProvider for Client {
+    async fn create_batch_embedding(
+        &self,
+        ctx: &Context,
+        texts: &[String],
+    ) -> Result<BatchEmbeddingResult> {
+        let result = embed::create_batch_embedding(
+            ctx,
+            &self.http,
+            &self.embed_target(),
+            &self.cfg.model_config.provider_opts,
+            texts,
+        )
+        .await?;
+        Ok(BatchEmbeddingResult {
+            embeddings: result.embeddings,
+            input_tokens: result.input_tokens,
+            total_tokens: result.total_tokens,
+            cost: result.cost,
+        })
     }
 }
 
@@ -597,3 +811,878 @@ mod tests {
         assert!(!err.to_string().contains("credentials.json"), "{err}");
     }
 }
+
+/// Wire-level client tests (Go `streaming_test.go`, `wrap_transport_test.go`,
+/// `service_tier_test.go` wire rows, `url_context_test.go`, `audio_test.go`).
+///
+/// Deviations (docs/port/model.md):
+/// - Every `gateway=true` row is omitted: the gateway backend is a typed
+///   not-supported-yet error at construction (Go `gateway_sse_keepalive_test.go`
+///   and the gateway surfaces have no Rust counterpart).
+/// - Go opens the stream lazily on the first `Recv`; this port dispatches
+///   eagerly, so `HTTPErrorIsClassified` asserts the call itself fails.
+#[cfg(test)]
+mod wire_tests {
+    use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
+    use std::time::Duration;
+
+    use futures::StreamExt;
+    use ruagent_core::chat::{
+        Document, DocumentSource, FinishReason, MessagePart, MessagePartType, MessageRole,
+        MessageStreamResponse,
+    };
+    use ruagent_core::tools::{FunctionCall, ToolCall};
+    use serde_json::json;
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    use super::super::stream::tests::{
+        arguments_delta_event, b64, format_sse, function_call_start, interaction_completed,
+        interaction_created, json_eq, last_finish, merge_tool_calls, parse_json, step_delta,
+        step_start, step_stop, text_response_events, SseEvent,
+    };
+    use super::*;
+    use crate::config::environment::MapEnvProvider;
+    use crate::config::{CapabilitiesConfig, ModelConfigExt};
+
+    /// Go `geminiCountingTransport`: counts the requests that pass through
+    /// the transport wrapper.
+    struct CountingMiddleware(Arc<AtomicI64>);
+
+    #[async_trait]
+    impl Middleware for CountingMiddleware {
+        async fn handle(
+            &self,
+            ctx: &Context,
+            req: reqwest::Request,
+            next: Next<'_>,
+        ) -> HttpResult {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            next.run(ctx, req).await
+        }
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> Arc<dyn environment::Provider> {
+        Arc::new(MapEnvProvider::new(pairs.iter().copied()))
+    }
+
+    fn fixed_token_source(token: &'static str) -> TokenSource {
+        Arc::new(move |_ctx: &Context| {
+            Box::pin(async move { Ok::<_, String>(token.to_owned()) })
+        })
+    }
+
+    fn user_msg(text: &str) -> Message {
+        Message {
+            role: MessageRole::User,
+            content: text.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    /// `set_body_string` would clobber the content type with `text/plain`,
+    /// so the mime rides `set_body_raw`.
+    fn sse(events: &[SseEvent]) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_raw(format_sse(events), "text/event-stream")
+    }
+
+    /// Go `drainStream`.
+    async fn drain(stream: MessageStream) -> Vec<MessageStreamResponse> {
+        stream.map(|r| r.unwrap()).collect().await
+    }
+
+    async fn requests(srv: &MockServer) -> Vec<Request> {
+        srv.received_requests().await.unwrap()
+    }
+
+    /// Go `decodeInteractionRequest` (the fields tests inspect).
+    fn body_of(req: &Request) -> Value {
+        serde_json::from_slice(&req.body).expect("request body is JSON")
+    }
+
+    /// Go `newStreamingTestClient` (direct surface only).
+    async fn streaming_client(srv: &MockServer, opts: Vec<Opt>) -> Client {
+        let mut cfg = ModelConfig::new("google", "gemini-3.8-flash");
+        cfg.base_url = srv.uri();
+        Client::new(
+            &Context::background(),
+            cfg,
+            env(&[("GOOGLE_API_KEY", "test-key")]),
+            opts,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Go `TestCreateChatCompletionStream_Keepalive`, direct row. The
+    /// keepalive frames are ignored as unknown events by the adapter.
+    #[tokio::test]
+    async fn create_chat_completion_stream_keepalive() {
+        let srv = MockServer::start().await;
+        let events = [
+            step_start(0, json!({"type": "model_output"})),
+            step_delta(0, json!({"type": "text", "text": "hello"})),
+            step_delta(0, json!({"type": "text", "text": " world"})),
+            interaction_completed(
+                "completed",
+                Some(json!({"total_input_tokens": 2, "total_output_tokens": 3})),
+            ),
+        ];
+        let keepalive = "event: keepalive\ndata: {}\n\n";
+        let mut body = String::from(keepalive);
+        for event in &events {
+            body.push_str(keepalive);
+            body.push_str(&format!(
+                "event: {}\ndata: {}\n\n",
+                event["event_type"],
+                serde_json::to_string(event).expect("event marshals")
+            ));
+        }
+        body.push_str(keepalive);
+        body.push_str("data: [DONE]\n\n");
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .mount(&srv)
+            .await;
+
+        let client = streaming_client(&srv, vec![]).await;
+        let responses = drain(
+            client
+                .create_chat_completion_stream(&Context::background(), &[user_msg("hello")], &[])
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        // Keepalive frames are dropped by the gateway filter, or ignored as
+        // unknown events on the direct path.
+        assert_eq!(responses.len(), 3);
+        for (i, text) in ["hello", " world"].into_iter().enumerate() {
+            assert_eq!(responses[i].choices.len(), 1);
+            assert_eq!(responses[i].choices[0].delta.content, text);
+            assert!(responses[i].choices[0].finish_reason.is_none());
+        }
+        assert_eq!(responses[2].choices.len(), 1);
+        assert_eq!(responses[2].choices[0].finish_reason, Some(FinishReason::Stop));
+        let usage = responses[2].usage.as_ref().expect("usage");
+        assert_eq!(usage.input_tokens, 2);
+        assert_eq!(usage.output_tokens, 3);
+
+        // Go TestNewClient_TokenKey success rows: the resolved direct key
+        // rides the wire as x-goog-api-key.
+        let reqs = requests(&srv).await;
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].headers.get("x-goog-api-key"),
+            Some(&"test-key".parse().unwrap())
+        );
+    }
+
+    /// Go `TestCreateChatCompletionStream_ToolCallReplay`, direct row: two
+    /// function calls with incremental arguments, replayed after a session
+    /// round trip with out-of-order tool results.
+    #[tokio::test]
+    async fn create_chat_completion_stream_tool_call_replay() {
+        let srv = MockServer::start().await;
+        let signature = b"tool-call-signature".to_vec();
+
+        // wiremock matches in mount order at equal priority: the replay
+        // response goes first, keyed on the function_result entries only the
+        // replayed request carries.
+        Mock::given(method("POST"))
+            .and(body_string_contains("function_result"))
+            .respond_with(sse(&text_response_events("done")))
+            .mount(&srv)
+            .await;
+        let first_events = vec![
+            interaction_created(),
+            step_start(0, json!({"type": "thought", "signature": b64(&signature)})),
+            step_stop(0),
+            step_start(1, json!({"type": "model_output"})),
+            step_delta(1, json!({"type": "text", "text": "Looking up both cities."})),
+            step_stop(1),
+            function_call_start(2, "provider-1", "lookup", Some(json!({}))),
+            // NOTE: `r#"{"city":""#` — the doubled trailing quote is part of
+            // the fragment; a single quote would close the raw string.
+            arguments_delta_event(2, r#"{"city":""#),
+            arguments_delta_event(2, r#"Paris"}"#),
+            step_stop(2),
+            function_call_start(3, "provider-2", "lookup", Some(json!({}))),
+            arguments_delta_event(3, r#"{"city":"London"}"#),
+            step_stop(3),
+            interaction_completed("requires_action", None),
+        ];
+        Mock::given(method("POST"))
+            .respond_with(sse(&first_events))
+            .mount(&srv)
+            .await;
+
+        let client = streaming_client(&srv, vec![]).await;
+        let lookup = Tool {
+            name: "lookup".to_owned(),
+            parameters: json!({"type": "object", "properties": {"city": {"type": "string"}}}),
+            ..Default::default()
+        };
+
+        let messages = vec![user_msg("Look up Paris and London")];
+        let responses = drain(
+            client
+                .create_chat_completion_stream(
+                    &Context::background(),
+                    &messages,
+                    std::slice::from_ref(&lookup),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        let reqs = requests(&srv).await;
+        assert_eq!(reqs.len(), 1);
+        let first = body_of(&reqs[0]);
+        assert_eq!(
+            first["generation_config"]["stream_function_call_arguments"],
+            json!(true)
+        );
+
+        let mut assistant = Message {
+            role: MessageRole::Assistant,
+            ..Default::default()
+        };
+        for resp in &responses {
+            let delta = &resp.choices[0].delta;
+            assistant.content.push_str(&delta.content);
+            if !delta.thinking_signature.is_empty() {
+                assistant.thinking_signature = delta.thinking_signature.clone();
+            }
+        }
+        let calls = merge_tool_calls(&responses);
+        assert_eq!(calls.len(), 2);
+        for (i, call) in calls.iter().enumerate() {
+            assert_eq!(call["provider_id"], format!("provider-{}", i + 1));
+            assistant.tool_calls.push(ToolCall {
+                id: call["id"].clone(),
+                kind: "function".to_owned(),
+                provider_id: call["provider_id"].clone(),
+                function: FunctionCall {
+                    name: call["name"].clone(),
+                    arguments: call["arguments"].clone(),
+                },
+            });
+        }
+        assert!(json_eq(
+            &parse_json(r#"{"city":"Paris"}"#),
+            &parse_json(&calls[0]["arguments"])
+        ));
+        assert!(json_eq(
+            &parse_json(r#"{"city":"London"}"#),
+            &parse_json(&calls[1]["arguments"])
+        ));
+        assert_eq!(
+            last_finish(&responses),
+            Some(&FinishReason::ToolCalls),
+            "the replay turn ends with tool calls"
+        );
+
+        // Out-of-order tool results, in a session-JSON-shaped replay.
+        let mut replayed = messages.clone();
+        replayed.push(assistant.clone());
+        replayed.push(Message {
+            role: MessageRole::Tool,
+            tool_call_id: assistant.tool_calls[1].id.clone(),
+            content: "London result".to_owned(),
+            ..Default::default()
+        });
+        replayed.push(Message {
+            role: MessageRole::Tool,
+            tool_call_id: assistant.tool_calls[0].id.clone(),
+            content: "Paris result".to_owned(),
+            ..Default::default()
+        });
+        drain(
+            client
+                .create_chat_completion_stream(&Context::background(), &replayed, &[lookup])
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        let reqs = requests(&srv).await;
+        assert_eq!(reqs.len(), 2);
+        let replayed_body = body_of(&reqs[1]);
+        let want_input = json!([
+            {"type": "user_input", "content": [{"type": "text", "text": "Look up Paris and London"}]},
+            {"type": "thought", "signature": b64(&signature)},
+            {"type": "model_output", "content": [{"type": "text", "text": "Looking up both cities."}]},
+            {"type": "function_call", "id": "provider-1", "name": "lookup", "arguments": {"city": "Paris"}},
+            {"type": "function_call", "id": "provider-2", "name": "lookup", "arguments": {"city": "London"}},
+            {"type": "function_result", "call_id": "provider-1", "name": "lookup", "result": "Paris result"},
+            {"type": "function_result", "call_id": "provider-2", "name": "lookup", "result": "London result"},
+        ]);
+        assert!(
+            json_eq(&want_input, &replayed_body["input"]),
+            "replayed input: {}",
+            replayed_body["input"]
+        );
+    }
+
+    /// Go `TestCreateChatCompletionStream_HTTPErrorIsClassified`. Deviation:
+    /// Go's "the request is sent on the first Recv" becomes the eager call
+    /// itself failing.
+    #[tokio::test]
+    async fn create_chat_completion_stream_http_error_is_classified() {
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("content-type", "application/json")
+                    .insert_header("retry-after", "7")
+                    .set_body_string(
+                        r#"{"error":{"code":"RESOURCE_EXHAUSTED","message":"quota exceeded"}}"#,
+                    ),
+            )
+            .mount(&srv)
+            .await;
+
+        let client = streaming_client(&srv, vec![]).await;
+        // MessageStream has no Debug, so unwrap_err is unavailable.
+        let err = match client
+            .create_chat_completion_stream(&Context::background(), &[user_msg("hello")], &[])
+            .await
+        {
+            Err(err) => err,
+            Ok(stream) => {
+                drop(stream);
+                panic!("expected the eager dispatch to fail");
+            }
+        };
+        match err {
+            Error::Status {
+                status,
+                retry_after,
+                ref message,
+            } => {
+                assert_eq!(status, 429);
+                assert_eq!(retry_after, Some(Duration::from_secs(7)));
+                assert!(message.contains("quota exceeded"), "{message}");
+            }
+            other => panic!("expected Error::Status, got {other:?}"),
+        }
+    }
+
+    /// Go `TestCreateChatCompletionStream_APIVersion`, direct row: streamed
+    /// function call arguments are only accepted by the v1beta Developer API.
+    #[tokio::test]
+    async fn create_chat_completion_stream_api_version_direct() {
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(sse(&text_response_events("hi")))
+            .mount(&srv)
+            .await;
+        let client = streaming_client(&srv, vec![]).await;
+        drain(
+            client
+                .create_chat_completion_stream(&Context::background(), &[user_msg("hi")], &[])
+                .await
+                .unwrap(),
+        )
+        .await;
+        let reqs = requests(&srv).await;
+        assert_eq!(reqs[0].url.path(), "/v1beta/interactions");
+    }
+
+    /// Go `TestCreateChatCompletionStream_APIVersion`, Vertex row: Vertex AI
+    /// keeps its own version (`v1beta1` without project/location).
+    #[tokio::test]
+    async fn create_chat_completion_stream_api_version_vertex() {
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(sse(&text_response_events("hi")))
+            .mount(&srv)
+            .await;
+        let mut cfg = ModelConfig::new("google", "gemini-4-neon");
+        cfg.base_url = srv.uri();
+        let client = Client::new(
+            &Context::background(),
+            cfg,
+            env(&[("GOOGLE_GENAI_USE_VERTEXAI", "1")]),
+            vec![options::with_token_source(fixed_token_source("test-token"))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.api_surface, API_SURFACE_VERTEX_AI);
+        drain(
+            client
+                .create_chat_completion_stream(&Context::background(), &[user_msg("hi")], &[])
+                .await
+                .unwrap(),
+        )
+        .await;
+        let reqs = requests(&srv).await;
+        assert_eq!(reqs[0].url.path(), "/v1beta1/interactions");
+    }
+
+    /// Go `TestNewClient_TransportWrapperInvokedDirectPath`.
+    #[tokio::test]
+    async fn new_client_transport_wrapper_invoked_direct_path() {
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(sse(&text_response_events("hi")))
+            .mount(&srv)
+            .await;
+        let calls = Arc::new(AtomicI64::new(0));
+        let mut cfg = ModelConfig::new("google", "gemini-3.8-flash");
+        cfg.base_url = srv.uri();
+        let client = Client::new(
+            &Context::background(),
+            cfg,
+            env(&[("GOOGLE_API_KEY", "test-key")]),
+            vec![options::with_http_transport_wrapper(Arc::new(
+                CountingMiddleware(Arc::clone(&calls)),
+            ))],
+        )
+        .await
+        .unwrap();
+        drain(
+            client
+                .create_chat_completion_stream(&Context::background(), &[user_msg("hello")], &[])
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            calls.load(Ordering::SeqCst) > 0,
+            "transport wrapper should have been called at least once"
+        );
+    }
+
+    /// Go `TestNewClient_TransportWrapperVertexAIFallsBackToGeminiAPI`:
+    /// project/location configured but a transport wrapper also set → the
+    /// client falls back to the Developer API surface so the wrapper applies.
+    /// (Go's `TransportWrapperInvokedGatewayPath` row is omitted: the gateway
+    /// backend is not ported.)
+    #[tokio::test]
+    async fn new_client_transport_wrapper_vertex_ai_falls_back_to_gemini_api() {
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(sse(&text_response_events("hi")))
+            .mount(&srv)
+            .await;
+        let calls = Arc::new(AtomicI64::new(0));
+        let mut cfg = ModelConfig::new("google", "gemini-3.8-flash");
+        cfg.base_url = srv.uri();
+        cfg.provider_opts
+            .insert("project".to_owned(), json!("test-project"));
+        cfg.provider_opts
+            .insert("location".to_owned(), json!("us-central1"));
+        let client = Client::new(
+            &Context::background(),
+            cfg,
+            // GOOGLE_API_KEY is required for the GeminiAPI fallback path.
+            env(&[("GOOGLE_API_KEY", "test-key")]),
+            vec![options::with_http_transport_wrapper(Arc::new(
+                CountingMiddleware(Arc::clone(&calls)),
+            ))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            client.api_surface, API_SURFACE_GEMINI_API,
+            "the wrapper forces the fallback"
+        );
+        drain(
+            client
+                .create_chat_completion_stream(&Context::background(), &[user_msg("hello")], &[])
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            calls.load(Ordering::SeqCst) > 0,
+            "transport wrapper should have been called at least once (GeminiAPI fallback)"
+        );
+    }
+
+    /// Go `TestNewClient_VertexAIExplicitTokenSource`: with an explicit token
+    /// source, Vertex AI stays the backend even with a transport wrapper; the
+    /// token is probed once at construction and re-resolved per request.
+    #[tokio::test]
+    async fn new_client_vertex_ai_explicit_token_source() {
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(sse(&text_response_events("hi")))
+            .mount(&srv)
+            .await;
+
+        let counter = Arc::new(AtomicI32::new(0));
+        let token_source: TokenSource = {
+            let counter = Arc::clone(&counter);
+            Arc::new(move |_ctx: &Context| {
+                let counter = Arc::clone(&counter);
+                Box::pin(async move {
+                    let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok::<_, String>(format!("token-{n}"))
+                })
+            })
+        };
+        let calls = Arc::new(AtomicI64::new(0));
+        let mut cfg = ModelConfig::new("google", "gemini-3.8-flash");
+        cfg.base_url = srv.uri();
+        cfg.provider_opts
+            .insert("project".to_owned(), json!("test-project"));
+        cfg.provider_opts
+            .insert("location".to_owned(), json!("us-central1"));
+        let client = Client::new(
+            &Context::background(),
+            cfg,
+            env(&[]),
+            vec![
+                options::with_token_source(token_source),
+                options::with_http_transport_wrapper(Arc::new(CountingMiddleware(Arc::clone(
+                    &calls,
+                )))),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.api_surface, API_SURFACE_VERTEX_AI);
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "the token is checked once at construction"
+        );
+
+        for _ in 0..2 {
+            drain(
+                client
+                    .create_chat_completion_stream(
+                        &Context::background(),
+                        &[user_msg("hello")],
+                        &[],
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .await;
+        }
+
+        let reqs = requests(&srv).await;
+        assert_eq!(reqs.len(), 2);
+        for (i, req) in reqs.iter().enumerate() {
+            assert_eq!(
+                req.url.path(),
+                "/v1beta1/projects/test-project/locations/us-central1/interactions"
+            );
+            assert_eq!(
+                req.headers.get("authorization"),
+                Some(&format!("Bearer token-{}", i + 2).parse().unwrap())
+            );
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "transport wrapper applies on the Vertex AI path"
+        );
+    }
+
+    /// Go `TestNewClient_VertexAIExplicitTokenSourceFailsFast`.
+    #[tokio::test]
+    async fn new_client_vertex_ai_explicit_token_source_fails_fast() {
+        let failing: TokenSource = Arc::new(|_ctx: &Context| {
+            Box::pin(async { Err::<String, String>("no token".to_owned()) })
+        });
+        let mut cfg = ModelConfig::new("google", "gemini-3.8-flash");
+        cfg.provider_opts
+            .insert("project".to_owned(), json!("test-project"));
+        cfg.provider_opts
+            .insert("location".to_owned(), json!("us-central1"));
+        let err = Client::new(
+            &Context::background(),
+            cfg,
+            env(&[]),
+            vec![options::with_token_source(failing)],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("resolving access token: no token"),
+            "{err}"
+        );
+    }
+
+    /// Go `TestCreateChatCompletionStream_ServiceTierOnWire`, direct +
+    /// Vertex rows (the gateway surface is omitted). The tier rides the
+    /// top-level body key, never nested under `generation_config`.
+    #[tokio::test]
+    async fn create_chat_completion_stream_service_tier_on_wire() {
+        let tiers: [(&str, Value, &str); 6] = [
+            ("omitted", Value::Null, ""),
+            ("empty", json!(""), ""),
+            ("flex", json!("flex"), "flex"),
+            ("priority", json!("priority"), "priority"),
+            ("future tier", json!("turbo"), "turbo"),
+            ("malformed", json!(42), ""),
+        ];
+        for surface in ["direct", "vertex"] {
+            for (name, opts, want) in tiers.iter() {
+                let srv = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(sse(&text_response_events("hi")))
+                    .mount(&srv)
+                    .await;
+                let mut cfg = ModelConfig::new("google", "gemini-4-neon");
+                cfg.base_url = srv.uri();
+                if *name != "omitted" {
+                    cfg.provider_opts.insert("service_tier".to_owned(), (*opts).clone());
+                }
+                let client = if surface == "direct" {
+                    Client::new(
+                        &Context::background(),
+                        cfg,
+                        env(&[("GOOGLE_API_KEY", "test-key")]),
+                        vec![],
+                    )
+                    .await
+                    .unwrap()
+                } else {
+                    Client::new(
+                        &Context::background(),
+                        cfg,
+                        env(&[("GOOGLE_GENAI_USE_VERTEXAI", "1")]),
+                        vec![options::with_token_source(fixed_token_source("test-token"))],
+                    )
+                    .await
+                    .unwrap()
+                };
+                drain(
+                    client
+                        .create_chat_completion_stream(
+                            &Context::background(),
+                            &[user_msg("hello")],
+                            &[],
+                        )
+                        .await
+                        .unwrap(),
+                )
+                .await;
+
+                let reqs = requests(&srv).await;
+                assert_eq!(reqs.len(), 1, "{surface}/{name}");
+                let body = body_of(&reqs[0]);
+                if let Some(config) = body.get("generation_config") {
+                    assert!(
+                        config.get("service_tier").is_none(),
+                        "service_tier must not be nested under generation_config ({surface}/{name})"
+                    );
+                }
+                let present = body.get("service_tier").is_some();
+                let got = body
+                    .get("service_tier")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                assert_eq!(present, !want.is_empty(), "service_tier presence {surface}/{name}");
+                assert_eq!(got, *want, "{surface}/{name}");
+            }
+        }
+    }
+
+    /// Go `TestURLContext`, direct + Vertex rows (the gateway surface is
+    /// omitted). The `url_context`/`google_search` built-ins ride the tools
+    /// array; a request with built-ins never sets
+    /// `stream_function_call_arguments`.
+    #[tokio::test]
+    async fn url_context_tool_shapes_on_wire() {
+        type UrlCase = (&'static str, Vec<(&'static str, Value)>, bool, bool, bool);
+        let cases: [UrlCase; 6] = [
+            ("unset", vec![], false, false, false),
+            ("disabled", vec![("url_context", json!(false))], false, false, false),
+            ("string ignored", vec![("url_context", json!("true"))], false, false, false),
+            ("null ignored", vec![("url_context", Value::Null)], false, false, false),
+            ("enabled", vec![("url_context", json!(true))], true, false, false),
+            (
+                "search and custom tools",
+                vec![("url_context", json!(true)), ("google_search", json!(true))],
+                true,
+                true,
+                true,
+            ),
+        ];
+        for surface in ["direct", "vertex"] {
+            for (name, opts, want_url, want_search, want_custom) in cases.iter() {
+                let srv = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(sse(&text_response_events("hi")))
+                    .mount(&srv)
+                    .await;
+                let mut cfg = ModelConfig::new("google", "gemini-3.8-flash");
+                cfg.base_url = srv.uri();
+                for (key, value) in opts {
+                    cfg.provider_opts.insert((*key).to_owned(), (*value).clone());
+                }
+                let client = if surface == "direct" {
+                    Client::new(
+                        &Context::background(),
+                        cfg,
+                        env(&[("GOOGLE_API_KEY", "test-key")]),
+                        vec![],
+                    )
+                    .await
+                    .unwrap()
+                } else {
+                    Client::new(
+                        &Context::background(),
+                        cfg,
+                        env(&[("GOOGLE_GENAI_USE_VERTEXAI", "1")]),
+                        vec![options::with_token_source(fixed_token_source("test-token"))],
+                    )
+                    .await
+                    .unwrap()
+                };
+                assert_eq!(
+                    client.api_surface,
+                    if surface == "direct" {
+                        API_SURFACE_GEMINI_API
+                    } else {
+                        API_SURFACE_VERTEX_AI
+                    }
+                );
+                let request_tools = if *want_custom {
+                    vec![Tool {
+                        name: "read_file".to_owned(),
+                        description: "Read a local file".to_owned(),
+                        parameters: json!({"type": "object"}),
+                        ..Default::default()
+                    }]
+                } else {
+                    vec![]
+                };
+                drain(
+                    client
+                        .create_chat_completion_stream(
+                            &Context::background(),
+                            &[user_msg("Summarize https://docs.docker.com/")],
+                            &request_tools,
+                        )
+                        .await
+                        .unwrap(),
+                )
+                .await;
+
+                let reqs = requests(&srv).await;
+                assert_eq!(reqs.len(), 1, "{surface}/{name}");
+                let body = body_of(&reqs[0]);
+                let types: Vec<&str> = body["tools"]
+                    .as_array()
+                    .map(|tools| {
+                        tools
+                            .iter()
+                            .filter_map(|t| t.get("type").and_then(Value::as_str))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                assert_eq!(types.contains(&"url_context"), *want_url, "{surface}/{name}");
+                assert_eq!(types.contains(&"google_search"), *want_search, "{surface}/{name}");
+                assert_eq!(types.contains(&"function"), *want_custom, "{surface}/{name}");
+                assert!(
+                    body["generation_config"]
+                        .get("stream_function_call_arguments")
+                        .is_none(),
+                    "{surface}/{name}"
+                );
+            }
+        }
+    }
+
+    /// Go `TestAudioInlineDataWire`: inline audio documents ride the input
+    /// content as `{"type": "audio", "mime_type", "data"}` base64 parts.
+    #[tokio::test]
+    async fn audio_inline_data_wire() {
+        for mime in ["audio/wav", "audio/mpeg", "audio/ogg", "audio/pcm; rate=24000"] {
+            let srv = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(sse(&text_response_events("hi")))
+                .mount(&srv)
+                .await;
+            let mut cfg = ModelConfig::new("google", "gemini-audio-test");
+            cfg.base_url = srv.uri();
+            cfg.capabilities = Some(CapabilitiesConfig {
+                audio: true,
+                ..Default::default()
+            });
+            let client = Client::new(
+                &Context::background(),
+                cfg,
+                env(&[("GOOGLE_API_KEY", "test")]),
+                vec![],
+            )
+            .await
+            .unwrap();
+
+            let data = [0u8, 1, 255, 254];
+            let doc = Document {
+                name: "audio".to_owned(),
+                mime_type: mime.to_owned(),
+                size: 0,
+                source: DocumentSource {
+                    inline_data: data.to_vec(),
+                    ..Default::default()
+                },
+            };
+            let messages = vec![Message {
+                role: MessageRole::User,
+                multi_content: vec![
+                    MessagePart {
+                        kind: Some(MessagePartType::Text),
+                        text: "before".to_owned(),
+                        image_url: None,
+                        file: None,
+                        document: None,
+                    },
+                    MessagePart {
+                        kind: Some(MessagePartType::Document),
+                        text: String::new(),
+                        image_url: None,
+                        file: None,
+                        document: Some(doc.clone()),
+                    },
+                    MessagePart {
+                        kind: Some(MessagePartType::Text),
+                        text: "audio note".to_owned(),
+                        image_url: None,
+                        file: None,
+                        document: None,
+                    },
+                    MessagePart {
+                        kind: Some(MessagePartType::Document),
+                        text: String::new(),
+                        image_url: None,
+                        file: None,
+                        document: Some(doc),
+                    },
+                ],
+                ..Default::default()
+            }];
+            drain(
+                client
+                    .create_chat_completion_stream(&Context::background(), &messages, &[])
+                    .await
+                    .unwrap(),
+            )
+            .await;
+
+            let reqs = requests(&srv).await;
+            assert_eq!(reqs.len(), 1, "{mime}");
+            let body = body_of(&reqs[0]);
+            let input = body["input"].as_array().expect("input array");
+            assert_eq!(input.len(), 1, "{mime}");
+            let want = json!([
+                {"type": "text", "text": "before"},
+                {"type": "audio", "mime_type": mime, "data": b64(&data)},
+                {"type": "text", "text": "audio note"},
+                {"type": "audio", "mime_type": mime, "data": b64(&data)},
+            ]);
+            assert!(json_eq(&want, &input[0]["content"]), "{mime}");
+        }
+    }
+}
+
