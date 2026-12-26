@@ -1321,18 +1321,22 @@ impl App {
     /// eligible, registers a background job and generates. DEVIATIONS
     /// (ledger):
     /// - Rust's `Attempt::generate` takes `&mut Session` across the claim and
-    ///   the provider I/O (Go's Session locks internally per operation), so
-    ///   the job thread holds the session WRITE lock across generation —
-    ///   message adds block until the title finishes. Splitting
-    ///   claim/IO/save inside the runtime is the follow-up that removes it.
+    ///   the provider I/O in one call, so the job thread orchestrates the
+    ///   three phases itself instead (claim under a short write lock, provider
+    ///   I/O lock-free, persist inside `finish_title_job`): Go's Session
+    ///   locks per operation, so its `Attempt.Generate` never holds the
+    ///   session across I/O. Holding the write lock across the provider call
+    ///   deadlocked concurrent manual edits (the residual Go title-flow tests
+    ///   exposed it). The claim still awaits under the write lock — Go's
+    ///   `ClaimAutoTitle` holds the session lock across its store call too.
     /// - `prepare` runs twice (the eligibility gate here, the attempt inside
     ///   the job thread): the `Attempt<'a>` borrow of the borrowed `Source`
     ///   cannot cross the thread boundary. The inner prepare re-checks
     ///   eligibility against the current state; an attempt that became
     ///   ineligible mid-flight completes empty (spinner cleared), matching
     ///   the generation-failure path.
-    #[allow(clippy::await_holding_lock)] // ledger DEVIATION: the job thread holds the write lock across Attempt::generate (claim + provider IO)
-    fn maybe_start_auto_title(self: &Arc<Self>, ctx: &Context, sess: &SharedSession) {
+    #[allow(clippy::await_holding_lock)] // the claim awaits under the write lock (Go's ClaimAutoTitle holds the session lock across its store call too)
+    pub(crate) fn maybe_start_auto_title(self: &Arc<Self>, ctx: &Context, sess: &SharedSession) {
         // Go: `if a.titleGen == nil { return }`
         let Some(gen) = self.title_gen.clone() else {
             return;
@@ -1363,11 +1367,52 @@ impl App {
                     .expect("title job runtime");
                 rt.block_on(async move {
                     let store = this.runtime.session_store();
-                    let mut guard = sess.write().expect("session lock poisoned");
-                    // DEVIATION (ledger): re-prepare under the write lock —
-                    // the outer attempt cannot cross the thread boundary.
-                    let Some(attempt) = sessiontitle::prepare(&guard, Some(gen.as_ref())) else {
-                        drop(guard);
+                    // Phase 1 — eligibility re-check + claim under a short
+                    // write lock. DEVIATION (ledger): re-prepare under the
+                    // lock — the outer attempt cannot cross the thread
+                    // boundary; a job that became ineligible mid-flight
+                    // completes empty (spinner cleared).
+                    let (session_id, start, refine, messages, claimed) = {
+                        let mut guard = sess.write().expect("session lock poisoned");
+                        let Some(attempt) = sessiontitle::prepare(&guard, Some(gen.as_ref()))
+                        else {
+                            this.finish_title_job(
+                                &job_ctx,
+                                &sess,
+                                &job,
+                                TitleState::default(),
+                                String::new(),
+                            )
+                            .await;
+                            return;
+                        };
+                        let start = attempt.start().clone();
+                        // Go: `Prepare` picks the refine branch on
+                        // `state.Source == TitleSourceAuto`; `Attempt`'s flag
+                        // is private, so re-derive it the same way.
+                        let refine = start.source == TitleSource::Auto;
+                        let (messages, _) = guard.title_conversation_messages();
+                        let session_id = guard.id.clone();
+                        let claimed = guard
+                            .claim_auto_title(Some(store.as_ref()), start.clone())
+                            .await;
+                        (session_id, start, refine, messages, claimed)
+                    };
+                    // Go `Attempt.Generate`: claim error logs and yields the
+                    // empty state; a lost claim or a cancelled context skips
+                    // the provider call entirely.
+                    let (claim, ok) = match claimed {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::error!(
+                                session_id = %session_id,
+                                error = %e,
+                                "Failed to claim title attempt"
+                            );
+                            (TitleState::default(), false)
+                        }
+                    };
+                    if !ok || job_ctx.is_cancelled() {
                         this.finish_title_job(
                             &job_ctx,
                             &sess,
@@ -1377,11 +1422,50 @@ impl App {
                         )
                         .await;
                         return;
+                    }
+                    // Phase 2 — provider I/O WITHOUT the session lock (Go:
+                    // the Attempt generate closure runs outside the per-op
+                    // session lock).
+                    let generated = if refine {
+                        // Go: `title, changed, err := ref.Refine(...)`;
+                        // `!changed` keeps the stored title.
+                        match gen
+                            .refine(&job_ctx, &session_id, &start.title, &messages)
+                            .await
+                        {
+                            Ok((mut title, changed)) => {
+                                if !changed {
+                                    title = start.title.clone();
+                                }
+                                Ok(title)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        gen.generate_auto(
+                            &job_ctx,
+                            &session_id,
+                            &sessiontitle::build_initial_messages(&messages),
+                        )
+                        .await
                     };
-                    let (claim, title) =
-                        attempt.generate(&job_ctx, &mut guard, Some(store.as_ref())).await;
-                    drop(guard);
-                    this.finish_title_job(&job_ctx, &sess, &job, claim, title).await;
+                    let title = match generated {
+                        Ok(title) => title,
+                        Err(e) => {
+                            if !job_ctx.is_cancelled() {
+                                tracing::error!(
+                                    session_id = %session_id,
+                                    error = %e,
+                                    "Failed to generate session title"
+                                );
+                            }
+                            String::new()
+                        }
+                    };
+                    // Phase 3 — persist under job ownership; finish re-checks
+                    // the jobs map before saving.
+                    this.finish_title_job(&job_ctx, &sess, &job, claim, title)
+                        .await;
                 });
             })
             .expect("spawn title job thread");
