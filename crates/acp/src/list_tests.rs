@@ -341,15 +341,9 @@ fn changed_filter_rejected() {
     assert_eq!(err.code, -32602);
 }
 
-// Go TestListSessionsStoreSummariesExcludeChildren (list_test.go:211).
-//
-// Go adds the child standalone (`AddSession` with `ParentID` set) and both
-// stores filter it in `GetSessionSummaries`. The Rust SQLite store does the
-// same (1:1 below); the Rust in-memory store has a documented gap there
-// (docs/port/runtime.md — no `parent_id` filter, "harmless" because the
-// runtime keeps sub-sessions embedded in the parent), so the memory variant
-// links the child via `add_sub_session`, the shape the runtime actually
-// stores.
+// Go TestListSessionsStoreSummariesExcludeChildren (list_test.go:211): the
+// child is added standalone with `ParentID` set, and both stores skip
+// parented sessions in summaries (Go `GetSessionSummaries`, store.go:226-249).
 #[tokio::test]
 async fn store_summaries_exclude_children() {
     for (name, store) in stores() {
@@ -362,11 +356,7 @@ async fn store_summaries_exclude_children() {
         let child = Session::new()
             .with_working_dir(&wd_str)
             .with_parent_id(root.id.clone());
-        if name == "memory" {
-            store.add_sub_session(&root.id, &child).await.unwrap();
-        } else {
-            store.add_session(&child).await.unwrap();
-        }
+        store.add_session(&child).await.unwrap();
         let summaries = store.get_session_summaries().await.unwrap();
         let result = list_sessions_page(&summaries, None, None, fallback_paths).unwrap();
         assert_eq!(list_ids(&result), [root.id.as_str()], "{name}");

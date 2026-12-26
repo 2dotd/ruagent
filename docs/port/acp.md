@@ -392,7 +392,7 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | list_test.go | TestListSessionsPagination | `list::list_tests::pagination` | ported |
 | list_test.go | TestListSessionsCursorSurvivesDeletedAnchor | `list::list_tests::cursor_survives_deleted_anchor` | ported |
 | list_test.go | TestListSessionsRejectsInvalidParams | `list::list_tests::rejects_invalid_params` | partial (pure validation/cursor half ported; store-error propagation + ctx-cancellation pending on Agent layer) |
-| list_test.go | TestListSessionsStoreSummariesExcludeChildren | `list::list_tests::store_summaries_exclude_children` | ported (sqlite 1:1; memory variant links the child via `add_sub_session` — documented in-memory summaries gap, docs/port/runtime.md) |
+| list_test.go | TestListSessionsStoreSummariesExcludeChildren | `list::list_tests::store_summaries_exclude_children` | ported 1:1 (both stores skip parented sessions in summaries — the in-memory `parent_id` filter landed 2026-12-27, docs/port/runtime.md; the former memory `add_sub_session` workaround is gone) |
 | list_test.go | TestListSessionsWireMetadata | | pending (Agent RPC wire) |
 | list_test.go | TestListCursorRoundTripsZeroTimestamp | `list::list_tests::cursor_round_trips_zero_timestamp` | ported |
 | list_test.go | TestListSessionsDoesNotLoadCorruptMessageHistory | | pending (corrupt-store wiring) |

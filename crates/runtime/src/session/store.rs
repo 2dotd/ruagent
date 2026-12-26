@@ -231,7 +231,14 @@ impl Store for InMemorySessionStore {
         Ok(v)
     }
     async fn get_session_summaries(&self) -> Result<Vec<Summary>> {
-        Ok(self.get_sessions().await?.iter().map(summarize).collect())
+        // Go store.go:226-249: sessions with a ParentID set are skipped.
+        Ok(self
+            .get_sessions()
+            .await?
+            .iter()
+            .filter(|s| s.parent_id.is_empty())
+            .map(summarize)
+            .collect())
     }
     async fn delete_session(&self, id: &str) -> Result<()> {
         if id.is_empty() {
@@ -1489,6 +1496,24 @@ mod tests {
                     .all(|s| s.num_messages == 1 && s.working_dir == "/w" && s.cost == 0.5),
                 "{name}"
             );
+        }
+    }
+
+    // Extra pin for Go `InMemorySessionStore.GetSessionSummaries`
+    // (store.go:226-249): sessions with a parent_id set are skipped. Go has
+    // no direct store-level test for the filter — its coverage is acp
+    // `TestListSessionsStoreSummariesExcludeChildren`, ported 1:1 in
+    // crates/acp/src/list_tests.rs.
+    #[tokio::test]
+    async fn get_session_summaries_exclude_children() {
+        for (name, st) in stores() {
+            let root = Session::new().with_id("root");
+            st.add_session(&root).await.unwrap();
+            let child = Session::new().with_id("child").with_parent_id("root");
+            st.add_session(&child).await.unwrap();
+            let summaries = st.get_session_summaries().await.unwrap();
+            assert_eq!(summaries.len(), 1, "{name}");
+            assert_eq!(summaries[0].id, "root", "{name}");
         }
     }
 

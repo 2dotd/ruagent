@@ -110,7 +110,7 @@ Error texts: `ERR_UNSUPPORTED` "operation not supported by this runtime", "steer
 - Cancellation during a tool batch: like Go, the stream's reason stays the last turn's ("continue") because the loop exits at the next cancellation check.
 - **clippy/fmt**: `cargo clippy -p ruagent-runtime --all-targets` is clean for every file touched by the session-title wave; pre-existing warnings remain in `modelpicker.rs`, `runtime/event.rs`, `runtime/fallback.rs`, `toolexec/permissions.rs`, `testutil.rs` (and one pre-existing `MutexGuard`-across-await in `sessiontitle.rs` tests).
 
-## Test ledger (462 passing)
+## Test ledger (463 passing)
 
 Gate rule (coordinator): for every ported Go `_test.go`, count the `func Test`s
 (and table subcases) and list the matching Rust tests below; a module with
@@ -243,7 +243,7 @@ Production changes landed with this slice:
 Deviations:
 
 - `with_attributes` takes the `BTreeMap` by value; Go clones the caller's map twice (Opt construction + apply). The move gives the same independence.
-- **PENDING (`InMemorySessionStore::get_session_summaries`):** does not filter sessions with `parent_id` set (Go's in-memory skips `ParentID != ""`; SQLite filters via `WHERE parent_id IS NULL OR parent_id = ''`). Any caller inserting a child session via `add_session` with `parent_id` set (as in `acp/list_test.go` `TestListSessionsStoreSummariesExcludeChildren`) leaks children into `get_session_summaries` — behaviour difference vs SQLite/Go, needs one-line `parent_id` filter in `InMemorySessionStore`.
+- **LANDED (`InMemorySessionStore::get_session_summaries`, 2026-12-27 `qw-d1`):** was the one store method not filtering sessions with `parent_id` set (Go's in-memory skips `ParentID != ""`, store.go:226-249; SQLite filters via `WHERE parent_id IS NULL OR parent_id = ''`), so callers inserting a child via `add_session` with `parent_id` set (as in `acp/list_test.go` `TestListSessionsStoreSummariesExcludeChildren`) leaked children into `get_session_summaries`. The one-line `parent_id.is_empty()` filter landed; the acp port is now 1:1 (memory variant's `add_sub_session` workaround removed) and the store-level behaviour is pinned by extra test `get_session_summaries_exclude_children` (store.rs `mod tests`; Go has no direct store-level test for the filter).
 - `num_messages`: SQLite summaries now count all `'message'` item rows (Go's SQL); in-memory `summarize` keeps `own_message_count` (excludes System-role items — the established Rust mapping of Go's `MessageCount`, see the serve-crate comment). The two paths diverge only for sessions storing System-role message items; the SQLite path now matches Go exactly.
 
 ## Message-count parity (`pkg/session/{own,all}_message_count_test.go` → `session/tests.rs`)
