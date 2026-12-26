@@ -8,10 +8,10 @@ Deps: core, runtime, teamloader, tools, platform, support, configload + rusqlite
 Landed so far: skeleton (`Cargo.toml`, `lib.rs`), module 1 (`error`, `types`, `jsonrpc`,
 `sse`, `seam`, `ctx`), support module `gourl`, module 2 (`a2astore`), module 3 (`pushsender`),
 module 4 (`approval`), module 5 (`executor_wrapper`), module 6 (`adapter`), module 7
-(`server` — slices 1–3: `routable_addr`, `corsMiddlewareConfig`, `bearerAuthMiddleware`,
-`RunOptions`/`TaskDeps`, `recoverInterruptedTasks`, `failAbandonedTask`, agent-card build,
-`newServer`).
-Pending: `Run` listener lifecycle + POST `/invoke` JSON-RPC dispatch (a2asrv handler slice).
+(`server` — slices 1–4: `routable_addr`, `corsMiddlewareConfig`, `bearerAuthMiddleware`,
+`RunOptions`/`TaskDeps`, `run`, `recoverInterruptedTasks`, `failAbandonedTask`, agent-card
+build, `newServer`).
+Pending: POST `/invoke` JSON-RPC dispatch (a2asrv handler slice).
 
 ## Go → Rust mapping
 
@@ -30,7 +30,7 @@ Pending: `Run` listener lifecycle + POST `/invoke` JSON-RPC dispatch (a2asrv han
 | `pkg/a2a/approval*.go` (`approval.go`, `approval_reply.go`, `approval_extension.go`) | `approval.rs` | done (registry, reply validation, extension metadata; hooks invoked by executor_wrapper/adapter when they land) |
 | `pkg/a2a/executor_wrapper.go` | `executor_wrapper` | pending |
 | `pkg/a2a/adapter*.go` | `adapter` | pending |
-| `pkg/a2a/server*.go` + a2asrv handler | `server` | in progress — slices 1–3: `routable_addr` (+ private `split_host_port` mirroring `net.SplitHostPort`), `corsMiddlewareConfig` (tower-http `CorsLayer`), `bearerAuthMiddleware` (axum guard over `httpsec::request_authorized`), `RunOptions`, `TaskDeps`, `recoverInterruptedTasks`, `failAbandonedTask` (abandon handler), agent-card build, `newServer` (Echo → axum `Router`, card route + middleware stack); `Run` + POST `/invoke` JSON-RPC dispatch (a2asrv handler) pending |
+| `pkg/a2a/server*.go` + a2asrv handler | `server` | in progress — slices 1–4: `routable_addr` (+ private `split_host_port` mirroring `net.SplitHostPort`), `corsMiddlewareConfig` (tower-http `CorsLayer`), `bearerAuthMiddleware` (axum guard over `httpsec::request_authorized`), `RunOptions`, `TaskDeps`, `run` (serveteam.Load inlined: source resolve + `load_with_config` + agent selection + `servesafety::resolve`; store open/recover/serve/shutdown), `recoverInterruptedTasks`, `failAbandonedTask` (abandon handler), agent-card build, `newServer` (Echo → axum `Router`, card route + middleware stack); POST `/invoke` JSON-RPC dispatch (a2asrv handler) pending |
 | testdata YAMLs | `crates/a2a/tests/testdata/*.yaml` | copied byte-identical (md5 verified) |
 
 ## Test ledger (gate rule: Go `func Test` + subcases → matching Rust tests)
@@ -216,7 +216,7 @@ Go subcases (5 + 3 + 4 + 2) kept in-table.
 Validation state: `cargo test -p ruagent-a2a` → **119 passed, 0 failed** (103 prior +
 16 adapter); `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
 
-### Module 7 — `server` (slices 1–3: 18 Rust vs 4 Go funcs + 8 subcases mapped; 2 Go funcs + 8 `server_invoke_test.go` funcs deferred; 7 extra)
+### Module 7 — `server` (slices 1–4: 20 Rust vs 6 Go funcs + 8 subcases mapped; 8 `server_invoke_test.go` funcs deferred; 7 extra)
 
 | Go (`pkg/a2a/server.go`, `server_test.go`, `server_invoke_test.go`) | Rust (`crates/a2a/src/server.rs`) |
 |---|---|
@@ -236,23 +236,30 @@ Validation state: `cargo test -p ruagent-a2a` → **119 passed, 0 failed** (103 
 | `bearerAuthMiddleware` OPTIONS skip when no CORS middleware configured | extra: `tests::options_skips_auth_without_cors_layer` (OPTIONS reaches routing, not 401; 404 until the dispatch slice registers `/invoke`, Go's Echo answers 405) |
 | `newServer` agent-card build (`strings.TrimSuffix(filepath.Base(...), filepath.Ext(...))` name, description fallback, skill, capabilities, invoke URL) | extra: `tests::agent_card_name_is_file_stem` + `tests::agent_card_contents` + `tests::agent_card_advertises_tool_approval_extension` (Go covers the card only implicitly via `TestServerSecurity`'s 200) |
 | `server_invoke_test.go` `TestServer_InFlightTaskFailedAfterRestart` (drives the whole server; calls `recoverInterruptedTasks` directly) | extra adaptation: `tests::recover_interrupted_tasks_fails_in_flight_and_notifies` (unit level: Working task + push config → reopen store → recover → task Failed with the restart reason + webhook got the failed-status event; Go's `waitPushState` ≙ `Sender::close` drain) |
-| `server_test.go` `TestRun_RejectsAutonomousYAMLSafety`, `TestRun_StopsOnContextCancel` | deferred — `Run` listener lifecycle lands with the a2asrv/Run slice |
+| `server_test.go` `TestRun_RejectsAutonomousYAMLSafety` | `tests::run_rejects_autonomous_yaml_safety` (drives the real `run`: `OPENAI_API_KEY=DUMMY`, v15 `testdata/autonomous.yaml` via the legacy config-version registrar, error contains `--safety autonomous`) |
+| `server_test.go` `TestRun_StopsOnContextCancel` | `tests::run_stops_on_context_cancel` (drives the real `run` on a bound `TcpListener`: serves `testdata/basic.yaml`, polls the card URL until 200, cancels the token, asserts `run` returns nil; Go's goroutine ≙ `spawn_local` in a `LocalSet` — `load_with_config`'s future is not `Send`, teamloader-internal) |
 | `server_invoke_test.go` remaining 8 funcs (`TestServer_ToolPolicyOverInvoke`, `TestServer_RejectsNonA2AContextCollision`, `TestServer_PushNotificationDelivered`, `TestServer_PushConfigSurvivesRestart`, `TestRun_SecondServerOnSameSessionDBLeavesLiveTasks`, `TestServer_TaskStoreScopedToSessionDB`, `TestServer_CompletesBeforeBackgroundAgentCleanup` + `startLiveTask`/`serveA2A` harnesses) | deferred — all need the POST `/invoke` JSON-RPC dispatch (a2asrv handler slice) |
 
 Deviations: Go's `net.SplitHostPort` is re-implemented as a private `split_host_port`
 helper covering the documented shapes (`[ipv6]:port`, `host:port`, `:port`); missing port
 or extra unbracketed colons → `None` → address returned unchanged, same as Go's error path.
 `filepath.Base`/`filepath.Ext` are mirrored by a manual split on `/` (Unix-only port).
-`new_server` takes a `CancellationToken` where Go threads `ctx` + the server lifetime;
-`recover_interrupted_tasks`/`new_server`/the `RunOptions` fields only `Run` reads carry
-`#[allow(dead_code)]` until that slice wires them. `failAbandonedTask` omits Go's
+Go's `ctx` in `run`/`new_server` is the `CancellationToken` bounding the approval-registry
+runtimes and the serve shutdown. `run` inlines Go's `serveteam.Load` (the package is not
+ported as its own unit): source resolve + `load_with_config` + agent selection +
+`servesafety::resolve`; `loaded.Stop` (tool-set disposal) has no counterpart until
+toolsets land in `ruagent-teamloader`. Go's `loaderdefaults.Opts()` is reduced to the
+provider registry (`ruagent-model`) + legacy config versions (`ruagent-config`) — the
+toolset registry, expander, code mode, toon and deferred-tools defaults are pending with
+the toolsets pipeline; `Cargo.toml` gains `ruagent-model` + `ruagent-config` for those two.
+Go's defers (LIFO: approvals close, push drain, A2A store close, session store close,
+`loaded.Stop`) run explicitly after the serve phase in the same order; the recover-error
+path skips only the approvals close, like Go. `failAbandonedTask` omits Go's
 `UpdateRequest.Event`/`PrevTask` (the Rust store never reads them — see Deviations) and
 logs push-list/send failures instead of returning early (the task is already persisted).
 
-Validation state: `cargo test -p ruagent-a2a` → **137 passed, 0 failed** (133 prior +
-4 new: `agent_card_name_is_file_stem`, `agent_card_contents`,
-`agent_card_advertises_tool_approval_extension`,
-`recover_interrupted_tasks_fails_in_flight_and_notifies`);
+Validation state: `cargo test -p ruagent-a2a` → **139 passed, 0 failed** (137 prior +
+2 un-deferred: `run_rejects_autonomous_yaml_safety`, `run_stops_on_context_cancel`);
 `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
 
 ## Deviations

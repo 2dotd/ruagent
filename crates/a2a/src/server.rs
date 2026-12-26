@@ -1,12 +1,11 @@
 //! Port of docker-agent `pkg/a2a/server.go`: the server-side helpers for the
 //! A2A endpoint — [`routable_addr`], the CORS and bearer middleware,
-//! [`RunOptions`] / [`TaskDeps`], [`recover_interrupted_tasks`], the
+//! [`RunOptions`] / [`TaskDeps`], [`run`], [`recover_interrupted_tasks`], the
 //! abandoned-task handler, the agent-card builder and [`new_server`].
 //!
 //! The JSON-RPC dispatch on POST `/invoke` (Go's `a2asrv.NewJSONRPCHandler`)
-//! and the `Run` listener lifecycle land with the a2asrv handler slice; the
-//! router built here serves the agent card behind the same security
-//! middleware stack.
+//! lands with the a2asrv handler slice; the router built here serves the
+//! agent card behind the same security middleware stack.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,13 +18,21 @@ use axum::response::Response;
 use axum::routing::get;
 use axum::Json;
 use axum::Router;
+use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
-use ruagent_runtime::session::store::Store as SessionStore;
-use ruagent_runtime::session::SafetyPolicy;
+use ruagent_configload::config::sources::{resolve, ResolveOptions};
+use ruagent_configload::config::RuntimeConfig;
+use ruagent_core::Context;
+use ruagent_model::provider::providers::new_default_registry;
+use ruagent_runtime::session::store::{SqliteSessionStore, Store as SessionStore};
+use ruagent_runtime::session::{capture_local_working_dir, SafetyPolicy};
 use ruagent_runtime::team::Team;
-use ruagent_teamloader::servesafety::Resolved;
+use ruagent_support::path::expand_home_dir;
+use ruagent_teamloader::load::load_with_config;
+use ruagent_teamloader::loader::LoadOptions;
+use ruagent_teamloader::servesafety::{self, Resolved};
 
 use crate::adapter::DockerAgentAdapter;
 use crate::approval::{tool_approval_extension, AbandonHandler, ApprovalRegistry, PausedRun};
@@ -151,19 +158,13 @@ async fn bearer_auth_guard(
     next.run(req).await
 }
 
-/// Go `RunOptions`.
+/// Go `RunOptions` (exported, like Go's `RunOptions`).
 #[derive(Default)]
-pub(crate) struct RunOptions {
-    /// Go `CLISafety`: read by `Run` (deferred slice).
-    #[allow(dead_code)]
+pub struct RunOptions {
     pub cli_safety: SafetyPolicy,
-    /// Go `OnSafetyPolicy`: read by `Run` (deferred slice).
-    #[allow(dead_code)]
     pub on_safety_policy: Option<Arc<dyn Fn(Resolved) + Send + Sync>>,
     pub auth_token: String,
     pub cors_origin: String,
-    /// Go `PushAllowPrivateNetworks`: read by `Run` (deferred slice).
-    #[allow(dead_code)]
     pub push_allow_private_networks: bool,
     pub tool_approval: bool,
     /// Go's unexported `approvals` field: tests override the registry.
@@ -182,13 +183,26 @@ pub(crate) struct TaskDeps {
 /// Go `interruptedReason`: the status message of tasks failed on startup.
 const INTERRUPTED_REASON: &str = "Task interrupted by an A2A server restart";
 
+/// Go `pushDrainTimeout`: bounds how long shutdown waits for queued webhooks.
+const PUSH_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Go `a2asrv.NewTaskStoreAuthenticator`: the task owner is the
+/// call-context user (`Ctxt::call_user`); no call context means
+/// unauthenticated (Go's `a2a.ErrUnauthenticated`).
+pub(crate) fn task_store_authenticator() -> tasks::Authenticator {
+    Arc::new(|ctx: &Ctxt| {
+        ctx.call_user
+            .clone()
+            .filter(|user| !user.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("unauthenticated"))
+    })
+}
+
 /// Go `recoverInterruptedTasks`: fails the tasks a previous process was still
 /// running and notifies their webhooks: nothing would ever complete them.
 /// Deviations: rusqlite is synchronous, so there is no context (see
 /// `a2astore`); Go logs per-`SendPush` errors, while the Rust sender logs
 /// delivery failures internally.
-// Wired by `Run` (deferred slice); unused until then.
-#[allow(dead_code)]
 pub(crate) fn recover_interrupted_tasks(
     store: &a2astore::Store,
     sender: &pushsender::Sender,
@@ -340,6 +354,201 @@ fn agent_card(
     card
 }
 
+/// Go `Run`: load the team and safety policy, open the session and A2A
+/// stores, recover interrupted tasks, build the server and serve until the
+/// token cancels. Go's `ctx` splits into the [`CancellationToken`] bounding
+/// the approval-registry runtimes and the serve shutdown.
+///
+/// Deviations: Go's `loaded.Stop(ctx)` (tool-set disposal) has no Rust
+/// counterpart until toolsets land in `ruagent-teamloader`; the Go defers
+/// (LIFO: stop, session close, A2A close, push drain, approvals close) run
+/// explicitly here in the same order after the serve phase returns — the
+/// recover-error path skips only the approvals close, like Go (the registry
+/// does not exist yet).
+// Mirrors Go's seven parameters one-for-one (ctx → token).
+#[allow(clippy::too_many_arguments)]
+pub async fn run(
+    server_token: CancellationToken,
+    agent_filename: &str,
+    agent_name: &str,
+    session_db: &str,
+    run_config: &RuntimeConfig,
+    ln: TcpListener,
+    options: RunOptions,
+) -> Result<(), anyhow::Error> {
+    let addr = ln
+        .local_addr()
+        .map_err(|e| anyhow::anyhow!("failed to resolve listen address: {e}"))?;
+    tracing::debug!(
+        source = agent_filename,
+        agent = agent_name,
+        addr = %addr,
+        "Starting A2A server"
+    );
+
+    let RunOptions {
+        cli_safety,
+        on_safety_policy,
+        auth_token,
+        cors_origin,
+        push_allow_private_networks,
+        tool_approval,
+        approvals,
+    } = options;
+
+    // Go `serveteam.Load`: resolve the source, load the team, select the
+    // agent and resolve the serve safety policy once at startup.
+    let source = resolve(agent_filename, None, &ResolveOptions::default())
+        .map_err(|e| anyhow::anyhow!("failed to resolve agent source: {e}"))?;
+    // Go `loaderdefaults.Opts()`: the default provider registry
+    // instantiates the configured models, and the legacy registrar enables
+    // the older config versions (the testdata YAMLs are v2/v15). The other
+    // Go defaults (toolset registry, expander, code mode, toon, deferred
+    // tools) are pending with the toolsets pipeline.
+    let load_opts = LoadOptions::new()
+        .with_provider_registry(Some(new_default_registry()))
+        .with_config_versions(Some(ruagent_config::legacy::register));
+    let loaded = load_with_config(&Context::background(), &source, run_config, load_opts)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to load agents: {e}"))?;
+    let team = loaded
+        .team
+        .ok_or_else(|| anyhow::anyhow!("agent file produced no team"))?;
+    let selected = team
+        .agent_or_default(agent_name)
+        .map_err(|e| anyhow::anyhow!("failed to get agent: {e}"))?;
+    let safety = servesafety::resolve(
+        cli_safety.as_str(),
+        selected.safety().as_str(),
+        team.runtime_safety().as_str(),
+    )
+    .map_err(|e| anyhow::anyhow!("resolve serve safety policy: {e}"))?;
+    if let Some(on_safety) = &on_safety_policy {
+        on_safety(safety);
+    }
+
+    let expanded =
+        expand_home_dir(session_db).map_err(|e| anyhow::anyhow!("failed to expand session db path: {e}"))?;
+    let sess_store: Arc<dyn SessionStore> = Arc::new(
+        SqliteSessionStore::open(&expanded)
+            .map_err(|e| anyhow::anyhow!("failed to open session store: {e}"))?,
+    );
+
+    // Tasks and their push configs persist so webhooks survive a restart (the
+    // SDK checks the task exists before any push-config operation). The store
+    // is scoped to this session database: tasks carry no per-server owner.
+    let a2a_store = Arc::new(match a2astore::Store::new(std::path::Path::new(
+        &a2astore::dir_for(&expanded),
+    )) {
+        Err(err) if err.downcast_ref::<a2astore::InUseError>().is_some() => {
+            return Err(anyhow::anyhow!(
+                "{err}; give each A2A server its own --session-db"
+            ));
+        }
+        Err(err) => {
+            return Err(anyhow::anyhow!("failed to open A2A task store: {err}"));
+        }
+        Ok(store) => store,
+    });
+
+    let sender = pushsender::Sender::new(pushsender::Config {
+        allow_private_networks: push_allow_private_networks,
+        ..Default::default()
+    });
+
+    // The serve phase owns the recover error path: Go returns the error with
+    // the drain and store closes (its defers) still running, and the
+    // approvals registry — created after recover — never opened.
+    let outcome = async {
+        recover_interrupted_tasks(&a2a_store, &sender)?;
+
+        let base_url = format!("http://{}", routable_addr(&addr.to_string()));
+        tracing::debug!(url = base_url, "A2A server listening");
+
+        // Go: `if options.approvals == nil { options.approvals =
+        // newApprovalRegistry(ctx, options.ToolApproval) }`. The registry
+        // keeps runtimes alive between the request that parks on a tool
+        // confirmation and the request that answers it.
+        let approvals =
+            approvals.unwrap_or_else(|| ApprovalRegistry::new(server_token.clone(), tool_approval));
+
+        let working_dir = capture_local_working_dir(&run_config.config.working_dir)?;
+
+        let router = new_server(
+            server_token.clone(),
+            team,
+            agent_filename,
+            agent_name,
+            Arc::clone(&sess_store),
+            TaskDeps {
+                tasks: a2a_store.tasks(Some(task_store_authenticator())),
+                push_configs: Arc::clone(&a2a_store),
+                push_sender: sender.clone(),
+            },
+            safety,
+            &working_dir,
+            &addr.to_string(),
+            RunOptions {
+                auth_token,
+                cors_origin,
+                tool_approval,
+                approvals: Some(approvals.clone()),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("failed to create A2A server: {e}"))?;
+
+        // Go: `context.AfterFunc(ctx, e.Server.Close)` + Serve — cancelling
+        // the token drops the serve future, closing the listener abruptly
+        // like Echo's `Server.Close`; a serve error under cancellation is
+        // the shutdown path, not a failure.
+        let served = axum::serve(ln, router);
+        let serve_result = tokio::select! {
+            res = served => match res {
+                Err(err) if !server_token.is_cancelled() => {
+                    tracing::error!(error = %err, "Failed to start server");
+                    Err(anyhow::anyhow!(err))
+                }
+                _ => Ok(()),
+            },
+            _ = server_token.cancelled() => Ok(()),
+        };
+
+        // Go `defer options.approvals.close()`: runs before the push drain
+        // and store closes — failing parked tasks pushes and writes, and
+        // stopped runtimes persist their final state.
+        approvals.close().await;
+        serve_result
+    }
+    .await;
+
+    // Go defers, LIFO: push drain (its own detached timeout, like Go's
+    // `context.WithoutCancel`) before the store closes.
+    if let Err(err) = sender.close(PUSH_DRAIN_TIMEOUT).await {
+        tracing::warn!(error = %err, "Pending push notifications dropped on shutdown");
+    }
+    // The router (and its `TaskDeps` handles) is gone by now; `try_unwrap`
+    // hands the store back so `close` can release the database handle and
+    // the lock (a2astore deviation note).
+    match Arc::try_unwrap(a2a_store) {
+        Ok(store) => {
+            if let Err(err) = store.close() {
+                tracing::error!(error = %err, "Failed to close A2A task store");
+            }
+        }
+        Err(_) => {
+            tracing::error!("A2A task store still borrowed at shutdown; lock released on drop");
+        }
+    }
+    if let Err(err) = sess_store.close().await {
+        tracing::error!(error = %err, "Failed to close session store");
+    }
+    // Go `defer loaded.Stop(ctx)` (tool-set disposal) has no counterpart
+    // until toolsets land in `ruagent-teamloader`.
+
+    outcome
+}
+
 /// Go `newServer`: builds the approval registry, the abandoned-task handler,
 /// the agent adapter and the agent card, then wires them into the HTTP server
 /// (Echo → axum `Router`). Middleware order matches Echo's registration
@@ -351,8 +560,6 @@ fn agent_card(
 /// router serves the agent card and the security middleware only. Echo's
 /// request logger and the otelhttp instrumentation have no counterpart (the
 /// tracing subscriber covers them; docs/port/a2a.md).
-// Wired by `Run` (deferred slice); unused until then.
-#[allow(dead_code)]
 // Mirrors Go `newServer`'s ten parameters one-for-one.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn new_server(
@@ -425,8 +632,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        agent_card_name, new_server, recover_interrupted_tasks, routable_addr,
-        cors_middleware_config, RunOptions, TaskDeps, INTERRUPTED_REASON,
+        agent_card_name, new_server, recover_interrupted_tasks, routable_addr, cors_middleware_config,
+        run, RunOptions, TaskDeps, INTERRUPTED_REASON,
     };
     use axum::body::Bytes;
     use axum::extract::State as AxumState;
@@ -445,6 +652,99 @@ mod tests {
     use crate::ctx::Ctxt;
     use crate::pushsender;
     use crate::types::{PushConfig, Task, TaskState, TaskStatus};
+
+    use ruagent_configload::config::RuntimeConfig;
+
+    /// Go `TestRun_RejectsAutonomousYAMLSafety`: an agent YAML pinning
+    /// `safety: autonomous` is rejected at startup unless the CLI opted in.
+    #[tokio::test]
+    async fn run_rejects_autonomous_yaml_safety() {
+        // Go `t.Setenv("OPENAI_API_KEY", "DUMMY")`: the loader's required-env
+        // check must pass before the safety policy is resolved.
+        std::env::set_var("OPENAI_API_KEY", "DUMMY");
+
+        let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let session_db = dir.path().join("session.db");
+
+        let err = run(
+            CancellationToken::new(),
+            "tests/testdata/autonomous.yaml",
+            "root",
+            session_db.to_str().unwrap(),
+            &RuntimeConfig::default(),
+            ln,
+            RunOptions::default(),
+        )
+        .await
+        .expect_err("autonomous YAML safety must be rejected");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--safety autonomous"), "{msg}");
+    }
+
+    /// Go `TestRun_StopsOnContextCancel`: canceling the token must make Run
+    /// stop serving and return, releasing the session store's file handles.
+    #[tokio::test]
+    async fn run_stops_on_context_cancel() {
+        // Go `t.Setenv("OPENAI_API_KEY", "DUMMY")`.
+        std::env::set_var("OPENAI_API_KEY", "DUMMY");
+
+        let token = CancellationToken::new();
+        let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let session_db = dir.path().join("session.db");
+        let session_db = session_db.to_string_lossy().into_owned();
+
+        // Go runs `Run` in a goroutine; `load_with_config`'s future is not
+        // `Send` (its auto-model closure, teamloader-internal), so the test
+        // mirrors the goroutine with `spawn_local` inside a `LocalSet`.
+        let cancel_token = token.clone();
+        let served = tokio::task::LocalSet::new();
+        served
+            .run_until(async move {
+                let done = tokio::task::spawn_local(async move {
+                    run(
+                        cancel_token,
+                        "tests/testdata/basic.yaml",
+                        "root",
+                        &session_db,
+                        &RuntimeConfig::default(),
+                        ln,
+                        RunOptions::default(),
+                    )
+                    .await
+                });
+
+                // Cancel only once the server actually serves, so the test
+                // exercises a mid-serve shutdown rather than a pre-start one.
+                let card_url = format!("http://{addr}/.well-known/agent-card.json");
+                let client = test_client();
+                let mut started = false;
+                for _ in 0..1500 {
+                    if matches!(
+                        client.get(&card_url).send().await,
+                        Ok(response) if response.status().is_success()
+                    ) {
+                        started = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert!(started, "A2A server never started serving");
+
+                token.cancel();
+                let result = tokio::time::timeout(Duration::from_secs(30), done)
+                    .await
+                    .expect("Run did not return after context cancellation")
+                    .expect("Run task panicked");
+                assert!(
+                    result.is_ok(),
+                    "Run must return nil on context cancellation: {result:?}"
+                );
+            })
+            .await;
+    }
 
     #[test]
     fn routable_addr_ipv6_wildcard() {
