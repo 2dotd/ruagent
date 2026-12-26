@@ -1,6 +1,7 @@
 //! Port of docker-agent `pkg/config` (root package): sources, the loader,
 //! validation and load-time warnings.
 
+pub mod auto;
 mod commands;
 pub mod effective;
 pub mod expansion_warnings;
@@ -32,6 +33,11 @@ pub(crate) use load::sniff_version;
 pub use load::{load, LoadOptions};
 pub use runtime::{Config as RunConfig, RuntimeConfig};
 pub use effective::{effective_compaction_model_ref, effective_title_model_ref};
+pub use auto::{
+    auto_embedding_model_configs, auto_model_config, available_providers, cloud_provider_env_vars,
+    default_models, pick_dmr_model, prefer_local_dmr_models, preferred_max_tokens,
+    pull_error_summary, AutoModelFallbackError, DmrModelLister, ProviderEnvVars,
+};
 pub use gather::{check_required_env_vars, gather_env_vars_for_models, gather_env_vars_for_tools, model_env_requirements, required_evaluator_env_vars, required_model_env_vars};
 pub use hooks::{hooks_from_cli, load_hook_drop_ins, load_hook_drop_ins_strict, merge_agent_hooks, merge_hooks};
 pub use overrides::{apply_model_override_policy, apply_model_overrides};
