@@ -3355,6 +3355,7 @@ dependencies = [
  "fs4",
  "futures",
  "hex",
+ "image",
  "libc",
  "opentelemetry",
  "pretty_assertions",
