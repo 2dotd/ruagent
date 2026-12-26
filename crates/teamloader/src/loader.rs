@@ -13,6 +13,7 @@
 //! | `LoadWithConfig` front half (:271-379) | [`prepare_config`] + [`PreparedConfig`] |
 //! | `getToolsForAgent` (:960), `wrapToolset` (:1158), `withToon` (:1175) | [`get_tools_for_agent`], `wrap_toolset`, `apply_toon`, [`AppFilters`] |
 //! | `inlineSkills` (:1058), `overrideWithInlineSkills` (:1083), `forkSkillToolSets` (:1104), `filterSkillsByName` (:1189) | [`inline_skills`], [`override_with_inline_skills`], [`fork_skill_tool_sets`], [`filter_skills_by_name`] |
+//! | `checkResolvedModels` (strict.go:17) | [`check_resolved_models`] |
 //!
 //! The full `Load` / `LoadWithConfig` pipeline stays blocked on the sibling
 //! crates listed in `docs/port/teamloader.md`; these are the portable parts
@@ -32,7 +33,7 @@ use ruagent_config::versions::VersionRegistrar;
 use ruagent_configload::config::effective::{
     effective_compaction_model_ref, effective_title_model_ref,
 };
-use ruagent_configload::config::requirements::{requires, Feature};
+use ruagent_configload::config::requirements::{requires, Feature, Requirements};
 use ruagent_configload::config::{
     apply_model_override_policy, apply_model_overrides, load as load_config, merge_agent_hooks,
     merge_global_providers, merge_hooks, DynSource, LoadOptions as ConfigLoadOptions,
@@ -40,6 +41,7 @@ use ruagent_configload::config::{
 };
 use ruagent_core::tools::ToolSet;
 use ruagent_core::{Context, Result};
+use ruagent_model::provider::defaults::resolve_type;
 use ruagent_model::provider::factory::Registry;
 use ruagent_model::provider::options::Opt as ModelOpt;
 use ruagent_model::provider::{options, ModelProvider};
@@ -1251,6 +1253,72 @@ pub(crate) async fn get_compaction_model_for_agent(
     Ok(Some(model))
 }
 
+/// Go `checkResolvedModels` (strict.go:17): the second half of WithStrict.
+/// `config.Requires` skips models whose provider is only known once the
+/// environment is consulted, so after first_available selectors are resolved
+/// this checks them, and resolves each agent's `auto` model eagerly to check
+/// the provider it lands on.
+///
+/// `auto_model` mirrors Go's `autoModel func() latest.ModelConfig` — Load
+/// injects `sync.OnceValue(config.AutoModelConfig...)` (teamloader.go:413).
+/// The Load call site stays deferred until configload lands
+/// `AutoModelConfig`, so tests inject a deterministic closure.
+#[allow(dead_code)] // Load call site deferred (AutoModelConfig gap, see ledger).
+pub(crate) fn check_resolved_models(
+    cfg: &Config,
+    first_available_selectors: &BTreeMap<String, bool>,
+    load_opts: &LoadOptions,
+    auto_model: &dyn Fn() -> ModelConfig,
+) -> anyhow::Result<()> {
+    let mut reqs = Requirements::default();
+    // Go iterates the selector names only; the bool values are unused.
+    for name in first_available_selectors.keys() {
+        // Go reads `cfg.Models[name]` directly: a missing name yields the
+        // zero value (empty Provider), which the guard below skips.
+        let m = cfg.models.get(name).cloned().unwrap_or_default();
+        if m.provider.is_empty() {
+            continue;
+        }
+        let resolved = resolve_type(&m, Some(&cfg.providers));
+        let loc = format!(
+            "models.{name} (first_available → {}/{})",
+            m.provider, m.model
+        );
+        reqs.providers.entry(resolved).or_default().push(loc);
+    }
+    for a in cfg.agents.iter() {
+        if a.harness.is_some() {
+            continue;
+        }
+        for name in a.model.split(',') {
+            if name != "auto" {
+                continue;
+            }
+            let m = auto_model();
+            let resolved = resolve_type(&m, Some(&cfg.providers));
+            let loc = format!(
+                "agents.{}.model (auto → {}/{})",
+                a.name, m.provider, m.model
+            );
+            reqs.providers.entry(resolved).or_default().push(loc);
+        }
+    }
+    let provider_registry = load_opts
+        .provider_registry
+        .clone()
+        .unwrap_or_else(Registry::empty);
+    let toolset_registry = load_opts
+        .toolset_registry
+        .clone()
+        .unwrap_or_else(new_default_toolset_registry);
+    reqs.check(
+        |name| provider_registry.has(name),
+        |name| toolset_registry.has(name),
+        &load_opts.features,
+    )
+    .map_err(|e| anyhow::anyhow!(e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1265,6 +1333,8 @@ mod tests {
     use ruagent_core::tools::Tool;
     use ruagent_core::Context;
     use ruagent_model::provider::providers::new_default_registry;
+    use ruagent_model::provider::anthropic;
+    use ruagent_model::provider::factory::adapt;
     use ruagent_platform::environment::MapEnvProvider;
     use ruagent_platform::modelsdev::{Limit, Model};
     use std::any::{Any, TypeId};
@@ -3976,5 +4046,182 @@ agents:
         for (name, budget, expected) in cases {
             assert_eq!(budget_is_disabled(budget.as_ref()), expected, "{name}");
         }
+    }
+
+    // ---- check_resolved_models ---------------------------------------------
+
+    /// anthropic-only registry mirroring Go `strictTestOpts`
+    /// (strict_test.go:41): `provider.NewRegistry(map[string]provider.Factory
+    /// {"anthropic": provider.Adapt(anthropic.NewClient)})`.
+    fn anthropic_only_registry() -> Arc<Registry> {
+        Registry::new(HashMap::from([(
+            "anthropic".to_string(),
+            adapt(anthropic::new_client),
+        )]))
+    }
+
+    /// Go `TestLoadStrict_ResolvesAutoModelProvider` (strict_test.go:118).
+    ///
+    /// Adapted (A): Go drives the full `Load` with only OPENAI_API_KEY set so
+    /// `auto` lands on openai, which the anthropic-only registry cannot
+    /// serve. Here the fn is driven directly with the injected `auto_model`
+    /// closure (Go's own injection seam, teamloader.go:413) standing in for
+    /// `AutoModelConfig`, which configload has not landed yet.
+    #[test]
+    fn check_resolved_models_rejects_auto_landing_on_unregistered_provider() {
+        let cfg = cluster_cfg(
+            r#"agents:
+  root:
+    model: auto
+    instruction: hi
+"#,
+        );
+        let load_opts =
+            LoadOptions::new().with_provider_registry(Some(anthropic_only_registry()));
+        let auto = || ModelConfig {
+            provider: "openai".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            ..Default::default()
+        };
+
+        let err = check_resolved_models(&cfg, &BTreeMap::new(), &load_opts, &auto)
+            .expect_err("expected rejection");
+        assert!(
+            err.to_string().contains(
+                "provider \"openai\" at agents.root.model (auto → openai/gpt-4o-mini)"
+            ),
+            "{err}"
+        );
+    }
+
+    /// Go `TestLoadStrict_ChecksResolvedFirstAvailable` (strict_test.go:221,
+    /// 2 subtests).
+    ///
+    /// Adapted (A): drives the fn directly with the post-resolution model
+    /// entry — Load expands first_available selectors before this check runs
+    /// (teamloader.go:419). Subtest 1's selector lands on anthropic
+    /// (registered → passes); subtest 2's lands on openai (unregistered →
+    /// rejected with the first_available location).
+    #[test]
+    fn check_resolved_models_checks_resolved_first_available() {
+        let mut cfg = cluster_cfg(
+            r#"models:
+  pick:
+    first_available:
+      - openai/gpt-4o
+      - anthropic/claude-sonnet-5-5
+agents:
+  root:
+    model: pick
+    instruction: hi
+"#,
+        );
+        let selectors = BTreeMap::from([("pick".to_string(), true)]);
+        let load_opts =
+            LoadOptions::new().with_provider_registry(Some(anthropic_only_registry()));
+        let auto = || ModelConfig::default();
+
+        // "selector landing on a registered provider passes" (:236).
+        cfg.models
+            .get_mut("pick")
+            .expect("pick model")
+            .provider = "anthropic".to_string();
+        cfg.models
+            .get_mut("pick")
+            .expect("pick model")
+            .model = "claude-sonnet-5-5".to_string();
+        assert!(check_resolved_models(&cfg, &selectors, &load_opts, &auto).is_ok());
+
+        // "selector landing on an unregistered provider is rejected" (:245).
+        let pick = cfg.models.get_mut("pick").expect("pick model");
+        pick.provider = "openai".to_string();
+        pick.model = "gpt-4o".to_string();
+        let err = check_resolved_models(&cfg, &selectors, &load_opts, &auto)
+            .expect_err("expected rejection");
+        assert!(
+            err.to_string()
+                .contains("provider \"openai\" at models.pick (first_available → openai/gpt-4o)"),
+            "{err}"
+        );
+    }
+
+    /// New edge coverage (no direct Go test): agents with a harness skip the
+    /// auto resolution entirely (strict.go:35-37); the injected closure must
+    /// never run. `LoadOptions::new()` carries an empty provider registry, so
+    /// any recorded requirement would be rejected — a pass proves the skip.
+    #[test]
+    fn check_resolved_models_skips_harness_agents() {
+        let cfg = cluster_cfg(
+            r#"agents:
+  root:
+    model: auto
+    harness:
+      type: claude-code
+    instruction: hi
+"#,
+        );
+        let load_opts = LoadOptions::new();
+        let auto = || -> ModelConfig {
+            panic!("auto_model must not resolve harness agents")
+        };
+
+        assert!(check_resolved_models(&cfg, &BTreeMap::new(), &load_opts, &auto).is_ok());
+    }
+
+    /// New edge coverage (no direct Go test): a first_available name with no
+    /// provider set — including a name missing from `models` entirely, where
+    /// Go's map read yields the zero value (strict.go:24-27) — is skipped.
+    #[test]
+    fn check_resolved_models_skips_providerless_first_available() {
+        let mut cfg = Config::default();
+        cfg.models =
+            [("empty".to_string(), ModelConfig::default())]
+                .into_iter()
+                .collect();
+        let selectors = BTreeMap::from([
+            ("empty".to_string(), true),
+            ("ghost".to_string(), true),
+        ]);
+        let load_opts = LoadOptions::new();
+        let auto = || ModelConfig::default();
+
+        assert!(check_resolved_models(&cfg, &selectors, &load_opts, &auto).is_ok());
+    }
+
+    /// New edge coverage (no direct Go test): every `auto` occurrence in a
+    /// comma-separated model list records its own location (strict.go:37-45),
+    /// while non-auto names contribute nothing.
+    #[test]
+    fn check_resolved_models_records_each_auto_occurrence() {
+        let load_opts = LoadOptions::new();
+        let auto = || ModelConfig {
+            provider: "openai".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            ..Default::default()
+        };
+
+        let plain = cluster_cfg(
+            r#"agents:
+  root:
+    model: openai/gpt-4o
+    instruction: hi
+"#,
+        );
+        assert!(
+            check_resolved_models(&plain, &BTreeMap::new(), &load_opts, &auto).is_ok(),
+            "non-auto model names contribute no provider requirement"
+        );
+
+        let doubled = cluster_cfg(
+            r#"agents:
+  root:
+    model: "auto,auto"
+    instruction: hi
+"#,
+        );
+        let err = check_resolved_models(&doubled, &BTreeMap::new(), &load_opts, &auto)
+            .expect_err("expected rejection");
+        let loc = "agents.root.model (auto → openai/gpt-4o-mini)";
+        assert_eq!(err.to_string().matches(loc).count(), 2, "{err}");
     }
 }

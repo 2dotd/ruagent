@@ -17,7 +17,7 @@ Owner: qw-a1 (herdr `qw-a1`).
 | `registry.go` | `src/registry.rs` | ported (async creators) |
 | `cache.go` | `src/cache.rs` | ported (`resolve_cache_path` + `build_agent_cache` against `platform::cache`) |
 | `skill_loading.go` | `src/skill_loading.rs` | ported (const) |
-| `strict.go` | pending | needs `loadOptions` + provider/toolset registries wired into `Load` |
+| `strict.go` `checkResolvedModels` (:17) | `src/loader.rs` `check_resolved_models` | ported (staged: `pub(crate)`; the `Load` call site (teamloader.go:419) stays deferred on the `AutoModelConfig` gap — the fn takes Go's injected `autoModel` closure as a param) |
 | `teamloader.go` (pure helpers: `compactionThresholdForAgent` :876, `configUsesCatalogRefs` :1216, `configNameFromSource` :1240; `loadOptions` seam :46-232, `LoadResult` :208, `inheritOptions` :1363; `expander.go` `WithExpander` :29) | `src/loader.rs` | ported (`LoadResult.team` pending pipeline) |
 | `teamloader.go` `LoadWithConfig` front half (:271-379: clone, working-dir, config load, encrypted-config adoption, provider/hook merge, evaluator/hook validation, models.dev store, model overrides, strict audit, skill gate, first-available snapshot) | `src/loader.rs` `prepare_config` / `PreparedConfig` | ported (staged: `pub(crate)` until `Load` calls it) |
 | `teamloader.go` `getToolsForAgent` (:960) + `wrapToolset` (:1158) + `withToon` (:1175) | `src/loader.rs` `get_tools_for_agent` / `wrap_toolset` / `apply_toon` + `AppFilters` trait | ported (staged: `pub(crate)` until `Load` calls it; transfertask/handoff appends omitted, see deviation 6) |
@@ -120,7 +120,9 @@ Owner: qw-a1 (herdr `qw-a1`).
   `merge_global_providers`, `merge_agent_hooks`, `RuntimeConfig::clone_config`,
   `Source`/`DynSource`/`EncryptedConfigSource`, `models_dev_store` — all
   consumed by `prepare_config` (:271-379), which is ported; the remaining
-  blockers start at teamloader.go:384.)
+  blockers start at teamloader.go:384. `checkResolvedModels`
+  (strict.go:17) is ported as `check_resolved_models` — only its `Load` call
+  site (teamloader.go:419, fed by `AutoModelConfig`) stays deferred.)
 - ~~`model`: `dmrmodels`~~ DONE — ported at
   `crates/model/src/provider/dmr/dmrmodels/` (docker/list/resolve/unload);
   `provider::factory::Registry` (new/empty/has/types) and
@@ -227,7 +229,10 @@ code (`#[cfg(test)]` modules).
 | `teamloader.go` `configUsesCatalogRefs` (:1216) — no Go test exists | `loader::tests::catalog_refs_*` (6 tests: nil/empty/agent-ref/agent-no-ref/top-ref/top-no-ref) | adapted (extra edge cases) |
 | `teamloader.go` `loadOptions` + `With*` opts (no direct Go tests; exercised through `Load`) | `loader::tests::{load_options_default_is_go_zero_value, load_options_new_matches_go_load_defaults, load_options_default_expander_is_env_expander, with_working_dir_and_replacing_lists, with_provider_registry_none_keeps_default, with_strict_appends_features_across_calls, with_model_options_appends_across_calls, with_expander_replaces_factory, inherit_options_copies_shared_fields_only, load_result_constructs_with_empty_maps}` (10) | adapted (pins builder/inherit/default semantics; Load-level coverage stays deferred) |
 | `teamloader.go` `LoadWithConfig` front half (:271-379, exercised through `Load` in Go) | `loader::tests::prepare_*` (8: `prepare_loads_minimal_config`, `prepare_working_dir_override`, `prepare_adopts_encrypted_config_from_source`, `prepare_applies_model_overrides`, `prepare_strict_rejects_provider_missing_from_registry`, `prepare_snapshots_first_available_selectors`, `prepare_invalid_yaml_errors`, `prepare_merges_global_providers`) | adapted (Go drives the front half through `Load`; the Rust tests drive `prepare_config` directly with the same config shapes — strict YAML mirrors `strict_test.go` `strictYAML`, first_available mirrors `teamloader_test.go` selector tests) |
-| `strict_test.go`: TestLoadStrict_RejectsEverythingUnsupportedAtOnce, TestLoadStrict_PassesWhenEverythingIsEnabled, TestLoadNonStrict_UnknownToolsetIsOnlyAWarning, TestLoadStrict_ResolvesAutoModelProvider, TestLoadExternalAgent_InheritsLoaderOptions, TestLoadStrict_UnsupportedProviderWinsOverMissingCredentials, TestLoadStrict_ChecksResolvedFirstAvailable (7 top-level; up to 4 subtests each) | — | deferred (needs full `Load`; the provider-audit slice is covered by `prepare_strict_rejects_provider_missing_from_registry`) |
+| `strict_test.go`: TestLoadStrict_RejectsEverythingUnsupportedAtOnce, TestLoadStrict_PassesWhenEverythingIsEnabled, TestLoadNonStrict_UnknownToolsetIsOnlyAWarning, TestLoadExternalAgent_InheritsLoaderOptions, TestLoadStrict_UnsupportedProviderWinsOverMissingCredentials (5 of 7 top-level; up to 4 subtests each) | — | deferred (needs full `Load`; the provider-audit slice is covered by `prepare_strict_rejects_provider_missing_from_registry`) |
+| `strict_test.go` `TestLoadStrict_ResolvesAutoModelProvider` (:118) | `loader::tests::check_resolved_models_rejects_auto_landing_on_unregistered_provider` | adapted (Go drives full `Load` with only OPENAI_API_KEY set so `auto` lands on openai against the anthropic-only registry; the Rust test drives `check_resolved_models` directly with an injected `auto_model` closure — Go's own injection seam, teamloader.go:413 — standing in for the unlanded `AutoModelConfig`) |
+| `strict_test.go` `TestLoadStrict_ChecksResolvedFirstAvailable` (:221, 2 subtests) | `loader::tests::check_resolved_models_checks_resolved_first_available` | adapted (drives the fn directly with the post-resolution model entry — `Load` expands first_available before the check runs; subtest 1 anthropic registered → passes, subtest 2 openai unregistered → rejected with the `models.pick (first_available → …)` location) |
+| — (new edge coverage, no direct Go test) | `loader::tests::check_resolved_models_skips_harness_agents`, `…_skips_providerless_first_available`, `…_records_each_auto_occurrence` | extra (harness agents skip auto resolution strict.go:35; providerless/missing first_available names skip :24-27; each `auto` occurrence in a comma list records its own location :37-45) |
 | `merge_test.go` `TestGetToolsForAgent_MergesSiblingMergeableToolsets` (2 subtests) | `loader::tests::{get_tools_for_agent_single_mergeable_used_as_is, get_tools_for_agent_mergeables_merged_into_one}` | ported (Go fakes `mergeableSet`/`mergedSet`/`plainSet` + registry ported as test-local fakes with `provide_caps`; merge order, single-group-as-is and sibling identity asserted as in Go) |
 | `teamloader_test.go` `TestGetToolsForAgent_ContinuesOnCreateToolError` (:84) | `loader::tests::get_tools_for_agent_continues_on_create_tool_error` | ported (Go's zero `&toolsetRegistry{}` → empty `new_toolset_registry(HashMap::new())`) |
 | `teamloader_test.go` `TestGetToolsForAgent_MultipleLSPToolsetsAreCombined` (:1137), `TestGetToolsForAgent_SingleLSPToolsetNotWrapped` (:1186) | — | deferred (needs the `lsp` creator — `ruagent-tools`' lsp module is name-constants only) |
@@ -273,7 +278,7 @@ the coordinator/manager, Dec 2026.)
 
 ## Test count
 
-160 unit tests pass (154 from the phase-1 + cache + loader + registry modules,
+165 unit tests pass (159 from the phase-1 + cache + loader + registry modules,
 6 pre-existing servesafety/toolsets-catalog tests), 0 failed, 1 ignored
 doctest. Clippy clean for this crate (`--no-deps -- -D warnings`),
 re-verified 2026-12-26 after the model-factory-cluster slice
@@ -281,7 +286,8 @@ re-verified 2026-12-26 after the model-factory-cluster slice
 `getTitleModelForAgent` / `getCompactionModelForAgent`;
 `get_models_for_agent` carries a documented `clippy::too_many_arguments`
 allow because its 8 parameters mirror Go's signature exactly) plus
-`TestIsThinkingBudgetDisabled` (9 config-crate cases) and the full
-remaining-inventory ledger expansion.
+`TestIsThinkingBudgetDisabled` (9 config-crate cases), the full
+remaining-inventory ledger expansion, and the `checkResolvedModels`
+(strict.go:17) slice — 2 adapted strict tests + 3 edge tests.
 (Per-module: cache 14, diff 9, expander 2, filter 16, instructions 3,
-loader 93, model_override 5, readonly 4, registry 8.)
+loader 98, model_override 5, readonly 4, registry 8.)
