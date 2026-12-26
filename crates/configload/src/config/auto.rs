@@ -2,8 +2,8 @@
 //! model, DMR local-model preference and the fallback error surfaced when no
 //! model could be initialized. The credential-detection helpers
 //! ([`api_credential_indicators`], [`credential_configured`]) come from
-//! `pkg/config/discovery.go` (auto.go is their only consumer in this port;
-//! discovery.go itself is still pending).
+//! `pkg/config/discovery.go`; they are `pub(crate)`-shared with
+//! [`super::discovery`], whose Go file declares them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -58,7 +58,7 @@ const BEDROCK_CREDENTIAL_INDICATORS: [&str; 6] = [
 
 /// apiCredentialIndicators supplements token detection for APIs with native
 /// auth (port of the discovery.go helper of the same name).
-fn api_credential_indicators(api_type: &str) -> Vec<String> {
+pub(crate) fn api_credential_indicators(api_type: &str) -> Vec<String> {
     match api_type {
         "google" => vec!["GOOGLE_GENAI_USE_VERTEXAI".to_string()],
         "amazon-bedrock" => BEDROCK_CREDENTIAL_INDICATORS
@@ -70,7 +70,7 @@ fn api_credential_indicators(api_type: &str) -> Vec<String> {
 }
 
 /// credentialConfigured (port of the discovery.go helper of the same name).
-fn credential_configured(name: &str, value: &str) -> bool {
+pub(crate) fn credential_configured(name: &str, value: &str) -> bool {
     if name == "GOOGLE_GENAI_USE_VERTEXAI" {
         // Go strconv.ParseBool truthy values; a parse error counts as unset.
         return matches!(value, "1" | "t" | "T" | "TRUE" | "true" | "True");
