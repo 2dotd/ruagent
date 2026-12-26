@@ -277,3 +277,72 @@ async fn session_compaction_explicitly_enabled() {
     .expect("loads");
     assert!(res.team.unwrap().agent("root").unwrap().session_compaction());
 }
+
+/// Go `TestLoadWithConfig_CachePathTraversal` (teamloader_test.go:1241): a
+/// cache path that escapes the parent dir fails the load with the resolver's
+/// message. Go's `t.Setenv("OPENAI_API_KEY", "dummy")` becomes the hermetic
+/// `run_config_with_env` map.
+#[tokio::test]
+async fn load_with_config_cache_path_traversal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.yaml");
+    std::fs::write(
+        &path,
+        r#"
+agents:
+  root:
+    model: openai/gpt-4o
+    description: Test agent
+    instruction: You are a test agent.
+    cache:
+      enabled: true
+      path: ../../../../etc/passwd
+"#,
+    )
+    .unwrap();
+    let source = new_file_source(path.to_string_lossy().to_string());
+    let mut rc = run_config_with_env(&[("OPENAI_API_KEY", "dummy")]);
+    rc.config.working_dir = dir.path().to_string_lossy().to_string();
+    let opts = LoadOptions::new().with_provider_registry(Some(new_default_registry()));
+    let err = load_with_config(&Context::background(), &source, &rc, opts)
+        .await
+        .err()
+        .expect("traversal must fail the load")
+        .to_string();
+    assert!(err.contains("escapes parent directory"), "{err}");
+    drop(dir);
+}
+
+/// (extra, no direct Go test) Pins the teamloader.go:495-501 wiring: an
+/// enabled cache lands on the built agent (`Agent::cache` is Some); an
+/// explicitly disabled or absent cache leaves it None. Go covers the
+/// disabled path only at the `buildAgentCache` seam (`cache_test.go`), which
+/// `cache::tests::build_agent_cache_disabled` already ports.
+#[tokio::test]
+async fn load_wires_agent_cache_when_enabled() {
+    let yaml = format!(
+        "{PROVIDERS}agents:
+  cached:
+    model: m
+    instruction: c
+    cache:
+      enabled: true
+  disabled:
+    model: m
+    instruction: d
+    cache:
+      enabled: false
+  plain:
+    model: m
+    instruction: p
+"
+    );
+    let res = load_yaml(&yaml).await.expect("loads");
+    let team = res.team.unwrap();
+    assert!(
+        team.agent("cached").unwrap().cache().is_some(),
+        "enabled cache must land on the agent"
+    );
+    assert!(team.agent("disabled").unwrap().cache().is_none());
+    assert!(team.agent("plain").unwrap().cache().is_none());
+}

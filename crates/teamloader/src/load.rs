@@ -2,7 +2,8 @@
 //! that turns an agent YAML into a runnable [`Team`].
 //!
 //! Ported: config preparation (:271-379, `prepare_config`), model resolution
-//! (:381-421, `resolve_models`), per-agent options, harness agents
+//! (:381-421, `resolve_models`), per-agent options, agent cache
+//! (:495-501, `build_agent_cache`), harness agents
 //! (:503-508), models, fallback/title/compaction models, toolsets
 //! (`get_tools_for_agent`), sub-agents, handoffs, force_handoff, routing,
 //! permissions and the `LoadResult` assembly.
@@ -28,6 +29,7 @@ use ruagent_runtime::agent::{Agent, AgentBuilder, Routing};
 use ruagent_runtime::team::Team;
 use ruagent_tools::permissions::Checker;
 
+use crate::cache::build_agent_cache;
 use crate::loader::{
     compaction_threshold_for_agent, config_name_from_source, get_compaction_model_for_agent,
     get_fallback_models_for_agent, get_models_for_agent, get_title_model_for_agent,
@@ -107,6 +109,13 @@ pub async fn load_with_config(
         }
         if let Some(rt) = &cfg.runtime {
             b = b.with_stream_idle_timeout(rt.stream_idle_timeout);
+        }
+
+        // Go :495-501: per-agent response cache, resolved against parentDir.
+        // The nil/disabled gate lives in `build_agent_cache` (returns None,
+        // mirroring Go's `(nil, nil)`), and applies to harness agents too.
+        if let Some(c) = build_agent_cache(&agent_cfg.name, agent_cfg.cache.as_ref(), &parent_dir)? {
+            b = b.with_cache(Some(Arc::new(c)));
         }
 
         // Go :503-508: a harness agent keeps its harness config (Model

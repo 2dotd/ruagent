@@ -15,7 +15,7 @@ Owner: qw-a1 (herdr `qw-a1`).
 | `instructions.go` | `src/instructions.rs` | ported |
 | `model_override.go` | `src/model_override.rs` | ported |
 | `registry.go` | `src/registry.rs` | ported (async creators) |
-| `cache.go` | `src/cache.rs` | ported (`resolve_cache_path` + `build_agent_cache` against `platform::cache`) |
+| `cache.go` | `src/cache.rs` | ported (`resolve_cache_path` + `build_agent_cache` against `platform::cache`; the teamloader.go:495-501 `Load` wiring landed in `load::load_with_config`) |
 | `skill_loading.go` | `src/skill_loading.rs` | ported (const) |
 | `strict.go` `checkResolvedModels` (:17) | `src/loader.rs` `check_resolved_models` | ported (staged: `pub(crate)`; the call site landed with the model-resolution stage — `resolve_models` runs it under `load_opts.strict` (teamloader.go:419); the `Load` body has since landed as staged `load::load_with_config` (which calls `resolve_models`) — the fn takes Go's injected `autoModel` closure as a param; `auto_model_config` has landed in configload) |
 | `teamloader.go` `disposalRegistry` (:1399) + `disposeCreatedTools` (:1415) | `src/loader.rs` `DisposalRegistry` / `dispose_created_tools` | ported (staged: `pub(crate)`; only consumer is `agentToolOptions` (:887), waiting on the skillstool gap. Go's `context.WithTimeout(context.WithoutCancel(ctx), 5s)` → `Context::without_cancel` + `tokio::time::timeout`; `Cargo.toml` gains `tokio` (features `time`) as a prod dep for the budget) |
@@ -25,7 +25,7 @@ Owner: qw-a1 (herdr `qw-a1`).
 | `teamloader.go` `getToolsForAgent` (:960) + `wrapToolset` (:1158) + `withToon` (:1175) | `src/loader.rs` `get_tools_for_agent` / `wrap_toolset` / `apply_toon` + `AppFilters` trait | ported (staged: `pub(crate)` until `Load` calls it; transfertask/handoff appends omitted, see deviation 6) |
 | `teamloader.go` skills helpers (`inlineSkills` :1058, `overrideWithInlineSkills` :1083, `forkSkillToolSets` :1104, `filterSkillsByName` :1189) | `src/loader.rs` `inline_skills` / `override_with_inline_skills` / `fork_skill_tool_sets` / `filter_skills_by_name` | ported (staged: `pub(crate)` until `Load` calls them) |
 | `teamloader.go` model factory cluster (`agentModelFactory` :714, `getModelsForAgent` :740, `getFallbackModelsForAgent` :784, `getTitleModelForAgent` :815, `getCompactionModelForAgent` :846; `defaultMaxTokens` :44) | `src/loader.rs` `build_model_provider` / `get_models_for_agent` / `get_fallback_models_for_agent` / `get_title_model_for_agent` / `get_compaction_model_for_agent` + `ModelEnvBridge` + `DEFAULT_MAX_TOKENS` | ported (staged: `pub(crate)` until `Load` calls it; `AutoModelFallbackError` wrapping omitted, see deviation 7) |
-| `teamloader.go` (Load pipeline, :245-714) | `load::load_with_config` | **staged**: prepare_config + resolve_models + per-agent options, harness agents (:503-508, `harness_config_for`), models, fallback/title/compaction models, toolsets, sub_agents/handoffs/force_handoff/routing, permissions, `LoadResult`. Not yet: evaluators, external agent refs (OCI/URL), skills toolset half of `agentToolOptions` — each fails with "… is not supported yet". Agents are built children-first; cyclic sub_agents/handoffs are rejected (Go wires them after construction) |
+| `teamloader.go` (Load pipeline, :245-714) | `load::load_with_config` | **staged**: prepare_config + resolve_models + per-agent options, agent cache (:495-501, `build_agent_cache` → `AgentBuilder::with_cache`), harness agents (:503-508, `harness_config_for`), models, fallback/title/compaction models, toolsets, sub_agents/handoffs/force_handoff/routing, permissions, `LoadResult`. Not yet: evaluators, external agent refs (OCI/URL), skills toolset half of `agentToolOptions` — each fails with "… is not supported yet". Agents are built children-first; cyclic sub_agents/handoffs are rejected (Go wires them after construction) |
 | `toolsets/`, `defaults/` | `src/toolsets/` (catalog only) | catalog ported earlier; rest pending |
 
 ## Deviations from Go (documented)
@@ -161,12 +161,18 @@ Owner: qw-a1 (herdr `qw-a1`).
   `crates/model/src/provider/dmr/dmrmodels/` (docker/list/resolve/unload);
   `provider::factory::Registry` (new/empty/has/types) and
   `provider::options::Opt` are available and used by the seam.
-- `runtime` `AgentBuilder`: `with_add_prompt_files(_depth)`, `with_commands`,
-  `with_evaluators`, `with_structured_output`, `with_stream_idle_timeout`,
-  `with_cache`, `with_harness`, `with_title_model`, `with_compaction_model`,
+- `runtime` `AgentBuilder`/`Team` gaps (re-verified by grep 2026-12-27):
+  only `with_evaluators` / `Team::WithEvaluators` remain missing. Everything
+  else on the old list has landed and `load.rs` already calls it:
+  `with_add_prompt_files(_depth)`, `with_commands`,
+  `with_structured_output` (field half; tool arming stays deferred per
+  `docs/port/runtime.md`), `with_stream_idle_timeout`, `with_cache`
+  (`runtime/src/agent.rs:623`, now consumed by `load_with_config`),
+  `with_harness`, `with_title_model`, `with_compaction_model`,
   `with_routing`, `with_force_handoff`, `with_owned_tool_sets`,
-  `with_working_dir_factory`, `with_safety`; `Team`: `WithEvaluators`,
-  `WithPermissions`, `WithAgentConfigs`, `WithRuntimeSafety`, `Dispose`.
+  `with_working_dir_factory`, `with_safety`; `Team`:
+  `with_permissions`/`with_agent_configs`/`with_runtime_safety`, `dispose`
+  (Agent + Team).
 - `tools`: handoff/transfertask/deferred toolset impls (only name constants
   exist); codemode; js expander (`pkg/js`) — optional, `WithExpander` stays
   pluggable. (`pkg/cache` is DONE — ported as `ruagent_platform::cache` on
@@ -296,7 +302,9 @@ code (`#[cfg(test)]` modules).
 | `teamloader_test.go` Load-wiring core: TestLoadExamples (:107), TestToolsetInstructions (:922), TestInstructionExpansion (:945), TestLoadRetainsAgentConfig (:1406), TestLoadPropagatesMaxToolResultTokens (:1436), TestLoadPropagatesStructuredOutput (:1457), TestLoadRejectsUncompilableToolModeSchema (:1489), TestLoadPreservesModelPolicyDefaults (:1510), TestLoadPropagatesSafetyDefaults (:1584), TestLoadRejectsInvalidSafety (:1624) | — | deferred (drive the full `Load` + team/agent wiring; TestLoadExamples needs the examples dir + env gathering + a static gateway loader, TestToolsetInstructions/TestInstructionExpansion need real toolset creators, the safety pair needs the runtime `with_safety` gap below. TestLoadDefaultAgent / TestOverrideModel / TestSessionCompactionKnob / TestLoadHarnessAgentWithoutModel moved to their own rows — ported this slice) |
 | `teamloader_test.go` TestLoadDefaultAgent (:190), TestOverrideModel (:209, 3 subs), TestSessionCompactionKnob (:844, 3 subs) | `load::tests::{load_default_agent_succeeds, override_model_bare_spec_applies_to_every_agent, override_model_agent_prefixed_spec, override_model_unknown_agent_is_rejected, session_compaction_enabled_by_default, session_compaction_explicitly_disabled, session_compaction_explicitly_enabled}` | adapted (drive the coordinator's `load_with_config` end-to-end. TestLoadDefaultAgent: Go registers a `shell` creator (loads) and lets the unregistered `file` toolset fail as a warning; the ruagent test build registers no toolset creators, so `file`+`shell` both fail as warnings and the load still succeeds — the assertion (NoError + non-empty teams) is unchanged. Go re-homes `HOME` for alias isolation; `MapAliases` is crate-internal, so the test passes a hermetic `NoAliases` store. TestOverrideModel: Go resolves `testdata/basic.yaml` by path; the test inlines the same content as a bytes source (no testdata file added) — `version: "2"` needs `legacy::register`, wired via `with_config_versions`. TestSessionCompactionKnob: bytes source + hermetic env, direct port) |
 | `teamloader_test.go` `TestLoadHarnessAgentWithoutModel` (:898) | `load::harness_tests::load_harness_agent_without_model` + 3 extra (`explicit_harness_model_wins_over_agent_model`, `harness_agent_skips_model_resolution`, `harness_agent_alongside_regular_agent`) | ported 1:1 (drives `load_with_config` through a file source; Go's `t.Setenv("OPENAI_API_KEY", "dummy")` → `env_provider_override` with `MapEnvProvider` so process env stays untouched. Extras with no Go test: explicit `harness.model` survives agent-level defaulting (:505-507), a harness agent with an unresolvable model still loads because :509 skips model resolution, harness agents are excluded from `agentDefaultModels` (:668-673) while a sibling regular agent keeps its provider) |
-| `teamloader_test.go` Load-level opts/merges: TestLoadWithConfig_CachePathTraversal (:1241), TestLoadWithConfig_WithWorkingDirDoesNotLeak (:1272), TestLoadWithConfigModelOverridePolicyMatrix (:1313), TestWithPromptFiles (:1026), TestWithPromptFilesMergesWithConfig (:1072), TestWithPromptFilesDeduplicates (:1104), TestLoadWithConfig_GlobalProviders (:1668), TestLoadWithConfig_GlobalHooks (:1781), TestLoadWithConfig_MergesAgentGlobalAndCLIHooks (:1807), TestWithModelOptions_TransportWrapperReachesAgentModel (:1930), TestLoadWithConfig_WithWorkingDirIsConcurrencySafe (:1983), TestLoadWithConfig_SharedRuntimeConfigIsConcurrencySafe (:2049), TestLoadCapturesEncryptedConfigFromSource (:2099), TestLoadExplicitEncryptedConfigWins (:2122) | — | deferred (Load-driven; the direct seams are ported + tested: cache traversal via `cache::tests::resolve_cache_path_*`, working-dir override via `prepare_working_dir_override`, provider/hook merges via `prepare_merges_global_providers`, prompt-files opt on the builder (`with_prompt_files`), encrypted-config adoption via `prepare_adopts_encrypted_config_from_source`) |
+| `teamloader_test.go` Load-level opts/merges: TestLoadWithConfig_WithWorkingDirDoesNotLeak (:1272), TestLoadWithConfigModelOverridePolicyMatrix (:1313), TestWithPromptFiles (:1026), TestWithPromptFilesMergesWithConfig (:1072), TestWithPromptFilesDeduplicates (:1104), TestLoadWithConfig_GlobalProviders (:1668), TestLoadWithConfig_GlobalHooks (:1781), TestLoadWithConfig_MergesAgentGlobalAndCLIHooks (:1807), TestWithModelOptions_TransportWrapperReachesAgentModel (:1930), TestLoadWithConfig_WithWorkingDirIsConcurrencySafe (:1983), TestLoadWithConfig_SharedRuntimeConfigIsConcurrencySafe (:2049), TestLoadCapturesEncryptedConfigFromSource (:2099), TestLoadExplicitEncryptedConfigWins (:2122) | — | deferred (Load-driven; the direct seams are ported + tested: working-dir override via `prepare_working_dir_override`, provider/hook merges via `prepare_merges_global_providers`, prompt-files opt on the builder (`with_prompt_files`), encrypted-config adoption via `prepare_adopts_encrypted_config_from_source`) |
+| `teamloader_test.go` `TestLoadWithConfig_CachePathTraversal` (:1241) | `load::tests::load_with_config_cache_path_traversal` | ported 1:1 (drives `load_with_config` with the same YAML + temp-dir working dir; Go's `t.Setenv("OPENAI_API_KEY", "dummy")` → hermetic `run_config_with_env` map; landed with the :495-501 cache wiring — `build_agent_cache` → `AgentBuilder::with_cache`) |
+| (extra) `Load` cache-wiring happy path (:495-501) | `load::tests::load_wires_agent_cache_when_enabled` | extra (enabled in-memory cache lands on the agent — `Agent::cache()` is Some; `enabled: false` / absent stays None; Go covers disabled only at the `buildAgentCache` seam) |
 | `anthropic_speed_test.go`: TestLoadWithConfig_AppliesUserConfigAnthropicSpeed, TestLoadWithConfig_RejectsInvalidUserConfigAnthropicSpeed | — | deferred (Load + anthropic `provider_opts.speed` handling in the model crate; `AutoModelConfig`/`AutoModelFallbackError` have landed in configload — re-verified 2026-12-26) |
 | `config_versions_test.go` TestConfigVersionsAndExternalInheritance | — | deferred (Load + legacy version register + external-agent inheritance — `resolveAgentRefs`/`loadExternalAgent` gaps) |
 | `context_window_test.go`: TestLoadValidatesEffectiveContextWindows, TestLoadValidatesInlineCompactionContextWindows, TestLoadValidatesEnvironmentModelContextWindowCap, TestLoadContextWindowOptionalCandidates | — | deferred (the Go tests drive `Load` end-to-end — provider-construction errors and catalogue caps via `ModelsDevStoreOverride`; the stage-level wiring landed as `resolve_models`, with `resolve_models_rejects_invalid_context_window` covering the `ValidateContextWindows` leg at stage level; `ValidateContextWindowCaps` against a real store, and the fourth test's Load-level first_available candidate expansion, stay deferred) |
@@ -318,10 +326,11 @@ the coordinator/manager, Dec 2026.)
 
 ## Test count
 
-193 unit tests pass (174 from the phase-1 + cache + loader + registry modules,
+199 unit tests pass (174 from the phase-1 + cache + loader + registry modules,
 6 pre-existing servesafety/toolsets-catalog tests, 6 from the coordinator's
-`load.rs` landing, 7 from this Load-wiring test slice), 0 failed, 1 ignored
-(harness agent — needs the unported harness feature) + 1 ignored doctest.
+`load.rs` landing, 7 from the Load-wiring test slice, 4 from the harness-agent
+slice — the once-ignored `TestLoadHarnessAgentWithoutModel` landed un-ignored
+in d39f64b — and 2 from the cache-wiring slice), 0 failed + 1 ignored doctest.
 Clippy clean for this crate (`--no-deps -- -D warnings`),
 re-verified 2026-12-26 after the model-factory-cluster slice
 (`agentModelFactory` / `getModelsForAgent` / `getFallbackModelsForAgent` /
@@ -348,6 +357,14 @@ slice (the coordinator landed `load.rs`/`load_with_config` + 6 load tests;
 this slice ports TestLoadDefaultAgent, TestOverrideModel (3 subs) and
 TestSessionCompactionKnob (3 subs) as `load::tests::*` driving the staged
 `Load`, and writes TestLoadHarnessAgentWithoutModel `#[ignore]`d until
-harness lands), re-verified 2026-12-27.
-(Per-module: cache 14, diff 9, expander 2, filter 16, instructions 3,
-load 14, loader 113, model_override 5, readonly 4, registry 8.)
+harness lands), re-verified 2026-12-27 — then the harness slice (d39f64b:
+TestLoadHarnessAgentWithoutModel lands un-ignored + 3 extras) — then the
+cache-wiring slice (`build_agent_cache` wired into `load_with_config` per
+teamloader.go:495-501; TestLoadWithConfig_CachePathTraversal ported 1:1 +
+1 extra wiring test; the stale `with_cache` runtime-gap entry corrected —
+`with_cache` landed at runtime/src/agent.rs:623), clippy re-verified
+2026-12-27 with `--all-targets -- -D warnings`.
+(Per-module `--list` counts, 2026-12-27: cache 14, diff 9, expander 2,
+filter 16, instructions 3, load 19 — 15 `load::tests` + 4
+`load::harness_tests`, loader 113, model_override 5, readonly 4, registry 8,
+servesafety 3, toolsets::catalog 3 = 199.)
