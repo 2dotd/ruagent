@@ -37,6 +37,7 @@ use ruagent_runtime::runtime::{
 };
 use ruagent_runtime::session::{store::Store, Message, Session, SharedSession, TitleSource, TitleState};
 use ruagent_runtime::sessiontitle;
+use ruagent_support::effort::Level;
 use ruagent_support::shellpath;
 use ruagent_tools::status::ToolsetStatus;
 use ruagent_tui::messages::Attachment;
@@ -631,12 +632,35 @@ impl App {
     /// The frozen Runtime trait has no CancelElicitations /
     /// RetireBackgroundEvents hooks yet (ledger PENDING #2), so those two
     /// steps are skipped until the trait grows them.
-    pub fn retire_events(&self) {
+    pub fn retire_events(self: &Arc<Self>) {
         let generation = self.event_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        // Go: `if canceler, ok := a.runtime.(interface{ CancelElicitations()
+        // }); ok { canceler.CancelElicitations() }` — the Rust trait default
+        // is a no-op, which is exactly the probe-miss semantics, so the call
+        // is unconditional.
+        self.runtime.cancel_elicitations();
         for sub in self.registry.snapshot() {
             if let Some(queue) = &sub.queue {
                 queue.retire(generation);
             }
+        }
+        // Go: `if retire, ok := a.runtime.(interface{ RetireBackgroundEvents()
+        // }); ok` — only remote.Runtime implements it
+        // (remote_runtime.go:1336), and `is_remote_runtime` is the trait
+        // marker for exactly that runtime set. DEVIATION (ledger): a future
+        // non-remote runtime implementing background retirement would need a
+        // dedicated probe instead.
+        if self.runtime.is_remote_runtime() {
+            self.runtime.retire_background_events();
+            // Go: `ctx := a.eventContext(a.ctx()); a.runtime.OnBackgroundEvent
+            // (func(event runtime.Event) { a.sendEvent(ctx, event) })`
+            let weak = Arc::downgrade(self);
+            let ctx = self.event_context(&self.base_ctx);
+            self.runtime.on_background_event(Some(Arc::new(move |event: Event| {
+                if let Some(app) = weak.upgrade() {
+                    app.send_event(&ctx, event);
+                }
+            })));
         }
     }
 
@@ -666,7 +690,7 @@ impl App {
     /// re-sent on re-init, applies stored model overrides, then re-emits
     /// startup info so the sidebar shows agent/tools info for the new
     /// session.
-    pub fn replace_session(&self, ctx: &Context, session: SharedSession) {
+    pub fn replace_session(self: &Arc<Self>, ctx: &Context, session: SharedSession) {
         self.retire_events();
         if let Some(cancel) = self
             .run_cancel
@@ -732,7 +756,7 @@ impl App {
     /// DEVIATION (ledger): Go's `TestApp_NewSession_WithNilSession` builds
     /// an App with `session: nil`; the Rust field is a non-nullable
     /// `RwLock<SharedSession>`, so the nil path does not exist here.
-    pub fn new_session(&self) {
+    pub fn new_session(self: &Arc<Self>) {
         self.retire_events();
         if let Some(cancel) = self
             .run_cancel
@@ -1119,6 +1143,32 @@ impl App {
         self.pump_to_events(ctx, move |sink| {
             runtime.emit_agent_info(&emit_ctx, &sink);
         });
+    }
+
+    /// Go `CycleAgentThinkingLevel` (app.go:1758): advances the current
+    /// agent's thinking-effort level and returns the newly selected level.
+    /// The change applies to the running session only (not persisted as a
+    /// model override). Refreshes ONLY the agent/team info — Go
+    /// deliberately avoids `reEmitStartupInfo` (tool discovery would make
+    /// the sidebar's tool count flicker). No Go pkg/app test — the Go mock
+    /// override returns `ErrUnsupported` (app_test.go:106), which the trait
+    /// default reproduces.
+    pub fn cycle_agent_thinking_level(&self, ctx: &Context) -> Result<Level> {
+        let agent_name = self.runtime.current_agent_name(ctx);
+        let level = self.runtime.cycle_agent_thinking_level(ctx, &agent_name)?;
+        self.refresh_agent_info(ctx);
+        Ok(level)
+    }
+
+    /// Go `SetAgentThinkingLevel` (app.go:1776): sets the current agent's
+    /// thinking-effort level to the requested value and returns the applied
+    /// level (running session only). No Go pkg/app test (Go mock override
+    /// at app_test.go:110 returns `ErrUnsupported`).
+    pub fn set_agent_thinking_level(&self, ctx: &Context, level: Level) -> Result<Level> {
+        let agent_name = self.runtime.current_agent_name(ctx);
+        let applied = self.runtime.set_agent_thinking_level(ctx, &agent_name, level)?;
+        self.refresh_agent_info(ctx);
+        Ok(applied)
     }
 
     /// Go `UpdateSessionTitle`: persists a manual title and emits the
@@ -1872,6 +1922,20 @@ impl App {
         Ok(msg)
     }
 
+    /// Go `CancelPendingMessage` (app.go:1328): withdraws a queued steer or
+    /// follow-up before the runtime consumes it. Go probes the
+    /// `PendingMessageCanceler` interface and returns false when the runtime
+    /// lacks it; the trait's `cancel_steer`/`cancel_follow_up` defaults are
+    /// false (the same "assertion fails" outcome), so the calls are
+    /// unconditional. No Go pkg/app test — the callers live in the TUI.
+    pub fn cancel_pending_message(&self, msg: &QueuedMessage, follow_up: bool) -> bool {
+        if follow_up {
+            self.runtime.cancel_follow_up(&msg.id)
+        } else {
+            self.runtime.cancel_steer(&msg.id)
+        }
+    }
+
     /// Go `prepareQueuedMessage`: builds the queue entry, rejecting a
     /// cancelled ctx before the runtime sees the message. DEVIATION
     /// (ledger): Go checks `ctx.Err()` twice — once up front and once after
@@ -2283,11 +2347,12 @@ impl App {
     /// whether a RunStream event reaches the bus (#3584 review).
     ///
     /// `filter`, when present, runs after the mirrored-elicitation skip and
-    /// may veto forwarding. Go's `mustSkipMirroredElicitation` check is not
-    /// ported yet: the `Runtime` trait lacks the
-    /// `MirrorsElicitationOnRunStream` capability (ledger PENDING #2), and
-    /// every runtime expressible on the trait today behaves as unmirrored
-    /// (skip = false), so the pass-through is exact for them.
+    /// may veto forwarding. The mirrored-elicitation skip is Go's
+    /// `mustSkipMirroredElicitation`: a runtime whose
+    /// `MirrorsElicitationOnRunStream` reports true already delivers every
+    /// elicitation exactly once through Start's `OnElicitationRequest` sink,
+    /// so the RunStream copy is a duplicate that must not reach the bus a
+    /// second time (#3584).
     async fn forward_run_stream_events(
         self: &Arc<Self>,
         ctx: &Context,
@@ -2296,6 +2361,9 @@ impl App {
         filter: Option<EventFilter>,
     ) {
         let ctx = self.ensure_event_context(ctx);
+        // Go: `skipMirroredElicitation := mustSkipMirroredElicitation(a.runtime)`
+        // — probed once per stream, like Go.
+        let skip_mirrored_elicitation = self.runtime.mirrors_elicitation_on_run_stream();
         // Go reads `sess.ID` per event; the id is immutable for the stream's
         // life, so it is captured once.
         let session_id = sess.read().expect("session lock poisoned").id.clone();
@@ -2355,7 +2423,9 @@ impl App {
             }
 
             // Go: `if skipMirroredElicitation && isElicitationRequestEvent(event) { continue }`
-            // — PENDING #2 (trait lacks the mirror capability; see doc).
+            if skip_mirrored_elicitation && bus::is_elicitation_request(&event) {
+                continue;
+            }
 
             if let Some(filter) = &filter {
                 if !filter(&event) {

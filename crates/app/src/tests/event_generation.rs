@@ -1,18 +1,20 @@
 //! Ports of docker-agent `pkg/app/event_generation_test.go`. Ledger:
 //! `docs/port/app.md`.
 //!
-//! Ported now (4 of 7): replacement discards old throttled content and a
+//! Ported now (5 of 7): replacement discards old throttled content and a
 //! late stop, retire discards raw + throttled deliveries, routing retains
-//! origin when retirement races mapping, and a retired conversation's
-//! elicitation is cancelled rather than delivered.
+//! origin when retirement races mapping, a retired conversation's
+//! elicitation is cancelled rather than delivered, and retire cancels
+//! pending elicitations.
 //!
 //! Blocked on the frozen `Runtime` trait (ledger PENDING #2), not ported:
 //! - `TestDetachedCallbacksKeepOriginAcrossReplacement` and
 //!   `TestCanceledDetachedAccountingStillDeliversWithOriginalGeneration`
-//!   need `OnBackgroundEventWithContext` / `OnElicitationRequestWithContext`
-//!   hooks; the trait only has the ctx-less `on_background_event`.
-//! - `TestRetireEventsCancelsPendingElicitations` needs `CancelElicitations`
-//!   on the runtime.
+//!   need Start to PREFER `OnBackgroundEventWithContext` /
+//!   `OnElicitationRequestWithContext` when the runtime implements them
+//!   (Go's type assertion). The trait's defaults are no-ops, so App cannot
+//!   distinguish "not implemented" from "implemented" — the runtime crate
+//!   needs a probe method first.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -247,4 +249,27 @@ fn retired_conversation_elicitation_is_cancelled_not_delivered() {
         1,
         "the fresh request must not be cancelled"
     );
+}
+
+/// Port of Go `TestRetireEventsCancelsPendingElicitations`
+/// (event_generation_test.go:167): RetireEvents asks the runtime to cancel
+/// every outstanding elicitation. DEVIATIONS (ledger): Go builds `&App{}`
+/// directly and the counting mock is a separate type
+/// (`cancelingElicitationRuntime`) because Go probes for the capability;
+/// the Rust trait's default is a no-op and App calls unconditionally, so
+/// the base `MockRuntime` counts (`cancel_elicit_count`).
+#[test]
+fn retire_events_cancels_pending_elicitations() {
+    let ctx = Context::background();
+    let rt = Arc::new(MockRuntime::new());
+    // Go: a := &App{runtime: rt, events: make(chan tea.Msg, 16)}
+    let app = App::new(&ctx, rt.clone(), test_session(), Vec::<Opt>::new());
+
+    // Go: a.RetireEvents()
+    app.retire_events();
+
+    // Go: require.Equal(t, 1, rt.cancelAll)
+    assert_eq!(rt.cancel_elicit_count(), 1, "retire must cancel elicitations");
+
+    ctx.cancel.cancel();
 }

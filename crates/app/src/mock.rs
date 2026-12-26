@@ -106,6 +106,15 @@ pub(crate) struct MockRuntime {
     pause_mode: PauseMode,
     /// Current paused state while `pause_mode` is [`PauseMode::Flipping`].
     toggle_paused: AtomicBool,
+    /// Go `composedElicitationMockRuntime`: the `MirrorsElicitationOnRunStream`
+    /// marker — Start's sink is the exactly-once elicitation delivery and the
+    /// RunStream copy is a best-effort mirror (#3584).
+    mirrors_elicitation: bool,
+    /// Go `cancelingElicitationRuntime.cancelAll`: counts `CancelElicitations`
+    /// calls. DEVIATION (ledger): Go splits this into a separate mock (the
+    /// probe fails for the base `mockRuntime`); the Rust trait default is a
+    /// no-op and App calls unconditionally, so the base mock counts too.
+    cancel_elicits: AtomicUsize,
 }
 
 impl MockRuntime {
@@ -123,6 +132,8 @@ impl MockRuntime {
             queue_capture: None,
             pause_mode: PauseMode::default(),
             toggle_paused: AtomicBool::new(false),
+            mirrors_elicitation: false,
+            cancel_elicits: AtomicUsize::new(0),
         }
     }
 
@@ -136,6 +147,20 @@ impl MockRuntime {
                 cancel_after_script,
             }),
             ..Self::new()
+        }
+    }
+
+    /// Go `composedElicitationMockRuntime`: a scripted stream where every
+    /// `ElicitationRequest` is ALSO delivered to the sink handler App.Start
+    /// registers (LocalRuntime's `elicitationHandler`, #3584) before the
+    /// RunStream mirror copy, and `mirrors_elicitation_on_run_stream`
+    /// reports true. DEVIATION (ledger): Go's mock hardcodes one
+    /// elicitation event in its fixed RunStream sequence; the port delivers
+    /// every scripted elicitation event to the sink instead.
+    pub fn composed_elicitation(events: Vec<Event>) -> Self {
+        Self {
+            mirrors_elicitation: true,
+            ..Self::scripted(events, None)
         }
     }
 
@@ -249,6 +274,11 @@ impl MockRuntime {
             .expect("elicitation handler lock poisoned")
             .clone()
     }
+
+    /// Go `cancelingElicitationRuntime.cancelAll`.
+    pub(crate) fn cancel_elicit_count(&self) -> usize {
+        self.cancel_elicits.load(Ordering::SeqCst)
+    }
 }
 
 impl Default for MockRuntime {
@@ -359,10 +389,29 @@ impl Runtime for MockRuntime {
                 events,
                 cancel_after_script,
             } => {
+                // Go `composedElicitationMockRuntime.RunStream`:
+                // `if m.handler != nil { m.handler(ev) }` — the sink's
+                // reliable delivery precedes the RunStream mirror copy.
+                // Snapshotted here: Start registers the sink before any
+                // RunStream starts (the tests drive Start first, and Go's
+                // mock reads the field from the goroutine the same way).
+                let elicitation_handler = if self.mirrors_elicitation {
+                    self.elicitation_handler
+                        .lock()
+                        .expect("elicitation handler lock poisoned")
+                        .clone()
+                } else {
+                    None
+                };
                 std::thread::Builder::new()
                     .name("mock-run-stream".into())
                     .spawn(move || {
                         for event in events {
+                            if let Some(handler) = &elicitation_handler {
+                                if matches!(event, Event::ElicitationRequest { .. }) {
+                                    handler(event.clone());
+                                }
+                            }
                             if tx.send(event).is_err() {
                                 return;
                             }
@@ -426,6 +475,18 @@ impl Runtime for MockRuntime {
             .elicitation_handler
             .lock()
             .expect("elicitation handler lock poisoned") = handler;
+    }
+    // Go `composedElicitationMockRuntime.MirrorsElicitationOnRunStream`:
+    // the marker interface method (empty body in Go; the interface presence
+    // IS the signal). False for every other mock — the base `mockRuntime`
+    // and `remoteLikeMockRuntime` deliberately lack the marker.
+    fn mirrors_elicitation_on_run_stream(&self) -> bool {
+        self.mirrors_elicitation
+    }
+    // Go `cancelingElicitationRuntime.CancelElicitations`: counts the calls
+    // (the base mockRuntime lacks the method; see the field's DEVIATION).
+    fn cancel_elicitations(&self) {
+        self.cancel_elicits.fetch_add(1, Ordering::SeqCst);
     }
     fn resume_elicitation(
         &self,

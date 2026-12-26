@@ -377,12 +377,9 @@ fn new_session_preserves_prior_safety_policy() {
 
 /// Go `TestApp_NewSession_PreservesSessionOptions`
 /// (`app_working_dir_test.go`): /new preserves the user-controlled session
-/// options (tools-approved, hidden tool results, working dir).
-///
-/// DEVIATION (ledger): Go also asserts
-/// `s.AllowedDirectories() == []string{"/work"}`; the runtime crate's
-/// `Session` has no `allowed_directories` yet (PENDING), so that one
-/// assertion is skipped.
+/// options (tools-approved, hidden tool results, working dir) and the
+/// derived `AllowedDirectories` (`session.go:1408`, via the runtime's
+/// `allowed_directories` — landed 2026-12-26, PENDING #11 closed).
 #[test]
 fn new_session_preserves_session_options() {
     let ctx = Context::background();
@@ -404,6 +401,12 @@ fn new_session_preserves_session_options() {
     assert!(sess.is_tools_approved());
     assert!(sess.hide_tool_results);
     assert_eq!(sess.working_dir, "/work");
+    // Go: assert.Equal(t, []string{"/work"}, s.AllowedDirectories())
+    assert_eq!(
+        sess.allowed_directories(),
+        vec!["/work".to_string()],
+        "AllowedDirectories derives from the working dir"
+    );
 }
 
 /// Go `reEmitStartupInfo` wiring: NewSession resets and re-emits startup

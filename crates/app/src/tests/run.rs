@@ -1,17 +1,12 @@
 //! Ports of docker-agent `pkg/app/app_test.go`'s run/forward slice: the
 //! stream-guard hold (#3590), the retry re-emission suppression, the #4136
 //! stop synthesis across all three RunStream entry points, and the #3584
-//! unmirrored elicitation delivery. Ledger: `docs/port/app.md`.
+//! elicitation delivery (mirrored + unmirrored) across all three entry
+//! points. Ledger: `docs/port/app.md`.
 //!
 //! Go's `synctest.Test` virtual time has no Rust equivalent: the ports use
 //! real time with Go's own `collectUntilQuiet` quiet window and bounded
 //! waits — ledger DEVIATIONS.
-//!
-//! Blocked on the frozen `Runtime` trait (ledger PENDING #2), not ported:
-//! `TestElicitationDeliveryAcrossEntryPoints`'s "mirrored runtime delivers
-//! exactly once" case needs the `MirrorsElicitationOnRunStream` capability
-//! (`mustSkipMirroredElicitation`) plus Start's `OnElicitationRequest`
-//! wiring; the trait has neither yet.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -19,7 +14,7 @@ use std::time::Duration;
 
 use ruagent_core::context::Context;
 use ruagent_runtime::runtime::event::AgentContext;
-use ruagent_runtime::runtime::Event;
+use ruagent_runtime::runtime::{Event, Runtime};
 use ruagent_runtime::session::{Message, SharedSession};
 use tokio_util::sync::CancellationToken;
 
@@ -518,8 +513,7 @@ fn remote_like_script(sid: &str) -> Vec<Event> {
 /// Go `TestElicitationDeliveryAcrossEntryPoints`, "unmirrored runtime still
 /// delivers once" case (#3584 review): a runtime whose OnElicitationRequest
 /// sink is a no-op delivers elicitations ONLY via RunStream, so that copy is
-/// the sole delivery and must reach the bus unfiltered. (The mirrored case
-/// is PENDING #2 — see the module header.)
+/// the sole delivery and must reach the bus unfiltered.
 #[test]
 fn unmirrored_elicitation_is_delivered_across_entry_points() {
     for ep in entry_points() {
@@ -539,6 +533,50 @@ fn unmirrored_elicitation_is_delivered_across_entry_points() {
             count_elicitation_deliveries(&app),
             1,
             "{}: an unmirrored/remote-shaped runtime's elicitation must still reach the app via RunStream",
+            ep.name()
+        );
+        // Go: defer cancel() — also stops the bus-owner thread Start spawned.
+        ctx.cancel.cancel();
+    }
+}
+
+/// Go `TestElicitationDeliveryAcrossEntryPoints`, "mirrored runtime delivers
+/// exactly once" case (#3584): a LocalRuntime-shaped runtime delivers the
+/// request through Start's sink AND best-effort-mirrors it onto RunStream;
+/// the forward loop must skip the mirror copy so exactly one dialog opens.
+/// DEVIATION (ledger): Go builds `&App{}` directly; the port uses
+/// `App::new` + `bus_recv` (the same observation point), and Go's
+/// `composedElicitationMockRuntime` becomes `MockRuntime::composed_elicitation`
+/// (the mock-collapse deviation).
+#[test]
+fn mirrored_elicitation_is_delivered_once_across_entry_points() {
+    for ep in entry_points() {
+        let ctx = Context::background();
+        let (sess, sid) = session_with_id();
+        // Go: rt := &composedElicitationMockRuntime{} — its RunStream pushes
+        // StreamStarted → ElicitationRequest (sink + mirror) → StreamStopped,
+        // the same wire sequence as the remote-like script.
+        let rt = Arc::new(MockRuntime::composed_elicitation(remote_like_script(&sid)));
+        let runtime: Arc<dyn Runtime> = rt.clone();
+        let app = App::new(&ctx, runtime, sess, Vec::<Opt>::new());
+        app.start(&ctx);
+        // Go: require.NotNil(t, rt.handler, "Start must register the
+        // OnElicitationRequest handler")
+        assert!(
+            rt.elicitation_handler().is_some(),
+            "{}: Start must register the OnElicitationRequest handler",
+            ep.name()
+        );
+
+        ep.invoke(&app, &ctx);
+
+        // Go: assert.Equal(t, 1, countElicitationDeliveries(t, events),
+        // "a mirrored/local-shaped runtime's foreground elicitation must open
+        // exactly one dialog")
+        assert_eq!(
+            count_elicitation_deliveries(&app),
+            1,
+            "{}: a mirrored/local-shaped runtime's foreground elicitation must open exactly one dialog",
             ep.name()
         );
         // Go: defer cancel() — also stops the bus-owner thread Start spawned.
