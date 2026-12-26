@@ -8,6 +8,7 @@ license.workspace = true
 ruagent-core.workspace = true
 ruagent-runtime.workspace = true
 ruagent-config.workspace = true
+ruagent-platform.workspace = true
 async-trait.workspace = true
 base64 = "0.22"
 chrono = { version = "0.4.38", default-features = false, features = ["clock", "std", "serde"] }
@@ -20,6 +21,9 @@ tracing.workspace = true
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+# Go content_test.go `testPNGBase64` needs a real PNG encoder; same pin as
+# ruagent-platform's promptattach (already in the workspace lock).
+image = { version = "0.24", default-features = false, features = ["png"] }
 pretty_assertions.workspace = true
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

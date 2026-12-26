@@ -1,6 +1,11 @@
-//! Port of the pure resource-link helpers of docker-agent `pkg/acp/content.go`
-//! (lines 151-211): `resourceLinkName`, `resourceLinkPath`, `isDriveLetter`,
-//! `stringOrDefault`.
+//! Port of docker-agent `pkg/acp/content.go`: the pure resource-link
+//! helpers (lines 151-211) — `resourceLinkName`, `resourceLinkPath`,
+//! `isDriveLetter`, `stringOrDefault` — plus the prompt assembly
+//! `buildUserMessage`/`readResourceLink` (lines 20-149). The latter are Go
+//! `*Agent` methods reaching into Agent state (`supportsClientReadTextFile`,
+//! `resolveSessionPath`, `conn.ReadTextFile`); the port keeps them free
+//! functions over a [`ResourceLinkClient`] seam the pending acp `Agent`
+//! implements (the crate's seam convention — see docs/port/acp.md).
 //!
 //! The display-name sanitizer (`chat.SanitizeDisplayName`,
 //! `pkg/chat/display_name.go`) is not exposed by `crates/core`'s chat module
@@ -23,7 +28,15 @@
 //!   test inspects only the bool, so the Rust port collapses to
 //!   `Option<String>` (the false cases' carried raw URI is unobservable).
 
-use crate::sdk::types_gen::ContentBlockResourceLink;
+use async_trait::async_trait;
+use ruagent_core::chat::{Document, DocumentSource, MessagePart, MessagePartType};
+use ruagent_core::Context;
+use ruagent_platform::promptattach::{self, mediatype};
+use ruagent_runtime::session::Message;
+
+use crate::sdk::types_gen::{
+    ContentBlock, ContentBlockResourceLink, EmbeddedResourceResource,
+};
 
 // ---------------------------------------------------------------------------
 // Display-name sanitizer (local copy of pkg/chat/display_name.go)
@@ -477,6 +490,289 @@ pub fn resource_link_name(rl: &ContentBlockResourceLink) -> String {
 /// Go `stringOrDefault` (content.go:206).
 pub fn string_or_default<'a>(s: Option<&'a str>, def: &'a str) -> &'a str {
     s.unwrap_or(def)
+}
+
+// ---------------------------------------------------------------------------
+// buildUserMessage / readResourceLink (content.go:20-149)
+// ---------------------------------------------------------------------------
+
+/// The Agent-side seams [`read_resource_link`] reaches for: Go
+/// `(a *Agent).supportsClientReadTextFile` (agent.go:1128),
+/// `(a *Agent).resolveSessionPath` (agent.go:1140) and `a.conn.ReadTextFile`
+/// (content.go:138). The pending acp `Agent` implements this trait; tests
+/// stand in with a no-client stub. Errors are display messages — Go's
+/// `readResourceLink` discards error contents (it logs and returns the
+/// `(string, false)` fallback), so the typed errors the Agent methods
+/// produce are unobservable through this seam.
+#[async_trait]
+pub trait ResourceLinkClient: Send + Sync {
+    /// Go `(a *Agent).supportsClientReadTextFile`:
+    /// `a.clientFS.ReadTextFile && a.conn != nil`.
+    fn supports_client_read_text_file(&self) -> bool;
+    /// Go `(a *Agent).resolveSessionPath(sessionID, userPath)` — synchronous
+    /// in Go (session-map lookup + path-root check, no I/O).
+    fn resolve_session_path(&self, session_id: &str, user_path: &str) -> Result<String, String>;
+    /// Go `a.conn.ReadTextFile(ctx, ReadTextFileRequest{SessionId, Path:
+    /// resolvedPath})` → `resp.Content`.
+    async fn read_text_file(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        path: &str,
+    ) -> Result<String, String>;
+}
+
+/// Go `(a *Agent).readResourceLink` (content.go:117): read the text file a
+/// resource link references through the client filesystem. `None` models
+/// Go's `(string, false)` — every failure mode logs and falls back to the
+/// placeholder text.
+pub async fn read_resource_link(
+    ctx: &Context,
+    session_id: &str,
+    rl: &ContentBlockResourceLink,
+    client: &dyn ResourceLinkClient,
+) -> Option<String> {
+    if !client.supports_client_read_text_file() {
+        tracing::debug!("ACP client does not support reading resource links");
+        return None;
+    }
+    let Some(path) = resource_link_path(&rl.uri) else {
+        tracing::debug!(uri = %rl.uri, "Unsupported ACP resource link URI");
+        return None;
+    };
+    let resolved_path = match client.resolve_session_path(session_id, &path) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            tracing::warn!(path = %path, error = %err, "Blocked unsafe file resource link");
+            return None;
+        }
+    };
+    if ctx.is_cancelled() {
+        return None;
+    }
+    match client.read_text_file(ctx, session_id, &resolved_path).await {
+        Ok(content) => Some(content),
+        Err(err) => {
+            tracing::debug!(path = %resolved_path, error = %err, "Failed to read resource link");
+            None
+        }
+    }
+}
+
+/// Go `(a *Agent).buildUserMessage` (content.go:20): assemble the ACP
+/// prompt content blocks into a session user message — joined plain text
+/// plus document attachments (resource links read through the client,
+/// embedded text/blob resources, images, audio). Returns the message
+/// `session.UserMessage` builds (uuid message id, user role, RFC3339
+/// timestamp); `multi_content` stays empty unless a rich part made it in
+/// (Go's nil-vs-empty `MultiContent` distinction is unobservable here —
+/// an empty part list serializes identically).
+pub async fn build_user_message(
+    ctx: &Context,
+    session_id: &str,
+    prompt: &[ContentBlock],
+    client: &dyn ResourceLinkClient,
+) -> Message {
+    let mut parts: Vec<String> = Vec::new();
+    let mut multi_content: Vec<MessagePart> = Vec::new();
+    let mut has_rich_content = false;
+
+    for content in prompt {
+        match content {
+            ContentBlock::Text(block) => {
+                append_text(&mut parts, &mut multi_content, &block.text);
+            }
+            ContentBlock::ResourceLink(rl) => {
+                tracing::debug!(uri = %rl.uri, name = %rl.name, "Processing resource link");
+                if let Some(file_content) = read_resource_link(ctx, session_id, rl, client).await {
+                    append_document(
+                        &mut parts,
+                        &mut multi_content,
+                        &mut has_rich_content,
+                        &resource_link_name(rl),
+                        string_or_default(rl.mime_type.as_deref(), "text/plain"),
+                        DocumentSource {
+                            inline_text: file_content,
+                            ..Default::default()
+                        },
+                    );
+                } else {
+                    append_text(
+                        &mut parts,
+                        &mut multi_content,
+                        &format!(
+                            "\n[Referenced file: {} (content unavailable)]\n",
+                            resource_link_name(rl)
+                        ),
+                    );
+                }
+            }
+            ContentBlock::Resource(block) => match &block.resource {
+                // Go's nil-checks on `TextResourceContents`/
+                // `BlobResourceContents` map to the union variants; the
+                // Go neither-set zero value is unrepresentable (the union
+                // decode rejects it — see sdk deviations).
+                EmbeddedResourceResource::TextResourceContents(text) => {
+                    let name = resource_link_name(&ContentBlockResourceLink {
+                        uri: text.uri.clone(),
+                        ..Default::default()
+                    });
+                    append_document(
+                        &mut parts,
+                        &mut multi_content,
+                        &mut has_rich_content,
+                        &name,
+                        string_or_default(text.mime_type.as_deref(), "text/plain"),
+                        DocumentSource {
+                            inline_text: text.text.clone(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                EmbeddedResourceResource::BlobResourceContents(blob) => {
+                    let name = resource_link_name(&ContentBlockResourceLink {
+                        uri: blob.uri.clone(),
+                        ..Default::default()
+                    });
+                    match promptattach::decode_base64(&blob.blob) {
+                        Ok(data) => append_document(
+                            &mut parts,
+                            &mut multi_content,
+                            &mut has_rich_content,
+                            &name,
+                            string_or_default(blob.mime_type.as_deref(), ""),
+                            DocumentSource {
+                                inline_data: data,
+                                ..Default::default()
+                            },
+                        ),
+                        Err(_) => append_text(
+                            &mut parts,
+                            &mut multi_content,
+                            &format!("[Attachment: {name} (content unavailable)]"),
+                        ),
+                    }
+                }
+            },
+            ContentBlock::Image(block) => {
+                let is_image = mediatype::parse_media_type(&block.mime_type)
+                    .map(|(media_type, _)| media_type.starts_with("image/"))
+                    .unwrap_or(false);
+                if !is_image {
+                    append_text(
+                        &mut parts,
+                        &mut multi_content,
+                        "[Attachment: image (content unavailable)]",
+                    );
+                    continue;
+                }
+                match promptattach::decode_base64(&block.data) {
+                    Ok(data) => append_document(
+                        &mut parts,
+                        &mut multi_content,
+                        &mut has_rich_content,
+                        "image",
+                        &block.mime_type,
+                        DocumentSource {
+                            inline_data: data,
+                            ..Default::default()
+                        },
+                    ),
+                    Err(_) => append_text(
+                        &mut parts,
+                        &mut multi_content,
+                        "[Attachment: image (content unavailable)]",
+                    ),
+                }
+            }
+            ContentBlock::Audio(block) => {
+                let (mime_type, ok) = promptattach::audio_mime(&block.mime_type);
+                let data = promptattach::decode_base64(&block.data);
+                match (ok, data) {
+                    (true, Ok(data)) if !data.is_empty() => {
+                        has_rich_content = true;
+                        multi_content.push(MessagePart {
+                            kind: Some(MessagePartType::Document),
+                            text: String::new(),
+                            image_url: None,
+                            file: None,
+                            document: Some(Document {
+                                name: "audio".to_string(),
+                                mime_type,
+                                size: data.len() as i64,
+                                source: DocumentSource {
+                                    inline_data: data,
+                                    ..Default::default()
+                                },
+                            }),
+                        });
+                        // Keep audio-only turns meaningful when a
+                        // model/provider drops the bytes.
+                        append_text(&mut parts, &mut multi_content, promptattach::AUDIO_NOTE);
+                    }
+                    _ => append_text(
+                        &mut parts,
+                        &mut multi_content,
+                        "[Attachment: audio (content unavailable)]",
+                    ),
+                }
+            }
+        }
+    }
+
+    let mut message = Message::user(parts.concat());
+    if has_rich_content {
+        message.message.multi_content = multi_content;
+    }
+    message
+}
+
+/// Go `appendText` closure (content.go:27): empty text is skipped;
+/// otherwise it joins the plain content and becomes a text part.
+fn append_text(parts: &mut Vec<String>, multi_content: &mut Vec<MessagePart>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    parts.push(text.to_string());
+    multi_content.push(MessagePart {
+        kind: Some(MessagePartType::Text),
+        text: text.to_string(),
+        image_url: None,
+        file: None,
+        document: None,
+    });
+}
+
+/// Go `appendDocument` closure (content.go:35): build the attachment
+/// document via `promptattach.Document`; on failure fall back to the
+/// placeholder text, otherwise mark the message rich, add the document
+/// part, and append the note.
+fn append_document(
+    parts: &mut Vec<String>,
+    multi_content: &mut Vec<MessagePart>,
+    has_rich_content: &mut bool,
+    name: &str,
+    mime_type: &str,
+    source: DocumentSource,
+) {
+    match promptattach::document(name, mime_type, source) {
+        Err(_) => append_text(
+            parts,
+            multi_content,
+            &format!("[Attachment: {name} (content unavailable)]"),
+        ),
+        Ok((doc, note)) => {
+            *has_rich_content = true;
+            multi_content.push(MessagePart {
+                kind: Some(MessagePartType::Document),
+                text: String::new(),
+                image_url: None,
+                file: None,
+                document: Some(doc),
+            });
+            append_text(parts, multi_content, &note);
+        }
+    }
 }
 
 #[cfg(test)]

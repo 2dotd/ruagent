@@ -29,7 +29,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | `steering.go` (pure wire types, `parseSteerRequest`, `turnSteering` state machine only) | `steering` | done (21 tests) — `Agent.Steer` RPC, `runSteeredTurn`, session lock/ctx wiring pending |
 | `tool_lifecycle.go` (pure state/helpers of the `toolCallTracker`) | `tool_lifecycle` | done (15 state tests) — wire builders landed in `toolcall`; a test-only wire harness (`tool_lifecycle_wire_tests.rs`) ports 9 wire-side lifecycle Go tests 1:1 (incl. the `ToolCallConfirmation` permission flow); `TestToolLifecycleRuntimeRejectAndPolicyDeny` ignored pending the `Agent.Prompt`/`runtime.New`/session-permission layers; `Prompt`/`promptOutcome` stop reasons pending |
 | `commands.go` (pure `supportedCommand`, `commandInput`, `availableCommands`, `parseSlashCommand` only) | `commands` | done (10 tests: 2 Go tests 1:1 + 8 edge) — `dispatchCommand`/session wiring pending |
-| `content.go` (pure resource-link helpers only) | `content` | done (5 tests) — `buildUserContent`/audio/prompt assembly pending |
+| `content.go` (resource-link helpers + `buildUserMessage`/`readResourceLink` over a `ResourceLinkClient` seam) | `content` | done (7 tests) — `Agent` method wiring (promptInput/runTurn) + content_test.go ledger rows pending |
 | `mcp.go` (pure validation helpers only) | `mcp` | done (9 tests) — MCP process/session lifecycle (`prepareClientMCP`, generations, toolset wiring) pending |
 | `filesystem.go` (pure path functions only) | `filesystem` | done (10 tests) — `FilesystemToolset` agent/session layer + tool wiring pending |
 | `tool_name.go` | `tool_name` | done (3 tests) |
@@ -52,7 +52,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 
 - `crates/teamloader` (`LoadWithConfig`, `WithToolsetRegistry`, defaults): seam.
 - `tools` filesystem/shell tool-name constants and wrappable toolsets (`FilesystemToolset` intercepts by tool name): to request from `ru-tools-mcp`.
-- `session` SQLite store from `crates/runtime`; `modelcatalog`; `telemetry/genai`, `promptattach`, `upstream`, `js` (unassigned).
+- `session` SQLite store from `crates/runtime`; `modelcatalog`; `telemetry/genai`, `upstream`, `js` (unassigned). `promptattach` is available from `crates/platform` (used by `content.rs`).
 
 ## Deviations
 
@@ -215,9 +215,9 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 
 | Go file | Go test | Rust test | Status |
 |---|---|---|---|
-| agent_test.go | TestBuildUserContent_ResourceLinkFallbackDoesNotExposeAbsoluteURI | | pending |
+| agent_test.go | TestBuildUserContent_ResourceLinkFallbackDoesNotExposeAbsoluteURI | `content::content_tests::build_user_content_resource_link_fallback_does_not_expose_absolute_uri` | ported |
 | agent_test.go | TestResourceLinkNameIsSafeAndBounded | `content::content_tests::resource_link_name_is_safe_and_bounded` | ported |
-| agent_test.go | TestBuildUserMessage_ImageContent | | pending |
+| agent_test.go | TestBuildUserMessage_ImageContent | `content::content_tests::build_user_message_image_content` | ported |
 | agent_test.go | TestResolveSessionPathUsesSessionRoots | | pending |
 | agent_test.go | TestACPSessionPersistence | | pending |
 | audio_test.go | TestPromptAudioPreservesBytesMIMEAndOrder | | pending |
@@ -677,11 +677,12 @@ Unicode `strings.EqualFold`. Symlink tests are `cfg(unix)`, mirroring Go's
 `runtime.GOOS == "windows"` skips. `tempfile` added to dev-dependencies
 (already a workspace dep, in the lock).
 
-### `src/content.rs` — `pkg/acp/content.go` (pure resource-link helpers) — 5 tests (`content_tests.rs`)
+### `src/content.rs` — `pkg/acp/content.go` (resource-link helpers + prompt assembly) — 7 tests (`content_tests.rs`)
 
-The document/audio/prompt assembly (`buildUserContent`, prompt document
-handling) stays pending with the session layer. The pure resource-link
-helpers port 1:1:
+The `Agent` method wiring (`promptInput`/`runTurn` call sites, pending with
+the agent layer) and the content_test.go ledger rows stay pending; the pure
+resource-link helpers and `buildUserMessage`/`readResourceLink` (over the
+[`ResourceLinkClient`] seam — see below) port 1:1:
 
 | Go (content.go / content_test.go / agent_test.go) | Rust |
 | --- | --- |
@@ -690,6 +691,8 @@ helpers port 1:1:
 | `stringOrDefault` (206) | `string_or_default` — `string_or_default_edges` |
 | `isDriveLetter` (202) | `is_drive_letter` (windows-only branch) |
 | `chat.SanitizeDisplayName` / `TruncateUTF8Bytes` (`pkg/chat/display_name.go`) | private local copy (`MAX_SANITIZED_FIELD_BYTES = 128`) — `sanitize_display_name_edges` |
+| `(a *Agent).readResourceLink` (117) | `read_resource_link` — exercised by `build_user_content_resource_link_fallback_does_not_expose_absolute_uri` (Go `TestBuildUserContent_ResourceLinkFallbackDoesNotExposeAbsoluteURI`, no-client fallback) |
+| `(a *Agent).buildUserMessage` (20) | `build_user_message` — `build_user_content_resource_link_fallback_does_not_expose_absolute_uri` + `build_user_message_image_content` (Go `TestBuildUserMessage_ImageContent`) |
 
 Port notes: `crates/core`'s chat module does not expose the display-name
 sanitizer yet, so it is copied privately here; move it to core once that
@@ -704,6 +707,27 @@ here); Go's `(string, bool)` return collapses to `Option<String>` (the false
 branch's raw URI is unobservable to every caller/test). The 3 edge tests are
 additive (sanitizer rewrite/truncate boundaries, parser rejection/fallback
 cases, `string_or_default` empty-vs-none).
+
+`buildUserMessage`/`readResourceLink` port notes: Go's `*Agent` methods
+reach into Agent state (`supportsClientReadTextFile`, `resolveSessionPath`,
+`conn.ReadTextFile`); the port keeps them free functions over a
+`ResourceLinkClient` trait seam (sync `resolve_session_path` mirrors Go's
+synchronous session-map lookup; async `read_text_file` mirrors the wire
+call). Errors are display strings — Go's `readResourceLink` discards error
+contents (logs + `(string, false)` fallback). The Go closures
+`appendText`/`appendDocument` become private fns over `&mut` accumulators.
+Document assembly rides `ruagent-platform`'s ported `promptattach`
+(`document`/`decode_base64`/`audio_mime`/`AUDIO_NOTE`, added to
+`crates/acp/Cargo.toml`); image MIME parsing uses the shared
+`promptattach::mediatype` port of Go `mime.ParseMediaType`. Go's nil-vs-empty
+`MultiContent` distinction is unobservable (empty serializes identically);
+the `EmbeddedResourceResource` neither-set zero value is unrepresentable
+(the sdk union decode rejects it). Tests: the two agent_test.go ports use a
+`NoClient` stub (Go `&Agent{sessions: …}` — nil conn, zero-value
+capabilities) and a `test_png_base64` helper (Go `testPNGBase64`, content_test.go:35)
+building the PNG via the `image` crate (dev-dep, same 0.24 pin as
+ruagent-platform; encoder bytes differ from Go's `image/png` but the tests
+only consume decodable PNGs — behavioural parity).
 
 ### `src/mcp.rs` — `pkg/acp/mcp.go` (pure validation helpers) — 9 tests (`mcp_tests.rs`)
 
@@ -1042,10 +1066,10 @@ integer precision where Go's `float64` would round beyond 2^53. Tests are
 additive coverage derived from the Go source (the 10 `toolcall_test.go`
 ledger rows stay pending until a 1:1 pass); no new dependencies.
 
-pkg/acp totals so far: **152 tests** (`tool_name` 3 + `message_ids` 7 +
-`pathcase` 2 + `filesystem` 10 + `content` 5 + `mcp` 9 + `resume` 11 +
+pkg/acp totals so far: **154 tests** (`tool_name` 3 + `message_ids` 7 +
+`pathcase` 2 + `filesystem` 10 + `content` 7 + `mcp` 9 + `resume` 11 +
 `outcome` 15 + `commands` 10 + `usage` 7 + `list` 8 + `steering` 21 +
 `tool_lifecycle` 15 + 9 wire + 1 ignored + `toolcall` 19), passing under
 `cargo test -p ruagent-acp`
-(80 SDK + 152 `pkg/acp` = 232; 231 passing + 1 ignored); `cargo clippy
+(80 SDK + 154 `pkg/acp` = 234; 233 passing + 1 ignored); `cargo clippy
 -p ruagent-acp --all-targets -- -D warnings` clean.

@@ -178,3 +178,105 @@ fn string_or_default_edges() {
     assert_eq!(string_or_default(Some("value"), "def"), "value");
     assert_eq!(string_or_default(Some(""), "def"), "");
 }
+
+// ---------------------------------------------------------------------------
+// buildUserMessage (content.go:20) — the agent_test.go ports
+// ---------------------------------------------------------------------------
+
+/// Go agent_test.go:69 `&Agent{sessions: make(map[string]*Session)}` — no
+/// connection and zero-value client capabilities, so
+/// `supportsClientReadTextFile` is false and every resource link falls
+/// back to placeholder text.
+struct NoClient;
+
+#[async_trait::async_trait]
+impl super::ResourceLinkClient for NoClient {
+    fn supports_client_read_text_file(&self) -> bool {
+        false
+    }
+    fn resolve_session_path(&self, _: &str, _: &str) -> Result<String, String> {
+        unreachable!("supports_client_read_text_file() is false")
+    }
+    async fn read_text_file(
+        &self,
+        _: &ruagent_core::Context,
+        _: &str,
+        _: &str,
+    ) -> Result<String, String> {
+        unreachable!("supports_client_read_text_file() is false")
+    }
+}
+
+/// Go content_test.go:35 `testPNGBase64`: a w×1 RGBA PNG, standard
+/// base64. The Go `image/png` encoder and the Rust `image` crate produce
+/// different bytes for the same pixels; both are valid PNGs and these
+/// tests only consume decodable ones (mime + dimensions), so parity is
+/// behavioural, not byte-exact.
+fn test_png_base64(w: usize) -> String {
+    use base64::Engine;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(w as u32, 1)
+        .write_to(&mut buf, image::ImageOutputFormat::Png)
+        .expect("encode png");
+    base64::engine::general_purpose::STANDARD.encode(buf.into_inner())
+}
+
+/// Go agent_test.go:66
+/// `TestBuildUserContent_ResourceLinkFallbackDoesNotExposeAbsoluteURI`.
+#[tokio::test]
+async fn build_user_content_resource_link_fallback_does_not_expose_absolute_uri() {
+    let ctx = ruagent_core::Context::background();
+    let uri = "file:///var/folders/40/w2lqxd4564132ydf4v_7s5wh0000gn/T/TemporaryItems/Screenshot%202026-06-15.png";
+
+    let msg = super::build_user_message(
+        &ctx,
+        "missing-session",
+        &[crate::sdk::helpers::resource_link_block("Screenshot 2026-06-15.png", uri)],
+        &NoClient,
+    )
+    .await;
+    let content = &msg.message.content;
+
+    assert!(content.contains("Screenshot 2026-06-15.png"));
+    assert!(content.contains("content unavailable"));
+    assert!(!content.contains(uri));
+    assert!(!content.contains("/var/folders"));
+}
+
+/// Go agent_test.go:96 `TestBuildUserMessage_ImageContent`. (Go's
+/// `require.NotNil(t, msg)` is unrepresentable — the port always returns
+/// the message.)
+#[tokio::test]
+async fn build_user_message_image_content() {
+    let ctx = ruagent_core::Context::background();
+    let msg = super::build_user_message(
+        &ctx,
+        "session-id",
+        &[
+            crate::sdk::helpers::text_block("look at this"),
+            crate::sdk::helpers::image_block(test_png_base64(1), "image/png"),
+        ],
+        &NoClient,
+    )
+    .await;
+
+    assert_eq!(msg.message.content, "look at this");
+    assert_eq!(msg.message.multi_content.len(), 2);
+    assert_eq!(
+        msg.message.multi_content[0].kind,
+        Some(ruagent_core::chat::MessagePartType::Text)
+    );
+    assert_eq!(msg.message.multi_content[0].text, "look at this");
+    assert_eq!(
+        msg.message.multi_content[1].kind,
+        Some(ruagent_core::chat::MessagePartType::Document)
+    );
+    let document = msg
+        .message
+        .multi_content[1]
+        .document
+        .as_ref()
+        .expect("document part");
+    assert_eq!(document.mime_type, "image/png");
+}
+
