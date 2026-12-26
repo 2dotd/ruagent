@@ -17,6 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, Once, RwLock};
 use std::time::{Duration, Instant};
 
 use ruagent_core::context::Context;
+use ruagent_core::Result;
 use ruagent_runtime::runtime::loop_steps::{
     TURN_END_REASON_CANCELED, TURN_END_REASON_ERROR, TURN_END_REASON_NORMAL,
 };
@@ -350,13 +351,27 @@ impl App {
             // Go: background events are forwarded with `backgroundCtx`,
             // which is `eventContext(ctx)` only for runtimes implementing
             // RetireBackgroundEvents. The frozen Runtime trait has neither
-            // that nor OnElicitationRequest (ledger PENDING #2), so both
-            // keep the raw Start ctx / stay unwired.
+            // that nor `OnBackgroundEventWithContext` (ledger PENDING #2),
+            // so Go's own fallback applies: the raw Start ctx.
             let weak = Arc::downgrade(&this);
             let bg_ctx = ctx.clone();
             this.runtime.on_background_event(Some(Arc::new(move |event: Event| {
                 if let Some(app) = weak.upgrade() {
                     app.send_event(&bg_ctx, event);
+                }
+            })));
+
+            // Go: forward elicitation requests raised anywhere in the
+            // runtime — including background-job sub-sessions whose
+            // RunStream has no live UI reading their own events channel —
+            // so they always reach the TUI as a dialog (#3584). Go prefers
+            // `OnElicitationRequestWithContext` (PENDING #2 — the trait
+            // lacks it), whose fallback is exactly this raw-ctx sink.
+            let weak = Arc::downgrade(&this);
+            let elicitation_ctx = ctx.clone();
+            this.runtime.on_elicitation_request(Some(Arc::new(move |event: Event| {
+                if let Some(app) = weak.upgrade() {
+                    app.send_event(&elicitation_ctx, event);
                 }
             })));
         });
@@ -830,6 +845,24 @@ impl App {
             &ctx.without_cancel(),
             Event::stream_stopped(session_id, &agent_name, reason, None),
         );
+    }
+
+    /// Go `ResumeElicitation`: forwards an elicitation answer to the
+    /// runtime unchanged. There is no dedupe state to clear any more
+    /// (#3584): the runtime's per-request waiter registry is the sole
+    /// source of truth for whether an ID is still answerable.
+    ///
+    /// DEVIATION (ledger): Go's variadic `elicitationID ...string`
+    /// becomes `Option<&str>`; the runtime's `firstOrEmpty` collapsing
+    /// ("" for absent) happens mock-side, as in Go's tests.
+    pub fn resume_elicitation(
+        &self,
+        ctx: &Context,
+        action: ElicitationAction,
+        content: serde_json::Map<String, serde_json::Value>,
+        elicitation_id: Option<&str>,
+    ) -> Result<()> {
+        self.runtime.resume_elicitation(ctx, action, content, elicitation_id)
     }
 
     /// Test seam for the `fanout_test.go` / `event_generation_test.go`

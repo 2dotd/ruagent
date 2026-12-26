@@ -6,8 +6,7 @@
 //! `builtins.SnapshotController` passed via `WithSnapshotController`), so the
 //! mock stays small and focused on the `runtime.Runtime` surface. Methods the
 //! frozen Rust trait does not have yet (skills toolset, MCP prompts,
-//! thinking levels, model catalog, `OnElicitationRequest`, …) are ledger
-//! PENDING #2 and absent here.
+//! thinking levels, model catalog, …) are ledger PENDING #2 and absent here.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +21,9 @@ use ruagent_runtime::runtime::{
 use ruagent_runtime::session::{store::InMemorySessionStore, store::Store, Message, SharedSession};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+/// Go handler shape: `func(runtime.Event)` (Start's sink registrations).
+type EventHandler = Arc<dyn Fn(Event) + Send + Sync>;
 
 /// Go splits the mocks' RunStream behaviour across separate types
 /// (`mockRuntime`, `scriptedStreamMockRuntime`, `blockingRunStreamRuntime`);
@@ -45,6 +47,15 @@ enum RunStreamBehavior {
     /// stream's actual duration instead of racing a fake runtime that
     /// returns immediately.
     Blocking { release: CancellationToken },
+    /// Go `sessionCaptureRuntime`: records the session handed to RunStream,
+    /// holds the channel open until `release` fires (or ctx is cancelled —
+    /// Go blocks on `release` alone; the extra escape keeps test threads
+    /// from leaking on failures), then closes without appending a
+    /// StreamStopped. Lets a concurrent ReplaceSession interleave.
+    Holding {
+        captured: Arc<Mutex<Vec<SharedSession>>>,
+        release: CancellationToken,
+    },
 }
 
 pub(crate) struct MockRuntime {
@@ -54,6 +65,11 @@ pub(crate) struct MockRuntime {
     /// forwards back to the runtime.
     resumed: Mutex<Vec<(ElicitationAction, String)>>,
     behavior: Mutex<RunStreamBehavior>,
+    /// Go `backgroundEventMockRuntime.handler` /
+    /// `elicitationRequestMockRuntime.handler`: captures the handler
+    /// App.Start registers, so tests can drive the sink directly.
+    background_handler: Mutex<Option<EventHandler>>,
+    elicitation_handler: Mutex<Option<EventHandler>>,
 }
 
 impl MockRuntime {
@@ -62,6 +78,8 @@ impl MockRuntime {
             store: Arc::new(InMemorySessionStore::new()),
             resumed: Mutex::new(Vec::new()),
             behavior: Mutex::new(RunStreamBehavior::Closed),
+            background_handler: Mutex::new(None),
+            elicitation_handler: Mutex::new(None),
         }
     }
 
@@ -87,9 +105,42 @@ impl MockRuntime {
         }
     }
 
+    /// Go `sessionCaptureRuntime`: returns the mock plus the capture list
+    /// the runtime records on each RunStream call; the stream holds open
+    /// until `release` is cancelled.
+    pub fn holding(release: CancellationToken) -> (Self, Arc<Mutex<Vec<SharedSession>>>) {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mock = Self {
+            behavior: Mutex::new(RunStreamBehavior::Holding {
+                captured: Arc::clone(&captured),
+                release,
+            }),
+            ..Self::new()
+        };
+        (mock, captured)
+    }
+
     /// Go `elicitationRequestMockRuntime`'s recorded resumes.
     pub(crate) fn resumed_calls(&self) -> Vec<(ElicitationAction, String)> {
         self.resumed.lock().expect("resumed lock poisoned").clone()
+    }
+
+    /// Go `backgroundEventMockRuntime.handler`: the background-event
+    /// handler App.Start registered (None until Start runs).
+    pub(crate) fn background_handler(&self) -> Option<EventHandler> {
+        self.background_handler
+            .lock()
+            .expect("background handler lock poisoned")
+            .clone()
+    }
+
+    /// Go `elicitationRequestMockRuntime.handler`: the elicitation-sink
+    /// handler App.Start registered (None until Start runs).
+    pub(crate) fn elicitation_handler(&self) -> Option<EventHandler> {
+        self.elicitation_handler
+            .lock()
+            .expect("elicitation handler lock poisoned")
+            .clone()
     }
 }
 
@@ -120,7 +171,7 @@ impl Runtime for MockRuntime {
     }
     fn emit_agent_info(&self, _ctx: &Context, _events: &EventSink) {}
     fn reset_startup_info(&self) {}
-    fn run_stream(&self, ctx: &Context, _sess: SharedSession) -> mpsc::UnboundedReceiver<Event> {
+    fn run_stream(&self, ctx: &Context, sess: SharedSession) -> mpsc::UnboundedReceiver<Event> {
         let (tx, rx) = mpsc::unbounded_channel();
         let behavior = self
             .behavior
@@ -164,6 +215,24 @@ impl Runtime for MockRuntime {
                     })
                     .expect("spawn mock blocking-stream thread");
             }
+            RunStreamBehavior::Holding { captured, release } => {
+                let run_cancel = ctx.cancel.clone();
+                std::thread::Builder::new()
+                    .name("mock-holding-stream".into())
+                    .spawn(move || {
+                        // Go: `r.started <- sess` (capture) then
+                        // `<-r.release`, then `defer close(ch)`.
+                        captured
+                            .lock()
+                            .expect("captured lock poisoned")
+                            .push(sess);
+                        let _tx = tx;
+                        while !release.is_cancelled() && !run_cancel.is_cancelled() {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    })
+                    .expect("spawn mock holding-stream thread");
+            }
         }
         rx
     }
@@ -171,6 +240,20 @@ impl Runtime for MockRuntime {
         Ok(Vec::new())
     }
     fn resume(&self, _ctx: &Context, _req: ResumeRequest) {}
+    // Go `backgroundEventMockRuntime` / `elicitationRequestMockRuntime`:
+    // capture the handler App.Start registers so tests can drive the sink.
+    fn on_background_event(&self, handler: Option<Arc<dyn Fn(Event) + Send + Sync>>) {
+        *self
+            .background_handler
+            .lock()
+            .expect("background handler lock poisoned") = handler;
+    }
+    fn on_elicitation_request(&self, handler: Option<Arc<dyn Fn(Event) + Send + Sync>>) {
+        *self
+            .elicitation_handler
+            .lock()
+            .expect("elicitation handler lock poisoned") = handler;
+    }
     fn resume_elicitation(
         &self,
         _ctx: &Context,

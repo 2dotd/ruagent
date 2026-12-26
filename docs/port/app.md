@@ -7,8 +7,8 @@ Validation gate: `cargo test -p ruagent-app` + `cargo clippy -p ruagent-app --al
 
 | Go source | Rust module | Status |
 |---|---|---|
-| `app.go` (App, New, opts, Start, send/subscribe/fanout/throttle, Run/Retry/RunWithMessage, forwardRunStreamEvents, NewSession/ReplaceSession, reEmitStartupInfo/pumpToEvents, RunBangCommand, Steer/FollowUp queueing, TogglePause, ResumeElicitation, permissions, attached files, compact, title flow, transcript/export hooks) | `src/app.rs` | **run core landed** (2026-12-26): `App` struct, `new`/`start`/`send_event`/`subscribe_with`/`subscribe_reliable`, `Channel` bus (cap 128), throttle (50ms)+`merge_events`+fan-out threads, `retire_events`, `begin_operation`/`is_current_operation`, `startup_input`, `Opt` enum (FirstMessage/FirstMessageAttachment/ExitAfterFirstResponse/QueuedMessages/ReadOnly/**StreamGuard**). **`replace_session` landed** (retire + session swap via `RwLock` + first-message clear via `Mutex`; `apply_session_model_overrides`/`re_emit_startup_info` PENDING). **`run`/`retry`/`run_with_message` + `forward_run_stream_events` + `synthesize_stream_stopped` + `acquire_stream_guard` landed** (#4136/#3584/#3590; attachments PENDING #6, recall PENDING #9, title-flow calls skipped — `titleGen` nil in Go too, mirrored-elicitation skip PENDING #2). Remaining: queues/title/bang/permissions/compact slices |
-| `app_test.go` (`mockRuntime`) | `src/mock.rs` | ported (frozen-trait surface only; skills/MCP/thinking/model-catalog methods absent — PENDING #2). **RunStream behaviour configurable** (2026-12-26): `Closed` (Go `mockRuntime`) / `Scripted` (Go `scriptedStreamMockRuntime`, with `cancel_after_script`) / `Blocking` (Go `blockingRunStreamRuntime`) — Go's separate mock types collapse into one mock (DEVIATIONS); `retryMockRuntime`'s script is ordinary `Scripted` test data |
+| `app.go` (App, New, opts, Start, send/subscribe/fanout/throttle, Run/Retry/RunWithMessage, forwardRunStreamEvents, NewSession/ReplaceSession, reEmitStartupInfo/pumpToEvents, RunBangCommand, Steer/FollowUp queueing, TogglePause, ResumeElicitation, permissions, attached files, compact, title flow, transcript/export hooks) | `src/app.rs` | **run core landed** (2026-12-26): `App` struct, `new`/`start`/`send_event`/`subscribe_with`/`subscribe_reliable`, `Channel` bus (cap 128), throttle (50ms)+`merge_events`+fan-out threads, `retire_events`, `begin_operation`/`is_current_operation`, `startup_input`, `Opt` enum (FirstMessage/FirstMessageAttachment/ExitAfterFirstResponse/QueuedMessages/ReadOnly/**StreamGuard**). **`replace_session` landed** (retire + session swap via `RwLock` + first-message clear via `Mutex`; `apply_session_model_overrides`/`re_emit_startup_info` PENDING). **`run`/`retry`/`run_with_message` + `forward_run_stream_events` + `synthesize_stream_stopped` + `acquire_stream_guard` landed** (#4136/#3584/#3590; attachments PENDING #6, recall PENDING #9, title-flow calls skipped — `titleGen` nil in Go too, mirrored-elicitation skip PENDING #2). **Slice-3b landed (2026-12-26)**: `start` now wires the `OnElicitationRequest` sink (Go's raw-ctx fallback path — `OnElicitationRequestWithContext` still PENDING #2; stale comment about the trait lacking the hook removed) + `resume_elicitation` (Go `ResumeElicitation`, variadic id → `Option<&str>`). Remaining: queues/title/bang/permissions/compact/NewSession slices |
+| `app_test.go` (`mockRuntime`) | `src/mock.rs` | ported (frozen-trait surface only; skills/MCP/thinking/model-catalog methods absent — PENDING #2). **RunStream behaviour configurable** (2026-12-26): `Closed` (Go `mockRuntime`) / `Scripted` (Go `scriptedStreamMockRuntime`, with `cancel_after_script`) / `Blocking` (Go `blockingRunStreamRuntime`) — Go's separate mock types collapse into one mock (DEVIATIONS); `retryMockRuntime`'s script is ordinary `Scripted` test data. **Slice-3b**: handler capture for `backgroundEventMockRuntime.handler` / `elicitationRequestMockRuntime.handler` (`background_handler`/`elicitation_handler` accessors, trait hooks overridden) + `Holding` RunStream behavior (Go `sessionCaptureRuntime`: captures the session, holds until release) via `MockRuntime::holding` |
 | `app.go` (`WithStreamGuard` opt, `acquireStreamGuard`) | `src/stream_guard.rs` + `src/app.rs` | ported (lock/unlock redesign — see DEVIATIONS); **App wiring landed** (2026-12-26): `Opt::stream_guard`, `stream_guard` field, `acquire_stream_guard` (RAII handle held for the whole RunStream call, #3590) |
 | `event_generation.go` (RetireEvents, IsEventGeneration, eventContext, ensureEventContext, stampEvent, generationOf, cancelRetiredElicitation) | `src/app.rs` + `src/bus.rs` | ported (bus half in `bus.rs`; App half in `app.rs`: `retire_events`, `is_event_generation`, `event_context`/`generation_of`, `cancel_retired_elicitation`; CancelElicitations/RetireBackgroundEvents steps skipped — trait lacks them, PENDING #2) |
 | `operation.go` (BeginOperation, operationContext, IsCurrentOperation, operationEvent) | `src/app.rs` + `src/bus.rs` | ported (bus half in `bus.rs`; App half in `app.rs`: `begin_operation`, `is_current_operation`; `operation_context` consumed by `run`/`retry`/`run_with_message`) |
@@ -69,7 +69,11 @@ Coordinated via herdr-link `mgr-a` (supersedes `hl-f5d0d5f9`). Each blocks the l
    `transcript.rs` carries a local `is_image_mime_type` shim (Go `chat.IsImageMimeType`).
 9. **`chat.Message.Recall`** absent from `ruagent-core` → `Run`/`prepare_queued_message`
    cannot stamp recall on the session message (the ctx-level recall flag is ported in
-   `bus.rs`; `QueuedMessage.recall` exists in the runtime crate).
+   `bus.rs`; `QueuedMessage.recall` exists in the runtime crate). Update 2026-12-26:
+   `qw-d1` landed `runtime::message_queue::{with_recall, is_recall}`, `RecallHandler`,
+   `LocalRuntime::{set_recall_handler, recall}` and `active_root_streams` (`7321d3e`);
+   the ctx-value recall plumbing now exists runtime-side, but the Message field is still
+   missing, so Run's recall stamp stays blocked.
 10. **goldmark/markdown renderer + embedded export assets** → `export` module pending.
 
 Also landed (unblocks future work): `Store::get_session_by_origin` (default-error trait
@@ -160,6 +164,18 @@ method + impls), `fork_session`/`branch_session` + `generate_fork_title`/
   - `run_cancel: Mutex<Option<CancellationToken>>` mirrors Go's `a.cancel` (stored by
     Run/Retry/RunWithMessage; consumed by the Stop/ReplaceSession slices — currently
     write-only, `#[allow(dead_code)]`).
+- **Start-wiring slice (2026-12-26)**:
+  - Go's variadic `ResumeElicitation(ctx, action, content, elicitationID ...string)`
+    becomes `Option<&str>`; the mock's `firstOrEmpty` collapsing to "" happens
+    mock-side (as in Go's tests).
+  - Go's `sessionCaptureRuntime` blocks on `release` alone; the port's `Holding`
+    behavior also escapes on run-ctx cancellation so a failed test cannot leak the
+    mock thread.
+  - `TestAppRunKeepsWorkScopedToOriginalSession` lives in `tests/app.rs` (not a
+    `session_lifecycle.rs` module) because it only needs the landed run core; the
+    stop it asserts is the #4136 synthesis — `send_event` stamps generations but
+    drops nothing, so it reaches the raw bus even after `ReplaceSession` retired
+    the run's generation (Go reads `a.events` the same way).
 
 ## Test map (Go `_test.go` → Rust)
 
@@ -175,8 +191,8 @@ Status reflects the tree as of 2026-12-25: module-internal unit tests exist inli
 | `event_generation_test.go` | `src/tests/event_generation.rs` | **4/7 ported** — replacement discards old throttled content + late stop; retire discards raw + throttled; routing retains origin across a retirement race; retired elicitation cancelled not delivered. 3 cases (detached callbacks keep origin, canceled detached accounting, retire cancels elicitations) need trait hooks (PENDING #2) |
 | `reliable_subscriber_test.go` | `src/tests/reliable_subscriber.rs` | **ported (4 tests + cancel-owner subtests)** — `New`/`Start`/`SubscribeReliable`/`sendEvent` + `MockRuntime`; synctest replaced by `Gate`/`wait_until`/per-event witness sync (DEVIATIONS) |
 | `event_lifecycle_test.go` | `src/tests/event_lifecycle.rs` | NOT YET WRITTEN (needs `app.rs`) |
-| `app_test.go` | `src/tests/run.rs` (run slice) + `src/tests/app.rs` (rest) | **run/forward slice ported (9 tests)** — `TestApp_Run_HoldsStreamGuardForStreamDuration`, `TestApp_AcquireStreamGuard_NoopWhenUnset`, `TestApp_Retry_SuppressesReEmittedUserMessage`, `TestForwardRunStreamEvents_SynthesizesRootStreamStopped` (5 subtests × 3 entry points), `TestElicitationDeliveryAcrossEntryPoints` unmirrored case (3 entry points; mirrored case PENDING #2). Remaining app_test.go cases (Start wiring, sendEvent, ResumeElicitation, NewSession, permissions, snapshots, title) land with their slices |
-| `session_lifecycle_test.go` | `src/tests/session_lifecycle.rs` | NOT YET WRITTEN; title cases now unblocked (ledger PENDING #3) |
+| `app_test.go` | `src/tests/run.rs` (run slice) + `src/tests/app.rs` (rest) | **run/forward slice ported (9 tests)** — `TestApp_Run_HoldsStreamGuardForStreamDuration`, `TestApp_AcquireStreamGuard_NoopWhenUnset`, `TestApp_Retry_SuppressesReEmittedUserMessage`, `TestForwardRunStreamEvents_SynthesizesRootStreamStopped` (5 subtests × 3 entry points), `TestElicitationDeliveryAcrossEntryPoints` unmirrored case (3 entry points; mirrored case PENDING #2). **Slice-3b (5 tests, `tests/app.rs`)**: `TestApp_Start_ForwardsBackgroundEvents`, `TestApp_Start_ForwardsElicitationRequests`, `TestApp_SendEvent_DeliversElicitationWithoutDedupe`, `TestApp_ResumeElicitation_ForwardsID`. Remaining app_test.go cases (NewSession, permissions, snapshots, title, elicitation mocks beyond the Start sink) land with their slices |
+| `session_lifecycle_test.go` | `src/tests/app.rs` (scope case) | **1/4 ported** — `TestAppRunKeepsWorkScopedToOriginalSession` (Run + RunWithMessage entry points) in `tests/app.rs`. Blocked: `TestAppBackgroundWorkSnapshotsSessionBeforeReplace` (Start entry could run but `reEmitStartupInfo`/`RunSkillFork` entries need unported surfaces — trait lacks `RunSkillFork`, ReplaceSession's re-emit is PENDING), `TestAppRunDropsCanceledWorkWaitingForStreamGuard` (needs `NewSession`), `TestGenerateTitleKeepsOriginalSession` (title flow, PENDING #3) |
 | `queue_session_test.go` | `src/tests/queue_session.rs` | NOT YET WRITTEN; attachment cases blocked (PENDING #6/#8) |
 | `app_working_dir_test.go` | `src/tests/app_working_dir.rs` | NOT YET WRITTEN |
 | `generated_file_test.go` | — | pending (artifacts, PENDING #2) |
@@ -208,7 +224,8 @@ Gate green 2026-12-26 (`cargo test --offline -p ruagent-app` + `cargo clippy --o
 | `tests/event_generation.rs` | 4 (of 7; 3 blocked on PENDING #2) |
 | `tests/fanout.rs` | 2 (all of `fanout_test.go`) |
 | `tests/run.rs` | 9 (run/forward slice of `app_test.go`; the 5 synth-stop tests loop 3 entry points internally) |
-| **total** | **48 passed, 0 failed** |
+| `tests/app.rs` | 5 (slice-3b: 4 `app_test.go` Start-wiring ports + `TestAppRunKeepsWorkScopedToOriginalSession`) |
+| **total** | **53 passed, 0 failed** |
 
 ## Coordinator messages
 
@@ -241,3 +258,12 @@ Gate green 2026-12-26 (`cargo test --offline -p ruagent-app` + `cargo clippy --o
   + `Opt::StreamGuard`/`acquire_stream_guard`, 9 new tests (`tests/run.rs`),
   48-test green gate, clippy clean. Mirror-capability gap for the elicitation
   delivery case added to PENDING #2 (`MirrorsElicitationOnRunStream`).
+- 2026-12-26: slice-3b (Start elicitation wiring + `resume_elicitation` + 4
+  `app_test.go` Start-wiring tests + `TestAppRunKeepsWorkScopedToOriginalSession`)
+  code-complete on disk; gate blocked by a transient red in shared `crates/mcp`
+  (untracked `oauth.rs:463`, E0004 non-exhaustive `match parsed.host()` — another
+  agent's in-flight edit). Blocker routed to `mgr-a`; background retry running.
+  Counts/rows above marked pending re-verify until the gate passes.
+  UPDATE: `mgr-c` fixed `crates/mcp` (E0004); gate re-run green — **53 passed, 0
+  failed**, clippy `--all-targets --no-deps -- -D warnings` zero warnings. READY
+  sent to `mgr-a`.
