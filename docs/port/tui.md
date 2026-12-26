@@ -58,7 +58,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/service` | `tui::service` (`sessionstate.rs` = `SessionState`/`SessionStateReader`/`PauseState`/`SessionTitleEvent`, `staticsessionstate.rs`, `embeddedsessionstate.rs`; `supervisor`/`tabstate`/`tuistate` land with later waves) |
 | `pkg/tui/streamcontent` | `tui::streamcontent` (`Identity`/`Tracker`/`Streams`) |
 | `pkg/tui/image` (partial) | `tui::image` (`Inline` + `RenderMarkers`/`cellSize`/`rowsFor`/FNV marker registry/`SetRenderingEnabled`; PNG loading and the terminal writer land with the image wave) |
-| `pkg/tui/components/tool` (increment 2, in progress) | `tui::components::tool` (`mod.rs` = `factory.go`, `api.rs` = `api/apitool.go`, `defaulttool.rs` = `defaulttool/render.go`, `inline_images.rs` = `inline_images.go`; batch A landed: `handoff.rs`, `codemode.rs`, `readfile.rs`, `writefile.rs`, `directorytree.rs`, `listdirectory.rs`; remaining: searchfilescontent, plantool, transfertask, readmultiplefiles, todotool, shell, editfile + the `defaults` bundle) |
+| `pkg/tui/components/tool` (increment 2, in progress) | `tui::components::tool` (`mod.rs` = `factory.go`, `api.rs` = `api/apitool.go`, `defaulttool.rs` = `defaulttool/render.go`, `inline_images.rs` = `inline_images.go`; batch A landed: `handoff.rs`, `codemode.rs`, `readfile.rs`, `writefile.rs`, `directorytree.rs`, `listdirectory.rs`; batch B landed: `searchfilescontent.rs`, `plantool.rs`, `transfertask.rs`, `readmultiplefiles.rs`, `todotool.rs` (component.go only — sidebar defers to the chat wave); remaining: shell, editfile + the `defaults` bundle) |
 | `github.com/docker/go-units` (`HumanSize`) | `tui::human_size` (decimal base-1000 sizes; every consumer — tool/api, dialog/file_picker, editor — lives in `crates/tui`) |
 
 ## Patterns and mapping
@@ -317,6 +317,22 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     `Box<dyn Model>` (no dyn upcasting), and codemode does not override
     expansion — Go's `Base.ExpandedView` also just returns the regular
     view — so the port drops the runtime assertion.
+43. **`transfertask.Args` is a local mirror**: same rationale as
+    Deviation 41 — `transfertask.rs` defines a wire-compatible
+    `TransferTaskArgs { agent, task, expected_output }` (Go
+    `transfertask/types.Args`; `expected_output` is carried for wire
+    fidelity but the renderer never reads it, matching Go). Go's
+    `sessionState != nil` guards in `transfertask.render` are dropped
+    (Deviation 24 precedent). Plantool's `%q` title quoting becomes
+    JSON string quoting (`serde_json::Value::String`) — identical for
+    the printable-ASCII cases the tests exercise; exotic control
+    characters escape per JSON rather than Go rules.
+44. **Todotool's sidebar defers to the chat wave**: Go's
+    `todotool/sidebar.go` + `todotool.go` (`renderTodoIcon`, sidebar
+    rendering, 6 `sidebar_test.go` tests) depend on the `tab` component
+    and the live `session::Session`, neither of which exists in the Rust
+    tree yet. `todotool.rs` ports `component.go` only (the `NoArgs`
+    header view); the sidebar lands with the chat wave.
 
 ## Verification against Go
 
@@ -691,6 +707,30 @@ batches' coverage.
 | TestExtractResultRedactedMetadata | — | S (hooks-executor redaction transform — cross-crate hooks-wave integration; Go's raw/decoded `any` meta duality collapses to one `Value` in Rust) |
 | TestStreamingArgumentsKeepLastPathWhenJSONTemporarilyInvalid | writefile::test_streaming_arguments_keep_last_path_when_json_temporarily_invalid | P |
 
+### components/tool, increment 2 batch B (`src/components/tool/tests/`, 11 tests + 6 deferred)
+
+Go source: `pkg/tui/components/tool`
+(`searchfilescontent/searchfilescontent_test.go`,
+`plantool/plantool_test.go`,
+`transfertask/transfertask_test.go`). `readmultiplefiles` has no Go
+tests (its `extract_args`/`format_files_list` helpers are `pub(super)`);
+`todotool`'s 6 `sidebar_test.go` tests defer to the chat wave
+(Deviation 44).
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestExtractResult (6 cases) | searchfilescontent::test_extract_result | P |
+| TestExtractResult_NilOrForeignMeta | searchfilescontent::test_extract_result_nil_or_foreign_meta | P (Go's raw/decoded `any` meta duality collapses to one `Value`, as in batch A) |
+| TestExtractArgs (4 cases) | searchfilescontent::test_extract_args | P |
+| TestPlanTool_SurfacesStatusAndTitle | plantool::test_plan_tool_surfaces_status_and_title | P |
+| TestPlanTool_StatusViewWithoutTitle | plantool::test_plan_tool_status_view_without_title | P |
+| TestPlanTool_ShowsConflictError | plantool::test_plan_tool_shows_conflict_error | P |
+| TestExtractName | plantool::test_extract_name | P |
+| TestExtractSummary (6 subtests) | plantool::test_extract_summary | P (`%q` → JSON quoting — Deviation 43) |
+| TestTransferTaskCard_StatusIcon (4 subtests) | transfertask::test_transfer_task_card_status_icon | P (Go's nil session state → `StaticSessionState::default()`, Deviation 43) |
+| TestTransferTaskFallsBackToToolHeaderWhenArgumentsCannotParse | transfertask::test_transfer_task_falls_back_to_tool_header_when_arguments_cannot_parse | P |
+| TestTransferTaskCard_IconWidthIsStable | transfertask::test_transfer_task_card_icon_width_is_stable | P |
+
 ## Deferred (next round / later waves)
 
 `scrollbar`, `scrollview`, `statusbar`,
@@ -702,11 +742,11 @@ decoding (keypad/mouse escape sequences → `Key` codes), `tea.Every`,
 
 ## Validation status
 
-- `cargo test -p ruagent-tui`: 453 tests, all passing (a parallel-load
+- `cargo test -p ruagent-tui`: 464 tests, all passing (a parallel-load
   run once showed the 2 pre-existing timing-flaky
   `styles::tests::theme_watcher::{concurrent_runs,run_file_changes}`
   failures; they pass in isolation and re-runs). Suite breakdown:
-  tool 21, toolcommon 28,
+  tool 32, toolcommon 28,
   spinner 6, service 5, animation 37, tea 36, bubbles 12, types 12,
   streamcontent 5, image 3, human_size 1, ansi + lipgloss gap-fill tests
   2; rest as

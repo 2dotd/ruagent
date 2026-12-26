@@ -2,9 +2,11 @@
 //! instance-scoped tool renderer selection and the generic/API views.
 //!
 //! The builtin renderer bundle (`defaults.go`) lands once every
-//! component is ported; increment 2 so far carries the first six
-//! simple components (codemode, directorytree, handoff, listdirectory,
-//! readfile, writefile).
+//! component is ported; increment 2 so far carries the first eleven
+//! components (batch A: codemode, directorytree, handoff, listdirectory,
+//! readfile, writefile; batch B: plantool, readmultiplefiles,
+//! searchfilescontent, todotool, transfertask). Remaining: shell,
+//! editfile.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -24,7 +26,12 @@ pub mod codemode;
 pub mod directorytree;
 pub mod handoff;
 pub mod listdirectory;
+pub mod plantool;
 pub mod readfile;
+pub mod readmultiplefiles;
+pub mod searchfilescontent;
+pub mod todotool;
+pub mod transfertask;
 pub mod writefile;
 
 #[cfg(test)]
