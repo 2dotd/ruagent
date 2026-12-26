@@ -6,9 +6,11 @@
 mod caps;
 mod claude;
 mod thinking_levels;
+mod vertex;
 pub use caps::*;
 pub use claude::*;
 pub use thinking_levels::*;
+pub use vertex::*;
 
 use crate::catalog::{self, ApiFlavor};
 use crate::modelsdev::{Id, Store};

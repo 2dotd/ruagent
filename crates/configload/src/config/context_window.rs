@@ -5,7 +5,12 @@
 use std::collections::BTreeMap;
 
 use ruagent_config::latest;
-use ruagent_model::provider::context_window::validate_context_window;
+use ruagent_core::Context;
+use ruagent_model::provider::context_window::{
+    validate_context_window, validate_context_window_cap,
+};
+use ruagent_platform::environment::{self, Provider};
+use ruagent_platform::modelsdev::Store;
 
 use super::effective::effective_compaction_model_ref;
 
@@ -42,6 +47,37 @@ fn context_window_models(cfg: &latest::Config) -> BTreeMap<String, latest::Model
     models
 }
 
+/// Go `ValidateContextWindowCaps`: rejects a model-level context_window above
+/// the context window the models.dev catalogue declares for the same model.
+/// It runs after alias resolution. Environment-dependent catalogue identities
+/// are checked at construction instead, so unused optional candidates need
+/// not resolve. It compares the raw catalogue limit rather than the resolved
+/// window, which already includes the override. A model the catalogue has no
+/// limit for accepts any positive value; nothing is capped by guess.
+pub async fn validate_context_window_caps(
+    ctx: &Context,
+    cfg: &latest::Config,
+    store: Option<&Store>,
+    env: &dyn Provider,
+) -> Result<(), String> {
+    // Go iterates slices.Sorted(maps.Keys(cfg.Models)); BTreeMap is sorted.
+    for (name, m) in &cfg.models {
+        // Provider defaults do not change DisplayOrModel. Defer only that
+        // lookup identity, not unrelated runtime fields such as the endpoint.
+        if store.is_some() && !environment::refs(m.display_or_model()).is_empty() {
+            continue;
+        }
+        validate_context_window_cap(ctx, m, Some(&cfg.providers), store, env)
+            .await
+            .map_err(|e| format!("models.{name}: {e}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "context_window_tests.rs"]
 mod context_window_tests;
+
+#[cfg(test)]
+#[path = "context_window_caps_tests.rs"]
+mod context_window_caps_tests;
