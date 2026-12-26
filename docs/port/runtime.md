@@ -110,7 +110,7 @@ Error texts: `ERR_UNSUPPORTED` "operation not supported by this runtime", "steer
 - Cancellation during a tool batch: like Go, the stream's reason stays the last turn's ("continue") because the loop exits at the next cancellation check.
 - **clippy/fmt**: `cargo clippy -p ruagent-runtime --all-targets` is clean for every file touched by the session-title wave; pre-existing warnings remain in `modelpicker.rs`, `runtime/event.rs`, `runtime/fallback.rs`, `toolexec/permissions.rs`, `testutil.rs` (and one pre-existing `MutexGuard`-across-await in `sessiontitle.rs` tests).
 
-## Test ledger (407 passing)
+## Test ledger (419 passing)
 
 Gate rule (coordinator): for every ported Go `_test.go`, count the `func Test`s
 (and table subcases) and list the matching Rust tests below; a module with
@@ -123,6 +123,7 @@ fewer tests than Go is not done.
 | title_test.go, branch_test.go | session/title.rs (9), session/branch.rs (8) | ported; `TestTitleConversationMessages_SkipsStoredRecalls` (title_test.go:74) → `title_conversation_messages_skips_stored_recalls` 1:1, incl. the persistence-survival assertion (Rust SQLite store round-trips `recall` through `message_json` serde; Go's temp-file store ≈ Rust `in_memory()`) |
 | session safety_policy_test.go (15 `func Test`s) | session/safety.rs (17 = 15 1:1 + 2 extra) | 1:1: `safety_policy_is_valid`, `safety_policy_normalize`, `min_safety_policy` (20 table cases), `with_safety_policy_syncs_tools_approved`, `with_tools_approved_backfills_safety_policy`, `get_safety_policy`, `set_safety_policy_mid_session`, `set_safety_policy_empty_resets_to_legacy_default`, `with_safety_policy_empty_is_no_op`, `toggle_yolo_restores_prior_mode`, `toggle_yolo_restores_restricted`, `toggle_yolo_legacy_round_trip`, `toggle_yolo_legacy_tools_approved_session`, `toggle_yolo_explicit_set_clears_memory`, `toggle_yolo_involution`; extra: `serde_uses_go_strings`, `append_permission_allow_dedupes`. Fixed `with_safety_policy` to no-op on Legacy/empty, matching Go `WithSafetyPolicy("")` (was overwriting the --yolo backfill). |
 | working_dir_test.go (8 `func Test`s) | session/working_dir.rs (8) | 8/8 ported (see "Working-dir test parity" below); Go's "nil parent from lookup" failure subcase unrepresentable (`Lookup` returns `Result<Session>`); the two store-dependent tests use the SQLite store (Rust's in-memory store keeps sub-sessions embedded in the parent) |
+| session_attributes_test.go (5) + store_attributes_test.go (7) | session/tests.rs (5) + session/store.rs (7) | 12/12 ported 1:1 (see "Session attributes parity" below); `Summary.attributes`, direct-SQL SQLite summaries, and the nullable legacy `attributes` column landed with this slice |
 | store_test.go, store_memory_test.go (core cases) | session/store.rs | partial: + title ownership/refinement suite (both stores), migration-034 legacy freeze (+ freeze-once gate), origin roundtrip/`get_session_by_origin`, agent-model-overrides trio; see "Store test parity" below for the `store_*_test.go` audit |
 | team tests | team.rs | ported |
 | agent_test.go `TestSafety`, opts_test.go `TestWithStructuredOutput` (field half) | agent.rs: safety, structured_output_field + edge scalar_opt_defaults, scalar_opt_setters_roundtrip | 1:1 (2/2 Go tests + 2 edge extras). `TestStructuredOutputTool_CompiledOnceAndResetByOpt` deferred with the builtin structuredoutput port (see Deviations); the other 2 opts_test.go funcs cover `StartableToolSet` (tools crate, already ported) |
@@ -169,7 +170,7 @@ Gate counts (Go `func Test` per file → matching Rust tests in `store.rs` `mod 
 
 | Go file (func Tests) | Rust tests | Status |
 |---|---|---|
-| store_attributes_test.go (7) | — | DEFERRED (mgr-d): Rust `Summary` has no `attributes` field |
+| store_attributes_test.go (7) | `sqlite_session_attributes_add_round_trip`, `sqlite_session_attributes_update_round_trip`, `sqlite_unrelated_metadata_update_preserves_attributes`, `sqlite_session_summaries_include_attributes_without_loading_messages`, `in_memory_session_summary_attributes_are_independent`, `in_memory_session_attributes_update_round_trip`, `sqlite_session_attributes_legacy_null_and_empty_values` | 7/7 ported 1:1 (see "Session attributes parity" below) |
 | store_close_test.go (1) `CloseWaitsForInFlightConnection` | — | not representable: rusqlite `Mutex<Connection>`, no pooled checkout to wait on |
 | store_compaction_test.go (5) | `persist_compaction_stores_resulting_cost`, `persist_compaction_missing_row_upserts_across_stores`, `sqlite_persist_compaction_rolls_back_metadata_when_summary_insert_fails`, `sqlite_persist_compaction_snapshots_concurrent_metadata` (adapted: churn on clone, stores take `&Session`); + existing `compaction_summary_and_tokens_persist` | 4/5 ported; `TestCompactionSnapshotKeepsIndependentMetadata` covers Go-internal `compactionSessionSnapshot` — no Rust counterpart fn (snapshot = `Session::clone`, deep by construction); Rust `persist_compaction` cannot mutate the caller (`&Session`), documented in test |
 | store_evaluation_test.go (4) | — | DEFERRED (mgr-d): `Evaluation`/`add_evaluation` not in Rust |
@@ -215,6 +216,29 @@ Gate counts (8 Go `func Test`s → `session/working_dir.rs` `mod tests`, now 8 t
 | `TestResolveWorkingDir_DepthBound` (2 subtests) | `resolve_working_dir_depth_bound` | 2/2: chain of exactly 32 (topmost carries the wd) succeeds, 33 fails. `MAX_WORKING_DIR_ANCESTRY` stays private like Go's `maxWorkingDirAncestry` (in-crate tests read it) |
 | `TestResolveWorkingDir_CrossWorkspaceInvariant` | `resolve_working_dir_cross_workspace_invariant` | 1:1: a workspace-A session resolved from a process running in workspace B yields A (root, and a legacy empty sub-session through its stored parent link); an orphan and a persisted relative root fail closed rather than pick up B. Deviation: Go uses the in-memory store; Rust's in-memory store keeps sub-sessions embedded in the parent (pinned by `sub_session_is_embedded_and_reloaded`: "sub-sessions are not standalone"), so only the SQLite store reloads a child by id — this test uses `SqliteSessionStore::in_memory()` |
 | `TestSubSessionWorkingDirRoundTrip` | `sub_session_working_dir_round_trip` | 1:1 for the SQLite half: the child's wd + parent link survive persistence; a legacy empty sub-session stays empty in the store and resolves through the parent chain. Go loops over in-memory + SQLite stores; the in-memory variant is unrepresentable for the same embedded-sub-session reason as above |
+
+## Session attributes parity (`pkg/session/{session_attributes,store_attributes}_test.go` → `session/tests.rs` + `session/store.rs`)
+
+Gate counts (12 Go `func Test`s → Rust tests; both files fully 1:1):
+
+| Go file (func Tests) | Rust tests | Status |
+|---|---|---|
+| session_attributes_test.go (5) | `with_attributes_clones_input`, `attributes_snapshot_clones_output`, `set_and_delete_attribute`, `session_attributes_json_round_trip`, `clone_and_branch_copy_attributes_independently` (session/tests.rs) | 5/5 ported. Adaptations: Go's `WithAttributes` clones the caller's map at Opt construction (the Go test keeps mutating `input`); Rust's `with_attributes` takes the map by value — the move severs the alias, the test clones at the call site. Go's `SetTitle` has no Rust method — the unrelated-metadata test assigns the `title` field (its point is attribute preservation, not the title mechanism) |
+| store_attributes_test.go (7) | `sqlite_session_attributes_add_round_trip`, `sqlite_session_attributes_update_round_trip`, `sqlite_unrelated_metadata_update_preserves_attributes`, `sqlite_session_summaries_include_attributes_without_loading_messages`, `in_memory_session_summary_attributes_are_independent`, `in_memory_session_attributes_update_round_trip`, `sqlite_session_attributes_legacy_null_and_empty_values` (session/store.rs `mod tests`) | 7/7 ported 1:1; the corrupt-payload summaries test reuses the raw-SQL pattern (second `Connection` over a file-backed store; `in_memory()` can't be reached from outside) |
+
+Production changes landed with this slice:
+
+- `Session` attribute API completed (Go session.go:1641-1694): `with_attributes` (consuming builder; discards empty keys, preserves empty values), `attributes_snapshot` (independent clone), `delete_attribute` (empty key no-op); `set_attribute` now ignores empty keys (it inserted unconditionally before).
+- `Summary.attributes: BTreeMap<String, String>` (Go store.go:91); `summarize` clones it, so in-memory summaries are independent copies.
+- SQLite `get_session_summaries` rewritten from `get_sessions()` + `summarize` (full load) to Go's direct SQL (store.go:1122-1160): sessions row + `(SELECT COUNT(*) … item_type = 'message')` subquery, `WHERE parent_id IS NULL OR parent_id = ''`, `ORDER BY created_at DESC`; tolerant `created_at` parse (zero time, Go `parseCreatedAt`); attribute decode errors wrap as `unmarshaling session attributes for <id>: …`. Summaries no longer load `message_json` — corrupt item payloads no longer break listings (pinned by the 1:1 test).
+- `decode_attributes` helper (Go store.go:889-902): NULL/blank column → empty map; JSON `null` → empty (Go unmarshals into a nil map); malformed JSON → error. `load_session` now uses it — before, a NULL column errored (scanned as `String`) and malformed JSON was silently defaulted; Go's load path errors on malformed JSON (store.go:881-884), so erroring is the Go-faithful behavior.
+- Schema: `sessions.attributes` changed `TEXT NOT NULL DEFAULT '{}'` → `TEXT DEFAULT '{}'` — Go migration 026 (migrations.go:435) adds the column nullable, and the legacy NULL test requires NULL to be storable.
+
+Deviations:
+
+- `with_attributes` takes the `BTreeMap` by value; Go clones the caller's map twice (Opt construction + apply). The move gives the same independence.
+- In-memory `get_session_summaries` still does not filter sessions with a `parent_id` set (Go's in-memory skips `ParentID != ""`); pre-existing gap, harmless because the Rust in-memory store keeps sub-sessions embedded in the parent (never standalone in the map).
+- `num_messages`: SQLite summaries now count all `'message'` item rows (Go's SQL); in-memory `summarize` keeps `own_message_count` (excludes System-role items — the established Rust mapping of Go's `MessageCount`, see the serve-crate comment). The two paths diverge only for sessions storing System-role message items; the SQLite path now matches Go exactly.
 
 ## Sessiontitle test parity (`pkg/sessiontitle/{generator,routed_cap}_test.go` → `sessiontitle.rs`)
 

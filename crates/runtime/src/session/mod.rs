@@ -546,8 +546,41 @@ impl Session {
         self.messages.push(item);
     }
 
+    /// Go `SetAttribute` (session.go:1648-1660): empty keys are ignored —
+    /// they cannot form a meaningful namespaced metadata key; empty values
+    /// are kept.
     pub fn set_attribute(&mut self, k: impl Into<String>, v: impl Into<String>) {
-        self.attributes.insert(k.into(), v.into());
+        let k = k.into();
+        if k.is_empty() {
+            return;
+        }
+        self.attributes.insert(k, v.into());
+    }
+
+    /// Go `AttributesSnapshot` (session.go:1641-1646): an independent copy —
+    /// callers may mutate the result freely.
+    pub fn attributes_snapshot(&self) -> BTreeMap<String, String> {
+        self.attributes.clone()
+    }
+
+    /// Go `DeleteAttribute` (session.go:1662-1671): an empty key is a no-op,
+    /// matching `set_attribute` and `with_attributes`.
+    pub fn delete_attribute(&mut self, key: &str) {
+        if key.is_empty() {
+            return;
+        }
+        self.attributes.remove(key);
+    }
+
+    /// Go `WithAttributes` (session.go:1684-1694): empty keys are discarded,
+    /// empty values are preserved. Deviation: Go clones the caller's map at
+    /// Opt construction and again at apply, so the session never aliases it;
+    /// the Rust builder takes the map by value — the move severs any caller
+    /// handle, the same independence Go buys with clones.
+    pub fn with_attributes(mut self, attributes: BTreeMap<String, String>) -> Self {
+        self.attributes = attributes;
+        self.attributes.remove("");
+        self
     }
 
     /// Absolute, non-empty, de-duplicated paths only.

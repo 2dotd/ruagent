@@ -8,7 +8,7 @@
 //! - rusqlite is synchronous: calls run under a `Mutex<Connection>` and are
 //!   short, so they are not moved to `spawn_blocking`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -31,6 +31,9 @@ pub struct Summary {
     pub num_messages: usize,
     pub cost: f64,
     pub working_dir: String,
+    /// Go `Summary.Attributes` (store.go:91): the session's generic
+    /// metadata, copied per summary so callers may mutate it freely.
+    pub attributes: BTreeMap<String, String>,
 }
 
 pub fn err_not_found(id: &str) -> CoreError {
@@ -164,6 +167,7 @@ fn summarize(s: &Session) -> Summary {
         num_messages: s.own_message_count(),
         cost: s.cost,
         working_dir: s.working_dir.clone(),
+        attributes: s.attributes.clone(),
     }
 }
 
@@ -419,7 +423,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     parent_id TEXT,
     agent_model_overrides TEXT NOT NULL DEFAULT '{}',
     custom_models_used TEXT NOT NULL DEFAULT '[]',
-    attributes TEXT NOT NULL DEFAULT '{}'
+    -- Go migration 026 adds the column nullable (`TEXT DEFAULT '{}'`), so
+    -- legacy rows may carry NULL; readers decode NULL/blank as empty.
+    attributes TEXT DEFAULT '{}'
 );
 CREATE TABLE IF NOT EXISTS session_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -827,6 +833,19 @@ fn save_sub_session_tx(conn: &Connection, parent_id: &str, sub: &Session) -> Res
     Ok(())
 }
 
+/// Go `decodeAttributes` (store.go:889-902): a NULL or blank column decodes
+/// to an empty map; JSON `null` behaves like Go's unmarshal into a nil map
+/// (empty, not an error); malformed JSON is an error — callers add context.
+fn decode_attributes(
+    value: Option<&str>,
+) -> std::result::Result<BTreeMap<String, String>, serde_json::Error> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(BTreeMap::new()),
+        Some(text) => serde_json::from_str::<Option<BTreeMap<String, String>>>(text)
+            .map(|m| m.unwrap_or_default()),
+    }
+}
+
 fn load_session(conn: &Connection, id: &str) -> Result<Session> {
     let row = conn
         .query_row(
@@ -850,7 +869,7 @@ fn load_session(conn: &Connection, id: &str) -> Result<Session> {
                     r.get::<_, i64>(9)?,
                     r.get::<_, f64>(10)?,
                     r.get::<_, String>(11)?,
-                    r.get::<_, String>(12)?,
+                    r.get::<_, Option<String>>(12)?,
                     r.get::<_, String>(13)?,
                     r.get::<_, i64>(14)?,
                     r.get::<_, i32>(15)?,
@@ -879,7 +898,10 @@ fn load_session(conn: &Connection, id: &str) -> Result<Session> {
     s.output_tokens = row.9;
     s.cost = row.10;
     s.parent_id = row.11;
-    s.attributes = serde_json::from_str(&row.12).unwrap_or_default();
+    // Go loadSession (store.go:881-884): NULL/blank columns decode to an
+    // empty map; malformed JSON is an error, never a silent default.
+    s.attributes = decode_attributes(row.12.as_deref())
+        .map_err(|e| CoreError::Other(anyhow::anyhow!("unmarshaling session attributes: {e}")))?;
     s.title_source = TitleSource::parse(&row.13);
     s.title_version = row.14;
     s.title_auto_attempts = row.15;
@@ -983,7 +1005,59 @@ impl Store for SqliteSessionStore {
         })
     }
     async fn get_session_summaries(&self) -> Result<Vec<Summary>> {
-        Ok(self.get_sessions().await?.iter().map(summarize).collect())
+        // Go `GetSessionSummaries` (store.go:1122-1160): direct SQL over the
+        // sessions row plus a message COUNT subquery — message_json is never
+        // loaded, so listings survive corrupt item payloads.
+        self.run(|c| {
+            let rows = c
+                .prepare(
+                    "SELECT s.id, s.title, s.created_at, s.starred, s.cost, s.working_dir, s.attributes,
+                            (SELECT COUNT(*) FROM session_items si
+                             WHERE si.session_id = s.id AND si.item_type = 'message')
+                     FROM sessions s
+                     WHERE s.parent_id IS NULL OR s.parent_id = ''
+                     ORDER BY s.created_at DESC",
+                )
+                .map_err(sql_err)?
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, bool>(3)?,
+                        r.get::<_, f64>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, i64>(7)?,
+                    ))
+                })
+                .map_err(sql_err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(sql_err)?;
+            let mut summaries = Vec::with_capacity(rows.len());
+            for (id, title, created_at, starred, cost, working_dir, attributes, num) in rows {
+                let attributes = decode_attributes(attributes.as_deref()).map_err(|e| {
+                    CoreError::Other(anyhow::anyhow!(
+                        "unmarshaling session attributes for {id}: {e}"
+                    ))
+                })?;
+                summaries.push(Summary {
+                    id,
+                    title,
+                    // A corrupt timestamp reads as the zero time, like Go's
+                    // tolerant parseCreatedAt (store.go:774-781).
+                    created_at: DateTime::parse_from_rfc3339(&created_at)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_default(),
+                    starred,
+                    num_messages: num as usize,
+                    cost,
+                    working_dir: working_dir.unwrap_or_default(),
+                    attributes,
+                });
+            }
+            Ok(summaries)
+        })
     }
     async fn delete_session(&self, id: &str) -> Result<()> {
         self.run(|c| {
@@ -2666,5 +2740,207 @@ CREATE TABLE IF NOT EXISTS sessions (
         assert_eq!(attrs, "{}");
         assert_eq!(overrides, "{}");
         assert_eq!(custom, "[]");
+    }
+
+    // Ports of `pkg/session/store_attributes_test.go` (7 funcs).
+
+    // Go `TestSQLiteSessionAttributesAddRoundTrip`
+    // (store_attributes_test.go:10).
+    #[tokio::test]
+    async fn sqlite_session_attributes_add_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = SqliteSessionStore::open(dir.path().join("sessions.db")).unwrap();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("daw.workspace_path".into(), "/workspace".into());
+        attrs.insert("daw.worktree_id".into(), "wt-1".into());
+        let sess = Session::new()
+            .with_id("attributes-add")
+            .with_attributes(attrs);
+
+        st.add_session(&sess).await.unwrap();
+        let loaded = st.get_session(&sess.id).await.unwrap();
+        assert_eq!(sess.attributes_snapshot(), loaded.attributes_snapshot());
+    }
+
+    // Go `TestSQLiteSessionAttributesUpdateRoundTrip`
+    // (store_attributes_test.go:27).
+    #[tokio::test]
+    async fn sqlite_session_attributes_update_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = SqliteSessionStore::open(dir.path().join("sessions.db")).unwrap();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("daw.worktree_id".into(), "wt-1".into());
+        let mut sess = Session::new()
+            .with_id("attributes-update")
+            .with_attributes(attrs);
+        st.add_session(&sess).await.unwrap();
+
+        sess.set_attribute("daw.worktree_id", "wt-2");
+        sess.set_attribute("daw.worktree_branch", "feature");
+        st.update_session(&sess).await.unwrap();
+
+        let loaded = st.get_session(&sess.id).await.unwrap();
+        let mut expected = BTreeMap::new();
+        expected.insert("daw.worktree_id".into(), "wt-2".into());
+        expected.insert("daw.worktree_branch".into(), "feature".into());
+        assert_eq!(loaded.attributes_snapshot(), expected);
+    }
+
+    // Go `TestSQLiteUnrelatedMetadataUpdatePreservesAttributes`
+    // (store_attributes_test.go:45). Adaptation: Go's `SetTitle` has no Rust
+    // method (titles flow through the title-state machine); the field
+    // assignment plays the same role — the test's point is that unrelated
+    // metadata updates do not touch attributes.
+    #[tokio::test]
+    async fn sqlite_unrelated_metadata_update_preserves_attributes() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = SqliteSessionStore::open(dir.path().join("sessions.db")).unwrap();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("daw.execution_type".into(), "worktree".into());
+        let sess = Session::new()
+            .with_id("attributes-preserved")
+            .with_attributes(attrs);
+        st.add_session(&sess).await.unwrap();
+
+        let mut loaded = st.get_session(&sess.id).await.unwrap();
+        loaded.title = "renamed".into();
+        st.update_session(&loaded).await.unwrap();
+        st.update_session_title(&sess.id, "renamed again")
+            .await
+            .unwrap();
+
+        let reloaded = st.get_session(&sess.id).await.unwrap();
+        let mut expected = BTreeMap::new();
+        expected.insert("daw.execution_type".into(), "worktree".into());
+        assert_eq!(reloaded.attributes_snapshot(), expected);
+    }
+
+    // Go `TestSQLiteSessionSummariesIncludeAttributesWithoutLoadingMessages`
+    // (store_attributes_test.go:62): a full load would fail on this malformed
+    // payload; summaries take attributes straight from the sessions row
+    // without loading item history (Go's direct-SQL GetSessionSummaries).
+    #[tokio::test]
+    async fn sqlite_session_summaries_include_attributes_without_loading_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let st = SqliteSessionStore::open(&path).unwrap();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("daw.workspace_path".into(), "/workspace".into());
+        let mut sess = Session::new()
+            .with_id("attributes-summary")
+            .with_attributes(attrs);
+        sess.add_message(Message::user("hello"));
+        st.add_session(&sess).await.unwrap();
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE session_items SET message_json = 'not-json' WHERE session_id = ?1",
+                params![sess.id],
+            )
+            .unwrap();
+        }
+
+        let mut summaries = st.get_session_summaries().await.unwrap();
+        assert_eq!(summaries.len(), 1);
+        let mut expected = BTreeMap::new();
+        expected.insert("daw.workspace_path".into(), "/workspace".into());
+        assert_eq!(summaries[0].attributes, expected);
+
+        summaries[0]
+            .attributes
+            .insert("daw.workspace_path".into(), "/mutated".into());
+        assert_eq!(
+            sess.attributes_snapshot()["daw.workspace_path"],
+            "/workspace",
+            "summary attributes must be copies, not aliases of the session"
+        );
+    }
+
+    // Go `TestInMemorySessionSummaryAttributesAreIndependent`
+    // (store_attributes_test.go:87).
+    #[tokio::test]
+    async fn in_memory_session_summary_attributes_are_independent() {
+        let st = InMemorySessionStore::new();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("daw.worktree_id".into(), "wt-1".into());
+        let sess = Session::new()
+            .with_id("memory-attributes")
+            .with_attributes(attrs);
+        st.add_session(&sess).await.unwrap();
+
+        let mut summaries = st.get_session_summaries().await.unwrap();
+        assert_eq!(summaries.len(), 1);
+        summaries[0]
+            .attributes
+            .insert("daw.worktree_id".into(), "mutated".into());
+        summaries[0]
+            .attributes
+            .insert("daw.worktree_path".into(), "/other".into());
+
+        let mut expected = BTreeMap::new();
+        expected.insert("daw.worktree_id".into(), "wt-1".into());
+        assert_eq!(sess.attributes_snapshot(), expected);
+    }
+
+    // Go `TestInMemorySessionAttributesUpdateRoundTrip`
+    // (store_attributes_test.go:102): `UpdateSession` on a missing id
+    // upserts (Go stores a snapshot; the Rust None arm inserts a
+    // messages-cleared clone). The stored snapshot must not alias the
+    // caller's later mutations.
+    #[tokio::test]
+    async fn in_memory_session_attributes_update_round_trip() {
+        let st = InMemorySessionStore::new();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("daw.worktree_id".into(), "wt-1".into());
+        let mut sess = Session::new()
+            .with_id("memory-update")
+            .with_attributes(attrs);
+        st.update_session(&sess).await.unwrap();
+
+        sess.set_attribute("daw.worktree_id", "mutated-after-update");
+        let loaded = st.get_session(&sess.id).await.unwrap();
+        let mut expected = BTreeMap::new();
+        expected.insert("daw.worktree_id".into(), "wt-1".into());
+        assert_eq!(loaded.attributes_snapshot(), expected);
+    }
+
+    // Go `TestSQLiteSessionAttributesLegacyNullAndEmptyValues`
+    // (store_attributes_test.go:114): pre-migration rows carry NULL or '' —
+    // both the full load and the summary listing read them as empty, never
+    // error. The sessions.attributes column is nullable, matching Go
+    // migration 026 (`TEXT DEFAULT '{}'`, store/migrations.go:435).
+    #[tokio::test]
+    async fn sqlite_session_attributes_legacy_null_and_empty_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let st = SqliteSessionStore::open(&path).unwrap();
+        for id in ["attributes-null", "attributes-empty"] {
+            st.add_session(&Session::new().with_id(id)).await.unwrap();
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE sessions SET attributes = NULL WHERE id = 'attributes-null'",
+                params![],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE sessions SET attributes = '' WHERE id = 'attributes-empty'",
+                params![],
+            )
+            .unwrap();
+        }
+
+        for id in ["attributes-null", "attributes-empty"] {
+            let loaded = st.get_session(id).await.unwrap();
+            assert!(loaded.attributes_snapshot().is_empty(), "{id}");
+        }
+
+        let summaries = st.get_session_summaries().await.unwrap();
+        assert_eq!(summaries.len(), 2);
+        for summary in summaries {
+            assert!(summary.attributes.is_empty());
+        }
     }
 }

@@ -1450,3 +1450,107 @@ fn new_session_all_options_applied() {
     assert_eq!(s.working_dir, "/work");
     assert_eq!(s.allowed_directories(), vec!["/work"]);
 }
+
+// Ports of `pkg/session/session_attributes_test.go` (5 funcs).
+
+// Go `TestWithAttributesClonesInput` (session_attributes_test.go:11).
+// Adaptation: Go's `WithAttributes` clones the caller's map when the Opt is
+// built, so the Go test keeps a mutable `input` afterwards; the Rust builder
+// takes the map by value (the move severs the alias), so the test clones at
+// the call site to keep its handle.
+#[test]
+fn with_attributes_clones_input() {
+    let mut input = BTreeMap::new();
+    input.insert("daw.workspace_path".into(), "/workspace".into());
+    input.insert("".into(), "ignored".into());
+
+    let sess = Session::new().with_attributes(input.clone());
+    input.insert("daw.workspace_path".into(), "/mutated".into());
+    input.insert("daw.worktree_id".into(), "new".into());
+
+    let mut expected = BTreeMap::new();
+    expected.insert("daw.workspace_path".into(), "/workspace".into());
+    assert_eq!(sess.attributes_snapshot(), expected);
+}
+
+// Go `TestAttributesSnapshotClonesOutput` (session_attributes_test.go:25).
+#[test]
+fn attributes_snapshot_clones_output() {
+    let mut attrs = BTreeMap::new();
+    attrs.insert("daw.worktree_id".into(), "one".into());
+    let sess = Session::new().with_attributes(attrs);
+
+    let mut snapshot = sess.attributes_snapshot();
+    snapshot.insert("daw.worktree_id".into(), "two".into());
+    snapshot.insert("daw.worktree_path".into(), "/other".into());
+
+    let mut expected = BTreeMap::new();
+    expected.insert("daw.worktree_id".into(), "one".into());
+    assert_eq!(sess.attributes_snapshot(), expected);
+}
+
+// Go `TestSetAndDeleteAttribute` (session_attributes_test.go:36): empty keys
+// are ignored by `set_attribute` and a no-op for `delete_attribute`. Empty
+// values are kept (Go pins no empty-value case here; session.go:1648-1660).
+#[test]
+fn set_and_delete_attribute() {
+    let mut sess = Session::new();
+
+    sess.set_attribute("daw.execution_type", "worktree");
+    sess.set_attribute("daw.worktree_id", "one");
+    sess.set_attribute("", "ignored");
+    let mut expected = BTreeMap::new();
+    expected.insert("daw.execution_type".into(), "worktree".into());
+    expected.insert("daw.worktree_id".into(), "one".into());
+    assert_eq!(sess.attributes_snapshot(), expected);
+
+    sess.set_attribute("daw.worktree_id", "two");
+    sess.delete_attribute("daw.execution_type");
+    sess.delete_attribute("");
+    let mut expected = BTreeMap::new();
+    expected.insert("daw.worktree_id".into(), "two".into());
+    assert_eq!(sess.attributes_snapshot(), expected);
+}
+
+// Go `TestSessionAttributesJSONRoundTrip` (session_attributes_test.go:54).
+#[test]
+fn session_attributes_json_round_trip() {
+    let mut attrs = BTreeMap::new();
+    attrs.insert("daw.workspace_path".into(), "/workspace".into());
+    attrs.insert("daw.worktree_id".into(), "wt-1".into());
+    let original = Session::new().with_attributes(attrs);
+
+    let data = serde_json::to_string(&original).unwrap();
+    assert!(data.contains("\"attributes\""), "{data}");
+
+    let mut decoded: Session = serde_json::from_str(&data).unwrap();
+    assert_eq!(
+        original.attributes_snapshot(),
+        decoded.attributes_snapshot()
+    );
+
+    decoded.set_attribute("daw.worktree_id", "wt-2");
+    assert_eq!(original.attributes_snapshot()["daw.worktree_id"], "wt-1");
+}
+
+// Go `TestCloneAndBranchCopyAttributesIndependently`
+// (session_attributes_test.go:73).
+#[test]
+fn clone_and_branch_copy_attributes_independently() {
+    let mut attrs = BTreeMap::new();
+    attrs.insert("daw.worktree_id".into(), "wt-1".into());
+    let mut parent = Session::new().with_attributes(attrs);
+    parent.add_message(Message::user("hello"));
+
+    let mut clone = parent.clone();
+    let mut branched = branch_session(&parent, 1).unwrap();
+
+    assert_eq!(parent.attributes_snapshot(), clone.attributes_snapshot());
+    assert_eq!(parent.attributes_snapshot(), branched.attributes_snapshot());
+
+    clone.set_attribute("daw.worktree_id", "clone");
+    branched.set_attribute("daw.worktree_id", "branch");
+    assert_eq!(parent.attributes_snapshot()["daw.worktree_id"], "wt-1");
+    assert_eq!(clone.attributes_snapshot()["daw.worktree_id"], "clone");
+    assert_eq!(branched.attributes_snapshot()["daw.worktree_id"], "branch");
+}
