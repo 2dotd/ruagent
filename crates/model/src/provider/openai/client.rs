@@ -21,6 +21,7 @@ use crate::config::{environment, ModelConfig, ThinkingBudget};
 use crate::effort;
 use crate::httpclient::{HttpClient, HttpError, HttpResult, Middleware, Next, RetryPolicy};
 use crate::modelinfo;
+use crate::provider::base;
 use crate::provider::catalog;
 use crate::provider::contracts::{Config, ModelProvider};
 use crate::provider::oaistream;
@@ -233,13 +234,14 @@ pub fn get_transport(cfg: &ModelConfig) -> String {
 }
 
 /// Go `webSocketEnabled`: WebSocket dials bypass the HTTP middleware chain,
-/// so SSE is used behind a gateway, a transport wrapper, or for titles.
+/// so SSE is used behind a gateway, a transport wrapper, for titles, and
+/// for OpenCode, whose session header needs the RoundTripper.
 pub fn web_socket_enabled(cfg: &ModelConfig, opts: &options::ModelOptions) -> bool {
     get_transport(cfg) == "websocket"
         && opts.gateway().is_empty()
         && opts.transport_wrapper().is_none()
         && !opts.generating_title()
-        && cfg.provider != "opencode"
+        && !base::is_opencode_provider(cfg)
 }
 
 /// Go `buildWSHeaderFn`: same auth as the HTTP client plus custom headers.
@@ -350,6 +352,10 @@ impl Client {
         // Keeps provider error details the SDK would otherwise drop.
         http = http.with_middleware(Arc::new(oaistream::ErrorBodyMiddleware));
         let http = global.wrap_transport(http);
+        // Go `base.WrapOpenCodeSession(cfg, httpClient)`: installed after the
+        // transport wrapper (outermost in the chain) so the wrapper sees the
+        // session header on every request.
+        let http = base::wrap_opencode_session(&cfg, http);
 
         tracing::debug!(model = %cfg.model, "OpenAI client created successfully");
         let ws_pool =

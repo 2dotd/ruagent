@@ -3,6 +3,8 @@
 
 pub mod client;
 mod embed;
+#[cfg(test)]
+mod opencode_tests;
 pub mod headers;
 pub mod prompt_cache;
 pub mod responses;
