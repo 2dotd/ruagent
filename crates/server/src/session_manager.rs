@@ -7,8 +7,10 @@
 //! declared in [`crate::seams`].
 //!
 //! Deviations (docs/port/server.md §5):
-//! - Go's unbuffered `streamChan` becomes an unbounded mpsc in the run path
-//!   (slice 2); backpressure semantics differ.
+//! - Go's unbuffered `streamChan` is approximated by a capacity-1 mpsc
+//!   paired with a 0-permit semaphore (a rendezvous — a send completes
+//!   only when a receiver is ready); see the event-plumbing line in §5 and
+//!   [`send_stream_event`].
 //! - Go's synchronous `sync.Mutex` guards split by usage: `sm.mux` and
 //!   `modelSwitch` are held across async store I/O (Tokio mutexes), the
 //!   short critical sections (`eventLogsMu`, `snapshotBoundary`, `titleMu`)
@@ -20,9 +22,6 @@
 //! - The recall pump's session Store calls clone the session for the update
 //!   snapshot: std lock guards are not `Send`, and Go passes the live
 //!   pointer only to read it.
-//! - `ChatMessage` has no `Recall` field yet (frozen crate, qw-d1), so the
-//!   recall marker on a recalled message is not persisted (see
-//!   `recall_session`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -970,10 +969,9 @@ impl SessionManager {
         };
         {
             let mut guard = sess.write().unwrap_or_else(|e| e.into_inner());
-            let recalled = Message::user(msg.content.clone());
-            // Go: recalled.Message.Recall = msg.Recall — ruagent's
-            // ChatMessage has no Recall field yet (frozen crate, qw-d1);
-            // documented deviation.
+            let mut recalled = Message::user(msg.content.clone());
+            // Go: recalled.Message.Recall = msg.Recall (session_manager.go:1696).
+            recalled.message.recall = msg.recall;
             guard.add_message(recalled);
         }
         // Go passes the live *Session to UpdateSession; std guards are not

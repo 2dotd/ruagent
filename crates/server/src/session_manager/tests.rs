@@ -31,7 +31,7 @@ use ruagent_core::tools::Tool;
 use ruagent_core::{Context, Error, Result};
 use ruagent_runtime::runtime::event::AgentContext;
 use ruagent_runtime::runtime::{
-    CurrentAgentInfo, ElicitationAction, Event, EventSink, ResumeRequest, Runtime,
+    CurrentAgentInfo, ElicitationAction, Event, EventSink, QueuedMessage, ResumeRequest, Runtime,
 };
 use ruagent_runtime::session::store::{InMemorySessionStore, Store};
 use ruagent_runtime::session::{Item, Message, Session, SharedSession};
@@ -1900,4 +1900,57 @@ async fn send_stream_event_cancellation_unblocks() {
         .expect("event send did not stop after cancellation")
         .expect("send task panicked");
     assert!(!sent);
+}
+
+// ---------------------------------------------------------------------------
+// recallSession stamp — Go `recalled.Message.Recall = msg.Recall`
+// (session_manager.go:1696). Additive: no Go test pins the stamp directly;
+// this covers the slice-1 recall pump now that qw-d1 landed
+// ChatMessage.recall (6263bfa).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn recall_session_stamps_recall_marker_on_message() {
+    let store: Arc<dyn Store> = Arc::new(InMemorySessionStore::new());
+    let sess = Session::new();
+    let sid = sess.id.clone();
+    store.add_session(&sess).await.unwrap();
+
+    let sm = new_test_manager(Arc::clone(&store), None).await;
+    // Register an active runtime holding the live session — the same shape
+    // the run path builds before the recall pump takes over.
+    let rt = ActiveRuntimes::new(
+        CommandFakeRuntime::new("root"),
+        None,
+        None,
+        None,
+        Some(Arc::new(RwLock::new(sess))),
+    );
+    sm.runtime_sessions.store(sid.clone(), Arc::clone(&rt));
+
+    sm.recall_session(
+        &Context::background(),
+        &sid,
+        QueuedMessage {
+            id: "q1".to_string(),
+            content: "remember this".to_string(),
+            multi_content: Vec::new(),
+            recall: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // The recalled message carries the stamp in the live session (the store
+    // update preserves stored messages, matching Go UpdateSession).
+    let live = rt.session_handle().expect("live session registered");
+    {
+        let guard = live.read().unwrap();
+        let last = guard.messages.last().expect("recalled message appended");
+        let stamped = last.message.as_ref().expect("item carries a message");
+        assert!(stamped.message.recall, "recall marker must be stamped");
+        assert_eq!(stamped.message.content, "remember this");
+    }
+    let stored = store.get_session(&sid).await.unwrap();
+    assert_eq!(stored.id, sid);
 }
