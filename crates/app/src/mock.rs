@@ -79,6 +79,11 @@ pub(crate) struct MockRuntime {
     /// `EmitStartupInfo` and holds each call until the release token fires,
     /// so a concurrent `ReplaceSession` can be interleaved.
     startup_capture: Option<(Arc<Mutex<Vec<SharedSession>>>, CancellationToken)>,
+    /// Go `modelStateRuntime`: model-switching support + the error
+    /// `SetAgentModel` returns (None → Ok). Arc-wrapped: the trait error is
+    /// not `Clone` and Go's mock returns the same value on every call.
+    supports_model_switching: bool,
+    set_model_error: Mutex<Option<Arc<ruagent_core::Error>>>,
 }
 
 impl MockRuntime {
@@ -91,6 +96,8 @@ impl MockRuntime {
             elicitation_handler: Mutex::new(None),
             startup_emits: AtomicUsize::new(0),
             startup_capture: None,
+            supports_model_switching: false,
+            set_model_error: Mutex::new(None),
         }
     }
 
@@ -143,6 +150,25 @@ impl MockRuntime {
             ..Self::new()
         };
         (mock, captured)
+    }
+
+    /// Go `mockRuntime{store: store}`: inject the session store the test
+    /// asserts persistence against (App persists model overrides through
+    /// `runtime.SessionStore()`).
+    pub fn with_store(mut self, store: Arc<dyn Store>) -> Self {
+        self.store = store;
+        self
+    }
+
+    /// Go `modelStateRuntime`: the runtime supports model switching;
+    /// `set_model_error` is what `SetAgentModel` returns (None → Ok).
+    pub fn model_state(mut self, set_model_error: Option<ruagent_core::Error>) -> Self {
+        self.supports_model_switching = true;
+        *self
+            .set_model_error
+            .lock()
+            .expect("set model error lock poisoned") = set_model_error.map(Arc::new);
+        self
     }
 
     /// Go `elicitationRequestMockRuntime`'s recorded resumes.
@@ -198,13 +224,25 @@ impl Runtime for MockRuntime {
     async fn restart_toolset(&self, _ctx: &Context, _name: &str) -> Result<()> {
         Ok(())
     }
-    // Go `mockRuntime`: `SetAgentModel` returns nil; `SupportsModelSwitching`
-    // returns false (the trait default matches, spelled out for 1:1).
+    // Go `mockRuntime`: `SetAgentModel` returns nil and
+    // `SupportsModelSwitching` returns false by default; `model_state`
+    // (Go `modelStateRuntime`) configures both.
     fn set_agent_model(&self, _ctx: &Context, _agent_name: &str, _model_ref: &str) -> Result<()> {
+        if let Some(err) = self
+            .set_model_error
+            .lock()
+            .expect("set model error lock poisoned")
+            .clone()
+        {
+            // Go returns the same error value on every call; `ruagent_core::
+            // Error` is not Clone, so the message is re-wrapped (Display is
+            // preserved, and `is_unsupported` compares message text).
+            return Err(ruagent_core::Error::Other(anyhow::anyhow!("{err}")));
+        }
         Ok(())
     }
     fn supports_model_switching(&self) -> bool {
-        false
+        self.supports_model_switching
     }
     async fn emit_startup_info(&self, ctx: &Context, sess: &SharedSession, _events: &EventSink) {
         // Go's mock emits nothing; the counter keeps the call observable.

@@ -6,8 +6,9 @@
 //! slice (`TestApp_NewSession_PreservesSafetyPolicy`,
 //! `TestApp_NewSession_PreservesPriorSafetyPolicy`,
 //! `TestApp_UndoLastSnapshot*`,
-//! `TestApp_SnapshotsEnabled_DoesNotRequireSession`) plus edge cases (the
-//! NewSession re-emit wiring) and
+//! `TestApp_SnapshotsEnabled_DoesNotRequireSession`),
+//! `app_working_dir_test.go`'s `TestApp_NewSession_PreservesSessionOptions`
+//! plus edge cases (the NewSession re-emit wiring) and
 //! `session_lifecycle_test.go`'s `TestAppRunKeepsWorkScopedToOriginalSession`
 //! + `TestAppRunDropsCanceledWorkWaitingForStreamGuard`.
 //!
@@ -359,6 +360,37 @@ fn new_session_preserves_prior_safety_policy() {
         sess.read().expect("session lock poisoned").get_safety_policy(),
         SafetyPolicy::Balanced
     );
+}
+
+/// Go `TestApp_NewSession_PreservesSessionOptions`
+/// (`app_working_dir_test.go`): /new preserves the user-controlled session
+/// options (tools-approved, hidden tool results, working dir).
+///
+/// DEVIATION (ledger): Go also asserts
+/// `s.AllowedDirectories() == []string{"/work"}`; the runtime crate's
+/// `Session` has no `allowed_directories` yet (PENDING), so that one
+/// assertion is skipped.
+#[test]
+fn new_session_preserves_session_options() {
+    let ctx = Context::background();
+    let rt = Arc::new(MockRuntime::new());
+    let runtime: Arc<dyn Runtime> = rt.clone();
+
+    let mut initial = Session::new()
+        .with_tools_approved(true)
+        .with_working_dir("/work");
+    // Go: session.WithHideToolResults(true) — no builder; the field is pub.
+    initial.hide_tool_results = true;
+
+    let app = App::new(&ctx, runtime, initial.shared(), Vec::<Opt>::new());
+
+    app.new_session();
+
+    let sess = app.session();
+    let sess = sess.read().expect("session lock poisoned");
+    assert!(sess.is_tools_approved());
+    assert!(sess.hide_tool_results);
+    assert_eq!(sess.working_dir, "/work");
 }
 
 /// Go `reEmitStartupInfo` wiring: NewSession resets and re-emits startup

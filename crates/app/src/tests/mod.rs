@@ -4,6 +4,7 @@
 mod app;
 mod event_generation;
 mod fanout;
+mod model_state;
 mod operation;
 mod reliable_subscriber;
 mod run;

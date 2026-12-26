@@ -7,8 +7,8 @@ Validation gate: `cargo test -p ruagent-app` + `cargo clippy -p ruagent-app --al
 
 | Go source | Rust module | Status |
 |---|---|---|
-| `app.go` (App, New, opts, Start, send/subscribe/fanout/throttle, Run/Retry/RunWithMessage, forwardRunStreamEvents, NewSession/ReplaceSession, reEmitStartupInfo/pumpToEvents, RunBangCommand, Steer/FollowUp queueing, TogglePause, ResumeElicitation, permissions, attached files, compact, title flow, transcript/export hooks) | `src/app.rs` | **run core landed** (2026-12-26): `App` struct, `new`/`start`/`send_event`/`subscribe_with`/`subscribe_reliable`, `Channel` bus (cap 128), throttle (50ms)+`merge_events`+fan-out threads, `retire_events`, `begin_operation`/`is_current_operation`, `startup_input`, `Opt` enum (FirstMessage/FirstMessageAttachment/ExitAfterFirstResponse/QueuedMessages/ReadOnly/**StreamGuard**). **`replace_session` landed** (retire + session swap via `RwLock` + first-message clear via `Mutex`). **`run`/`retry`/`run_with_message` + `forward_run_stream_events` + `synthesize_stream_stopped` + `acquire_stream_guard` landed** (#4136/#3584/#3590; attachments PENDING #6, recall PENDING #9, title-flow calls skipped — `titleGen` nil in Go too, mirrored-elicitation skip PENDING #2). **Slice-3b landed (2026-12-26)**: `start` wires the `OnElicitationRequest` sink (Go's raw-ctx fallback — `OnElicitationRequestWithContext` still PENDING #2) + `resume_elicitation`. **NewSession/permissions/snapshots slice landed (2026-12-26)**: `new_session` (retire + cancel/consume `run_cancel` + preserve tools-approved/safety-policy/prior-policy/hide-tool-results/working-dir + first-message clear + `base_ctx` re-emit), `replace_session` completed (run-cancel + `apply_session_model_overrides` + `re_emit_startup_info`), `re_emit_startup_info`/`pump_to_events` (`Channel::try_send` non-blocking seam), snapshot surface (`Opt::SnapshotController`, `snapshots_enabled`/`undo_last_snapshot`/`list_snapshots`/`reset_snapshot`/`snapshot_cwd`), `permissions_info`/`has_permissions`. Remaining: queues/title/bang/compact + model-override command surfaces |
-| `app_test.go` (`mockRuntime`) | `src/mock.rs` | ported (frozen-trait surface only; skills/MCP/thinking/model-catalog methods absent — PENDING #2). **RunStream behaviour configurable** (2026-12-26): `Closed` (Go `mockRuntime`) / `Scripted` (Go `scriptedStreamMockRuntime`, with `cancel_after_script`) / `Blocking` (Go `blockingRunStreamRuntime`) — Go's separate mock types collapse into one mock (DEVIATIONS); `retryMockRuntime`'s script is ordinary `Scripted` test data. **Slice-3b**: handler capture for `backgroundEventMockRuntime.handler` / `elicitationRequestMockRuntime.handler` (`background_handler`/`elicitation_handler` accessors, trait hooks overridden) + `Holding` RunStream behavior (Go `sessionCaptureRuntime`: captures the session, holds until release) via `MockRuntime::holding`. **NewSession slice**: `startup_emits` counter + `background_session_capture` (Go `backgroundSessionCaptureRuntime`: records the session handed to `EmitStartupInfo`, holds until release) + Go-mock `SetAgentModel`(nil)/`SupportsModelSwitching`(false) overrides |
+| `app.go` (App, New, opts, Start, send/subscribe/fanout/throttle, Run/Retry/RunWithMessage, forwardRunStreamEvents, NewSession/ReplaceSession, reEmitStartupInfo/pumpToEvents, RunBangCommand, Steer/FollowUp queueing, TogglePause, ResumeElicitation, permissions, attached files, compact, title flow, transcript/export hooks) | `src/app.rs` | **run core landed** (2026-12-26): `App` struct, `new`/`start`/`send_event`/`subscribe_with`/`subscribe_reliable`, `Channel` bus (cap 128), throttle (50ms)+`merge_events`+fan-out threads, `retire_events`, `begin_operation`/`is_current_operation`, `startup_input`, `Opt` enum (FirstMessage/FirstMessageAttachment/ExitAfterFirstResponse/QueuedMessages/ReadOnly/**StreamGuard**). **`replace_session` landed** (retire + session swap via `RwLock` + first-message clear via `Mutex`). **`run`/`retry`/`run_with_message` + `forward_run_stream_events` + `synthesize_stream_stopped` + `acquire_stream_guard` landed** (#4136/#3584/#3590; attachments PENDING #6, recall PENDING #9, title-flow calls skipped — `titleGen` nil in Go too, mirrored-elicitation skip PENDING #2). **Slice-3b landed (2026-12-26)**: `start` wires the `OnElicitationRequest` sink (Go's raw-ctx fallback — `OnElicitationRequestWithContext` still PENDING #2) + `resume_elicitation`. **NewSession/permissions/snapshots slice landed (2026-12-26)**: `new_session` (retire + cancel/consume `run_cancel` + preserve tools-approved/safety-policy/prior-policy/hide-tool-results/working-dir + first-message clear + `base_ctx` re-emit), `replace_session` completed (run-cancel + `apply_session_model_overrides` + `re_emit_startup_info`), `re_emit_startup_info`/`pump_to_events` (`Channel::try_send` non-blocking seam), snapshot surface (`Opt::SnapshotController`, `snapshots_enabled`/`undo_last_snapshot`/`list_snapshots`/`reset_snapshot`/`snapshot_cwd`), `permissions_info`/`has_permissions`. **Model-state slice landed (2026-12-26)**: `current_agent_model` field (`Mutex<String>`, Go `currentAgentModel`) + `current_agent_model`/`track_current_agent_model`/`set_current_agent_model`/`available_models`/`supports_model_switching` (PENDING #4 fully closed) + `current_mcp_prompts`/`execute_mcp_prompt` delegation (trait defaults landed). Remaining: queues/title/bang/compact |
+| `app_test.go` (`mockRuntime`) | `src/mock.rs` | ported (frozen-trait surface only; skills/MCP/thinking/model-catalog methods absent — PENDING #2). **RunStream behaviour configurable** (2026-12-26): `Closed` (Go `mockRuntime`) / `Scripted` (Go `scriptedStreamMockRuntime`, with `cancel_after_script`) / `Blocking` (Go `blockingRunStreamRuntime`) — Go's separate mock types collapse into one mock (DEVIATIONS); `retryMockRuntime`'s script is ordinary `Scripted` test data. **Slice-3b**: handler capture for `backgroundEventMockRuntime.handler` / `elicitationRequestMockRuntime.handler` (`background_handler`/`elicitation_handler` accessors, trait hooks overridden) + `Holding` RunStream behavior (Go `sessionCaptureRuntime`: captures the session, holds until release) via `MockRuntime::holding`. **NewSession slice**: `startup_emits` counter + `background_session_capture` (Go `backgroundSessionCaptureRuntime`: records the session handed to `EmitStartupInfo`, holds until release) + Go-mock `SetAgentModel`(nil)/`SupportsModelSwitching`(false) overrides. **Model-state slice**: Go `modelStateRuntime` + `mockRuntime{store: store}` collapse into `MockRuntime::model_state(Option<Error>)` / `::with_store(Arc<dyn Store>)` builders |
 | `app.go` (`WithStreamGuard` opt, `acquireStreamGuard`) | `src/stream_guard.rs` + `src/app.rs` | ported (lock/unlock redesign — see DEVIATIONS); **App wiring landed** (2026-12-26): `Opt::stream_guard`, `stream_guard` field, `acquire_stream_guard` (RAII handle held for the whole RunStream call, #3590) |
 | `event_generation.go` (RetireEvents, IsEventGeneration, eventContext, ensureEventContext, stampEvent, generationOf, cancelRetiredElicitation) | `src/app.rs` + `src/bus.rs` | ported (bus half in `bus.rs`; App half in `app.rs`: `retire_events`, `is_event_generation`, `event_context`/`generation_of`, `cancel_retired_elicitation`; CancelElicitations/RetireBackgroundEvents steps skipped — trait lacks them, PENDING #2) |
 | `operation.go` (BeginOperation, operationContext, IsCurrentOperation, operationEvent) | `src/app.rs` + `src/bus.rs` | ported (bus half in `bus.rs`; App half in `app.rs`: `begin_operation`, `is_current_operation`; `operation_context` consumed by `run`/`retry`/`run_with_message`) |
@@ -26,20 +26,22 @@ Coordinated via herdr-link `mgr-a` (supersedes `hl-f5d0d5f9`). Each blocks the l
 1. **`runtime::Event` has no `OperationID` field** (`pkg/runtime/event.go`). App tags the bus
    envelope instead (`bus::Stamped`); consumers outside the app cannot run Go's
    `IsCurrentOperation(msg)` on received events. Needs a runtime-crate decision.
-2. **`Runtime` trait lacks** (frozen trait, `crates/runtime/src/runtime/mod.rs`):
-   `OnElicitationRequestWithContext`, `CancelElicitations`, `RetireBackgroundEvents`,
-   `OnBackgroundEventWithContext`, `MirrorsElicitationOnRunStream`, `PendingMessageCanceler`
-   (CancelPendingMessage), `PrepareSideQuery`, `CurrentAgentToolsetStatuses`,
-   `CurrentAgentSkillsToolset`/`RunSkillFork`, `CurrentMCPPrompts`/`ExecuteMCPPrompt`,
-   `CycleAgentThinkingLevel`/`SetAgentThinkingLevel`, `AvailableModels`/`RefreshModelsCatalog`,
-   `ResolveGeneratedFile` (artifacts), context breakdown, `LiveSessions`/`CompactLiveSession`,
-   remote-runtime marker (`IsRemoteRuntime`).
-   (`OnElicitationRequest` itself LANDED as a default-no-op trait method — but
-   Start's sink wiring + `MirrorsElicitationOnRunStream` still block the
-   mirrored-elicitation delivery case.)
-   Blocked App methods: `Start`'s elicitation sink wiring, `cancel_pending_message`,
-   `run_skill_fork`, skills/model-catalog/inspection/artifacts/live-session surfaces,
-   `inject_user_message` (also needs tui messages).
+2. **`Runtime` trait lacks** (frozen trait, `crates/runtime/src/runtime/mod.rs`; refreshed
+   2026-12-26): `OnElicitationRequestWithContext`, `CancelElicitations`,
+   `RetireBackgroundEvents`, `OnBackgroundEventWithContext`,
+   `MirrorsElicitationOnRunStream`, `PendingMessageCanceler` (CancelPendingMessage),
+   `PrepareSideQuery`, `CurrentAgentSkillsToolset`/`RunSkillFork`,
+   `CycleAgentThinkingLevel`/`SetAgentThinkingLevel`, `RefreshModelsCatalog`,
+   `ResolveGeneratedFile` (artifacts), context breakdown, `LiveSessions`/
+   `CompactLiveSession`, remote-runtime marker (`IsRemoteRuntime`).
+   LANDED since last refresh (defaults or required): `OnElicitationRequest`,
+   `AvailableModels`, `CurrentAgentToolsetStatuses`, `CurrentMCPPrompts`/`ExecuteMCPPrompt`,
+   `CurrentAgentInfo`/`SetCurrentAgent`/`CurrentAgentName`, `SetAgentModel`/
+   `SupportsModelSwitching` (so `SwitchAgent` is now unblocked — no Go pkg/app test,
+   not yet ported).
+   Blocked App methods: `cancel_pending_message`, `run_skill_fork`,
+   skills/artifacts/live-session surfaces, `inject_user_message` (also needs tui
+   messages); Start's mirrored-elicitation delivery case (`MirrorsElicitationOnRunStream`).
 3. **App-level title job flow** — Session side LANDED in runtime (Item 1, `77fbf71`:
    `TitleState`/`TitleSource`/`TitleOrder`, `claim_auto_title`, `save_auto_title`,
    `save_manual_title`, `update_title`, `rename_title`, `title_conversation_messages`,
@@ -48,11 +50,14 @@ Coordinated via herdr-link `mgr-a` (supersedes `hl-f5d0d5f9`). Each blocks the l
    (`pkg/sessiontitle/automatic.go`). Remaining app work (mine, unblocked):
    `maybe_start_auto_title`, `maybe_refine_title`, `finish_title_job`,
    `start_title_job`, `regenerate_session_title`, title-side of `send_first_message`.
-4. ~~Session model overrides~~ — LANDED (`model_state_snapshot`, `agent_model_override`,
-   `set_agent_model_override`, `custom_models_used`). `apply_session_model_overrides`
-   LANDED with `ReplaceSession` (2026-12-26 — the trait's default `set_agent_model`/
-   `supports_model_switching` methods suffice); `set_current_agent_model` (the
-   model-state command surface) still lands with its own slice.
+4. ~~Session model overrides~~ — **FULLY LANDED** (`model_state_snapshot`,
+   `agent_model_override`, `set_agent_model_override`, `custom_models_used`).
+   `apply_session_model_overrides` landed with `ReplaceSession` (2026-12-26 — the
+   trait's default `set_agent_model`/`supports_model_switching` methods suffice);
+   `current_agent_model`/`track_current_agent_model`/`set_current_agent_model`/
+   `available_models`/`supports_model_switching` landed with the model-state slice
+   (2026-12-26). Remaining model surfaces (`SwitchAgent`, `AvailableModelConfigs`,
+   MCP prompt surfaces) have no App consumer yet — not ported.
 5. **`Session::remove_attached_file` / `AttachedFilesSnapshot`** still absent from
    `crates/runtime` (`add_attached_file` exists). `drop_attached_file` is implemented
    in-app against the public `attached_files` field (same logic as Go
@@ -77,6 +82,10 @@ Coordinated via herdr-link `mgr-a` (supersedes `hl-f5d0d5f9`). Each blocks the l
    the ctx-value recall plumbing now exists runtime-side, but the Message field is still
    missing, so Run's recall stamp stays blocked.
 10. **goldmark/markdown renderer + embedded export assets** → `export` module pending.
+11. **`Session::allowed_directories`** absent from `crates/runtime` (Go
+    `session.Session.AllowedDirectories`, `session.go:1407` — trivial: `working_dir`
+    if non-empty). Blocks the `TestApp_NewSession_PreservesSessionOptions` assertion
+    `s.AllowedDirectories() == []string{"/work"}` (test ported without it).
 
 Also landed (unblocks future work): `Store::get_session_by_origin` (default-error trait
 method + impls), `fork_session`/`branch_session` + `generate_fork_title`/
@@ -119,6 +128,21 @@ method + impls), `fork_session`/`branch_session` + `generate_fork_title`/
 - **Unsupported detection**: Go `errors.Is(err, runtime.ErrUnsupported)`; the Rust trait's
   `unsupported()` is `Error::Other(anyhow!(ERR_UNSUPPORTED))` with no typed identity, so
   `app::is_unsupported(&err)` compares the rendered message to `ERR_UNSUPPORTED`.
+- **Model-state slice (2026-12-26)**:
+  - Go's `mockRuntime{store: store}` + `modelStateRuntime` collapse into
+    `MockRuntime::with_store` / `::model_state(Option<Error>)` builders. `ruagent_core::
+    Error` is not `Clone`, so the mock stores `Arc<Error>` and re-wraps the message on
+    each `SetAgentModel` call (Display-identical; `is_unsupported` compares text anyway).
+  - Go's `SetCurrentAgentModel` checks `store != nil` before persisting; the Rust
+    `Runtime::session_store()` always returns a store, so the check is dropped.
+  - `set_current_agent_model` persists via `Store::update_session` (async) on a
+    dedicated current-thread runtime — same async→sync bridge as the snapshot
+    surface; calling from inside a tokio runtime context would panic.
+  - `TestAppModelStateConcurrentReaders`: Go's start channel + `WaitGroup` become a
+    `Barrier`; the persistence reader holds the session read guard across
+    `update_session` (the Rust store API takes `&Session`).
+  - Test-side `block()` helper mirrors the App's `block_on` bridge for the async
+    store assertions (`get_session`/`update_session`).
 - **Title re-emit reads `session.title` field directly** (Go `TitleSnapshot()`; superseded
   by `session.title_snapshot()` now that Item 1 landed — use it in `app.rs`).
 - **Minimal-slice bus (`app.rs`, 2026-12-26)**:
@@ -219,12 +243,12 @@ Status reflects the tree as of 2026-12-25: module-internal unit tests exist inli
 | `event_generation_test.go` | `src/tests/event_generation.rs` | **4/7 ported** — replacement discards old throttled content + late stop; retire discards raw + throttled; routing retains origin across a retirement race; retired elicitation cancelled not delivered. 3 cases (detached callbacks keep origin, canceled detached accounting, retire cancels elicitations) need trait hooks (PENDING #2) |
 | `reliable_subscriber_test.go` | `src/tests/reliable_subscriber.rs` | **ported (4 tests + cancel-owner subtests)** — `New`/`Start`/`SubscribeReliable`/`sendEvent` + `MockRuntime`; synctest replaced by `Gate`/`wait_until`/per-event witness sync (DEVIATIONS) |
 | `event_lifecycle_test.go` | `src/tests/event_lifecycle.rs` | NOT YET WRITTEN (needs `app.rs`) |
-| `app_test.go` | `src/tests/run.rs` (run slice) + `src/tests/app.rs` (rest) | **run/forward slice ported (9 tests)** — `TestApp_Run_HoldsStreamGuardForStreamDuration`, `TestApp_AcquireStreamGuard_NoopWhenUnset`, `TestApp_Retry_SuppressesReEmittedUserMessage`, `TestForwardRunStreamEvents_SynthesizesRootStreamStopped` (5 subtests × 3 entry points), `TestElicitationDeliveryAcrossEntryPoints` unmirrored case (3 entry points; mirrored case PENDING #2). **Slice-3b (5 tests, `tests/app.rs`)**: `TestApp_Start_ForwardsBackgroundEvents`, `TestApp_Start_ForwardsElicitationRequests`, `TestApp_SendEvent_DeliversElicitationWithoutDedupe`, `TestApp_ResumeElicitation_ForwardsID`. **NewSession/snapshots slice (8 tests, `tests/app.rs`)**: `TestApp_NewSession_PreservesSafetyPolicy` (strict+balanced subtests), `TestApp_NewSession_PreservesPriorSafetyPolicy`, `TestApp_UndoLastSnapshot`, `TestApp_UndoLastSnapshot_NoSnapshot`, `TestApp_UndoLastSnapshot_NoController`, `TestApp_SnapshotsEnabled_DoesNotRequireSession` + edge case `new_session_reemits_startup_info` (mock counter; not a Go test). `TestApp_NewSession_WithNilSession` skipped (non-nullable session field, DEVIATIONS). Remaining app_test.go cases (permissions-info command surface beyond `permissions_info`, title, elicitation mocks beyond the Start sink, model-state commands) land with their slices |
+| `app_test.go` | `src/tests/run.rs` (run slice) + `src/tests/app.rs` (rest) | **run/forward slice ported (9 tests)** — `TestApp_Run_HoldsStreamGuardForStreamDuration`, `TestApp_AcquireStreamGuard_NoopWhenUnset`, `TestApp_Retry_SuppressesReEmittedUserMessage`, `TestForwardRunStreamEvents_SynthesizesRootStreamStopped` (5 subtests × 3 entry points), `TestElicitationDeliveryAcrossEntryPoints` unmirrored case (3 entry points; mirrored case PENDING #2). **Slice-3b (5 tests, `tests/app.rs`)**: `TestApp_Start_ForwardsBackgroundEvents`, `TestApp_Start_ForwardsElicitationRequests`, `TestApp_SendEvent_DeliversElicitationWithoutDedupe`, `TestApp_ResumeElicitation_ForwardsID`. **NewSession/snapshots slice (8 tests, `tests/app.rs`)**: `TestApp_NewSession_PreservesSafetyPolicy` (strict+balanced subtests), `TestApp_NewSession_PreservesPriorSafetyPolicy`, `TestApp_UndoLastSnapshot`, `TestApp_UndoLastSnapshot_NoSnapshot`, `TestApp_UndoLastSnapshot_NoController`, `TestApp_SnapshotsEnabled_DoesNotRequireSession` + edge case `new_session_reemits_startup_info` (mock counter; not a Go test). `TestApp_NewSession_WithNilSession` skipped (non-nullable session field, DEVIATIONS). **Model-state slice (2026-12-26)**: `app_working_dir_test.go`'s `TestApp_NewSession_PreservesSessionOptions` (AllowedDirectories assertion skipped — PENDING #11). Remaining app_test.go cases (permissions-info command surface beyond `permissions_info`, title, elicitation mocks beyond the Start sink) land with their slices |
 | `session_lifecycle_test.go` | `src/tests/app.rs` (scope + guard-drop cases) | **3/4 ported (2026-12-26)** — `TestAppRunKeepsWorkScopedToOriginalSession` (Run + RunWithMessage), `TestAppRunDropsCanceledWorkWaitingForStreamGuard` (Run + RunWithMessage; `signalingLocker` → condvar `SignalingGuard`), `TestAppBackgroundWorkSnapshotsSessionBeforeReplace` — **2/3 entries**: Start + `reEmitStartupInfo` (the `RunSkillFork` entry is blocked, PENDING #2). Remaining: `TestGenerateTitleKeepsOriginalSession` (title flow, PENDING #3) |
+| `app_working_dir_test.go` | `src/tests/app.rs` | **ported (1/1, 2026-12-26)** — `TestApp_NewSession_PreservesSessionOptions` (`AllowedDirectories` assertion skipped, PENDING #11) |
 | `queue_session_test.go` | `src/tests/queue_session.rs` | NOT YET WRITTEN; attachment cases blocked (PENDING #6/#8) |
-| `app_working_dir_test.go` | `src/tests/app_working_dir.rs` | NOT YET WRITTEN |
 | `generated_file_test.go` | — | pending (artifacts, PENDING #2) |
-| `model_state_test.go` | — | unblocked (PENDING #4 resolved), lands with `app.rs` |
+| `model_state_test.go` | `src/tests/model_state.rs` | **ported (3/3, 2026-12-26)** — `TestAppModelStateSwitching`, `TestAppModelStateRejectedSwitch` (plain + `ErrUnsupported` errors), `TestAppModelStateConcurrentReaders` (persistence + model-picker readers) |
 | `skills_fork_test.go` | — | pending (PENDING #2/#6) |
 | `title_generator_test.go` | — | lands with `app.rs` title flow (PENDING #3) |
 | `transcript/transcript_test.go` | inline in `src/transcript.rs` | ported inline (8/8: simple, assistant_message, assistant_message_with_reasoning, tool_calls, user_message_{image,pdf,text}_document, format_bytes); goldens copied to `crates/app/testdata/transcript/` (7 files) |
@@ -252,8 +276,9 @@ Gate green 2026-12-26 (`cargo test --offline -p ruagent-app` + `cargo clippy --o
 | `tests/event_generation.rs` | 4 (of 7; 3 blocked on PENDING #2) |
 | `tests/fanout.rs` | 2 (all of `fanout_test.go`) |
 | `tests/run.rs` | 9 (run/forward slice of `app_test.go`; the 5 synth-stop tests loop 3 entry points internally) |
-| `tests/app.rs` | 14 (slice-3b: 4 `app_test.go` Start-wiring ports + `TestAppRunKeepsWorkScopedToOriginalSession`; NewSession slice: 6 `app_test.go` ports + `new_session_reemits_startup_info` edge case + `TestAppRunDropsCanceledWorkWaitingForStreamGuard` + `TestAppBackgroundWorkSnapshotsSessionBeforeReplace` (2/3 entries)) |
-| **total** | **62 passed, 0 failed** |
+| `tests/app.rs` | 15 (slice-3b: 4 `app_test.go` Start-wiring ports + `TestAppRunKeepsWorkScopedToOriginalSession`; NewSession slice: 6 `app_test.go` ports + `new_session_reemits_startup_info` edge case + `TestAppRunDropsCanceledWorkWaitingForStreamGuard` + `TestAppBackgroundWorkSnapshotsSessionBeforeReplace` (2/3 entries); model-state slice: `new_session_preserves_session_options`) |
+| `tests/model_state.rs` | 3 (all of `model_state_test.go`) |
+| **total** | **66 passed, 0 failed** |
 
 ## Coordinator messages
 
@@ -308,3 +333,15 @@ Gate green 2026-12-26 (`cargo test --offline -p ruagent-app` + `cargo clippy --o
   Skipped: `TestApp_NewSession_WithNilSession` (non-nullable session field —
   DEVIATIONS; not changing the field without mgr-a's call). READY sent to
   `mgr-a`.
+- 2026-12-26: mgr-a committed `9d23368` (NewSession/permissions/snapshots slice,
+  62 tests) and approved all 3 documented deviations.
+- 2026-12-26: model-state slice code-complete — `current_agent_model`/
+  `track_current_agent_model`/`set_current_agent_model`/`available_models`/
+  `supports_model_switching` (PENDING #4 fully closed) + `current_mcp_prompts`/
+  `execute_mcp_prompt` delegation (trait defaults landed) + mock `model_state`/
+  `with_store` builders. Tests (+4 → 66 total, 3× stable): all 3
+  `model_state_test.go` ports + `app_working_dir_test.go` port (AllowedDirectories
+  assertion skipped, PENDING #11 new). Ledger refreshed: PENDING #2 trait-gap list
+  (AvailableModels/toolset-statuses/MCP-prompt surfaces landed since last refresh;
+  `SwitchAgent` now unblocked, no Go test, not ported), test map, counts 62→66.
+  READY sent to `mgr-a`.

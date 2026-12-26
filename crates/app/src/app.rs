@@ -11,7 +11,7 @@
 //! compaction, export) are follow-up slices, and the
 //! `WithSnapshotController` / `WithTitleGenerator` options land with them.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, RwLock};
 use std::time::{Duration, Instant};
@@ -22,7 +22,11 @@ use ruagent_hooks::builtins::SnapshotController;
 use ruagent_runtime::runtime::loop_steps::{
     TURN_END_REASON_CANCELED, TURN_END_REASON_ERROR, TURN_END_REASON_NORMAL,
 };
-use ruagent_runtime::runtime::{ElicitationAction, Event, EventSink, PermissionsInfo, Runtime};
+use ruagent_runtime::runtime::mcp::PromptInfo;
+use ruagent_runtime::runtime::modelcatalog;
+use ruagent_runtime::runtime::{
+    ElicitationAction, ERR_UNSUPPORTED, Event, EventSink, PermissionsInfo, Runtime,
+};
 use ruagent_runtime::session::{Message, Session, SharedSession};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -215,6 +219,9 @@ pub struct App {
     /// /undo, /snapshots, /reset; None for runtimes that don't capture
     /// snapshots.
     snapshot_controller: Option<SharedSnapshotController>,
+    /// Go `currentAgentModel`: tracks the current agent's model ID from
+    /// AgentInfoEvent (`TrackCurrentAgentModel`).
+    current_agent_model: Mutex<String>,
     start_once: Once,
     /// Go `subsMu` + `subs`.
     pub(crate) registry: Arc<SubscriberRegistry>,
@@ -315,6 +322,7 @@ impl App {
             run_cancel: Mutex::new(None),
             base_ctx: ctx.without_cancel(),
             snapshot_controller: None,
+            current_agent_model: Mutex::new(String::new()),
             start_once: Once::new(),
             registry: Arc::new(SubscriberRegistry::default()),
             fanout_started: AtomicBool::new(false),
@@ -858,11 +866,7 @@ impl App {
     fn block_on_snapshot(
         result: impl std::future::Future<Output = anyhow::Result<(usize, bool)>>,
     ) -> anyhow::Result<UndoSnapshotResult> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("build snapshot runtime");
-        snapshot_result(rt.block_on(result))
+        snapshot_result(Self::block_on(result))
     }
 
     // --- permissions (Go app.go PermissionsInfo / HasPermissions) ---------
@@ -903,6 +907,139 @@ impl App {
     /// session level).
     pub fn has_permissions(&self) -> bool {
         self.permissions_info().is_some()
+    }
+
+    // --- model state (Go app.go CurrentAgentModel / SetCurrentAgentModel /
+    // AvailableModels / SupportsModelSwitching) -----------------------------
+
+    /// Go `CurrentAgentModel`: the model ID for the current agent — the
+    /// tracked model from AgentInfoEvent, falling back to session overrides.
+    /// Empty when no model information is available (fail-open scenario).
+    pub fn current_agent_model(&self, ctx: &Context) -> String {
+        let tracked = self
+            .current_agent_model
+            .lock()
+            .expect("current agent model lock poisoned")
+            .clone();
+        if !tracked.is_empty() {
+            return tracked;
+        }
+        // Fallback to session overrides.
+        let agent_name = self.runtime.current_agent_name(ctx);
+        self.session()
+            .read()
+            .expect("session lock poisoned")
+            .agent_model_override(&agent_name)
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// Go `TrackCurrentAgentModel`: updates the tracked model ID for the
+    /// current agent. Called when an AgentInfoEvent is received from the
+    /// runtime.
+    pub fn track_current_agent_model(&self, model: &str) {
+        *self
+            .current_agent_model
+            .lock()
+            .expect("current agent model lock poisoned") = model.to_string();
+    }
+
+    /// Go `SetCurrentAgentModel`: sets the model for the current agent and
+    /// persists the override in the session. Errors when model switching is
+    /// not supported by the runtime. An empty `model_ref` clears the
+    /// override and restores the agent's default model.
+    pub fn set_current_agent_model(&self, ctx: &Context, model_ref: &str) -> anyhow::Result<()> {
+        let agent_name = self.runtime.current_agent_name(ctx);
+        // Set the model override on the runtime (empty model_ref clears it).
+        if let Err(err) = self.runtime.set_agent_model(ctx, &agent_name, model_ref) {
+            if Self::is_unsupported(&err) {
+                return Err(anyhow::anyhow!(
+                    "model switching not supported by this runtime"
+                ));
+            }
+            return Err(err.into());
+        }
+        {
+            let session = self.session();
+            let mut sess = session.write().expect("session lock poisoned");
+            sess.set_agent_model_override(&agent_name, model_ref);
+        }
+        // Go: slog.DebugContext on set/clear — the app crate has no logger
+        // seam yet (ledger DEVIATIONS), so the log lines are skipped.
+        // Persist the session. Go checks `store != nil`; the Rust trait's
+        // `session_store` always returns one (ledger DEVIATIONS).
+        let store = self.runtime.session_store();
+        let session = self.session();
+        let guard = session.read().expect("session lock poisoned");
+        Self::block_on(store.update_session(&guard)).map_err(|err| {
+            anyhow::anyhow!("failed to persist model override: {err}")
+        })?;
+        drop(guard);
+        // Re-emit startup info so the sidebar updates with the new model.
+        self.re_emit_startup_info(ctx);
+        Ok(())
+    }
+
+    /// Go `AvailableModels`: the list of models available for selection.
+    /// Empty when model switching is not supported (Go's nil).
+    pub fn available_models(&self, ctx: &Context) -> Vec<modelcatalog::ModelChoice> {
+        if !self.runtime.supports_model_switching() {
+            // Go: slog.DebugContext "App available models skipped; model
+            // switching unsupported" — no logger seam, skipped.
+            return Vec::new();
+        }
+        let agent_name = self.runtime.current_agent_name(ctx);
+        let (overrides, custom_refs) = self
+            .session()
+            .read()
+            .expect("session lock poisoned")
+            .model_state_snapshot();
+        let current_ref = overrides.get(&agent_name).cloned().unwrap_or_default();
+        let base = self.runtime.available_models(ctx);
+        modelcatalog::decorate_model_choices(&base, &current_ref, &custom_refs)
+    }
+
+    /// Go `SupportsModelSwitching`: true when the runtime supports model
+    /// switching.
+    pub fn supports_model_switching(&self) -> bool {
+        self.runtime.supports_model_switching()
+    }
+
+    /// Go `CurrentMCPPrompts`: the available MCP prompts for the active
+    /// agent.
+    pub fn current_mcp_prompts(&self, ctx: &Context) -> HashMap<String, PromptInfo> {
+        self.runtime.current_mcp_prompts(ctx)
+    }
+
+    /// Go `ExecuteMCPPrompt`: executes a named MCP prompt with the provided
+    /// arguments.
+    pub fn execute_mcp_prompt(
+        &self,
+        ctx: &Context,
+        prompt_name: &str,
+        arguments: &HashMap<String, String>,
+    ) -> Result<String> {
+        self.runtime.execute_mcp_prompt(ctx, prompt_name, arguments)
+    }
+
+    /// Go `errors.Is(err, runtime.ErrUnsupported)`: the runtime trait's
+    /// `unsupported()` is `Error::Other(anyhow!(ERR_UNSUPPORTED))` with no
+    /// typed identity, so the rendered message is compared (ledger
+    /// DEVIATIONS).
+    fn is_unsupported(err: &ruagent_core::Error) -> bool {
+        err.to_string() == ERR_UNSUPPORTED
+    }
+
+    /// Bridges an async call into the synchronous App surface (ledger
+    /// DEVIATIONS): drives the future on a dedicated current-thread runtime.
+    /// Calling from inside an existing tokio runtime context would panic —
+    /// same constraint as the run threads' embedded runtimes.
+    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build bridge runtime");
+        rt.block_on(future)
     }
 
     /// Go `acquireStreamGuard`: locks the attached guard and returns the
