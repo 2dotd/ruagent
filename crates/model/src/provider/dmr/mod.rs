@@ -5,6 +5,7 @@ pub mod available;
 pub mod configure;
 pub mod context;
 pub mod dmrmodels;
+pub mod embed;
 pub mod list;
 pub mod schema;
 pub mod unload;
