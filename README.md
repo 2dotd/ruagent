@@ -49,7 +49,7 @@ The reference implementation has about 359,000 lines of Go (not counting tests) 
 
 - **Rust 1.80 or newer.** The workspace declares `rust-version = "1.80"`; it is developed with Rust 1.95.
 - **A C compiler.** SQLite is built from source through `rusqlite`'s `bundled` feature, so no system SQLite is needed.
-- **Docker** (optional), only for the containerized test environment in `docker/`.
+- **Docker with Compose v2** (optional), only for the containerized test environment in `docker/` (see [Docker Compose test environment](#docker-compose-test-environment)).
 - **The docker-agent source** (optional), only if you want to compare against or port from the Go reference. Check it out next to this repository as `../docker-agent`.
 
 ---
@@ -166,24 +166,81 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 The workspace is large, so a full test run takes a while and needs several GB of disk space for `target/`. Testing one crate at a time is faster.
 
-### Containerized test environment
+### Docker Compose test environment
 
-`docker/run-tests.sh` runs the tests inside Docker, with `cargo-nextest`, and writes reports to `reports/`:
+The `docker/` directory holds a complete, containerized test environment, so you can run the whole suite on a clean Linux machine without installing Rust tools locally. Its parts:
 
-| Target | What it does |
+| File | Purpose |
 |---|---|
-| `unit [crate…]` | nextest for the workspace or the given crates; JUnit report in `reports/junit-unit.xml` |
-| `quick` | unit tests only for crates changed since the last quick run, plus the integration tests |
-| `matrix [crate…]` | fmt, clippy and nextest per crate; summary in `reports/STATUS.md` |
-| `lint` | `cargo fmt --check` and clippy with `-D warnings` |
-| `doc` / `e2e` / `cov` | doctests / CLI end-to-end tests / coverage with `llvm-cov` |
-| `go-ref <pkg> [label]` | runs the **Go** reference tests offline, for comparison |
-| `all` | lint, unit, doc and e2e |
+| `docker/compose.test.yaml` | The Compose project `ruagent-test`: one service per test job |
+| `docker/test.Dockerfile` | Test image `ruagent-test:latest`: `rust:1.95-bookworm` plus clippy, rustfmt, `cargo-nextest`, `cargo-llvm-cov`, `jq`, `sqlite3` |
+| `docker/run-tests.sh` | Wrapper that builds the image, fetches dependencies and runs a service |
+| `docker/nextest.toml` | nextest `ci` profile used by the containers |
+| `docker/matrix.sh`, `status.py`, `junit.sh`, `parity.py` | Per-crate matrix, `reports/STATUS.md`, JUnit merging, Go/Rust parity reports |
+
+**Tests run without network.** Every Rust test service uses `network_mode: none`, and the image clears all provider API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, …). Only two services have network access, and only to download dependencies: `fetch` (`cargo fetch`) and `go-fetch` (`go mod download`). This proves that no test depends on a real provider or the internet.
+
+**Mounts and caches.** The repository is mounted at `/work`. Named volumes keep the cargo registry, git checkouts and the build directory (`/cache/target`) between runs, so only the first run is slow. Reports are written to `reports/` in the repository.
+
+#### Services
+
+| Service | What it runs |
+|---|---|
+| `fetch` | Builds the image and runs `cargo fetch` (networked) |
+| `unit` | `cargo nextest` for the workspace, or only the crates in `CRATE`; JUnit report in `reports/junit-<REPORT>.xml` |
+| `matrix` | Per crate: fmt, clippy and nextest; summary in `reports/STATUS.md` |
+| `lint` | `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` |
+| `doc` | `cargo test --workspace --doc` |
+| `cov` | Line coverage with `cargo llvm-cov`; `reports/lcov.info` and `reports/coverage.json` |
+| `e2e` | Builds the `ruagent` binary and runs the CLI end-to-end tests against it (recorded responses, no network) |
+| `go-fetch` | Downloads the docker-agent Go modules into a cache volume (networked) |
+| `go-ref` | Runs the **Go** tests of one docker-agent package offline (`PKG=./pkg/config/...`) |
+| `go-ref-tsv` | Turns the Go test JSON into `reports/go-ref-<LABEL>.tsv` for comparison with the Rust ledger |
+
+Variables: `CRATE` (space-separated package names, for example `"ruagent-model ruagent-config"`), `REPORT` (report name for `unit`), `PKG` and `LABEL` (for `go-ref`).
+
+#### Using the wrapper (recommended)
+
+`docker/run-tests.sh` builds the image, runs `fetch`, then runs the target:
 
 ```bash
-docker/run-tests.sh unit ruagent-config
-docker/run-tests.sh matrix
+docker/run-tests.sh unit                    # whole workspace
+docker/run-tests.sh unit ruagent-config     # one crate
+docker/run-tests.sh quick                   # only crates changed since the last quick run
+docker/run-tests.sh matrix                  # per-crate fmt/clippy/tests -> reports/STATUS.md
+docker/run-tests.sh lint
+docker/run-tests.sh doc
+docker/run-tests.sh e2e
+docker/run-tests.sh cov                     # coverage -> reports/coverage.json, lcov.info
+docker/run-tests.sh go-ref ./pkg/config/... config   # Go reference tests -> reports/go-ref-config.tsv
+docker/run-tests.sh all                     # lint + unit + doc + e2e
 ```
+
+#### Using Docker Compose directly
+
+```bash
+cd docker
+docker compose -f compose.test.yaml build fetch          # build ruagent-test:latest
+docker compose -f compose.test.yaml run --rm fetch       # download crates (needs network once)
+
+docker compose -f compose.test.yaml run --rm unit
+CRATE="ruagent-model ruagent-tools" docker compose -f compose.test.yaml run --rm unit
+docker compose -f compose.test.yaml run --rm lint
+docker compose -f compose.test.yaml run --rm e2e
+
+# Go reference tests (needs ../docker-agent next to this repository)
+docker compose -f compose.test.yaml run --rm go-fetch
+PKG=./pkg/session/... LABEL=session docker compose -f compose.test.yaml run --rm go-ref
+LABEL=session docker compose -f compose.test.yaml run --rm go-ref-tsv
+```
+
+To free disk space, remove the cache volumes:
+
+```bash
+docker compose -f docker/compose.test.yaml down --volumes
+```
+
+The `go-ref` services mount `../../docker-agent` read-only from the `docker/` directory, so the Go checkout must sit next to this repository (see [Getting started](#getting-started)).
 
 Cross-crate integration tests live in `crates/itest`.
 
