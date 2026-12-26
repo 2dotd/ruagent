@@ -17,7 +17,9 @@ use ruagent_core::tools::{Tool, ToolSet};
 use ruagent_core::{Context, Result};
 
 use crate::compaction::Threshold;
-use ruagent_config::latest::{HooksConfig, SafetyMode, StreamIdleTimeout, StructuredOutput};
+use ruagent_config::latest::{
+    HarnessConfig, HooksConfig, SafetyMode, StreamIdleTimeout, StructuredOutput,
+};
 use ruagent_config::types::Commands;
 use ruagent_platform::cache::Cache;
 
@@ -77,6 +79,9 @@ pub struct Agent {
     add_prompt_files: Vec<String>,
     add_prompt_files_depth: i32,
     commands: Commands,
+    harness: Option<HarnessConfig>,
+    // Go `atomic.Pointer[string]` (agent.go:64); Mutex is the Rust stand-in.
+    harness_effort: std::sync::Mutex<Option<String>>,
     structured_output: Option<StructuredOutput>,
     cache: Option<Arc<Cache>>,
 }
@@ -173,6 +178,33 @@ impl Agent {
     }
     pub fn commands(&self) -> &Commands {
         &self.commands
+    }
+    /// Go `Harness` (agent.go:420): the config with the runtime effort
+    /// override applied. Go shares the stored pointer when no override is
+    /// set; the Rust getter hands out a clone.
+    pub fn harness(&self) -> Option<HarnessConfig> {
+        let base = self.harness.as_ref()?;
+        let effort = self.harness_effort.lock().unwrap();
+        let mut cfg = base.clone();
+        if let Some(e) = effort.as_ref() {
+            cfg.effort = e.clone();
+        }
+        Some(cfg)
+    }
+    /// Go `SetHarnessEffort` (agent.go:434).
+    pub fn set_harness_effort(&self, effort: String) {
+        *self.harness_effort.lock().unwrap() = Some(effort);
+    }
+    /// Go `HasHarness` (agent.go:441).
+    pub fn has_harness(&self) -> bool {
+        self.harness.is_some()
+    }
+    /// Go `HarnessType` (agent.go:444): empty when not harness-backed.
+    pub fn harness_type(&self) -> &str {
+        self.harness
+            .as_ref()
+            .map(|h| h.r#type.as_str())
+            .unwrap_or("")
     }
     pub fn title_model(&self) -> Option<Arc<dyn Provider>> {
         self.title_model.clone()
@@ -387,6 +419,8 @@ impl AgentBuilder {
                 add_prompt_files: Vec::new(),
                 add_prompt_files_depth: 0,
                 commands: Commands::default(),
+                harness: None,
+                harness_effort: std::sync::Mutex::new(None),
                 structured_output: None,
                 cache: None,
             },
@@ -522,6 +556,12 @@ impl AgentBuilder {
     }
     pub fn with_commands(mut self, commands: Commands) -> Self {
         self.a.commands = commands;
+        self
+    }
+    /// Go `WithHarness` (opts.go:310) deep-copies the config; the Rust
+    /// by-value move is the ownership equivalent. `None` clears.
+    pub fn with_harness(mut self, h: Option<HarnessConfig>) -> Self {
+        self.a.harness = h;
         self
     }
     pub fn with_hooks(mut self, h: HooksConfig) -> Self {
@@ -805,5 +845,73 @@ mod tests {
             "exact membership, no empty-string match"
         );
         assert_eq!(a.routing().default_agent, "worker");
+    }
+
+    // Go `TestSetHarnessEffort` (agent_test.go:386), 1:1. Go passes a
+    // pointer and asserts the caller's config is untouched; the Rust
+    // by-value builder makes that structural, pinned here with a clone.
+    #[test]
+    fn set_harness_effort() {
+        let configured = HarnessConfig {
+            r#type: "claude-code".into(),
+            model: "opus".into(),
+            effort: "low".into(),
+            ..Default::default()
+        };
+        let a = Agent::builder("root", "test")
+            .with_harness(Some(configured.clone()))
+            .build();
+        assert_eq!(a.harness().unwrap().effort, "low");
+
+        a.set_harness_effort("max".into());
+        let h = a.harness().unwrap();
+        assert_eq!(h.r#type, "claude-code");
+        assert_eq!(h.model, "opus");
+        assert_eq!(h.effort, "max");
+        assert_eq!(
+            configured.effort, "low",
+            "the configured harness is left untouched"
+        );
+
+        let native = Agent::new("native", "test");
+        native.set_harness_effort("max".into());
+        assert!(
+            native.harness().is_none(),
+            "an effort override does not make an agent harness-backed"
+        );
+        assert!(!native.has_harness());
+        assert_eq!(native.harness_type(), "");
+    }
+
+    // Edge cases for the W3 harness cluster (Go has none beyond the above).
+    #[test]
+    fn harness_defaults_and_none_clears() {
+        let a = Agent::new("x", "");
+        assert!(a.harness().is_none());
+        assert!(!a.has_harness());
+        assert_eq!(a.harness_type(), "");
+
+        let h = HarnessConfig {
+            r#type: "codex".into(),
+            ..Default::default()
+        };
+        let a = Agent::builder("x", "")
+            .with_harness(Some(h.clone()))
+            .build();
+        assert!(a.has_harness());
+        assert_eq!(a.harness_type(), "codex");
+        assert_eq!(a.harness(), Some(h.clone()));
+        // Go `WithHarness(nil)` clears the stored config.
+        let a = Agent::builder("x", "")
+            .with_harness(Some(h))
+            .with_harness(None)
+            .build();
+        assert!(!a.has_harness());
+        assert_eq!(a.harness_type(), "");
+        a.set_harness_effort("max".into());
+        assert!(
+            a.harness().is_none(),
+            "effort survives but harness stays nil"
+        );
     }
 }
