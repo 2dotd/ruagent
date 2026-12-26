@@ -122,8 +122,8 @@ pub(crate) async fn pull(ctx: &Context, model: &str) -> Result<()> {
 pub(crate) async fn pull_to(
     ctx: &Context,
     model: &str,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> Result<()> {
     if model_exists(ctx, model).await {
         tracing::debug!(model, "Model already exists, skipping pull");
@@ -137,8 +137,8 @@ pub(crate) async fn pull_to(
 async fn pull_with_recovery(
     ctx: &Context,
     model: &str,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> Result<()> {
     let pfe = match run_model_pull(ctx, model, stdout, stderr).await {
         Ok(()) => return Ok(()),
@@ -187,8 +187,8 @@ async fn pull_with_recovery(
 async fn run_model_pull(
     ctx: &Context,
     model: &str,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> std::result::Result<(), PullFailedError> {
     tracing::info!(model, "Pulling DMR model");
     let _ = writeln!(stdout, "Pulling model {model}...");
@@ -219,7 +219,7 @@ async fn run_model_pull(
 /// Go `confirmModelPull`: asks for user confirmation in interactive mode.
 /// In non-interactive mode (e.g. devcontainers, CI), it proceeds
 /// automatically.
-async fn confirm_model_pull(ctx: &Context, model: &str, out: &mut dyn Write) -> Result<()> {
+async fn confirm_model_pull(ctx: &Context, model: &str, out: &mut (dyn Write + Send)) -> Result<()> {
     let prompt = pull_prompt(ctx);
     if !prompt.is_terminal() {
         tracing::info!(
@@ -491,7 +491,7 @@ fn model_store_dir() -> Option<String> {
 /// false so files are never removed without explicit consent.
 async fn confirm_remove_corrupt_partial(
     ctx: &Context,
-    out: &mut dyn Write,
+    out: &mut (dyn Write + Send),
     path: &str,
     size: i64,
 ) -> bool {

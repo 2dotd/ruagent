@@ -1,12 +1,12 @@
 //! Port of `pkg/model/provider/providers`: the built-in provider registry.
-//! Only the OpenAI client is ported so far; anthropic, google, dmr and
-//! amazon-bedrock are added as their clients land.
+//! openai, anthropic and dmr are registered; google and amazon-bedrock are
+//! added as their clients land.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::factory::{adapt, Factory, Registry};
-use super::{anthropic, openai};
+use super::{anthropic, dmr, openai};
 
 /// Go `DefaultFactories`.
 pub fn default_factories() -> HashMap<String, Factory> {
@@ -16,6 +16,7 @@ pub fn default_factories() -> HashMap<String, Factory> {
         .map(|k| (k.to_owned(), openai_factory.clone()))
         .collect();
     m.insert("anthropic".into(), adapt(anthropic::new_client));
+    m.insert("dmr".into(), adapt(dmr::new_client));
     m
 }
 
@@ -37,6 +38,11 @@ mod tests {
         for t in ["openai", "openai_chatcompletions", "openai_responses"] {
             assert!(r.has(t), "{t}");
         }
+    }
+
+    #[test]
+    fn registers_dmr_type() {
+        assert!(new_default_registry().has("dmr"));
     }
 
     #[tokio::test]

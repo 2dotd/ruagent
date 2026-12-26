@@ -12,6 +12,23 @@ pub mod pull;
 pub mod schema;
 pub mod unload;
 
+use std::sync::Arc;
+
+use ruagent_core::{Context, Result};
+
+use crate::config::{environment, ModelConfig};
+use crate::provider::options::Opt;
+
+/// Go `dmr.NewClient`, shaped for [`crate::provider::adapt`].
+pub async fn new_client(
+    ctx: Context,
+    cfg: ModelConfig,
+    env: Arc<dyn environment::Provider>,
+    opts: Vec<Opt>,
+) -> Result<client::Client> {
+    client::Client::new(&ctx, cfg, env, opts).await
+}
+
 #[cfg(test)]
 pub(crate) mod testutil {
     use std::ffi::OsString;

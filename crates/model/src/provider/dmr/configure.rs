@@ -40,7 +40,13 @@ pub(crate) struct ConfigureRequest {
     /// Go `Mode *string` + `omitempty`: nil omits, a pointer to "" is sent.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub mode: Option<String>,
-    #[serde(skip_serializing_if = "String::is_empty", default)]
+    /// Go `RawRuntimeFlags string json:"raw-runtime-flags,omitempty"` — the
+    /// kebab-case wire key matters: model-runner ignores `raw_runtime_flags`.
+    #[serde(
+        rename = "raw-runtime-flags",
+        skip_serializing_if = "String::is_empty",
+        default
+    )]
     pub raw_runtime_flags: String,
 }
 
@@ -795,7 +801,7 @@ pub(crate) fn parse_speculative_opts(opts: &ProviderOpts) -> Option<SpeculativeD
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     /// Port of `TestParseContextSizeFromYAMLInteger`
     /// (configure_context_size_test.go).
@@ -834,5 +840,933 @@ mod tests {
         let mut opts = ProviderOpts::new();
         opts.insert("context_size".into(), json!(true));
         assert_eq!(parse_context_size(&opts), None);
+    }
+
+    /// provider_opts fixture: (key, value) pairs into a fresh `ProviderOpts`.
+    fn opts(pairs: &[(&str, Value)]) -> ProviderOpts {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect()
+    }
+
+    /// Port of `TestBuildConfigureURL` (client_test.go): 7 sub-cases —
+    /// standard engines path with/without trailing slash, Docker Desktop
+    /// experimental prefix with/without trailing slash, backend-scoped path,
+    /// container internal host, custom port.
+    #[test]
+    fn build_configure_url_variants() {
+        for (base, expected) in [
+            (
+                "http://127.0.0.1:12434/engines/v1/",
+                "http://127.0.0.1:12434/engines/_configure",
+            ),
+            (
+                "http://127.0.0.1:12434/engines/v1",
+                "http://127.0.0.1:12434/engines/_configure",
+            ),
+            (
+                "http://_/exp/vDD4.40/engines/v1",
+                "http://_/exp/vDD4.40/engines/_configure",
+            ),
+            (
+                "http://_/exp/vDD4.40/engines/v1/",
+                "http://_/exp/vDD4.40/engines/_configure",
+            ),
+            (
+                "http://127.0.0.1:12434/engines/llama.cpp/v1/",
+                "http://127.0.0.1:12434/engines/llama.cpp/_configure",
+            ),
+            (
+                "http://model-runner.docker.internal/engines/v1/",
+                "http://model-runner.docker.internal/engines/_configure",
+            ),
+            (
+                "http://localhost:8080/engines/v1/",
+                "http://localhost:8080/engines/_configure",
+            ),
+        ] {
+            assert_eq!(build_configure_url(base), expected, "base {base}");
+        }
+    }
+
+    /// Port of `TestBuildConfigureRequest` (client_test.go): 7 sub-cases —
+    /// all options, without speculative, without context size, minimal,
+    /// llama.cpp reasoning budget, context-size clamp above int32 max,
+    /// negative context size ignored.
+    #[test]
+    fn build_configure_request_cases() {
+        // with all options
+        let spec = SpeculativeDecodingOpts {
+            draft_model: "ai/qwen3:1B".into(),
+            num_tokens: 5,
+            acceptance_rate: 0.8,
+        };
+        let backend = build_configure_backend_config(
+            Some(8192),
+            &["--threads".to_string(), "8".to_string()],
+            Some(&spec),
+            None,
+            None,
+            None,
+        );
+        let req = build_configure_request("ai/qwen3:14B-Q6_K", &backend, None, "");
+        assert_eq!(req.model, "ai/qwen3:14B-Q6_K");
+        assert_eq!(req.backend.context_size, Some(8192));
+        assert_eq!(req.backend.runtime_flags, ["--threads", "8"]);
+        let spec = req.backend.speculative.as_ref().expect("speculative");
+        assert_eq!(spec.draft_model, "ai/qwen3:1B");
+        assert_eq!(spec.num_tokens, 5);
+        assert!((spec.min_acceptance_rate - 0.8).abs() < 0.001);
+        assert_eq!(req.mode, None);
+        assert_eq!(req.raw_runtime_flags, "");
+        assert_eq!(req.backend.keep_alive, None);
+        assert_eq!(req.backend.vllm, None);
+
+        // without speculative options
+        let backend = build_configure_backend_config(
+            Some(4096),
+            &["--threads".to_string(), "8".to_string()],
+            None,
+            None,
+            None,
+            None,
+        );
+        let req = build_configure_request("ai/qwen3:14B-Q6_K", &backend, None, "");
+        assert_eq!(req.model, "ai/qwen3:14B-Q6_K");
+        assert_eq!(req.backend.context_size, Some(4096));
+        assert_eq!(req.backend.runtime_flags, ["--threads", "8"]);
+        assert!(req.backend.speculative.is_none());
+        assert_eq!(req.mode, None);
+        assert_eq!(req.raw_runtime_flags, "");
+        assert_eq!(req.backend.keep_alive, None);
+        assert_eq!(req.backend.vllm, None);
+
+        // without context size
+        let spec = SpeculativeDecodingOpts {
+            draft_model: "ai/qwen3:1B".into(),
+            num_tokens: 5,
+            acceptance_rate: 0.0,
+        };
+        let backend = build_configure_backend_config(None, &[], Some(&spec), None, None, None);
+        let req = build_configure_request("ai/qwen3:14B-Q6_K", &backend, None, "");
+        assert_eq!(req.model, "ai/qwen3:14B-Q6_K");
+        assert_eq!(req.backend.context_size, None);
+        assert!(req.backend.runtime_flags.is_empty());
+        let spec = req.backend.speculative.as_ref().expect("speculative");
+        assert_eq!(spec.draft_model, "ai/qwen3:1B");
+        assert_eq!(spec.num_tokens, 5);
+        assert_eq!(req.mode, None);
+        assert_eq!(req.raw_runtime_flags, "");
+        assert_eq!(req.backend.keep_alive, None);
+        assert_eq!(req.backend.vllm, None);
+
+        // minimal config
+        let backend = build_configure_backend_config(None, &[], None, None, None, None);
+        let req = build_configure_request("ai/qwen3:14B-Q6_K", &backend, None, "");
+        assert_eq!(req.model, "ai/qwen3:14B-Q6_K");
+        assert_eq!(req.backend.context_size, None);
+        assert!(req.backend.runtime_flags.is_empty());
+        assert!(req.backend.speculative.is_none());
+        assert!(req.backend.llamacpp.is_none());
+        assert_eq!(req.mode, None);
+        assert_eq!(req.raw_runtime_flags, "");
+        assert_eq!(req.backend.keep_alive, None);
+        assert_eq!(req.backend.vllm, None);
+
+        // with llama.cpp reasoning budget
+        let llama = LlamaCppConfig {
+            reasoning_budget: Some(16384),
+        };
+        let backend = build_configure_backend_config(None, &[], None, Some(&llama), None, None);
+        let req = build_configure_request("ai/qwen3:14B-Q6_K", &backend, None, "");
+        let llama = req.backend.llamacpp.as_ref().expect("llamacpp");
+        assert_eq!(llama.reasoning_budget, Some(16384));
+        assert_eq!(req.mode, None);
+        assert_eq!(req.raw_runtime_flags, "");
+        assert_eq!(req.backend.keep_alive, None);
+        assert_eq!(req.backend.vllm, None);
+
+        // context size above int32 max is clamped
+        let backend =
+            build_configure_backend_config(Some(i32::MAX as i64 + 1), &[], None, None, None, None);
+        let req = build_configure_request("ai/qwen3:14B-Q6_K", &backend, None, "");
+        assert_eq!(req.backend.context_size, Some(i32::MAX));
+
+        // negative context size is ignored
+        let backend = build_configure_backend_config(Some(-1), &[], None, None, None, None);
+        let req = build_configure_request("ai/qwen3:14B-Q6_K", &backend, None, "");
+        assert_eq!(
+            req.backend.context_size, None,
+            "negative context size should be ignored"
+        );
+    }
+
+    /// Port of `TestConfigureModelViaAPI` (client_test.go): 3 sub-cases —
+    /// successful configuration (202 + captured body), server error (500),
+    /// server conflict (409). Go asserts the request method/path/content-type
+    /// in the handler; RU reads them back from `received_requests`.
+    #[tokio::test]
+    async fn configure_model_via_api() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // successful configuration
+        {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/engines/_configure"))
+                .respond_with(ResponseTemplate::new(202))
+                .mount(&server)
+                .await;
+
+            let spec = SpeculativeDecodingOpts {
+                draft_model: "ai/qwen3:1B".into(),
+                num_tokens: 5,
+                acceptance_rate: 0.8,
+            };
+            let backend = build_configure_backend_config(
+                Some(8192),
+                &["--threads".to_string(), "8".to_string()],
+                Some(&spec),
+                None,
+                None,
+                None,
+            );
+            configure_model(
+                &Context::background(),
+                &HttpClient::new(),
+                &format!("{}/engines/v1/", server.uri()),
+                "ai/qwen3:14B",
+                &backend,
+                None,
+                "",
+            )
+            .await
+            .expect("configure should succeed");
+
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(reqs.len(), 1);
+            let req = &reqs[0];
+            assert_eq!(req.url.path(), "/engines/_configure");
+            assert_eq!(
+                req.headers
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/json")
+            );
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["model"], json!("ai/qwen3:14B"));
+            assert_eq!(body["context-size"], json!(8192));
+            assert_eq!(body["runtime-flags"], json!(["--threads", "8"]));
+            assert_eq!(body["speculative"]["draft_model"], json!("ai/qwen3:1B"));
+            assert_eq!(body["speculative"]["num_tokens"], json!(5));
+            assert!(
+                (body["speculative"]["min_acceptance_rate"]
+                    .as_f64()
+                    .unwrap()
+                    - 0.8)
+                    .abs()
+                    < 0.001
+            );
+        }
+
+        // server returns error
+        {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/engines/_configure"))
+                .respond_with(ResponseTemplate::new(500).set_body_string("internal error"))
+                .mount(&server)
+                .await;
+
+            let backend = build_configure_backend_config(None, &[], None, None, None, None);
+            let err = configure_model(
+                &Context::background(),
+                &HttpClient::new(),
+                &format!("{}/engines/v1/", server.uri()),
+                "ai/qwen3:14B",
+                &backend,
+                None,
+                "",
+            )
+            .await
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("500"), "unexpected error: {msg}");
+            assert!(msg.contains("internal error"), "unexpected error: {msg}");
+        }
+
+        // server returns conflict
+        {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/engines/_configure"))
+                .respond_with(ResponseTemplate::new(409).set_body_string("runner already active"))
+                .mount(&server)
+                .await;
+
+            let backend = build_configure_backend_config(None, &[], None, None, None, None);
+            let err = configure_model(
+                &Context::background(),
+                &HttpClient::new(),
+                &format!("{}/engines/v1/", server.uri()),
+                "ai/qwen3:14B",
+                &backend,
+                None,
+                "",
+            )
+            .await
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("409"), "unexpected error: {msg}");
+            assert!(msg.contains("runner already active"), "unexpected error: {msg}");
+        }
+    }
+
+    /// Port of `TestParseDMRProviderOptsWithSpeculativeDecoding`
+    /// (client_test.go): context_size, runtime_flags and the three
+    /// speculative keys all parse; no thinking budget → no llamacpp config.
+    #[test]
+    fn parse_dmr_provider_opts_with_speculative_decoding() {
+        let cfg = ModelConfig {
+            provider_opts: opts(&[
+                ("context_size", json!(16384)),
+                ("speculative_draft_model", json!("ai/qwen3:1B")),
+                ("speculative_num_tokens", json!("5")),
+                ("speculative_acceptance_rate", json!("0.75")),
+                ("runtime_flags", json!(["--threads", "8"])),
+            ]),
+            max_tokens: Some(4096),
+            ..Default::default()
+        };
+
+        let res = parse_dmr_provider_opts("llama.cpp", Some(&cfg)).unwrap();
+        assert_eq!(res.context_size, Some(16384));
+        assert_eq!(res.runtime_flags, ["--threads", "8"]);
+        let spec = res.spec_opts.as_ref().expect("spec_opts");
+        assert_eq!(spec.draft_model, "ai/qwen3:1B");
+        assert_eq!(spec.num_tokens, 5);
+        assert!((spec.acceptance_rate - 0.75).abs() < 0.001);
+        assert!(res.llama_cpp.is_none());
+    }
+
+    /// Port of `TestParseDMRProviderOptsWithoutSpeculativeDecoding`
+    /// (client_test.go): max_tokens alone never produces a context_size.
+    #[test]
+    fn parse_dmr_provider_opts_without_speculative_decoding() {
+        let cfg = ModelConfig {
+            provider_opts: opts(&[("runtime_flags", json!(["--threads", "8"]))]),
+            max_tokens: Some(4096),
+            ..Default::default()
+        };
+
+        let res = parse_dmr_provider_opts("llama.cpp", Some(&cfg)).unwrap();
+        assert_eq!(
+            res.context_size, None,
+            "context_size not in provider_opts, should be nil regardless of max_tokens"
+        );
+        assert_eq!(res.runtime_flags, ["--threads", "8"]);
+        assert!(res.spec_opts.is_none());
+        assert!(res.llama_cpp.is_none());
+    }
+
+    /// Port of `TestParseDMRProviderOptsContextSizeFromProviderOpts`
+    /// (client_test.go).
+    #[test]
+    fn parse_dmr_provider_opts_context_size_from_provider_opts() {
+        let cfg = ModelConfig {
+            provider_opts: opts(&[("context_size", json!(32768))]),
+            max_tokens: Some(4096),
+            ..Default::default()
+        };
+
+        let res = parse_dmr_provider_opts("llama.cpp", Some(&cfg)).unwrap();
+        assert_eq!(res.context_size, Some(32768));
+        assert!(res.runtime_flags.is_empty());
+        assert!(res.spec_opts.is_none());
+        assert!(res.llama_cpp.is_none());
+    }
+
+    /// Port of `TestParseDMRProviderOptsContextSizeNeitherSet`
+    /// (client_test.go).
+    #[test]
+    fn parse_dmr_provider_opts_context_size_neither_set() {
+        let cfg = ModelConfig {
+            provider: "dmr".into(),
+            model: "ai/qwen3".into(),
+            ..Default::default()
+        };
+
+        let res = parse_dmr_provider_opts("llama.cpp", Some(&cfg)).unwrap();
+        assert_eq!(res.context_size, None);
+        assert!(res.runtime_flags.is_empty());
+        assert!(res.spec_opts.is_none());
+        assert!(res.llama_cpp.is_none());
+    }
+
+    /// Port of `TestParseDMRProviderOptsThinkingBudget`
+    /// (client_test.go): 5 sub-cases — llama.cpp effort/tokens/disabled,
+    /// empty engine defaults to llama.cpp, vllm engine skips llamacpp.
+    #[test]
+    fn parse_dmr_provider_opts_thinking_budget() {
+        // llama.cpp: effort maps to token budget
+        let cfg = ModelConfig {
+            thinking_budget: Some(ThinkingBudget::effort("medium")),
+            ..Default::default()
+        };
+        let res = parse_dmr_provider_opts("llama.cpp", Some(&cfg)).unwrap();
+        assert_eq!(res.llama_cpp.expect("llama_cpp").reasoning_budget, Some(8192));
+
+        // llama.cpp: explicit tokens
+        let cfg = ModelConfig {
+            thinking_budget: Some(ThinkingBudget::tokens(2048)),
+            ..Default::default()
+        };
+        let res = parse_dmr_provider_opts("llama.cpp", Some(&cfg)).unwrap();
+        assert_eq!(
+            res.llama_cpp.expect("llama_cpp").reasoning_budget,
+            Some(2048)
+        );
+
+        // llama.cpp: disabled
+        let cfg = ModelConfig {
+            thinking_budget: Some(ThinkingBudget::effort("none")),
+            ..Default::default()
+        };
+        let res = parse_dmr_provider_opts("llama.cpp", Some(&cfg)).unwrap();
+        assert_eq!(res.llama_cpp.expect("llama_cpp").reasoning_budget, Some(0));
+
+        // empty engine defaults to llama.cpp
+        let cfg = ModelConfig {
+            thinking_budget: Some(ThinkingBudget::tokens(4096)),
+            ..Default::default()
+        };
+        let res = parse_dmr_provider_opts("", Some(&cfg)).unwrap();
+        assert_eq!(
+            res.llama_cpp.expect("llama_cpp").reasoning_budget,
+            Some(4096)
+        );
+
+        // vllm engine: no llamacpp config (thinking handled per-request)
+        let cfg = ModelConfig {
+            thinking_budget: Some(ThinkingBudget::effort("high")),
+            ..Default::default()
+        };
+        let res = parse_dmr_provider_opts("vllm", Some(&cfg)).unwrap();
+        assert!(
+            res.llama_cpp.is_none(),
+            "vllm engine should not produce llamacpp config; thinking_budget is sent per-request instead"
+        );
+    }
+
+    /// Port of `TestParseVLLMConfig` (client_test.go): 13 sub-cases covering
+    /// empty/irrelevant opts, gpu_memory_utilization forms and range
+    /// validation, hf_overrides shapes and key validation.
+    #[test]
+    fn parse_vllm_config_cases() {
+        // nil opts returns nil (RU: empty ProviderOpts stands in for Go's nil)
+        assert!(parse_vllm_config(&ProviderOpts::new()).unwrap().is_none());
+
+        // empty opts returns nil
+        assert!(parse_vllm_config(&opts(&[])).unwrap().is_none());
+
+        // unrelated opts returns nil
+        assert!(parse_vllm_config(&opts(&[("foo", json!("bar"))]))
+            .unwrap()
+            .is_none());
+
+        // gpu_memory_utilization as float
+        let got = parse_vllm_config(&opts(&[("gpu_memory_utilization", json!(0.9))]))
+            .unwrap()
+            .expect("vllm config");
+        assert!((got.gpu_memory_utilization.unwrap() - 0.9).abs() < 0.001);
+        assert!(got.hf_overrides.is_empty());
+
+        // gpu_memory_utilization as string
+        let got = parse_vllm_config(&opts(&[("gpu_memory_utilization", json!("0.75"))]))
+            .unwrap()
+            .expect("vllm config");
+        assert!((got.gpu_memory_utilization.unwrap() - 0.75).abs() < 0.001);
+
+        // gpu_memory_utilization with invalid type is ignored
+        assert!(
+            parse_vllm_config(&opts(&[("gpu_memory_utilization", json!([1, 2]))]))
+                .unwrap()
+                .is_none()
+        );
+
+        // gpu_memory_utilization out of range returns error
+        for val in [-0.1, 1.5, 2.0] {
+            let err = parse_vllm_config(&opts(&[("gpu_memory_utilization", json!(val))]))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("gpu_memory_utilization"),
+                "expected error for gpu_memory_utilization={val}, got {err}"
+            );
+        }
+
+        // hf_overrides as map
+        let overrides = json!({"max_model_len": 4096, "dtype": "bfloat16"});
+        let got = parse_vllm_config(&opts(&[("hf_overrides", overrides.clone())]))
+            .unwrap()
+            .expect("vllm config");
+        assert_eq!(got.hf_overrides["max_model_len"], json!(4096));
+        assert_eq!(got.hf_overrides["dtype"], json!("bfloat16"));
+        assert_eq!(got.hf_overrides.len(), 2);
+        assert_eq!(got.gpu_memory_utilization, None);
+
+        // hf_overrides with non-map value is ignored
+        assert!(
+            parse_vllm_config(&opts(&[("hf_overrides", json!("not-a-map"))]))
+                .unwrap()
+                .is_none()
+        );
+
+        // hf_overrides with invalid key returns error
+        let err = parse_vllm_config(&opts(&[(
+            "hf_overrides",
+            json!({"--malicious": "bad"}),
+        )]))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid hf_overrides key"),
+            "unexpected error: {err}"
+        );
+
+        // hf_overrides with invalid nested key returns error
+        let err = parse_vllm_config(&opts(&[(
+            "hf_overrides",
+            json!({"good_key": {"--bad": 1}}),
+        )]))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid hf_overrides nested key"),
+            "unexpected error: {err}"
+        );
+
+        // hf_overrides with valid nested values is accepted
+        let overrides = json!({
+            "rope_scaling": { "type": "yarn", "factor": 2.0 },
+            "tags": ["v1", "v2"],
+        });
+        let got = parse_vllm_config(&opts(&[("hf_overrides", overrides.clone())]))
+            .unwrap()
+            .expect("vllm config");
+        assert_eq!(got.hf_overrides["rope_scaling"]["type"], json!("yarn"));
+        assert!((got.hf_overrides["rope_scaling"]["factor"].as_f64().unwrap() - 2.0).abs() < 0.001);
+        assert_eq!(got.hf_overrides["tags"], json!(["v1", "v2"]));
+        assert_eq!(got.hf_overrides.len(), 2);
+
+        // both options together
+        let got = parse_vllm_config(&opts(&[
+            ("gpu_memory_utilization", json!(0.85)),
+            ("hf_overrides", json!({"dtype": "float16"})),
+        ]))
+        .unwrap()
+        .expect("vllm config");
+        assert!((got.gpu_memory_utilization.unwrap() - 0.85).abs() < 0.001);
+        assert_eq!(got.hf_overrides["dtype"], json!("float16"));
+    }
+
+    /// Port of `TestParseDMRProviderOptsVLLMEngine` (client_test.go): 3
+    /// sub-cases — vllm engine populates vllm config, llama.cpp engine
+    /// ignores vllm opts, end-to-end flow into the configure request JSON.
+    #[test]
+    fn parse_dmr_provider_opts_vllm_engine() {
+        // vllm engine populates vllm config
+        let cfg = ModelConfig {
+            provider_opts: opts(&[
+                ("gpu_memory_utilization", json!(0.9)),
+                ("hf_overrides", json!({"max_model_len": 8192})),
+            ]),
+            ..Default::default()
+        };
+        let res = parse_dmr_provider_opts("vllm", Some(&cfg)).unwrap();
+        assert!(
+            res.llama_cpp.is_none(),
+            "llamacpp config should not be set for vllm engine"
+        );
+        let vllm = res.vllm.as_ref().expect("vllm config");
+        assert!((vllm.gpu_memory_utilization.expect("gpu") - 0.9).abs() < 0.001);
+        assert_eq!(vllm.hf_overrides["max_model_len"], json!(8192));
+
+        // llama.cpp engine ignores vllm opts
+        let cfg = ModelConfig {
+            provider_opts: opts(&[
+                ("gpu_memory_utilization", json!(0.9)),
+                ("hf_overrides", json!({"dtype": "float16"})),
+            ]),
+            ..Default::default()
+        };
+        let res = parse_dmr_provider_opts("llama.cpp", Some(&cfg)).unwrap();
+        assert!(
+            res.vllm.is_none(),
+            "vllm config should not be set for llama.cpp engine"
+        );
+
+        // vllm engine flows end-to-end into configure request JSON
+        let cfg = ModelConfig {
+            provider_opts: opts(&[
+                ("gpu_memory_utilization", json!(0.85)),
+                ("hf_overrides", json!({"test_key": "test-value"})),
+            ]),
+            ..Default::default()
+        };
+        let res = parse_dmr_provider_opts("vllm", Some(&cfg)).unwrap();
+        let backend = build_configure_backend_config(
+            res.context_size,
+            &res.runtime_flags,
+            res.spec_opts.as_ref(),
+            res.llama_cpp.as_ref(),
+            res.vllm.as_ref(),
+            None,
+        );
+        let req = build_configure_request("ai/vllm-model", &backend, None, "");
+        let parsed = serde_json::to_value(&req).unwrap();
+        assert!(
+            (parsed["vllm"]["gpu-memory-utilization"].as_f64().unwrap() - 0.85).abs() < 0.001,
+            "vllm key should be present in JSON"
+        );
+        assert_eq!(parsed["vllm"]["hf-overrides"]["test_key"], json!("test-value"));
+    }
+
+    /// Port of `TestBuildVLLMRequestFields` (client_test.go): 7 sub-cases —
+    /// nil config, nil budget, disabled (0), explicit tokens, medium/high
+    /// effort mappings, adaptive (-1).
+    #[test]
+    fn build_vllm_request_fields_cases() {
+        // nil config returns nil
+        assert!(build_vllm_request_fields(None).is_none());
+
+        // nil budget returns nil
+        let cfg = ModelConfig::default();
+        assert!(build_vllm_request_fields(Some(&cfg)).is_none());
+
+        // disabled (effort none) returns 0
+        let cfg = ModelConfig {
+            thinking_budget: Some(ThinkingBudget::effort("none")),
+            ..Default::default()
+        };
+        let fields = build_vllm_request_fields(Some(&cfg)).expect("fields");
+        assert_eq!(fields["thinking_token_budget"], json!(0));
+
+        // explicit token count
+        let cfg = ModelConfig {
+            thinking_budget: Some(ThinkingBudget::tokens(4096)),
+            ..Default::default()
+        };
+        let fields = build_vllm_request_fields(Some(&cfg)).expect("fields");
+        assert_eq!(fields["thinking_token_budget"], json!(4096));
+
+        // effort medium maps to 8192
+        let cfg = ModelConfig {
+            thinking_budget: Some(ThinkingBudget::effort("medium")),
+            ..Default::default()
+        };
+        let fields = build_vllm_request_fields(Some(&cfg)).expect("fields");
+        assert_eq!(fields["thinking_token_budget"], json!(8192));
+
+        // effort high maps to 16384
+        let cfg = ModelConfig {
+            thinking_budget: Some(ThinkingBudget::effort("high")),
+            ..Default::default()
+        };
+        let fields = build_vllm_request_fields(Some(&cfg)).expect("fields");
+        assert_eq!(fields["thinking_token_budget"], json!(16384));
+
+        // adaptive returns -1 (unlimited)
+        let cfg = ModelConfig {
+            thinking_budget: Some(ThinkingBudget::effort("adaptive")),
+            ..Default::default()
+        };
+        let fields = build_vllm_request_fields(Some(&cfg)).expect("fields");
+        assert_eq!(fields["thinking_token_budget"], json!(-1));
+    }
+
+    /// Port of `TestResolveReasoningBudget` (client_test.go): 12 sub-cases —
+    /// nil, disabled forms, explicit tokens (incl. -1 dynamic), named effort
+    /// mappings, adaptive forms, unknown effort.
+    #[test]
+    fn resolve_reasoning_budget_cases() {
+        for (input, want_budget, want_ok) in [
+            (None, 0, false),
+            (Some(ThinkingBudget::tokens(0)), 0, true),
+            (Some(ThinkingBudget::effort("none")), 0, true),
+            (Some(ThinkingBudget::tokens(4096)), 4096, true),
+            (Some(ThinkingBudget::tokens(-1)), -1, true),
+            (Some(ThinkingBudget::effort("minimal")), 1024, true),
+            (Some(ThinkingBudget::effort("low")), 2048, true),
+            (Some(ThinkingBudget::effort("medium")), 8192, true),
+            (Some(ThinkingBudget::effort("high")), 16384, true),
+            (Some(ThinkingBudget::effort("adaptive")), -1, true),
+            (Some(ThinkingBudget::effort("adaptive/low")), -1, true),
+            (Some(ThinkingBudget::effort("unknown")), -1, true),
+        ] {
+            let (got_budget, got_ok) = resolve_reasoning_budget(input.as_ref());
+            assert_eq!(got_budget, want_budget, "input {input:?}");
+            assert_eq!(got_ok, want_ok, "input {input:?}");
+        }
+    }
+
+    /// Port of `TestConfigureRequestJSONSerialization` (client_test.go): 3
+    /// sub-cases — full request wire keys, minimal request omits nil fields,
+    /// schema-parity fields (mode/raw-runtime-flags/keep_alive/vllm).
+    #[test]
+    fn configure_request_json_serialization() {
+        // full request serializes correctly
+        {
+            let req = ConfigureRequest {
+                backend: ConfigureBackendConfig {
+                    context_size: Some(8192),
+                    runtime_flags: vec!["--keep-alive".into(), "5m".into()],
+                    speculative: Some(SpeculativeDecodingRequest {
+                        draft_model: "ai/qwen3:1B".into(),
+                        num_tokens: 5,
+                        min_acceptance_rate: 0.8,
+                    }),
+                    keep_alive: None,
+                    vllm: None,
+                    llamacpp: Some(LlamaCppConfig {
+                        reasoning_budget: Some(-1),
+                    }),
+                },
+                model: "ai/qwen3:14B".into(),
+                mode: None,
+                raw_runtime_flags: String::new(),
+            };
+            let parsed = serde_json::to_value(&req).unwrap();
+            assert_eq!(parsed["model"], json!("ai/qwen3:14B"));
+            assert_eq!(parsed["context-size"], json!(8192));
+            assert_eq!(parsed["runtime-flags"], json!(["--keep-alive", "5m"]));
+            assert_eq!(parsed["speculative"]["draft_model"], json!("ai/qwen3:1B"));
+            assert_eq!(parsed["speculative"]["num_tokens"], json!(5));
+            assert!(
+                (parsed["speculative"]["min_acceptance_rate"]
+                    .as_f64()
+                    .unwrap()
+                    - 0.8)
+                    .abs()
+                    < 0.001
+            );
+            assert!(
+                (parsed["llamacpp"]["reasoning-budget"].as_f64().unwrap() + 1.0).abs() < 0.001
+            );
+        }
+
+        // minimal request omits nil fields
+        {
+            let req = ConfigureRequest {
+                model: "ai/qwen3:14B".into(),
+                ..Default::default()
+            };
+            let parsed = serde_json::to_value(&req).unwrap();
+            assert_eq!(parsed["model"], json!("ai/qwen3:14B"));
+            for key in [
+                "context-size",
+                "runtime-flags",
+                "speculative",
+                "llamacpp",
+                "mode",
+                "raw-runtime-flags",
+                "keep_alive",
+                "vllm",
+            ] {
+                assert!(parsed.get(key).is_none(), "{key} should be omitted");
+            }
+        }
+
+        // schema parity fields serialize with expected keys
+        {
+            let req = ConfigureRequest {
+                backend: ConfigureBackendConfig {
+                    keep_alive: Some("5m".into()),
+                    vllm: Some(VllmConfig {
+                        hf_overrides: serde_json::from_value(json!({"foo": "bar"})).unwrap(),
+                        gpu_memory_utilization: Some(0.9),
+                    }),
+                    ..Default::default()
+                },
+                model: "ai/qwen3:14B".into(),
+                mode: Some("completion".into()),
+                raw_runtime_flags: "--foo --bar".into(),
+            };
+            let parsed = serde_json::to_value(&req).unwrap();
+            assert_eq!(parsed["mode"], json!("completion"));
+            assert_eq!(parsed["raw-runtime-flags"], json!("--foo --bar"));
+            assert_eq!(parsed["keep_alive"], json!("5m"));
+            assert_eq!(parsed["vllm"]["hf-overrides"]["foo"], json!("bar"));
+            assert!((parsed["vllm"]["gpu-memory-utilization"].as_f64().unwrap() - 0.9).abs() < 0.001);
+        }
+    }
+
+    /// Port of `TestParseKeepAlive` (client_test.go): 6 sub-cases — nil/unset
+    /// opts, valid durations, non-string, empty, bad duration.
+    #[test]
+    fn parse_keep_alive_cases() {
+        // nil opts returns nil (RU: empty ProviderOpts stands in for Go's nil)
+        assert_eq!(parse_keep_alive(&ProviderOpts::new()).unwrap(), None);
+
+        // unset returns nil
+        assert_eq!(
+            parse_keep_alive(&opts(&[("other", json!(1))])).unwrap(),
+            None
+        );
+
+        // valid durations
+        for v in ["5m", "1h", "30s", "2h30m", "0", "-1"] {
+            let got = parse_keep_alive(&opts(&[("keep_alive", json!(v))]))
+                .unwrap_or_else(|e| panic!("value {v:?} should be valid: {e}"));
+            assert_eq!(got.as_deref(), Some(v));
+        }
+
+        // non-string rejected
+        let err = parse_keep_alive(&opts(&[("keep_alive", json!(300))])).unwrap_err();
+        assert!(err.to_string().contains("must be a string"), "got {err}");
+
+        // empty string rejected
+        assert!(parse_keep_alive(&opts(&[("keep_alive", json!("   "))])).is_err());
+
+        // bad duration rejected
+        let err = parse_keep_alive(&opts(&[("keep_alive", json!("not-a-duration"))])).unwrap_err();
+        assert!(err.to_string().contains("invalid keep_alive"), "got {err}");
+    }
+
+    /// Port of `TestParseMode` (client_test.go): 5 sub-cases — nil/unset
+    /// opts, valid modes, unknown mode, non-string.
+    #[test]
+    fn parse_mode_cases() {
+        // nil opts returns nil (RU: empty ProviderOpts stands in for Go's nil)
+        assert_eq!(parse_mode(&ProviderOpts::new()).unwrap(), None);
+
+        // unset returns nil
+        assert_eq!(parse_mode(&opts(&[("other", json!(1))])).unwrap(), None);
+
+        // valid modes accepted
+        for m in ["completion", "embedding", "reranking", "image-generation"] {
+            let got = parse_mode(&opts(&[("mode", json!(m))]))
+                .unwrap_or_else(|e| panic!("mode {m:?} should be valid: {e}"));
+            assert_eq!(got.as_deref(), Some(m));
+        }
+
+        // unknown mode rejected
+        let err = parse_mode(&opts(&[("mode", json!("nonsense"))])).unwrap_err();
+        assert!(err.to_string().contains("invalid"), "got {err}");
+
+        // non-string rejected
+        let err = parse_mode(&opts(&[("mode", json!(1))])).unwrap_err();
+        assert!(err.to_string().contains("must be a string"), "got {err}");
+    }
+
+    /// Port of `TestParseRawRuntimeFlags` (client_test.go): 4 sub-cases —
+    /// unset, set, whitespace-only, non-string.
+    #[test]
+    fn parse_raw_runtime_flags_cases() {
+        // unset returns empty (RU: empty ProviderOpts stands in for Go's nil)
+        assert_eq!(parse_raw_runtime_flags(&ProviderOpts::new()).unwrap(), "");
+
+        // set returns value
+        assert_eq!(
+            parse_raw_runtime_flags(&opts(&[("raw_runtime_flags", json!("--foo bar"))])).unwrap(),
+            "--foo bar"
+        );
+
+        // whitespace only returns empty
+        assert_eq!(
+            parse_raw_runtime_flags(&opts(&[("raw_runtime_flags", json!("   "))])).unwrap(),
+            ""
+        );
+
+        // non-string rejected
+        assert!(parse_raw_runtime_flags(&opts(&[("raw_runtime_flags", json!(123))])).is_err());
+    }
+
+    /// Port of `TestParseDMRProviderOptsKeepAliveAndMode`
+    /// (client_test.go).
+    #[test]
+    fn parse_dmr_provider_opts_keep_alive_and_mode() {
+        let cfg = ModelConfig {
+            provider_opts: opts(&[("keep_alive", json!("10m")), ("mode", json!("embedding"))]),
+            ..Default::default()
+        };
+
+        let res = parse_dmr_provider_opts("llama.cpp", Some(&cfg)).unwrap();
+        assert_eq!(res.keep_alive.as_deref(), Some("10m"));
+        assert_eq!(res.mode.as_deref(), Some("embedding"));
+    }
+
+    /// Port of `TestParseDMRProviderOptsRejectsBothRuntimeFlagVariants`
+    /// (client_test.go).
+    #[test]
+    fn parse_dmr_provider_opts_rejects_both_runtime_flag_variants() {
+        let cfg = ModelConfig {
+            provider_opts: opts(&[
+                ("runtime_flags", json!(["--threads", "8"])),
+                ("raw_runtime_flags", json!("--threads 8")),
+            ]),
+            ..Default::default()
+        };
+
+        let err = parse_dmr_provider_opts("llama.cpp", Some(&cfg)).unwrap_err();
+        assert!(err.to_string().contains("cannot set both"), "got {err}");
+    }
+
+    /// Port of `TestParseDMRProviderOptsPropagatesValidationError`
+    /// (client_test.go): 3 sub-cases — bad keep_alive, bad mode, bad
+    /// hf_overrides (vllm engine) all fail the whole parse.
+    #[test]
+    fn parse_dmr_provider_opts_propagates_validation_error() {
+        // bad keep_alive fails parseDMRProviderOpts
+        let cfg = ModelConfig {
+            provider_opts: opts(&[("keep_alive", json!("banana"))]),
+            ..Default::default()
+        };
+        assert!(parse_dmr_provider_opts("llama.cpp", Some(&cfg)).is_err());
+
+        // bad mode fails parseDMRProviderOpts
+        let cfg = ModelConfig {
+            provider_opts: opts(&[("mode", json!("banana"))]),
+            ..Default::default()
+        };
+        assert!(parse_dmr_provider_opts("llama.cpp", Some(&cfg)).is_err());
+
+        // bad hf_overrides fails parseDMRProviderOpts (vllm engine)
+        let cfg = ModelConfig {
+            provider_opts: opts(&[("hf_overrides", json!({"--bad": 1}))]),
+            ..Default::default()
+        };
+        assert!(parse_dmr_provider_opts("vllm", Some(&cfg)).is_err());
+    }
+
+    /// Port of `TestConfigureRequestTopLevelFieldsEndToEnd`
+    /// (client_test.go): parse → backend config → request → JSON keeps the
+    /// top-level keep_alive/mode/raw-runtime-flags fields.
+    #[test]
+    fn configure_request_top_level_fields_end_to_end() {
+        let cfg = ModelConfig {
+            provider_opts: opts(&[
+                ("keep_alive", json!("-1")),
+                ("mode", json!("completion")),
+                ("raw_runtime_flags", json!("--threads 8 --ctx 4096")),
+            ]),
+            ..Default::default()
+        };
+
+        let res = parse_dmr_provider_opts("llama.cpp", Some(&cfg)).unwrap();
+        let backend = build_configure_backend_config(
+            res.context_size,
+            &res.runtime_flags,
+            res.spec_opts.as_ref(),
+            res.llama_cpp.as_ref(),
+            res.vllm.as_ref(),
+            res.keep_alive.as_deref(),
+        );
+        let req = build_configure_request("ai/qwen3", &backend, res.mode.as_deref(), &res.raw_runtime_flags);
+
+        let parsed = serde_json::to_value(&req).unwrap();
+        assert_eq!(parsed["model"], json!("ai/qwen3"));
+        assert_eq!(parsed["keep_alive"], json!("-1"));
+        assert_eq!(parsed["mode"], json!("completion"));
+        assert_eq!(parsed["raw-runtime-flags"], json!("--threads 8 --ctx 4096"));
     }
 }
