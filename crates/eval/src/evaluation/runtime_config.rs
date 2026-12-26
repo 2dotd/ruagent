@@ -41,6 +41,9 @@ pub struct FileSource {
 }
 
 impl FileSource {
+    // Go `config.NewFileSource` returns the `Source` interface, so `new`
+    // intentionally hands back `Arc<dyn AgentSource>` rather than `Self`.
+    #[allow(clippy::new_ret_no_self)]
     pub fn new(path: impl Into<String>) -> Arc<dyn AgentSource> {
         Arc::new(Self { path: path.into() })
     }

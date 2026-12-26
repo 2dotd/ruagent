@@ -74,7 +74,7 @@ struct Replay<'a> {
 }
 
 enum Pending {
-    Message(Message),
+    Message(Box<Message>),
     Evaluation(Evaluation),
 }
 
@@ -156,7 +156,7 @@ impl<'a> Replay<'a> {
             match item {
                 Pending::Evaluation(e) => self.sess.add_evaluation(e),
                 Pending::Message(m) => {
-                    self.sess.add_message(m);
+                    self.sess.add_message(*m);
                 }
             }
         }
@@ -168,11 +168,9 @@ impl<'a> Replay<'a> {
             let kind = str_of(event, "type").unwrap_or("");
             let ts = parse_event_timestamp(event);
             match kind {
-                "user_message" => {
-                    if !self.user_message_added {
-                        self.flush();
-                        self.add_next_question(ts);
-                    }
+                "user_message" if !self.user_message_added => {
+                    self.flush();
+                    self.add_next_question(ts);
                 }
                 "agent_choice" | "agent_choice_reasoning" => {
                     if self.has_batch_boundary() {
@@ -191,10 +189,8 @@ impl<'a> Replay<'a> {
                     }
                     self.observe_agent(event, ts);
                 }
-                "partial_tool_call" => {
-                    if self.has_batch_boundary() {
-                        self.flush();
-                    }
+                "partial_tool_call" if self.has_batch_boundary() => {
+                    self.flush();
                 }
                 "tool_call" => {
                     if let Some(tc) = event.get("tool_call").and_then(Value::as_object) {
@@ -217,7 +213,7 @@ impl<'a> Replay<'a> {
                         .and_then(|r| r.get("isError"))
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    self.pending.push(Pending::Message(Message {
+                    self.pending.push(Pending::Message(Box::new(Message {
                         message: ChatMessage {
                             role: MessageRole::Tool,
                             content: str_of(event, "response").unwrap_or("").to_string(),
@@ -227,7 +223,7 @@ impl<'a> Replay<'a> {
                             ..Default::default()
                         },
                         ..Default::default()
-                    }));
+                    })));
                     if let Some(output) = outputs.get(&index) {
                         self.flush();
                         self.sess.add_message(Message {

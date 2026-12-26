@@ -78,7 +78,7 @@ pub(crate) fn compute_repeat_cost(mut runs: Vec<&CaseResult>) -> Option<RepeatCo
     runs.sort_by(|a, b| a.cost.total_cmp(&b.cost).then_with(|| a.title.cmp(&b.title)));
     let mid = runs.len() / 2;
     let mut median = runs[mid].cost;
-    if runs.len() % 2 == 0 {
+    if runs.len().is_multiple_of(2) {
         median = runs[mid - 1].cost / 2.0 + median / 2.0;
     }
     let mut m = RepeatCostMetrics {

@@ -163,14 +163,13 @@ impl ProgressBar {
 
         let term_width = self.terminal_width();
         let bar_width = term_width.saturating_sub(80).clamp(10, 30);
-        let (filled, percent) = if self.total > 0 {
-            (
-                (completed * bar_width / self.total).min(bar_width),
-                completed * 100 / self.total,
-            )
-        } else {
-            (0, 0)
-        };
+        // checked_div: total == 0 yields None, matching the old zero branch.
+        let (filled, percent) = (
+            (completed * bar_width)
+                .checked_div(self.total)
+                .map_or(0, |v| v.min(bar_width)),
+            (completed * 100).checked_div(self.total).unwrap_or(0),
+        );
         let bar = "█".repeat(filled) + &"░".repeat(bar_width - filled);
 
         let mut running_count = 0;
