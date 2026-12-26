@@ -181,6 +181,10 @@ impl Client {
             base_url.clone()
         };
         let http = global.wrap_transport(HttpClient::new());
+        // Go anthropic/client.go:95-99 — direct path only (the gateway is
+        // rejected above), opencode wrapped after the transport wrapper,
+        // same ordering as openai's client.go:159.
+        let http = crate::provider::base::wrap_opencode_session(&cfg, http);
         tracing::debug!(model = %cfg.model, "Anthropic client created successfully");
         Ok(Self {
             cfg: Config::new(cfg, global, env, base_url),

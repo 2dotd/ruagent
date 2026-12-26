@@ -12,6 +12,9 @@ pub mod thinking;
 pub mod vertex;
 pub mod wrap;
 
+#[cfg(test)]
+mod opencode_tests;
+
 pub use client::Client;
 pub use convert::convert_parameters_to_schema;
 
