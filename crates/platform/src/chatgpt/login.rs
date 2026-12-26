@@ -308,6 +308,12 @@ impl LoginSession {
     /// Go `commitCredentials`: persists the exchanged credentials unless a
     /// cancellation, replacement login, or sign-out already won.
     async fn commit_credentials(&self, creds: &Credentials) -> (bool, Option<Error>) {
+        // Go: commit persists "unless a cancellation, replacement login, or
+        // sign-out already won". Bail before entering the test hooks so a
+        // settled session never strands a caller behind a paused hook.
+        if self.is_settled().await {
+            return (false, None);
+        }
         let hook = self
             .on_before_commit
             .lock()
@@ -580,6 +586,11 @@ impl LoginSession {
     async fn handle_connection(&self, mut stream: TcpStream) {
         stream.set_read_timeout(Some(READ_HEADER_TIMEOUT)).ok();
         let Some(request) = read_request_head(&mut stream) else {
+            // Go's net/http always answers a malformed request; a bare
+            // close leaves the client with an unparseable zero-byte EOF
+            // ("no status line") instead of a diagnosable 400.
+            let _ = stream.set_read_timeout(None);
+            write_plain(&mut stream, 400, "bad request\n");
             return;
         };
         let (path, query) = parse_request_target(&request.target);
@@ -1510,20 +1521,30 @@ mod tests {
     /// Go `TestStartLogin_CancelPreservesExistingCredentials/cancel via Close unblocks Wait and keeps credentials`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn start_login_cancel_via_close_unblocks_wait_and_keeps_credentials() {
-        let creds_store = TempCreds::new().await;
+        let creds_store = tokio::time::timeout(Duration::from_secs(5), TempCreds::new())
+            .await
+            .expect("TempCreds did not acquire the crate test lock within 5s");
         let existing = existing_credentials();
-        creds_store.write(&existing).await;
+        tokio::time::timeout(Duration::from_secs(5), creds_store.write(&existing))
+            .await
+            .expect("write credentials within 5s");
 
         let mut stack = SeamStack::default();
         stack.push(seams::set_callback_addr_for_tests("127.0.0.1:0"));
 
         let ctx = Context::background();
-        let session = start_login(&ctx).await.expect("start login");
+        let session = tokio::time::timeout(Duration::from_secs(5), start_login(&ctx))
+            .await
+            .expect("start login within 5s")
+            .expect("start login");
 
         let waiter = Arc::clone(&session);
         let wait_task = tokio::spawn(async move { waiter.wait(&Context::background()).await });
 
-        session.close().await.expect("close ok");
+        tokio::time::timeout(Duration::from_secs(5), session.close())
+            .await
+            .expect("close within 5s")
+            .expect("close ok");
 
         let (result, err) = tokio::time::timeout(Duration::from_secs(5), wait_task)
             .await
@@ -1533,7 +1554,10 @@ mod tests {
         let err = err.expect("cancelled error");
         assert!(is_cancelled(&err), "got: {err}");
 
-        let creds = store::load().await.expect("load");
+        let creds = tokio::time::timeout(Duration::from_secs(5), store::load())
+            .await
+            .expect("store load within 5s")
+            .expect("load");
         assert_eq!(creds.access_token, existing.access_token);
         assert_eq!(creds.account_id, existing.account_id);
     }
@@ -1546,6 +1570,9 @@ mod tests {
         creds_store.write(&existing).await;
 
         let gate = Arc::new(Gate::new());
+        // Panic-safe: unblock the issuer handler if the test unwinds before
+        // the explicit release (Go's t.Cleanup(unblock)).
+        let _gate_guard = GateGuard(Arc::clone(&gate));
         let issuer_gate = Arc::clone(&gate);
         let issuer = IssuerServer::start(Arc::new(move |_request, stream| {
             issuer_gate.entered();
@@ -1811,6 +1838,9 @@ mod tests {
             .await;
 
         let gate = Arc::new(Gate::new());
+        // Panic-safe: unblock the issuer handler if the test unwinds before
+        // the explicit release (Go's t.Cleanup(unblock)).
+        let _gate_guard = GateGuard(Arc::clone(&gate));
         let refresh_gate = Arc::clone(&gate);
         let issuer = IssuerServer::start(Arc::new(move |_request, stream| {
             refresh_gate.entered();
@@ -1893,6 +1923,9 @@ mod tests {
             .await;
 
         let refresh_gate = Arc::new(Gate::new());
+        // Panic-safe: unblock the issuer handler if the test unwinds before
+        // the explicit release (Go's t.Cleanup(unblock)).
+        let _gate_guard = GateGuard(Arc::clone(&refresh_gate));
         let (exchanged_tx, exchanged_rx) = std::sync::mpsc::channel::<()>();
         let new_access = make_jwt(&chatgpt_claims("acc_cancelled_login", "pro"));
         let handler_refresh_gate = Arc::clone(&refresh_gate);
@@ -2010,6 +2043,9 @@ mod tests {
             .expect("start login");
 
         let gate = Arc::new(Gate::new());
+        // Panic-safe: an unwinding test must not leave the callback thread
+        // blocked in the hook (it would hold the session and the port).
+        let _guard = HookGuard::new(Arc::clone(&gate), Arc::clone(&session));
         let hook_gate = Arc::clone(&gate);
         *session
             .on_before_commit
@@ -2033,7 +2069,14 @@ mod tests {
         // blocking behind the 5s grace period, and must interrupt Shutdown.
         tokio::time::sleep(Duration::from_millis(100)).await;
         let start = Instant::now();
-        let (result, cancel_err) = session.cancel().await;
+        let (result, cancel_err) =
+            match tokio::time::timeout(Duration::from_secs(2), session.cancel()).await {
+                Ok(res) => res,
+                Err(_) => {
+                    gate.release();
+                    panic!("Cancel blocked behind graceful shutdown");
+                }
+            };
         assert!(result.is_none());
         let cancel_err = cancel_err.expect("cancel error");
         assert!(is_cancelled(&cancel_err), "got: {cancel_err}");
@@ -2049,7 +2092,9 @@ mod tests {
         assert!(close_result.is_ok(), "close: {close_result:?}");
 
         gate.release();
-        let _ = join_callback(cb).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), join_callback(cb))
+            .await
+            .expect("callback within 5s");
     }
 
     /// Go `TestStartLogin_OverlappingCallbacksSettleAtomically/failure settled first prevents concurrent callback from saving`.
@@ -2075,6 +2120,9 @@ mod tests {
             .expect("start login");
 
         let gate = Arc::new(Gate::new());
+        // Panic-safe: an unwinding test must not leave the callback thread
+        // blocked in the hook while it holds STORE_MU + the store file lock.
+        let _guard = HookGuard::new(Arc::clone(&gate), Arc::clone(&session));
         let hook_gate = Arc::clone(&gate);
         *session
             .on_before_commit
@@ -2104,7 +2152,9 @@ mod tests {
             v.insert("error_description".to_string(), "denied".to_string());
         });
         let cb1 = trigger_callback(&session.auth_url, Some(error_mutate));
-        let _ = join_callback(cb1).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), join_callback(cb1))
+            .await
+            .expect("callback 1 within 5s");
 
         assert!(
             wait_settled(&session, Duration::from_secs(5)).await,
@@ -2114,7 +2164,10 @@ mod tests {
         // Release callback 2 into commit_credentials: the settled failure
         // must block persistence atomically.
         gate.release();
-        let (status, body) = join_callback(cb2).await.expect("callback 2 response");
+        let (status, body) = tokio::time::timeout(Duration::from_secs(5), join_callback(cb2))
+            .await
+            .expect("callback 2 within 5s")
+            .expect("callback 2 response");
         assert_eq!(
             status, 400,
             "callback 2 must be rejected at commit_credentials, not during code exchange"
@@ -2132,17 +2185,24 @@ mod tests {
 
         // Because settle_error settled atomically under the mutex, existing
         // credentials were NOT overwritten.
-        let creds = store::load().await.expect("load");
+        let creds = tokio::time::timeout(Duration::from_secs(5), store::load())
+            .await
+            .expect("store load within 5s")
+            .expect("load");
         assert_eq!(creds.access_token, "existing-access");
         assert_eq!(creds.email, "existing@example.com");
 
-        let _ = session.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), session.close())
+            .await
+            .expect("close within 5s");
     }
 
     /// Go `TestStartLogin_OverlappingCallbacksSettleAtomically/commit winning before error Wait returns committed result`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn overlapping_callbacks_commit_winning_returns_committed_result() {
-        let _creds = TempCreds::new().await;
+        let _creds = tokio::time::timeout(Duration::from_secs(5), TempCreds::new())
+            .await
+            .expect("TempCreds did not acquire the crate test lock within 5s");
         let mut stack = SeamStack::default();
 
         let mut id_claims = chatgpt_claims("acc_winner", "pro");
@@ -2154,14 +2214,19 @@ mod tests {
         stack.push(seams::set_auth_base_url_for_tests(&issuer.uri()));
         stack.push(seams::set_callback_addr_for_tests("127.0.0.1:0"));
 
-        let session = start_login(&Context::background())
-            .await
-            .expect("start login");
+        let session =
+            tokio::time::timeout(Duration::from_secs(5), start_login(&Context::background()))
+                .await
+                .expect("start login within 5s")
+                .expect("start login");
 
         // Callback 1 succeeds and commits while Wait is not yet reading; a
         // later error callback must not overwrite the committed outcome.
         let cb1 = trigger_callback(&session.auth_url, None);
-        join_callback(cb1).await.expect("callback 1");
+        tokio::time::timeout(Duration::from_secs(5), join_callback(cb1))
+            .await
+            .expect("callback 1 within 5s")
+            .expect("callback 1");
 
         let error_mutate: QueryMutator =
             Arc::new(|v| {
@@ -2169,21 +2234,106 @@ mod tests {
                 v.insert("error".to_string(), "access_denied".to_string());
             });
         let cb2 = trigger_callback(&session.auth_url, Some(error_mutate));
-        join_callback(cb2).await.expect("callback 2");
+        let cb2_result = tokio::time::timeout(Duration::from_secs(5), join_callback(cb2))
+            .await
+            .expect("callback 2 within 5s");
+        // Go does not inspect this response, only that the callback
+        // completes; the server now answers a malformed request with a 400
+        // instead of a bare close, so a hang here names the real cause
+        // (previously an opaque zero-byte "no status line" EOF).
+        let (_status, _body) = cb2_result.expect("callback 2 response");
 
-        let (result, err) = session.wait(&Context::background()).await;
+        let (result, err) =
+            tokio::time::timeout(Duration::from_secs(5), session.wait(&Context::background()))
+                .await
+                .expect("wait within 5s");
         assert!(err.is_none(), "wait error: {err:?}");
         let result = result.expect("committed result");
         assert_eq!(result.email, "winner@example.com");
 
-        let _ = session.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), session.close())
+            .await
+            .expect("close within 5s");
     }
 
     /// Go `assertRebindable`: the listener must be released and rebindable.
+    ///
+    /// Bounded retry: a concurrent test's ephemeral bind can transiently take
+    /// the port (a LISTEN socket blocks bind even with SO_REUSEADDR), so a
+    /// single attempt flakes. Retrying for up to 2s absorbs that window
+    /// without hiding a real leak — a port held longer still fails, with the
+    /// last error and the suspicion named.
     fn assert_rebindable(addr: &str) {
-        let listener = std::net::TcpListener::bind(addr)
-            .unwrap_or_else(|e| panic!("listener on {addr} must be released and rebindable: {e}"));
-        drop(listener);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let last_err = loop {
+            match std::net::TcpListener::bind(addr) {
+                Ok(listener) => {
+                    drop(listener);
+                    return;
+                }
+                Err(e) => {
+                    if Instant::now() >= deadline {
+                        break e;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        };
+        panic!(
+            "listener on {addr} must be released and rebindable: {last_err:?} \
+             (still bound after 2s of retries — a leaked listener or a \
+             concurrent test holding the port)"
+        );
+    }
+
+    /// Unblocks a [`Gate`] when the test unwinds (Go's `t.Cleanup(unblock)`):
+    /// an orphaned handler thread blocked in [`Gate::wait_release_blocking`]
+    /// would otherwise hold its locks (STORE_MU, the store file lock, a
+    /// callback port) forever and hang every test queued behind it.
+    struct GateGuard(Arc<Gate>);
+
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            // Each blocked hook entry consumes one release message; a few
+            // extra cover overlapping callbacks (buffered, harmless).
+            for _ in 0..4 {
+                self.0.release();
+            }
+        }
+    }
+
+    /// [`GateGuard`] plus session teardown for tests that install a blocking
+    /// hook on a live session: on unwind it releases the gate, drops the
+    /// hooks so no late callback re-enters a now-unblocked hook, and releases
+    /// the listener port synchronously. Declared before the hook install so
+    /// it exists even if the install or a later assert panics.
+    struct HookGuard {
+        gate: Arc<Gate>,
+        session: Arc<LoginSession>,
+    }
+
+    impl HookGuard {
+        fn new(gate: Arc<Gate>, session: Arc<LoginSession>) -> Self {
+            Self { gate, session }
+        }
+    }
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            for _ in 0..4 {
+                self.gate.release();
+            }
+            // Synchronous: cancel contexts, stop the accept loop, release
+            // the port. Idempotent via the session's close_once.
+            self.session.close_listener_now();
+            for hook in [
+                &self.session.on_before_commit,
+                &self.session.on_before_revalidate,
+                &self.session.on_after_commit,
+            ] {
+                *hook.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
     }
 
     /// Go `TestStartLogin_ListenerFreedImmediatelyOnCancelCloseErrorSuccess/cancel`.
@@ -2296,6 +2446,9 @@ mod tests {
         // handler + RegisterOnShutdown; the on_after_commit hook runs inside
         // the connection handler before the response is written.
         let response_gate = Arc::new(Gate::new());
+        // Panic-safe: an unwinding test must not leave the winning handler
+        // blocked in the hook (it would hold the session and the port).
+        let _guard = HookGuard::new(Arc::clone(&response_gate), Arc::clone(&session));
         let hook_gate = Arc::clone(&response_gate);
         *session.on_after_commit.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Arc::new(move || {
@@ -2363,7 +2516,10 @@ mod tests {
         // The graceful shutdown proceeded past listener close and was still
         // awaiting the in-flight 200 OK handler rather than aborting it.
         response_gate.release();
-        let (status, body) = join_callback(cb).await.expect("callback response");
+        let (status, body) = tokio::time::timeout(Duration::from_secs(5), join_callback(cb))
+            .await
+            .expect("callback within 5s")
+            .expect("callback response");
         assert_eq!(status, 200, "body: {body}");
         assert!(body.contains("Signed in to ChatGPT"), "body: {body}");
 
@@ -2388,6 +2544,9 @@ mod tests {
         let id_token = make_jwt(&id_claims);
 
         let slow_gate = Arc::new(Gate::new());
+        // Panic-safe: unblock the issuer handler if the test unwinds before
+        // the explicit release (Go's t.Cleanup(unblock)).
+        let _gate_guard = GateGuard(Arc::clone(&slow_gate));
         let (slow_cancelled_tx, slow_cancelled_rx) = std::sync::mpsc::channel::<()>();
         let handler_gate = Arc::clone(&slow_gate);
         let handler_cancelled_tx = slow_cancelled_tx.clone();
@@ -2606,35 +2765,53 @@ mod tests {
     /// Go `TestStartLogin_CrossProcessCASPreventsResurrectionAndClobber/rejects stale callback when credentials appeared and were removed`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cas_rejects_stale_callback_when_credentials_appeared_and_were_removed() {
-        let _creds = TempCreds::new().await;
+        let _creds = tokio::time::timeout(Duration::from_secs(5), TempCreds::new())
+            .await
+            .expect("TempCreds did not acquire the crate test lock within 5s");
         let issuer = FakeIssuer::start(&make_jwt(&chatgpt_claims("acc_A", "pro")), "");
         let mut stack = SeamStack::default();
         stack.push(seams::set_auth_base_url_for_tests(&issuer.uri()));
         stack.push(seams::set_callback_addr_for_tests("127.0.0.1:0"));
 
-        let session = start_login(&Context::background())
+        let session = tokio::time::timeout(Duration::from_secs(5), start_login(&Context::background()))
             .await
+            .expect("start login within 5s")
             .expect("start login");
 
-        save_with_file_lock_for_tests(&Credentials {
-            access_token: "another-login".into(),
-            login_id: "another-generation".into(),
-            ..Default::default()
-        })
-        .await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            save_with_file_lock_for_tests(&Credentials {
+                access_token: "another-login".into(),
+                login_id: "another-generation".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("save with file lock within 5s");
         let rm_ctx = Context::background();
-        let removed = store::remove_credentials_file(Some(&rm_ctx), None)
-            .await
-            .expect("remove credentials");
+        let removed = tokio::time::timeout(
+            Duration::from_secs(5),
+            store::remove_credentials_file(Some(&rm_ctx), None),
+        )
+        .await
+        .expect("remove credentials within 5s")
+        .expect("remove credentials");
         assert!(removed);
 
         let cb = trigger_callback(&session.auth_url, None);
-        let _ = join_callback(cb).await;
-        let (_, wait_err) = session.wait(&Context::background()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), join_callback(cb))
+            .await
+            .expect("callback within 5s");
+        let (_, wait_err) =
+            tokio::time::timeout(Duration::from_secs(5), session.wait(&Context::background()))
+                .await
+                .expect("wait within 5s");
         let wait_err = wait_err.expect("wait error");
         assert!(is_credentials_changed(&wait_err), "got: {wait_err}");
         assert!(!store::has_credentials_file());
-        let _ = session.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), session.close())
+            .await
+            .expect("close within 5s");
     }
 
     /// Go `TestStartLogin_CrossProcessCASPreventsResurrectionAndClobber/does not clobber newer login committed by another process`.
@@ -2690,17 +2867,22 @@ mod tests {
             ("new login ID", "login-gen-1", "login-gen-2"),
             ("changed legacy credentials", "", ""),
         ] {
-            let creds_store = TempCreds::new().await;
-            creds_store
-                .write(&Credentials {
+            let creds_store = tokio::time::timeout(Duration::from_secs(5), TempCreds::new())
+                .await
+                .expect("TempCreds did not acquire the crate test lock within 5s");
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                creds_store.write(&Credentials {
                     access_token: "access-A-gen1".into(),
                     login_id: initial_id.into(),
                     account_id: "acc_A".into(),
                     email: "alice@example.com".into(),
                     expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
                     ..Default::default()
-                })
-                .await;
+                }),
+            )
+            .await
+            .expect("write credentials within 5s");
 
             let mut id_claims = chatgpt_claims("acc_A", "plus");
             id_claims["email"] = json!("alice@example.com");
@@ -2712,36 +2894,52 @@ mod tests {
             stack.push(seams::set_auth_base_url_for_tests(&issuer.uri()));
             stack.push(seams::set_callback_addr_for_tests("127.0.0.1:0"));
 
-            let session = start_login(&Context::background())
-                .await
-                .expect("start login");
+            let session =
+                tokio::time::timeout(Duration::from_secs(5), start_login(&Context::background()))
+                    .await
+                    .expect("start login within 5s")
+                    .expect("start login");
 
             // Another sign-in to the same account completes before this callback.
-            save_with_file_lock_for_tests(&Credentials {
-                access_token: "access-A-newer-signin".into(),
-                login_id: replacement_id.into(),
-                account_id: "acc_A".into(),
-                email: "alice@example.com".into(),
-                expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
-                ..Default::default()
-            })
-            .await;
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                save_with_file_lock_for_tests(&Credentials {
+                    access_token: "access-A-newer-signin".into(),
+                    login_id: replacement_id.into(),
+                    account_id: "acc_A".into(),
+                    email: "alice@example.com".into(),
+                    expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("save with file lock within 5s");
 
             let cb = trigger_callback(&session.auth_url, None);
-            let _ = join_callback(cb).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), join_callback(cb))
+                .await
+                .expect("callback within 5s");
 
-            let (_, wait_err) = session.wait(&Context::background()).await;
+            let (_, wait_err) =
+                tokio::time::timeout(Duration::from_secs(5), session.wait(&Context::background()))
+                    .await
+                    .expect("wait within 5s");
             let wait_err = wait_err.expect("wait error");
             assert!(is_credentials_changed(&wait_err), "{name}: got {wait_err}");
 
-            let stored = store::load().await.expect("load");
+            let stored = tokio::time::timeout(Duration::from_secs(5), store::load())
+                .await
+                .expect("store load within 5s")
+                .expect("load");
             assert_eq!(
                 stored.access_token, "access-A-newer-signin",
                 "{name}: stale callback must not overwrite newer same-account sign-in"
             );
             assert_eq!(stored.login_id, replacement_id, "{name}");
 
-            let _ = session.close().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), session.close())
+                .await
+                .expect("close within 5s");
             drop(stack);
             drop(creds_store);
         }
@@ -2824,6 +3022,9 @@ mod tests {
         let addr = session.listener_addr().expect("listener addr");
 
         let gate = Arc::new(Gate::new());
+        // Panic-safe: an unwinding test must not leave the callback thread
+        // blocked in the hook while it holds STORE_MU + the store file lock.
+        let _guard = HookGuard::new(Arc::clone(&gate), Arc::clone(&session));
         let hook_gate = Arc::clone(&gate);
         *session
             .on_before_revalidate
@@ -2848,7 +3049,7 @@ mod tests {
             Ok(res) => res.expect("cancel task panicked"),
             Err(_) => {
                 gate.release();
-                let _ = join_callback(cb).await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), join_callback(cb)).await;
                 panic!("Cancel blocked while commitCredentials revalidated on disk");
             }
         };
@@ -2866,15 +3067,22 @@ mod tests {
         // Unblocking revalidation must not save credentials after
         // cancellation.
         gate.release();
-        let (status, body) = join_callback(cb).await.expect("callback response");
+        let (status, body) = tokio::time::timeout(Duration::from_secs(5), join_callback(cb))
+            .await
+            .expect("callback within 5s")
+            .expect("callback response");
         assert_eq!(status, 400, "body: {body}");
         assert!(body.contains("Sign-in cancelled"), "body: {body}");
 
         assert!(
-            !store::logged_in().await,
+            !tokio::time::timeout(Duration::from_secs(5), store::logged_in())
+                .await
+                .expect("logged_in within 5s"),
             "cancelled login must not persist credentials after stalled revalidation resumes"
         );
-        let _ = session.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), session.close())
+            .await
+            .expect("close within 5s");
     }
 
     /// Go `TestOnceCloseListener_ConcurrentCloseWaitsForUnderlyingClose`
@@ -2884,7 +3092,19 @@ mod tests {
         // Subtest: "waits for underlying close to finish and releases port once".
         {
             let state = GatedState::new(None);
-            let raw = std::net::TcpListener::bind("127.0.0.1:0").expect("bind raw");
+            // This test binds raw listeners outside the session seams; take
+            // the crate test lock only around the bind so a concurrent
+            // test's ephemeral bind cannot transiently take the port.
+            // Release it before the gated-close waits below: the
+            // choreography can take seconds while every other path budgets
+            // ~5s for `crate::test_lock` (TempCreds), so holding the lock
+            // across the waits starves them — the lock-order cascade hang.
+            // `assert_rebindable`'s bounded retry absorbs any residual
+            // port steal after release.
+            let raw = {
+                let _bind_lock = crate::test_lock::lock().await;
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind raw")
+            };
             let addr = raw.local_addr().expect("raw addr").to_string();
             let gated = GatedListener::new(
                 Arc::new(super::ProductionListener::new(raw)),
@@ -2934,7 +3154,12 @@ mod tests {
         {
             let want = "underlying close failed";
             let state = GatedState::new(Some(std::io::Error::other(want)));
-            let raw = std::net::TcpListener::bind("127.0.0.1:0").expect("bind raw");
+            // Same lock scoping as the first subtest: lock only for the raw
+            // bind, released before the gated-close waits.
+            let raw = {
+                let _bind_lock = crate::test_lock::lock().await;
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind raw")
+            };
             let gated = GatedListener::new(
                 Arc::new(super::ProductionListener::new(raw)),
                 Arc::clone(&state),
@@ -3045,6 +3270,9 @@ mod tests {
 
         let (gen_tx, gen_rx) = std::sync::mpsc::channel::<()>();
         let logout_gate = Arc::new(Gate::new());
+        // Panic-safe: unblock the logout hook if the test unwinds before the
+        // explicit release — an orphaned logout would hold the file lock.
+        let _gate_guard = GateGuard(Arc::clone(&logout_gate));
         let hook_gate = Arc::clone(&logout_gate);
         stack.push(seams::set_on_before_remove_credentials(Arc::new(move || {
             let _ = gen_tx.send(());
@@ -3079,15 +3307,22 @@ mod tests {
         // rolled back, and the file lock is released for the login.
         logout_ctx.cancel.cancel();
         logout_gate.release();
-        let logout_err = logout_task
+        let logout_err = tokio::time::timeout(Duration::from_secs(5), logout_task)
             .await
+            .expect("logout task within 5s")
             .expect("logout task")
             .expect_err("logout must fail with cancellation");
         assert!(is_cancelled(&logout_err), "got: {logout_err}");
 
-        let session = login_task.await.expect("join").expect("start login");
+        let session = tokio::time::timeout(Duration::from_secs(5), login_task)
+            .await
+            .expect("login task within 5s")
+            .expect("join")
+            .expect("start login");
         assert_eq!(session.logout_generation, "prior-generation");
         assert_eq!(session.initial_fp.login_id, "existing");
-        let _ = session.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), session.close())
+            .await
+            .expect("close within 5s");
     }
 }
