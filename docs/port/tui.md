@@ -13,7 +13,8 @@ bubbles imports), with full test suites ported 1:1 from the Go tests.
 Third round (in progress): the `ui/` sub-packages `leantui` needs, in
 priority order — `types`/`streamcontent` (done), `toolcommon` (done) +
 `tool` + `defaults`, `completion`/`elicitform`, `animation`/`spinner`
-(done), `ansi` helpers, `messages`/`banner`/`service` (done)/`image`.
+(done), `ansi` helpers, `messages` (Attachment landed — Step 2, `qw-a2`; rest of
+the package with `glm-c1`)/`banner`/`service` (done)/`image`.
 
 `components/spinner` — a hard prerequisite of `toolcommon`'s
 `base.go`/`common.go` (`leantui/ui` consumes `ParseArgs`, `RenderTool`,
@@ -58,6 +59,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/service` | `tui::service` (`sessionstate.rs` = `SessionState`/`SessionStateReader`/`PauseState`/`SessionTitleEvent`, `staticsessionstate.rs`, `embeddedsessionstate.rs`; `supervisor`/`tabstate`/`tuistate` land with later waves) |
 | `pkg/tui/streamcontent` | `tui::streamcontent` (`Identity`/`Tracker`/`Streams`) |
 | `pkg/tui/image` (partial) | `tui::image` (`Inline` + `RenderMarkers`/`cellSize`/`rowsFor`/FNV marker registry/`SetRenderingEnabled`; PNG loading and the terminal writer land with the image wave) |
+| `pkg/tui/messages` | `tui::messages` (`mod.rs` = re-export seam; `session.rs` = `Attachment` from `session.go:10-29` — Step 2 in `qw-a2`; the rest of the Go package (`SendMsg`, session-lifecycle messages, `edit.go`, `input.go`, …) is owned by `glm-c1` per app.md PENDING #6) |
 | `pkg/tui/components/tool` (increment 2, in progress) | `tui::components::tool` (`mod.rs` = `factory.go`, `api.rs` = `api/apitool.go`, `defaulttool.rs` = `defaulttool/render.go`, `inline_images.rs` = `inline_images.go`; batch A landed: `handoff.rs`, `codemode.rs`, `readfile.rs`, `writefile.rs`, `directorytree.rs`, `listdirectory.rs`; batch B landed: `searchfilescontent.rs`, `plantool.rs`, `transfertask.rs`, `readmultiplefiles.rs`, `todotool.rs` (component.go only — sidebar defers to the chat wave); remaining: shell, editfile + the `defaults` bundle) |
 | `github.com/docker/go-units` (`HumanSize`) | `tui::human_size` (decimal base-1000 sizes; every consumer — tool/api, dialog/file_picker, editor — lives in `crates/tui`) |
 
@@ -730,6 +732,14 @@ tests (its `extract_args`/`format_files_list` helpers are `pub(super)`);
 | TestTransferTaskCard_StatusIcon (4 subtests) | transfertask::test_transfer_task_card_status_icon | P (Go's nil session state → `StaticSessionState::default()`, Deviation 43) |
 | TestTransferTaskFallsBackToToolHeaderWhenArgumentsCannotParse | transfertask::test_transfer_task_falls_back_to_tool_header_when_arguments_cannot_parse | P |
 | TestTransferTaskCard_IconWidthIsStable | transfertask::test_transfer_task_card_icon_width_is_stable | P |
+
+### messages (`src/messages/session.rs`, 2 tests)
+
+Attachment Step-2 edge tests — Go has **no** Attachment tests in
+`pkg/tui/messages` (grep-verified); literals mirror the shapes from
+`pkg/tui/targeted_editor_routing_test.go:66-72` (editor tests, not ported
+here), marked not-Go-ports: `attachment_default_is_empty`,
+`attachment_shapes_stay_distinguishable`.
 
 ## Deferred (next round / later waves)
 

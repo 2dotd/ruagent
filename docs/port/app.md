@@ -73,7 +73,12 @@ Coordinated via herdr-link `mgr-a` (supersedes `hl-f5d0d5f9`). Each blocks the l
    attachment-carrying signatures (`Run`, `SteerMessage`, `QueueSteerMessage*`,
    `QueueFollowUpMessage*`, `build_user_multi_content`, `process_file_attachment`,
    `process_inline_attachment`) and `inject_user_message` are pending; owned by agent
-   `glm-c1` (tui).
+   `glm-c1` (tui). **Update 2026-12-26 (Step 2, `qw-a2`)**: `Attachment` landed as
+   `tui::messages::Attachment` (`crates/tui/src/messages/{mod.rs,session.rs}`; Go
+   `pkg/tui/messages/session.go:10-29`; plain derives — Go has no json tags). Go's
+   `pkg/tui/messages` has no Attachment tests (grep-verified); 2 edge tests added
+   (not Go ports). `SendMsg`/`StartupPromptsMsg`/the rest of the package and the
+   consumer signatures above remain with `glm-c1`.
 7. **`cli.PrepareSessionUserMessage` / `ResolveSessionCommand`** absent →
    `send_first_message`, `resolve_input*`, `resolve_command`, `lookup_command` pending;
    owned by the cli agent.
@@ -320,7 +325,7 @@ Status reflects the tree as of 2026-12-25: module-internal unit tests exist inli
 | `app_test.go` | `src/tests/run.rs` (run slice) + `src/tests/app.rs` (rest) | **run/forward slice ported (9 tests)** — `TestApp_Run_HoldsStreamGuardForStreamDuration`, `TestApp_AcquireStreamGuard_NoopWhenUnset`, `TestApp_Retry_SuppressesReEmittedUserMessage`, `TestForwardRunStreamEvents_SynthesizesRootStreamStopped` (5 subtests × 3 entry points), `TestElicitationDeliveryAcrossEntryPoints` unmirrored case (3 entry points; mirrored case PENDING #2). **Slice-3b (5 tests, `tests/app.rs`)**: `TestApp_Start_ForwardsBackgroundEvents`, `TestApp_Start_ForwardsElicitationRequests`, `TestApp_SendEvent_DeliversElicitationWithoutDedupe`, `TestApp_ResumeElicitation_ForwardsID`. **NewSession/snapshots slice (8 tests, `tests/app.rs`)**: `TestApp_NewSession_PreservesSafetyPolicy` (strict+balanced subtests), `TestApp_NewSession_PreservesPriorSafetyPolicy`, `TestApp_UndoLastSnapshot`, `TestApp_UndoLastSnapshot_NoSnapshot`, `TestApp_UndoLastSnapshot_NoController`, `TestApp_SnapshotsEnabled_DoesNotRequireSession` + edge case `new_session_reemits_startup_info` (mock counter; not a Go test). `TestApp_NewSession_WithNilSession` skipped (non-nullable session field, DEVIATIONS). **Model-state slice (2026-12-26)**: `app_working_dir_test.go`'s `TestApp_NewSession_PreservesSessionOptions` (AllowedDirectories assertion skipped — PENDING #11). **Agent-surfaces slice (2026-12-26)**: `TestApp_UpdateSessionTitle` (app_test.go:516) **1/3 subtests** — "updates title in session" ported with edge additions (event carries session ID + bumped version + manual source); "returns error when no session" skipped (non-nullable session field, DEVIATIONS); "supersedes in-flight auto title generation" blocked (`startTitleJob`, PENDING #3). **test(app) follow-up (2026-12-26)**: `TestApp_WithRecallFlagsUserMessages` (app_test.go:793) ported PARTIALLY — the queue-entry recall assertions (steer `true` / follow-up `false` via `runtime::message_queue::with_recall`, unblocked by `7321d3e`) land 1:1; the Run part's `msgs[0].Message.Recall` assertion is blocked (PENDING #9 — `chat.Message` has no `recall` field), so the Run call + message count are ported without it. Remaining app_test.go cases (permissions-info command surface beyond `permissions_info`, title, elicitation mocks beyond the Start sink) land with their slices |
 | `session_lifecycle_test.go` | `src/tests/app.rs` (scope + guard-drop cases) | **3/4 ported (2026-12-26)** — `TestAppRunKeepsWorkScopedToOriginalSession` (Run + RunWithMessage), `TestAppRunDropsCanceledWorkWaitingForStreamGuard` (Run + RunWithMessage; `signalingLocker` → condvar `SignalingGuard`), `TestAppBackgroundWorkSnapshotsSessionBeforeReplace` — **2/3 entries**: Start + `reEmitStartupInfo` (the `RunSkillFork` entry is blocked, PENDING #2). Remaining: `TestGenerateTitleKeepsOriginalSession` (title flow, PENDING #3) |
 | `app_working_dir_test.go` | `src/tests/app.rs` | **ported (1/1, 2026-12-26)** — `TestApp_NewSession_PreservesSessionOptions` (`AllowedDirectories` assertion skipped, PENDING #11) |
-| `queue_session_test.go` | `src/tests/queue_session.rs` | **1/2 ported (2026-12-26)** — `TestQueueMessageRejectsCancelledSubmission` (steer + follow-up subtests; the nil-attachments path needs no PENDING #6). `TestQueueMessageUsesSessionSnapshot` BLOCKED: needs `messages.Attachment` (PENDING #6) + `Session::attached_files_snapshot` (PENDING #5) |
+| `queue_session_test.go` | `src/tests/queue_session.rs` | **1/2 ported (2026-12-26)** — `TestQueueMessageRejectsCancelledSubmission` (steer + follow-up subtests; the nil-attachments path needs no PENDING #6). `TestQueueMessageUsesSessionSnapshot` still BLOCKED: `messages.Attachment` landed (Step 2 — `tui::messages::Attachment`) but `Session::attached_files_snapshot` (PENDING #5) is still missing |
 | `generated_file_test.go` | — | pending (artifacts, PENDING #2) |
 | `model_state_test.go` | `src/tests/model_state.rs` | **ported (3/3, 2026-12-26)** — `TestAppModelStateSwitching`, `TestAppModelStateRejectedSwitch` (plain + `ErrUnsupported` errors), `TestAppModelStateConcurrentReaders` (persistence + model-picker readers) |
 | `skills_fork_test.go` | — | pending (PENDING #2/#6) |
@@ -485,3 +490,17 @@ Gate green 2026-12-26 (`cargo test --offline -p ruagent-app` + `cargo clippy --o
   touched: worktree-base `ruagent-tui` calls `tools::Tool::display_name` while
   the base `ruagent-core` lacks it — shared-tree `main` has both (the core
   method landed after the worktree base); flagged to `mgr-a`.
+- 2026-12-26: Step 2 (PENDING #6 `Attachment`, `qw-a2` worktree) —
+  `tui::messages::Attachment` landed (`crates/tui/src/messages/{mod.rs,session.rs}`
+  + `pub mod messages;` in `crates/tui/src/lib.rs`), 1:1 with Go
+  `pkg/tui/messages/session.go:10-29` (six fields; plain `Debug, Clone,
+  PartialEq, Eq, Default` — Go carries no json tags). No Go Attachment tests
+  exist in `pkg/tui/messages`; 2 edge tests added (shapes mirror
+  `targeted_editor_routing_test.go:66-72`, marked not-Go-ports). Module
+  standalone-verified (rustc test 2/2, clippy-driver zero warnings) — the
+  crate gate is blocked by the PRE-EXISTING base red above (worktree tui
+  calls `Tool::display_name`, base core lacks it; shared `main` has both).
+  Base-refresh requested from `mgr-a`. Coordinated with `mgr-c`: scope split
+  acknowledged (Attachment = qw-a2; rest of the messages package + consumer
+  signatures = `glm-c1`). Ledgers: app.md PENDING #6/#-test-map updated,
+  tui.md module map + test ledger + third-round note updated.

@@ -15,6 +15,7 @@ pub mod human_size;
 pub mod image;
 pub mod internal;
 pub mod lipgloss;
+pub mod messages;
 pub mod service;
 pub mod streamcontent;
 pub mod styles;
