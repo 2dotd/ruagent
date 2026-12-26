@@ -29,7 +29,8 @@ Size: ~27k Go source lines, ~50k Go test lines (211 test files). Porting happens
 | `provider/providers` (`NewDefaultRegistry`, `DefaultFactories`) | `provider::providers` | 3 | ported for openai/openai_chatcompletions/openai_responses/anthropic/dmr/amazon-bedrock; google added as its client lands |
 | `pkg/chat/provider_message.go` (`VisibleContentHash`, `AttachProviderState`, `ReplayableProviderState`, `HasOwnRawContent`, `ActiveToolLoopStart`) | `provider::provider_state` | 3 | ported here (core is frozen for this agent); see Deviation 20 |
 | `providerutil/prefill.go` (`FinalAssistantPrefill`) | `provider::providerutil::final_assistant_prefill` | 3 | ported |
-| `provider/rulebased` (`matcher.go`, `client.go`) | `provider::rulebased::{matcher,client}` | 4 | ported (qw-b4): BM25 matcher + rule-based router client. Rust-only serving seam: `RoutedStream::serving_model` replaces the Go `contracts.ServingStream` type assertion (core has no stream metadata trait; runtime does not port serving attribution yet — see `runtime/fallback.rs`). Factory wiring landed in qw-b3 (see "router factory wiring" below; `rulebased::Client` gained the `set_provider_rebuilder` override Go gets from its embedded `base.Config`); `clone.go`, `context_window.go` (router-level clamp test rows), `instrument.go` not started |
+| `provider/rulebased` (`matcher.go`, `client.go`) | `provider::rulebased::{matcher,client}` | 4 | ported (qw-b4): BM25 matcher + rule-based router client. Rust-only serving seam: `RoutedStream::serving_model` replaces the Go `contracts.ServingStream` type assertion (core has no stream metadata trait; runtime does not port serving attribution yet — see `runtime/fallback.rs`). Factory wiring landed in qw-b3 (see "router factory wiring" below; `rulebased::Client` gained the `set_provider_rebuilder` override Go gets from its embedded `base.Config`); `context_window.go` (router-level clamp test rows), `instrument.go` not started; `clone.go` ported in round 7 (see row below) |
+| `provider/clone.go` | `provider::clone` | 4 | ported (qw-b4, round 7): `clone` / `clone_with_options` / `clone_provider` / `failed_clone_provider` / `merge_clone_options` + `CloneError`/`ErrNoRebuilder` sentinels. Rust-only deviations: infallible merge (deep `ModelConfig`/`ModelOptions` clone, so no `ErrUncopyableConfig`/`deepcopy` paths), no nil-provider/nil-rebuild guards (`Arc` is never null), `CloneError` boxes its inner error so a failed clone can hand it back repeatedly (see `### clone.go` below) |
 | `pkg/modelsgateway` (`normalize.go`, `discovery.go`) + `provider/base/gateway.go` | `provider::modelsgateway::{normalize,gateway,discovery}` | 4 | ported (qw-b4): normalize (IDs → provider/model refs, catalog filtering), the gateway client wrapper (auth token, auth-retry middleware, X-Cagent-* request layer, base-URL join) and discovery (`/v1/models` listing). `relay/` deferred (see section 5) |
 | `httpclient` (client builder, SSE filter, SSRF guard, desktop transport, egress, session ID) | `ruagent_platform::httpclient::{sse,session}` | 1 | SSE decoder + middleware chain (with `Context`) + SDK-equivalent retry ported; `ContextWithSessionID`/`SessionIDFromContext` added in wave 3; SSRF/egress/desktop deferred |
 | `modelinfo` (name predicates, attachment caps, support resolution) | `ruagent_platform::modelinfo` | 1 | predicates + `ModelCapabilities`/`resolve_caps`/support resolution ported; `is_claude` (nil-store name form) and `supports_deferred_tools` (OpenAI/ChatGPT branch) added in wave 3. Round 2: `claude.rs` adds `LookupClaude5`, `RejectsTokenThinking`, `RejectsSampling`, `SupportsAdaptiveThinking`, `SupportsFullThinkingDisplay`, the Anthropic branch of `SupportsDeferredTools`, `DefaultAnthropicContextLimit`. Round 3 (qw-d2): `thinking_levels.rs` ports `SupportedThinkingLevels`/`ThinkingLevelMap`/`ProviderFamily`/`AnthropicTopEfforts`/`OpenAITopEfforts`/`GeminiTopEfforts` (+ drops-minimal predicates); `mod.rs` adds `GeminiGeneration`, `UsesThinkingLevel`, `HasGoogleQualifier` and fixes `is_date_only` to Go `time.Parse(time.DateOnly)` fidelity (rejects `2026-02-30`, day 0, leap-aware month lengths) |
@@ -101,7 +102,7 @@ In the order of the ru-memory-model brief:
 4. Models gateway (`base/gateway.go`, `pkg/modelsgateway`): **ported** (qw-b4) — `normalize`, the gateway client wrapper (`base/gateway.go`), and `discovery` (`ListModels`); `pkg/modelsgateway/relay` (a `net/http` handler) is **deferred**: it belongs in crates/serve or crates/server once an HTTP server framework and a consumer exist. ChatGPT subscription auth (`pkg/chatgpt`, `chatgpt.go`): pending; typed errors at construction.
 5. OpenCode session and Docker Desktop token: pending.
 
-Also pending: Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), rerank on the OpenAI client (embeddings ported in qw-b2; rerank needs `pkg/rag/prompts/rerank.go`, out of model scope), request/response debug logging with redaction (`attachment.RedactRequest`, `response_logging.go`), other providers (gemini, vertexai, dmr; bedrock fully ported in qw-b3), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), `clone.go` for the rule-based router, and instrument wrapper.
+Also pending: Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), rerank on the OpenAI client (embeddings ported in qw-b2; rerank needs `pkg/rag/prompts/rerank.go`, out of model scope), request/response debug logging with redaction (`attachment.RedactRequest`, `response_logging.go`), other providers (gemini, vertexai, dmr; bedrock fully ported in qw-b3), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), and instrument wrapper. `clone.go` ported in round 7 (qw-b4).
 
 ## 6. Test ledger
 
@@ -150,7 +151,7 @@ Counts (round 2): `cargo test -p ruagent-model` ? 346 passed (anthropic 101, pro
 | catalog/catalog_test.go, catalog/providers_test.go, catalog_test.go, catalog_defaults_test.go, canonical_provider_test.go | provider::catalog::tests::* | ported |
 | providerutil/*_test.go (provider_opts, extra_body) | provider::providerutil::tests::* | ported (prefill/rerank deferred) |
 | provider_defaults_test.go, model_defaults_test.go, resolve_test.go, factory_test.go (non-router rows), factory_env_test.go, custom_provider_test.go | provider::defaults::tests::*, provider::factory::tests::* | ported subset; see file headers for row mapping |
-| router_factory_test.go, router_context_window_test.go (wiring rows), factory_test.go routing rows | provider::factory::tests::* | ported in qw-b3 (see "router factory wiring" below); clone_* tests still wave 4 (clone.go pending), context_window wire-clamp rows adapted, instrument/gateway/message_merge_live pending |
+| router_factory_test.go, router_context_window_test.go (wiring rows), factory_test.go routing rows | provider::factory::tests::* | ported in qw-b3 (see "router factory wiring" below); clone_* tests ported in round 7 (see `### clone.go` below), context_window wire-clamp rows adapted, instrument/gateway/message_merge_live pending |
 
 ### openai (Chat Completions client) ? `openai::client::tests`, `openai::headers::tests`
 | Go | Rust | Status |
@@ -376,7 +377,7 @@ its embedded `base.Config` (contracts.go:61), the Rust client had only the trait
 | router_factory_test.go TestResolveRoutedModel_FactoryErrorPropagated_Inline | factory::tests::resolve_routed_model_factory_error_propagated_inline | ported |
 | router_factory_test.go TestResolveRoutedModel_OptionsForwarded | factory::tests::resolve_routed_model_options_forwarded | ported (captured `ModelOptions.max_tokens() == 2048`) |
 | factory_test.go TestNewWithModels_BypassModelsGatewayRouting (2 subcases) | factory::tests::bypass_models_gateway_routing | ported (both rows in one loop; leaf factory called twice per row — fallback + routed target; gateway `""` when bypass, else the set gateway) |
-| router_context_window_test.go TestRouterContextWindowClampsOnlyFallback (2 subcases: inline/named fallback) | factory::tests::router_context_window_clamps_only_fallback | **adapted, wiring-level**: Go drives the clamped `max_tokens` (window−1024) through a real OpenAI-compatible endpoint and re-runs the 3×3 matrix on `Clone(p)`. Rust asserts the declarations each child is constructed with (fallback 8192/32768, target 16384, same-endpoint None/32768) plus non-mutation of `cfg`/`models`. Skipped: wire-level clamp (openai client behavior, covered by `openai/client/tests.rs`) and the Clone loop (`clone.go` pending) |
+| router_context_window_test.go TestRouterContextWindowClampsOnlyFallback (2 subcases: inline/named fallback) | factory::tests::router_context_window_clamps_only_fallback | **adapted, wiring-level**: Go drives the clamped `max_tokens` (window−1024) through a real OpenAI-compatible endpoint and re-runs the 3×3 matrix on `Clone(p)`. Rust asserts the declarations each child is constructed with (fallback 8192/32768, target 16384, same-endpoint None/32768) plus non-mutation of `cfg`/`models`. Skipped: wire-level clamp (openai client behavior, covered by `openai/client/tests.rs`) and the Clone loop's 3×3 clamp matrix (`clone.go` itself ported in round 7 — see `### clone.go` below; the matrix-on-a-Clone rerun stays wiring-level) |
 | router_context_window_test.go TestRouterFallbackContextWindowDefaults (3 rows) | factory::tests::router_fallback_context_window_defaults | ported (no declaration → inline fallback + provider-def `context_size` 4096; DMR engine override → injected fallback keeps window 8192 + model `context_size` 8192; catalogue display identity → cap check passes against `dmr/catalogue-name` 8192 and the fallback keeps `display_model`). Go `modelsdev.NewDatabaseStore(Database{…})` → Rust in-memory `Store::new().with_model(…)` |
 | — (extra wiring test, no Go counterpart) | factory::tests::router_rebuild_uses_models_snapshot | new: router rebuilds through the captured models snapshot; caller-state added after construction never leaks into the rebuilder |
 
@@ -694,6 +695,55 @@ Deviations (increment 2):
 - `Client::bare` is `#[cfg(test)] pub(crate)` (test-only, mirrors Go tests
   constructing the struct literal directly inside the package).
 
+### clone.go (qw-b4, round 7) — `provider::clone::tests` (9)
+
+`pkg/model/provider/clone.go` (155 lines) → `crates/model/src/provider/clone.rs`;
+`provider/mod.rs` gained `pub mod clone;` plus re-exports
+`clone`/`clone_with_options`/`CloneError`/`ErrNoRebuilder`. Go `fullTestRegistry()` →
+`providers::new_default_registry()`; Go `newCloneTestEnv` → `MapEnvProvider`; the
+`httptest` SSE mock → wiremock (`Mock::given(method("POST"))` + the openai client
+tests' `CHAT_SSE` template); `captureNamedCustomProviderRequestBody`/`drainStream`
+(factory_js_openai_vendor_test.go) → local `mock_server`/`last_body`/`drain` helpers.
+
+| Go | Rust | Status |
+|---|---|---|
+| clone_test.go TestCloneWithOptions_RouterWithModelReferences | clone::tests::clone_with_options_router_with_model_references | ported (router built via `new_with_models` with the models map; clone keeps `max_tokens=4096`; "analyze this" routes to the named `capable` target through wiremock, proving the captured model map survived) |
+| clone_test.go TestCloneWithOptions_DirectProvider | clone::tests::clone_with_options_direct_provider | ported |
+| clone_test.go TestCloneWithOptions_PreservesMaxTokens | clone::tests::clone_with_options_preserves_max_tokens | ported (unrelated `WithGeneratingTitle` clone keeps the configured 8192 cap) |
+| clone_test.go TestCloneWithOptions_PreservesOutputCapabilities | clone::tests::clone_with_options_preserves_output_capabilities | ported (direct `merge_clone_options` call; Go's zero-value `base.Config` → `Config::new` over `ModelConfig::default()` + `OutputCapabilitiesConfig { image: Some(true) }`) |
+| clone_test.go TestCloneWithOptions_OverridesMaxTokens | clone::tests::clone_with_options_overrides_max_tokens | ported |
+| clone_test.go TestCloneWithOptions_PreservesOpenAIVendorBit_NamedCustomProvider | clone::tests::clone_with_options_preserves_openai_vendor_bit_named_custom_provider | ported (named custom `my_openai` provider, gpt-5.6: base + clone keep the vendor bit; wire `reasoning_effort: "none"` asserted on the clone's request) |
+| clone_test.go TestCloneWithOptions_KeepsOpenAIVendorFalse_UnrelatedAlias | clone::tests::clone_with_options_keeps_openai_vendor_false_unrelated_alias | ported (xai alias, gpt-5.6: vendor bit stays false; wire `reasoning_effort: "low"`) |
+| — | clone::tests::rebuild_failure_is_wrapped_in_clone_error | new: rebuild failure wraps into `CloneError` carrying the provider ID; `clone_with_options` then returns a failed-clone provider whose `id()` is the original's and whose stream creation fails with the clone error (Go `clone_checked_test.go` covers the same ground but is out of this slice's file scope) |
+| — | clone::tests::missing_rebuilder_fails_with_no_rebuilder_error | new: missing rebuilder fails with the `ErrNoRebuilder` message; `merge_clone_options` snapshots base model options and leaves `max_tokens` unset when no cap applies |
+
+Deviations (clone.go):
+
+1. **No nil guards**: Go's "cannot clone a nil provider" and "rebuild returned a nil
+   provider" paths have no Rust counterpart — `Arc<dyn ModelProvider>` is never null
+   (same deviation family as factory.rs's nil-Registry note).
+2. **Infallible merge**: Go's `ErrUncopyableConfig` wraps `ModelOptions.Clone()` and
+   `deepcopy.Value` failures; Rust `ModelConfig`/`ModelOptions` clones are deep and
+   infallible, so `merge_clone_options` returns no error and the sentinel is dropped
+   (precedent: factory.rs `copy_routed_models`). `ErrNoRebuilder` and `CloneError`
+   remain.
+3. **Boxed inner error**: `anyhow::Error` is not `Clone`, but Go's
+   `failedCloneProvider` hands the same error back on every call; `CloneError` stores
+   its inner error as `Arc<dyn Error + Send + Sync>` and implements `Clone`/`Display`
+   (`cloning provider {id_string:?}: {err}`, matching Go's `%q` on `ID.String()`) +
+   `Error::source` for downcast recovery of `ErrNoRebuilder`. The inner rebuild error
+   is a `ruagent_core::Error`, so its Display keeps the `provider: ` prefix Go's raw
+   error would not have.
+4. **Async rebuild**: Go's `RebuildProviderFunc` is synchronous; the Rust
+   `RebuildProviderFn` returns a `BoxFuture`, so `clone`/`clone_with_options` are
+   `async`.
+5. **`requested` config on error**: Go returns a zero `base.Config{}` on the
+   merge-error path (unreachable in Rust, deviation 2) and the computed `requested`
+   on the two reachable error paths; the Rust `clone_provider` mirrors that with
+   `(Config, CloneError)` — both reachable paths carry the computed `requested`
+   (`dispatch_config: None`, `rebuild_provider: None`, env/base_url from the source
+   provider's config).
+
 ## 7. Handoff notes
 
 State (round 2): `provider::{oaistream, openai, anthropic, providers}` ported; `anthropic` is registered in `provider::providers::default_factories`. Next in the coordinator's order: (2) rulebased + base/catalog gaps, (3) gemini, (4) vertexai, (5) bedrock, (6) dmr.
@@ -707,6 +757,8 @@ State (round 5, qw-b4): `provider::anthropic::vertex` ported (`vertex.rs`, 10 te
 State (round 6, qw-b4): `provider::vertexai::modelgarden` ported (`mod.rs` + `modelgarden.rs`, 10 tests mirroring `vertexai/modelgarden_test.go`; publisher routing anthropic→vertex / other→OpenAI-compatible client; `provider/mod.rs` gained `pub mod vertexai;`). Google factory publisher routing (`google_factory_test.go`) deferred to a follow-up wiring slice once `factory.rs` is free. `cargo test -p ruagent-model` = 722 passed, clippy clean.
 
 State (round 5, qw-b1): `provider::gemini` slice b LANDED — production wiring (`create_chat_completion_stream` eager dispatch + `api_error` non-2xx classification, Provider/ModelProvider/EmbeddingProvider/BatchEmbeddingProvider impls, `new_client` factory, `providers.rs` `"google"` row + 2 registry tests, `#![allow(dead_code)]` removed) + 12 client-coupled wire tests in `client::wire_tests` (streaming 5 — keepalive carries the x-goog-api-key wire assertion, wrap_transport 4, service_tier wire 1, url_context wire 1, audio 1); `cargo test -p ruagent-model` = 707 passed, clippy `--all-targets -D warnings` clean. Rerank deferred (needs unported `pkg/rag/prompts/rerank.go`; `as_reranking` → None). Vertex AI publisher routing in `providers.rs` (non-google `publisher` → vertexai) waits for the vertexai module. Next: vertexai (`modelgarden.rs` + anthropic-publisher local client), then dmr factory row if pending.
+
+State (round 7, qw-b4): `provider::clone` ported (`clone.rs`, 9 tests mirroring `clone_test.go`'s 7 funcs + 2 new edge cases; `provider/mod.rs` gained `pub mod clone;` + re-exports). `ErrUncopyableConfig`/deepcopy paths dropped (Rust deep clone is infallible), nil guards N/A (`Arc`), `CloneError` boxes its inner error (`Arc<dyn Error>`) so failed clones can repeat it. `cargo test -p ruagent-model` = 771 passed, clippy `--all-targets -D warnings` clean, `rustfmt` clean on the new files. No `Cargo.toml` dependency additions (anyhow/thiserror/wiremock already present).
 
 Reusable pieces for the next providers:
 - HTTP: `ruagent_platform::httpclient::{HttpClient, Middleware, Next, RetryPolicy}`, `oaistream::events_from_response` (bytes ? SSE events). `anthropic::client::Client::{post, send}` show the non-OpenAI pattern: build a `reqwest::Request`, send through `HttpClient::send` with `RetryPolicy::none()` for titles, turn non-2xx into a provider error type.

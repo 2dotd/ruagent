@@ -5,6 +5,7 @@
 pub mod anthropic;
 pub mod base;
 pub mod bedrock;
+pub mod clone;
 pub mod context_window;
 pub mod contracts;
 pub mod defaults;
@@ -24,6 +25,7 @@ pub mod vertexai;
 /// `pkg/model/provider/catalog`, hosted in `ruagent-platform` (modelinfo imports it).
 pub use ruagent_platform::catalog;
 
+pub use clone::{clone, clone_with_options, CloneError, ErrNoRebuilder};
 pub use contracts::{Config, ModelProvider};
 pub use factory::{adapt, Factory, Registry};
 pub use ruagent_core::provider::Provider;
