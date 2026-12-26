@@ -64,6 +64,23 @@ find <its paths> -newermt '-30 minutes' -type f | head    # any file touched in 
 
 No file touched in 30 min, or nothing written since the task started: the member is **stalled**. Look at its pane and restart it on the smallest slice (one leaf file + its Go tests → READY → push). If its session is broken, tell the coordinator.
 
+## 3c. Clean build/test output after every push (disk)
+
+Right after each push (and at every status round), delete stale build output and test junk. This keeps third-party deps and anything built in the last hour, so running builds aren't disturbed:
+
+```sh
+cd <repo root>
+for d in target/debug target-wt/debug; do
+  find $d/deps -maxdepth 1 -name '*ruagent_*' -mmin +60 -exec rm -rf {} +
+  find $d/.fingerprint -maxdepth 1 -name 'ruagent-*' -mmin +60 -exec rm -rf {} +
+done
+rm -rf target/<agent> target-wt/<agent>            # any private target dir of your members
+# temp dirs your members' tests or checks created (e.g. /tmp/agui-check, /tmp/<crate>-*), if older than 60 min
+df -h . | tail -1; du -sh target target-wt
+```
+
+Never delete `target/debug` or `target-wt` themselves, `.wt/*` of active members, tracked files, or anything outside the repo and your own temp dirs. If free disk is below 40 GB or `target/debug` is above 25 GB after cleaning, tell the coordinator.
+
 ## 4. Task fully done → clean up
 
 When a member's whole task is merged and pushed:
