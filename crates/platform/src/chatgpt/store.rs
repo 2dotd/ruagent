@@ -697,4 +697,109 @@ mod tests {
         .unwrap();
         assert_eq!(bare, r#"{"access_token":"t"}"#);
     }
+
+    #[tokio::test]
+    async fn credentials_store_round_trip() {
+        // Go TestCredentialsStoreRoundTrip.
+        use super::super::error::is_not_logged_in;
+        use super::super::test_support::TempCreds;
+
+        let creds_dir = TempCreds::new().await;
+
+        let err = load().await.expect_err("no login yet");
+        assert!(is_not_logged_in(&err));
+        assert!(!logged_in().await);
+
+        let creds = Credentials {
+            access_token: "access".into(),
+            refresh_token: "refresh".into(),
+            account_id: "acc_1".into(),
+            email: "user@example.com".into(),
+            plan: "plus".into(),
+            expires_at: Some(Utc::now() + Duration::hours(1)),
+            ..Default::default()
+        };
+        creds_dir.write(&creds).await;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(&creds_dir.path).expect("stat credentials file");
+            assert_eq!(
+                meta.permissions().mode() & 0o777,
+                0o600,
+                "credentials must be owner-only"
+            );
+        }
+
+        let loaded = load().await.expect("load after save");
+        assert_eq!(loaded.access_token, creds.access_token);
+        assert_eq!(loaded.email, creds.email);
+        assert!(logged_in().await);
+
+        assert!(logout().await.expect("logout"), "logout removes the stored login");
+        assert!(!logged_in().await);
+
+        assert!(
+            !logout().await.expect("second logout"),
+            "second logout finds nothing to remove"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_corrupt_file() {
+        // Go TestLoadCorruptFile.
+        use super::super::test_support::TempCreds;
+
+        let creds_dir = TempCreds::new().await;
+        std::fs::write(&creds_dir.path, b"{not json").expect("write corrupt file");
+
+        let err = load().await.expect_err("corrupt file fails to load");
+        assert!(err.to_string().contains("corrupt"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn credential_storage_unavailable_under_tests_without_override() {
+        // Go TestCredentialStorageUnavailableUnderTestsWithoutOverride: no
+        // path override, so the test binary must never read or write the
+        // developer's real login. Other chatgpt tests install overrides
+        // under the crate-wide lock, so this test must hold it too.
+        use super::super::error::{is_not_logged_in, Error};
+        use super::super::login::start_login;
+
+        let _guard = crate::test_lock::lock().await;
+
+        let err = load().await.expect_err("no storage under tests");
+        assert!(is_not_logged_in(&err));
+        assert!(!logged_in().await);
+
+        assert!(!logout().await.expect("logout without storage"), "nothing to remove");
+
+        let err = save(&Credentials {
+            access_token: "x".into(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("save without storage");
+        assert!(err.is(&Error::CredentialsStorageUnavailable), "{err}");
+
+        let listen_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&listen_called);
+        let restore = seams::set_callback_listener_for_tests(std::sync::Arc::new(
+            move |_ctx, _network, _addr| {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(std::io::Error::other("listener must not be reached"))
+            },
+        ));
+        let err = start_login(&Context::background())
+            .await
+            .err()
+            .expect("start login without storage");
+        restore();
+        assert!(err.is(&Error::CredentialsStorageUnavailable), "{err}");
+        assert!(
+            !listen_called.load(std::sync::atomic::Ordering::SeqCst),
+            "StartLogin must fail upfront when credential storage is unavailable"
+        );
+    }
 }

@@ -273,4 +273,38 @@ mod tests {
         apply_claims(&mut bare);
         assert_eq!(bare.account_id, "kept");
     }
+
+    #[tokio::test]
+    async fn access_token_valid_token_is_returned_without_refresh() {
+        // Go TestAccessToken_ValidTokenIsReturnedWithoutRefresh.
+        use super::super::test_support::TempCreds;
+
+        let creds_dir = TempCreds::new().await;
+        creds_dir
+            .write(&Credentials {
+                access_token: "still-valid".into(),
+                expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
+                ..Default::default()
+            })
+            .await;
+
+        let token = access_token(&Context::background())
+            .await
+            .expect("valid token");
+        assert_eq!(token, "still-valid");
+    }
+
+    #[tokio::test]
+    async fn access_token_not_logged_in() {
+        // Go TestAccessToken_NotLoggedIn.
+        use super::super::error::is_not_logged_in;
+        use super::super::test_support::TempCreds;
+
+        let _creds_dir = TempCreds::new().await;
+
+        let err = access_token(&Context::background())
+            .await
+            .expect_err("no login stored");
+        assert!(is_not_logged_in(&err), "{err}");
+    }
 }
