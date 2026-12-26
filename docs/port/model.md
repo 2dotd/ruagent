@@ -24,8 +24,8 @@ Size: ~27k Go source lines, ~50k Go test lines (211 test files). Porting happens
 | `provider/gemini` | `provider::gemini` | 4–5 | leaf modules + request + stream + embed ported (qw-b1): service_tier, classify, schema, thinking, wrap, diagnostics, image_output_guard, image_output_instruction, input, attachments, request (build_chat_request/new_interaction/generation_config + 15 parity tests), stream (StreamAdapter/Turn/usage tracker, 15 parity tests), embed (config validation + genai v1.81.0 endpoint routing: batchEmbedContents/embedContent/predict, 17 parity + 1 extra tests). client pending. `#![allow(dead_code)]` bridging until client wires the helpers. |
 | `provider/vertexai` | `provider::vertexai` | 4–5 | not started |
 | `provider/dmr` (`dmrmodels`, `schema.go`, `available.go`, `unload.go`, `list.go`, `configure.go`, `context.go`, `embed.go`, `pull.go`, `client.go`) | `provider::dmr::{dmrmodels,schema,available,unload,list,configure,context,embed,pull,client}` | 5 | in progress (qw-b2): `dmrmodels` + `schema` + `available` + `unload` + `list` + `configure` + `context` + `embed` + `pull` + `client` (construction, request shaping, streaming, provider/embedding traits) ported; remaining client-level tests pending, see the dmr section in the test ledger |
-| `provider/bedrock` (`types.go`, `convert.go`, `native_blocks.go`, `eventstream.go`, `attachments.go`) | `provider::bedrock::{types,convert,native_blocks,eventstream,attachments}` | 5 | increment 1 ported (qw-b3): foundation modules + Go test ports; bearer-token-only auth (AWS credential chain unavailable). Pending in the same worktree: `awsconfig.go`, `wrap.go`, `adapter.go`, `client.go`, `providers.rs` factory wiring |
-| `provider/providers` (`NewDefaultRegistry`, `DefaultFactories`) | `provider::providers` | 3 | ported for openai/openai_chatcompletions/openai_responses/anthropic; other factories added as clients land |
+| `provider/bedrock` (`types.go`, `convert.go`, `native_blocks.go`, `eventstream.go`, `attachments.go`) | `provider::bedrock::{types,convert,native_blocks,eventstream,attachments}` | 5 | increment 1 ported (qw-b3): foundation modules + Go test ports; bearer-token-only auth (AWS credential chain unavailable). Increment 2 (same worktree): `awsconfig.rs`, `wrap.rs`, `adapter.rs`, `client.rs` + tests, `providers.rs` factory wiring — see increment 2 ledger below |
+| `provider/providers` (`NewDefaultRegistry`, `DefaultFactories`) | `provider::providers` | 3 | ported for openai/openai_chatcompletions/openai_responses/anthropic/dmr/amazon-bedrock; google added as its client lands |
 | `pkg/chat/provider_message.go` (`VisibleContentHash`, `AttachProviderState`, `ReplayableProviderState`, `HasOwnRawContent`, `ActiveToolLoopStart`) | `provider::provider_state` | 3 | ported here (core is frozen for this agent); see Deviation 20 |
 | `providerutil/prefill.go` (`FinalAssistantPrefill`) | `provider::providerutil::final_assistant_prefill` | 3 | ported |
 | `provider/rulebased` (`matcher.go`, `client.go`) | `provider::rulebased::{matcher,client}` | 4 | ported (qw-b4): BM25 matcher + rule-based router client. Rust-only serving seam: `RoutedStream::serving_model` replaces the Go `contracts.ServingStream` type assertion (core has no stream metadata trait; runtime does not port serving attribution yet — see `runtime/fallback.rs`). Router wiring in `factory.go` still pending (factory returns a typed error for `routing:` today); `clone.go`, `context_window.go`, `instrument.go` not started |
@@ -100,7 +100,7 @@ In the order of the ru-memory-model brief:
 4. Models gateway (`base/gateway.go`, `pkg/modelsgateway`): **ported** (qw-b4) — `normalize`, the gateway client wrapper (`base/gateway.go`), and `discovery` (`ListModels`); `pkg/modelsgateway/relay` (a `net/http` handler) is **deferred**: it belongs in crates/serve or crates/server once an HTTP server framework and a consumer exist. ChatGPT subscription auth (`pkg/chatgpt`, `chatgpt.go`): pending; typed errors at construction.
 5. OpenCode session and Docker Desktop token: pending.
 
-Also pending: Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), embeddings and rerank on the OpenAI client, request/response debug logging with redaction (`attachment.RedactRequest`, `response_logging.go`), other providers (gemini, vertexai, dmr; bedrock foundation ported in qw-b3, client/adapter/wrap/awsconfig pending), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), factory wiring for the rule-based router (module itself ported; the factory returns a typed error for `routing:` today) and instrument wrapper.
+Also pending: Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), embeddings and rerank on the OpenAI client, request/response debug logging with redaction (`attachment.RedactRequest`, `response_logging.go`), other providers (gemini, vertexai, dmr; bedrock fully ported in qw-b3), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), factory wiring for the rule-based router (module itself ported; the factory returns a typed error for `routing:` today) and instrument wrapper.
 
 ## 6. Test ledger
 
@@ -450,11 +450,82 @@ Test-count gate: per Go `_test.go` file, `func Test` + `t.Run` subcase counts vs
 | embed_test.go (17 funcs) | embed::tests — 17 parity fns: create_batch_embedding_wire_shape_and_order, create_batch_embedding_output_dimensionality, create_batch_embedding_invalid_output_dimensionality (4 rows), create_batch_embedding_usage_from_statistics, create_embedding_returns_first_vector, create_batch_embedding_empty_input_skips_request, create_batch_embedding_cardinality_mismatch, create_batch_embedding_empty_vector, create_batch_embedding_inconsistent_dimensions, create_batch_embedding_embedding2_developer_api, create_batch_embedding_vertex_gemini001_uses_batch_embed_contents, create_batch_embedding_vertex_embedding2_sequential_embed_content, create_batch_embedding_429_surfaces_as_status_error, create_batch_embedding_context_cancelled, vertex_embeds_one_content_per_request_table, embed_each_one_vector_per_response, embed_each_rejects_misaligned_responses — plus 1 extra (vertex_predict_route_for_non_gemini_models) | **ported 1:1 (17/17) + 1 extra**. Deviations: (a) Go TestCreateBatchEmbedding_VertexPredict expects `:predict` for vertex gemini-embedding-001, but the pinned genai v1.81.0 (`tIsVertexEmbedContentModel`: id after last "/" contains "gemini"/"maas") routes gemini multi-content to `:batchEmbedContents` — the Go test is stale against its own pin; Rust asserts the actual SDK behavior, and the extra test covers the `:predict` route (non-gemini/maas model). (b) WireShapeAndOrder `gateway=true` row is client-coupled → rides with client.rs. (c) Go `ErrorIs(context.Canceled)` → top-level `Error::Cancelled` (HttpClient::send maps HttpError::Cancelled). (d) Go float32 vectors → Rust f64 keeps full JSON-literal precision (exact equality in tests). (e) Go `failed to create embeddings: %w` → concrete `EmbedFailed` wrapper via `anyhow::Error::new`: bare `from_boxed`/`.context()` hide the pointee from the std `source()` chain (anyhow forwards Display/source but not Any), which would blind the runtime's `find_in_chain::<StatusError>` retry gate; the wrapper keeps every layer downcastable and reproduces the `%w` message. embedEach misalignment / cardinality / dimension errors stay UNPREFIXED (Go parity). (f) Vertex batch bodies carry no per-entry `model` (SDK ToVertex sets none) and use `embedContentConfig`; mldev batch uses bare `outputDimensionality` + per-entry `models/{m}`. (g) maas multi-content pre-request error ("the embedContent API for this model only supports one content at a time") mirrors the SDK check; no Go test covers it. |
 | classify / thinking / input | classify::tests, thinking (leaf), input::tests | **no dedicated Go `_test.go`**; coverage lives in client_test.go (14 funcs) → 13 ported to request::tests (row above) + input.rs keeps its 4 generated-media placeholder tests; TestBuildRerankRequest deferred with Rerank. Post-push leaf additions: classify url_context rejection (1), image_output_guard TestWantsImageOutput (5 rows), input generated-media (4) — ride with this commit. |
 
+### bedrock increment 2 (qw-b3) — client + wiring — `provider::bedrock::client::tests` (64 fns, 37 loop subcases) + `provider::providers::tests` (+1)
+
+Modules landed: `awsconfig.rs`, `wrap.rs`, `adapter.rs`, `client.rs`
+(full port of `client.go`, 599 lines), `mod.rs` `new_client` seam, and
+`providers.rs` wiring (`"amazon-bedrock" ? adapt(bedrock::new_client)`,
+mirrors Go `providers.go` `DefaultFactories`). Wire: POST
+`{endpoint}/model/{modelId}/converse-stream`, headers `Authorization:
+Bearer {token}`, `Content-Type: application/json`, `Accept:
+application/vnd.amazon.eventstream`. Retry: `RetryPolicy::none()` for
+generating titles, default (2 retries) otherwise — same as Go's
+`WithRetryPolicy`.
+
+Test harness (differs from anthropic's wiremock pattern by design): a
+capturing `Middleware` (`Capture`) mirrors Go's `roundTripperFunc`
+`http.RoundTripper` fake — records host/path/authorization/x-amz-date/body
+and returns a canned status + body; requests are asserted from the captured
+`Captured`, and request-building tests call the build methods directly
+(exactly like Go, which calls unexported methods on the struct).
+
+Client-layer Go → Rust map (client_test.go 76 fns + title_retry_test.go
+1 fn = 77 Go; 64 Rust fns; 13 N/A/merged listed after the tables):
+
+| Go | Rust | Status |
+|---|---|---|
+| TestConvertMessages_UserText / _SystemExtraction / _AssistantWithToolCalls / _ToolResult / _EmptyContent / _MultiContent / _ConsecutiveToolResults | client::tests::convert_messages_{user_text, system_extraction, assistant_with_tool_calls, tool_result, empty_content, multi_content, consecutive_tool_results} | ported (convert layer exercised through the client, like Go) |
+| TestConvertToolConfig / _Empty / _WithCaching / _WithoutCaching | client::tests::convert_tool_config_{spec, empty, with_caching, without_caching} | ported |
+| TestConvertImageURL_NonDataURL / _InvalidDataURLFormat / _InvalidBase64 / _AllFormats / _ValidImage | client::tests::convert_image_url_{non_data_url, invalid_data_url_format, invalid_base64, all_formats, valid_image} | ported (_AllFormats keeps its 5 format rows as a loop) |
+| TestGetProviderOpt / _TypeMismatch | client::tests::get_provider_opt / get_provider_opt_type_mismatch | adapted (Go reads unexported opts via reflection-free getters; Rust uses `opt_string` + `providerutil::get_provider_opt_int64`; _TypeMismatch keeps 3 wrong-type rows) |
+| TestNewClient_WrongProvider / _BearerTokenRequest / _EndpointResolution / _WithBearerToken / _WithBearerTokenFromEnv / _RefusesMythos5 / _RejectsFallbacks / _ThinkingPrefixMismatchValidation | client::tests::new_client_{wrong_provider, bearer_token_request, endpoint_resolution, with_bearer_token, with_bearer_token_from_env, refuses_mythos5, rejects_fallbacks, thinking_prefix_mismatch_validation} | ported (exact error strings kept, incl. "docker-agent" in the Mantle message; _BearerTokenRequest additionally asserts the wire path + no x-amz-date) |
+| TestBuildAdditionalModelRequestFields_Enabled / _Nil / _BelowMinimum / _ExceedsMaxTokens / _NoMaxTokensSet / _Adaptive / _EffortMapsToTokens / _DisabledOnAdaptiveOnlyModel / _AdaptiveWithInterleavedThinking / _TopKOnlyWithThinkingOff / _WithInterleavedThinking / _WithoutInterleavedThinking | client::tests::build_additional_model_request_fields_{enabled, nil, below_minimum, exceeds_max_tokens, no_max_tokens_set, adaptive, effort_maps_to_tokens, disabled_on_adaptive_only_model, adaptive_with_interleaved_thinking, top_k_only_with_thinking_off, with_interleaved_thinking, without_interleaved_thinking} | ported (_Adaptive keeps 6 table rows, _TopKOnly 2 rows) |
+| TestBuildInferenceConfig_DisablesTempTopPWhenThinkingEnabled / _SetsTempTopPWhenThinkingNotConfigured / _SetsTempTopPWhenThinkingBudgetInvalid | client::tests::build_inference_config_{disables_temp_top_p_when_thinking_enabled, sets_temp_top_p_when_thinking_not_configured, sets_temp_top_p_when_thinking_budget_invalid} | ported |
+| TestInterleavedThinkingEnabled_True / _False / _NotSet | client::tests::interleaved_thinking_enabled_{true, false, not_set} | ported (_NotSet also covers Go's _NilProviderOpts — a Rust `Option<BTreeMap>` is never nil; 2 rows) |
+| TestConvertAssistantContent_WithThinkingBlocks / _WithoutThinkingBlocks / _MissingSignature / _SignedEmptyIsNotRedacted | client::tests::convert_assistant_content_{with_thinking_blocks, without_thinking_blocks, missing_signature, signed_empty_is_not_redacted} | ported |
+| TestPromptCachingEnabled_SupportedModel / _UnsupportedModel / _Disabled / _CachingNotSupported / _TypeMismatch | client::tests::prompt_caching_enabled_{supported_model, unsupported_model, disabled, caching_not_supported, type_mismatch} | ported |
+| TestConvertMessages_WithCaching / _WithoutCaching / _EmptyWithCaching / _SingleMessageWithCaching / _MultiContentWithCaching / _ToolResultWithCaching | client::tests::convert_messages_{with_caching, without_caching, empty_with_caching, single_message_with_caching, multi_content_with_caching, tool_result_with_caching} | ported |
+| TestBuildRequest_Claude5 | client::tests::build_request_claude5 | ported (keeps its 6 subcases as a loop; Claude-5 request shaping incl. system + inferenceConfig) |
+| TestCreateChatCompletionStream_Claude5RejectsFinalAssistantPrefill | client::tests::converse_stream_claude5_rejects_final_assistant_prefill | ported (error text "%s does not accept a final assistant message (prefill)" kept) |
+| TestBuildAdditionalModelRequestFields_Claude5NoThinkingOption | client::tests::build_additional_model_request_fields_claude5_no_thinking_option | ported (via WithNoThinking opt) |
+| TestConverseStream_ThinkingBinding | client::tests::converse_stream_thinking_binding | ported (10 wire subcases: thinking block, output_config, anthropic_beta header, budget tokens per effort) |
+| title_retry_test.go TestCreateChatCompletionStream_GeneratingTitleDisablesSDKRetries | client::tests::converse_stream_generating_title_disables_retries | ported (Capture attempts counter == 1 proves no SDK-level retry) |
+| — | providers::tests::builds_bedrock_client_through_registry | new (Go `providers.go` has no DefaultFactories test; registry downcast + id check follows the existing openai registry test) |
+
+N/A / merged (13 Go fns, no Rust counterpart — documented, not gaps):
+
+| Go | Why |
+|---|---|
+| TestNewClient_NilConfig | `ModelConfig` is non-nullable in Rust; nil-config panic is unrepresentable |
+| TestCreateChatCompletionStream_ContentCaptureOffLogsTheErrorTypeAlone | no genai content capture in this build |
+| TestDetectCachingSupport_SupportedModel / _UnknownModel / _UnsupportedModel | `modelsdev::Model` has no Cost field (increment 1 deviation) |
+| TestBuildAWSConfig_DefaultRegion / _ProviderOptsOverridesEnv / _RegionFromEnv / _RegionFromProviderOpts | covered by increment 1 `awsconfig::tests::test_resolve_region_chain` (+ `_rejects_credential_chain_options` for the bearer-only lock) |
+| TestDerefInt32 / TestDerefString | deref helpers covered by increment 1 `adapter::tests::test_deref_helpers` |
+| TestInterleavedThinkingEnabled_NilProviderOpts | merged into `interleaved_thinking_enabled_not_set` (Option<BTreeMap> never nil) |
+| TestBuildAdditionalModelRequestFields_CoercedTokenBudgetWarnsCeilingIsLost | log-capture assertion; the repo has no tracing-subscriber test helper (deviation below) |
+
+Deviations (increment 2):
+- Adapter: Rust ends the stream after the first in-band error event; Go
+  re-emits the error forever. Malformed event JSON becomes a stream error in
+  Rust (Go ignores). Both preserve ordering of prior events.
+- Error wrapping parity: transport failure → `wrap_bedrock_error(0, None, ..)`;
+  HTTP ≥400 → reads body + `retry-after`, logs "Bedrock ConverseStream
+  failed", then wraps into `Error::Status { status, retry_after, message }`
+  with `message = "HTTP {status}: {body}"`. Go's exact `EqualError` strings
+  are asserted on the `Error::Provider(msg)` variant directly (Display adds
+  a "provider: " prefix in Rust).
+- Log-assertion tests (content-capture-off, coerced-budget warning) are N/A:
+  no log-capture helper exists in the model crate.
+- `Client::bare` is `#[cfg(test)] pub(crate)` (test-only, mirrors Go tests
+  constructing the struct literal directly inside the package).
+
 ## 7. Handoff notes
 
 State (round 2): `provider::{oaistream, openai, anthropic, providers}` ported; `anthropic` is registered in `provider::providers::default_factories`. Next in the coordinator's order: (2) rulebased + base/catalog gaps, (3) gemini, (4) vertexai, (5) bedrock, (6) dmr.
 
 State (round 3, qw-b4): `provider::rulebased` ported (matcher + client, 23 tests; `cargo test -p ruagent-model` = 365 passed, clippy clean). Factory routing wiring still unowned. `provider::modelsgateway` complete: `normalize` (aa4c80b), `gateway` (b5ece06 / 17b56c5, 10 tests), `discovery` (10 tests) — 24 modelsgateway tests; `pkg/modelsgateway/relay` deferred (see section 5).
+
+State (round 4, qw-b3): `provider::bedrock` fully ported (increment 2: `awsconfig`, `wrap`, `adapter`, `client` + 64 client tests, `providers.rs` registry wiring for `amazon-bedrock`; `cargo test -p ruagent-model` = 513 passed, clippy `--all-targets -D warnings` clean). Bearer-token-only auth locked. Remaining providers: gemini, vertexai, dmr.
 
 Reusable pieces for the next providers:
 - HTTP: `ruagent_platform::httpclient::{HttpClient, Middleware, Next, RetryPolicy}`, `oaistream::events_from_response` (bytes ? SSE events). `anthropic::client::Client::{post, send}` show the non-OpenAI pattern: build a `reqwest::Request`, send through `HttpClient::send` with `RetryPolicy::none()` for titles, turn non-2xx into a provider error type.

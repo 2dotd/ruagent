@@ -1,12 +1,12 @@
 //! Port of `pkg/model/provider/providers`: the built-in provider registry.
-//! openai, anthropic and dmr are registered; google and amazon-bedrock are
-//! added as their clients land.
+//! openai, anthropic, dmr and amazon-bedrock are registered; google is
+//! added as its client lands.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::factory::{adapt, Factory, Registry};
-use super::{anthropic, dmr, openai};
+use super::{anthropic, bedrock, dmr, openai};
 
 /// Go `DefaultFactories`.
 pub fn default_factories() -> HashMap<String, Factory> {
@@ -17,6 +17,7 @@ pub fn default_factories() -> HashMap<String, Factory> {
         .collect();
     m.insert("anthropic".into(), adapt(anthropic::new_client));
     m.insert("dmr".into(), adapt(dmr::new_client));
+    m.insert("amazon-bedrock".into(), adapt(bedrock::new_client));
     m
 }
 
@@ -56,5 +57,20 @@ mod tests {
             .unwrap();
         assert_eq!(p.id().to_string(), "openai/gpt-4o");
         assert!(p.as_any().downcast_ref::<openai::Client>().is_some());
+    }
+
+    #[tokio::test]
+    async fn builds_bedrock_client_through_registry() {
+        let cfg = ModelConfig::new("amazon-bedrock", "anthropic.claude-sonnet-4-6");
+        let env = Arc::new(MapEnvProvider::new([("AWS_BEARER_TOKEN_BEDROCK", "tk")]));
+        let p = new_default_registry()
+            .new_provider(&Context::background(), &cfg, env, vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            p.id().to_string(),
+            "amazon-bedrock/anthropic.claude-sonnet-4-6"
+        );
+        assert!(p.as_any().downcast_ref::<bedrock::Client>().is_some());
     }
 }
