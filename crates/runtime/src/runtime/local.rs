@@ -717,6 +717,21 @@ impl Runtime for LocalRuntime {
         Ok(())
     }
 
+    /// Go `PendingMessageCanceler.CancelSteer` (delegates to the inherent
+    /// port of `LocalRuntime.CancelSteer`).
+    fn cancel_steer(&self, id: &str) -> bool {
+        LocalRuntime::cancel_steer(self, id)
+    }
+    /// Go `PendingMessageCanceler.CancelFollowUp`.
+    fn cancel_follow_up(&self, id: &str) -> bool {
+        LocalRuntime::cancel_follow_up(self, id)
+    }
+    /// Go `MirrorsElicitationOnRunStream` (elicitation.go:387): the sink is
+    /// the exactly-once delivery point; the RunStream copy is a mirror.
+    fn mirrors_elicitation_on_run_stream(&self) -> bool {
+        true
+    }
+
     fn queue_status(&self) -> QueueStatus {
         let (sd, sc) = self.inner.steer_queue.status().unwrap_or_default();
         let (fd, fc) = self.inner.follow_up_queue.status().unwrap_or_default();

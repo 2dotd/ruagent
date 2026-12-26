@@ -69,6 +69,11 @@ pub struct PermissionsInfo {
     pub deny: Vec<String>,
 }
 
+/// Go `func(context.Context, Event)` sink handler, as carried by the
+/// `*WithContext` registration methods (OnElicitationRequestWithContext,
+/// OnBackgroundEventWithContext).
+pub type ContextSinkHandler = Arc<dyn Fn(&Context, Event) + Send + Sync>;
+
 /// Go `runtime.Runtime` (pkg/runtime/runtime.go). Implemented by
 /// [`LocalRuntime`] here and by `runtime::remote` later.
 ///
@@ -77,9 +82,13 @@ pub struct PermissionsInfo {
 /// non-breaking. Landed as defaults: CurrentAgentToolsetStatuses,
 /// ReadSkillContent, CurrentMCPPrompts, ExecuteMCPPrompt, TitleGenerator,
 /// CycleAgentThinkingLevel, SetAgentThinkingLevel, AvailableModels,
-/// OnElicitationRequest. Deferred until the skills package is ported:
-/// CurrentAgentSkillsToolset, RunSkillFork (their signatures need
-/// skills.ToolSet / skills.RunSkillArgs, which do not exist in Rust yet).
+/// OnElicitationRequest, CancelSteer, CancelFollowUp
+/// (PendingMessageCanceler), MirrorsElicitationOnRunStream,
+/// IsRemoteRuntime, RetireBackgroundEvents, CancelElicitations,
+/// OnElicitationRequestWithContext, OnBackgroundEventWithContext.
+/// Deferred until the skills package is ported: CurrentAgentSkillsToolset,
+/// RunSkillFork (their signatures need skills.ToolSet /
+/// skills.RunSkillArgs, which do not exist in Rust yet).
 #[async_trait]
 pub trait Runtime: Send + Sync {
     fn current_agent_info(&self, ctx: &Context) -> CurrentAgentInfo;
@@ -182,6 +191,19 @@ pub trait Runtime: Send + Sync {
     fn follow_up(&self, _ctx: &Context, _msg: QueuedMessage) -> Result<()> {
         Err(unsupported())
     }
+    /// Go `PendingMessageCanceler.CancelSteer`
+    /// (message_queue.go:37): withdraw a queued steer message before the
+    /// loop consumes it. Default: false — runtimes without a pending-
+    /// message queue (Go callers gate on the interface assertion; the
+    /// default keeps that "assertion fails" outcome).
+    fn cancel_steer(&self, _id: &str) -> bool {
+        false
+    }
+    /// Go `PendingMessageCanceler.CancelFollowUp`
+    /// (message_queue.go:40). Default: false, as above.
+    fn cancel_follow_up(&self, _id: &str) -> bool {
+        false
+    }
     fn queue_status(&self) -> QueueStatus {
         QueueStatus::default()
     }
@@ -221,15 +243,46 @@ pub trait Runtime: Send + Sync {
     fn supports_model_switching(&self) -> bool {
         false
     }
+    /// Go `MirrorsElicitationOnRunStream` (elicitation.go:387): true when
+    /// the `OnElicitationRequest` sink is the exactly-once delivery point
+    /// and the RunStream copy is a best-effort mirror (LocalRuntime).
+    /// Default: false — embedders must forward RunStream elicitation
+    /// events (Go's remote.Runtime deliberately lacks the marker).
+    fn mirrors_elicitation_on_run_stream(&self) -> bool {
+        false
+    }
+    /// Go `IsRemoteRuntime` (remote/remote_runtime.go:935): true when the
+    /// runtime executes on a remote server. Default: false — LocalRuntime
+    /// reads local host credentials; the remote runtime is not ported.
+    fn is_remote_runtime(&self) -> bool {
+        false
+    }
+    /// Go `RetireBackgroundEvents` (remote/remote_runtime.go:1336): stops
+    /// deliveries for a replaced conversation. Default: no-op — there is
+    /// no background subscription to retire yet.
+    fn retire_background_events(&self) {}
+    /// Go `CancelElicitations` (elicitation.go:355): cancels every
+    /// outstanding elicitation request. Default: no-op — Rust has no
+    /// elicitation waiter registry yet (docs/port/runtime.md).
+    fn cancel_elicitations(&self) {}
     /// Handler for tool-list changes outside a run; `None` unregisters.
     fn on_tools_changed(&self, _handler: Option<Arc<dyn Fn(Event) + Send + Sync>>) {}
     /// Handler for events from detached background work.
     fn on_background_event(&self, _handler: Option<Arc<dyn Fn(Event) + Send + Sync>>) {}
+    /// Go `OnBackgroundEventWithContext` (runtime.go:1464): handler
+    /// preserving the originating run's context. Default: no-op,
+    /// consistent with [`Runtime::on_background_event`] — emitters are
+    /// not ported yet.
+    fn on_background_event_with_context(&self, _handler: Option<ContextSinkHandler>) {}
     /// Handler for MCP elicitation requests raised outside a run stream
     /// (Go `OnElicitationRequest`, the reliable delivery route for
     /// background-job elicitations). Default: no-op — runtimes that don't
     /// run local background work.
     fn on_elicitation_request(&self, _handler: Option<Arc<dyn Fn(Event) + Send + Sync>>) {}
+    /// Go `OnElicitationRequestWithContext` (elicitation.go:379): handler
+    /// preserving the originating run's context. Default: no-op,
+    /// consistent with [`Runtime::on_elicitation_request`].
+    fn on_elicitation_request_with_context(&self, _handler: Option<ContextSinkHandler>) {}
     /// Releases runtime resources (not the session store).
     fn close(&self) -> Result<()> {
         Ok(())

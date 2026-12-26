@@ -22,13 +22,17 @@ use ruagent_core::{Context, Result};
 use ruagent_support::effort::Level;
 
 use super::{
-    Event, LocalRuntime, ModelDefinition, ModelStore, QueuedMessage, Runtime, ERR_UNSUPPORTED,
+    ContextSinkHandler, CurrentAgentInfo, ElicitationAction, Event, EventSink, LocalRuntime,
+    ModelDefinition, ModelStore, QueuedMessage, ResumeRequest, Runtime, ERR_UNSUPPORTED,
 };
 use crate::agent::Agent;
 use crate::runtime::mcp::PromptInfo;
-use crate::session::Session;
+use crate::session::store::InMemorySessionStore;
+use crate::session::{Message, Session, SharedSession};
 use crate::team::Team;
 use crate::testutil::FakeProvider;
+use ruagent_core::tools::Tool;
+use tokio::sync::mpsc;
 
 /// Go `mockModelStore{}`: minimal ModelStore for contract tests.
 struct MockModelStore;
@@ -281,4 +285,159 @@ fn default_on_elicitation_request_is_noop() {
     rt.on_elicitation_request(None);
     let handler: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(|_| {});
     rt.on_elicitation_request(Some(handler));
+}
+
+// ---------------------------------------------------------------------------
+// Runtime trait gap slice: PendingMessageCanceler, the elicitation/remote
+// markers and the *WithContext sinks. Go reaches these through optional
+// interface assertions on the runtime value; the Rust defaults reproduce
+// the "assertion fails" outcome so embedders stay correct until a real
+// implementation lands.
+
+/// Minimal [`Runtime`]: only the required methods, trivial bodies, so the
+/// trait defaults are exercised without a real runtime (Go: a bare runtime
+/// simply fails the capability assertions).
+struct DefaultsRuntime;
+
+#[async_trait]
+impl Runtime for DefaultsRuntime {
+    fn current_agent_info(&self, _ctx: &Context) -> CurrentAgentInfo {
+        CurrentAgentInfo {
+            name: String::new(),
+            description: String::new(),
+        }
+    }
+    fn current_agent_name(&self, _ctx: &Context) -> String {
+        String::new()
+    }
+    fn set_current_agent(&self, _ctx: &Context, _agent_name: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn current_agent_tools(&self, _ctx: &Context) -> Result<Vec<Tool>> {
+        Ok(Vec::new())
+    }
+    async fn restart_toolset(&self, _ctx: &Context, _name: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn emit_startup_info(&self, _ctx: &Context, _sess: &SharedSession, _events: &EventSink) {}
+    fn emit_agent_info(&self, _ctx: &Context, _events: &EventSink) {}
+    fn reset_startup_info(&self) {}
+    fn run_stream(&self, _ctx: &Context, _sess: SharedSession) -> mpsc::UnboundedReceiver<Event> {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        rx
+    }
+    async fn run(&self, _ctx: &Context, _sess: SharedSession) -> Result<Vec<Message>> {
+        Ok(Vec::new())
+    }
+    fn resume(&self, _ctx: &Context, _req: ResumeRequest) {}
+    fn resume_elicitation(
+        &self,
+        _ctx: &Context,
+        _action: ElicitationAction,
+        _content: serde_json::Map<String, serde_json::Value>,
+        _elicitation_id: Option<&str>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn session_store(&self) -> Arc<dyn crate::session::store::Store> {
+        Arc::new(InMemorySessionStore::new())
+    }
+    async fn summarize(
+        &self,
+        _ctx: &Context,
+        _sess: &SharedSession,
+        _additional_prompt: &str,
+        _events: &EventSink,
+    ) {
+    }
+    async fn update_session_title(
+        &self,
+        _ctx: &Context,
+        _sess: &SharedSession,
+        _title: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+// Default CancelSteer/CancelFollowUp: false (Go: runtimes without
+// PendingMessageCanceler fail the assertion; callers treat that as
+// "nothing to withdraw").
+#[test]
+fn default_cancel_pending_messages_is_false() {
+    let rt = DefaultsRuntime;
+    assert!(!rt.cancel_steer("nope"));
+    assert!(!rt.cancel_follow_up("nope"));
+}
+
+// Default MirrorsElicitationOnRunStream / IsRemoteRuntime: false. Go's
+// remote.Runtime inverts only IsRemoteRuntime (remote_runtime.go:935);
+// MirrorsElicitationOnRunStream is LocalRuntime-only (elicitation.go:387).
+#[test]
+fn default_mirrors_and_remote_markers_are_false() {
+    let rt = DefaultsRuntime;
+    assert!(!rt.mirrors_elicitation_on_run_stream());
+    assert!(!rt.is_remote_runtime());
+}
+
+// Default RetireBackgroundEvents / CancelElicitations: no-ops (Go:
+// remote_runtime.go:1336 cancels a background subscription; elicitation.go
+// :355 resolves all waiters — Rust has neither registry yet).
+#[test]
+fn default_retire_and_cancel_elicitations_are_noop() {
+    let rt = DefaultsRuntime;
+    rt.retire_background_events();
+    rt.cancel_elicitations();
+}
+
+// Default *WithContext sinks: no-ops, `None` unregisters (Go:
+// OnElicitationRequestWithContext elicitation.go:379,
+// OnBackgroundEventWithContext runtime.go:1464 — emitters not ported).
+#[test]
+fn default_context_sink_handlers_are_noop() {
+    let rt = DefaultsRuntime;
+    rt.on_elicitation_request_with_context(None);
+    rt.on_background_event_with_context(None);
+    let handler: ContextSinkHandler = Arc::new(|_, _| {});
+    rt.on_elicitation_request_with_context(Some(handler.clone()));
+    rt.on_background_event_with_context(Some(handler));
+    rt.on_elicitation_request_with_context(None);
+    rt.on_background_event_with_context(None);
+}
+
+// LocalRuntime marker: MirrorsElicitationOnRunStream is true — its sink is
+// the exactly-once delivery point and the RunStream copy is a mirror.
+#[test]
+fn localruntime_mirrors_elicitation_on_run_stream() {
+    assert!(contract_runtime().mirrors_elicitation_on_run_stream());
+}
+
+// LocalRuntime marker: not a remote runtime (reads local host credentials).
+#[test]
+fn localruntime_is_not_remote_runtime() {
+    assert!(!contract_runtime().is_remote_runtime());
+}
+
+// LocalRuntime PendingMessageCanceler: a queued message is withdrawable
+// exactly once (Go CancelSteer/CancelFollowUp report false once it is
+// gone); the queue depth follows the withdrawals.
+#[test]
+fn localruntime_cancel_pending_messages_withdraw_queued() {
+    let rt = contract_runtime();
+    let ctx = Context::background();
+    let mut steer = hello();
+    steer.id = "steer-1".to_string();
+    let mut follow = hello();
+    follow.id = "follow-1".to_string();
+    rt.steer(&ctx, steer).unwrap();
+    rt.follow_up(&ctx, follow).unwrap();
+    assert_eq!(rt.queue_status().steer_depth, 1);
+    assert_eq!(rt.queue_status().followup_depth, 1);
+    assert!(rt.cancel_steer("steer-1"));
+    assert!(!rt.cancel_steer("steer-1"));
+    assert!(rt.cancel_follow_up("follow-1"));
+    assert!(!rt.cancel_follow_up("follow-1"));
+    let status = rt.queue_status();
+    assert_eq!(status.steer_depth, 0);
+    assert_eq!(status.followup_depth, 0);
 }

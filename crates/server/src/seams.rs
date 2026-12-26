@@ -21,11 +21,10 @@ use ruagent_runtime::sessiontitle::Generator;
 use ruagent_runtime::team::Team;
 use tokio::sync::mpsc;
 
-/// Go `runtime.Runtime` plus the two optional server-side interfaces Go
+/// Go `runtime.Runtime` plus the optional server-side interface Go
 /// resolves by type assertion in `session_manager.go`:
-/// `recallHandlerSetter` (line 475) and `elicitationSinkMirror`
-/// (line 452). The defaults reproduce Go's "assertion fails" outcome:
-/// no recall handler is installed, and RunStream copies are never skipped.
+/// `recallHandlerSetter` (line 475). The default reproduces Go's
+/// "assertion fails" outcome: no recall handler is installed.
 ///
 /// Go's `runtime.Runtime` interface itself already carries
 /// `OnElicitationRequest`, `OnBackgroundEvent`, `OnToolsChanged`,
@@ -39,12 +38,6 @@ pub trait ServerRuntime: Runtime {
     /// recall delivery persists through the async session store before the
     /// run starts. Documented deviation (docs/port/server.md §5).
     fn set_recall_handler(&self, _handler: Option<RecallHandler>) {}
-    /// Go `elicitationSinkMirror.MirrorsElicitationOnRunStream`: true when
-    /// the `OnElicitationRequest` sink is the exactly-once delivery point
-    /// and the same event on RunStream is a best-effort mirror (LocalRuntime).
-    fn mirrors_elicitation_on_run_stream(&self) -> bool {
-        false
-    }
 }
 
 /// Go `runtime.RecallHandler` (pkg/runtime/message_queue.go): delivers a
