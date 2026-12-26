@@ -11,11 +11,11 @@
 //! are private (Go package-private semantics): only the `GeminiClient` and the
 //! `new_client` factory escape.
 //!
-//! INCREMENTAL STATE: the leaf modules, `request` and `stream` are wired
-//! (service_tier, classify, schema, thinking, wrap, diagnostics,
+//! INCREMENTAL STATE: the leaf modules, `request`, `stream` and `embed` are
+//! wired (service_tier, classify, schema, thinking, wrap, diagnostics,
 //! image_output_guard, image_output_instruction, input, attachments,
-//! request, stream). The embed/client layer lands next and will add its
-//! `mod` lines here.
+//! request, stream, embed). The client layer lands next and will add its
+//! `mod` line here.
 
 // TODO(qw-b1): remove once the client/request/stream/embed layer is wired and
 // consumes these leaf helpers — until then the `pub` fns in these private
@@ -25,6 +25,7 @@
 mod attachments;
 mod classify;
 mod diagnostics;
+mod embed;
 mod image_output_guard;
 mod image_output_instruction;
 mod input;
