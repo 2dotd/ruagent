@@ -213,6 +213,12 @@ impl TitlePlanner for NoTitlePlanner {
 
 /// Go `runtime.LookupSessionCommand` / `runtime.ResolveSessionCommand`
 /// (pkg/runtime/commands.go:216,259). Not landed in ruagent yet.
+///
+/// Go passes the narrow `commandLookup`/`commandSource` interfaces (which
+/// carry `CurrentAgentInfo` and, on LocalRuntime, `SessionAgentCommands`);
+/// Rust passes [`ServerRuntime`] — a superset carrying `current_agent_info`.
+/// `sess` is `Option` because Go's `LookupCommand` (and the server tests)
+/// pass a nil session.
 pub trait CommandResolver: Send + Sync {
     /// Go `LookupSessionCommand`: the matched command plus the input after
     /// it. Go's `types.Command` is opaque until commands land, so it rides
@@ -220,13 +226,19 @@ pub trait CommandResolver: Send + Sync {
     fn lookup_session_command(
         &self,
         ctx: &Context,
-        sess: &SharedSession,
+        rt: &dyn ServerRuntime,
+        sess: Option<&SharedSession>,
         user_input: &str,
     ) -> Option<CommandMatch>;
     /// Go `ResolveSessionCommand`: the text the command resolves to; Go
     /// returns the input unchanged when no command matched.
-    fn resolve_session_command(&self, ctx: &Context, sess: &SharedSession, user_input: &str)
-    -> String;
+    fn resolve_session_command(
+        &self,
+        ctx: &Context,
+        rt: &dyn ServerRuntime,
+        sess: Option<&SharedSession>,
+        user_input: &str,
+    ) -> String;
 }
 
 /// Go `(cmd types.Command, rest string, ok bool)` from LookupSessionCommand.
@@ -245,7 +257,8 @@ impl CommandResolver for NoCommandResolver {
     fn lookup_session_command(
         &self,
         _ctx: &Context,
-        _sess: &SharedSession,
+        _rt: &dyn ServerRuntime,
+        _sess: Option<&SharedSession>,
         _user_input: &str,
     ) -> Option<CommandMatch> {
         None
@@ -253,7 +266,8 @@ impl CommandResolver for NoCommandResolver {
     fn resolve_session_command(
         &self,
         _ctx: &Context,
-        _sess: &SharedSession,
+        _rt: &dyn ServerRuntime,
+        _sess: Option<&SharedSession>,
         user_input: &str,
     ) -> String {
         user_input.to_string()

@@ -44,10 +44,12 @@ use tokio::sync::Mutex as TokioMutex;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+use crate::api::Message as ApiMessage;
 use crate::eventlog::{EventLog, SeqEvent, DEFAULT_EVENT_LOG_CAPACITY};
 use crate::idempotency::IdempotencyCache;
 use crate::seams::{
-    self, DEFAULT_COALESCE_WINDOW, EventMerger, IdentityEventMerger, RuntimeFactory, ServerRuntime,
+    self, DEFAULT_COALESCE_WINDOW, CommandResolver, EventMerger, IdentityEventMerger,
+    NoCommandResolver, RuntimeFactory, ServerRuntime,
 };
 use crate::session_release::{RELEASE_STREAM_WAIT, await_stream_idle, release_runtime};
 use crate::source_loader::SourceLoader;
@@ -445,6 +447,16 @@ pub fn with_stream_coalesce_window(window: Duration) -> SessionManagerOpt {
     })
 }
 
+/// Inject the [`CommandResolver`] used by `apply_agent_switch_commands`.
+/// Go has no equivalent opt — it type-asserts the runtime for session
+/// commands (not landed in ruagent) — so tests inject the fake through
+/// this seam (docs/port/server.md §5).
+pub fn with_command_resolver(resolver: Arc<dyn CommandResolver>) -> SessionManagerOpt {
+    Box::new(move |sm: &mut SessionManager| {
+        sm.command_resolver = Some(resolver);
+    })
+}
+
 /// Go `pumpedEventLog` (session_manager.go:278): couples an event log with
 /// the pump that feeds it from a registered [`EventSource`]. `cancel` stops
 /// the pump (registered sources) or closes the log (lazy logs); the log keeps
@@ -485,6 +497,13 @@ pub struct SessionManager {
     /// runtimeForSession. Consumed in slice 2.
     #[allow(dead_code)]
     new_runtime: Option<Arc<dyn RuntimeFactory>>,
+
+    /// Go reaches `runtime.LookupSessionCommand` / `ResolveSessionCommand`
+    /// through package functions that type-assert the runtime (the commands
+    /// package is not landed in ruagent); this seam injects the resolver
+    /// instead. Consumed by `apply_agent_switch_commands` (slice 2).
+    #[allow(dead_code)]
+    command_resolver: Option<Arc<dyn CommandResolver>>,
 
     /// Go `beforeRunModelSwitch`: test seam for the RunSession lock
     /// boundary (slice 2).
@@ -573,6 +592,7 @@ pub async fn new_session_manager(
         run_config,
         session_working_dir_root: String::new(),
         new_runtime: None,
+        command_resolver: None,
         before_run_model_switch: None,
         before_persist_active_session: None,
         refresh_interval,
@@ -1600,6 +1620,93 @@ impl SessionManager {
 
         self.session_store.add_session(&forked).await?;
         Ok(forked)
+    }
+
+    /// Go `applyAgentSwitchCommands` (session_manager.go:2284): the HTTP
+    /// analogue of `pkg/cli/runner.PrepareUserMessage`, scoped to
+    /// agent-switch commands so expanding an instruction-only command does
+    /// not silently rewrite text existing HTTP callers send as literal
+    /// user input. Two-pass: resolve every message against the pre-batch
+    /// agent first, then apply the switches — each message's interpretation
+    /// stays consistent regardless of how earlier messages in the batch
+    /// mutated the runtime.
+    #[allow(dead_code)] // consumed by runSession (slice 2e)
+    pub(crate) fn apply_agent_switch_commands(
+        &self,
+        ctx: &Context,
+        rt: &dyn ServerRuntime,
+        sess: Option<&SharedSession>,
+        messages: &mut [ApiMessage],
+    ) -> Result<()> {
+        let original_agent = rt.current_agent_name(ctx);
+        let resolver = self.command_resolver();
+
+        // Go `type pending struct { idx int; target, content string }`.
+        struct Pending {
+            idx: usize,
+            target: String,
+            content: String,
+        }
+        let mut switches: Vec<Pending> = Vec::new();
+        for (i, msg) in messages.iter().enumerate() {
+            if msg.role != MessageRole::User {
+                continue;
+            }
+            let Some(m) = resolver.lookup_session_command(ctx, rt, sess, &msg.content) else {
+                continue;
+            };
+            // Go: `cmd.Agent == ""` → the command is not an agent switch;
+            // its text must survive untouched.
+            let target = m
+                .command
+                .get("agent")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if target.is_empty() {
+                continue;
+            }
+            switches.push(Pending {
+                idx: i,
+                target,
+                content: resolver.resolve_session_command(ctx, rt, sess, &msg.content),
+            });
+        }
+
+        for s in &switches {
+            if s.target != rt.current_agent_name(ctx) {
+                if let Err(err) = rt.set_current_agent(ctx, &s.target) {
+                    // Go: restore the pre-batch agent — an aborted turn must
+                    // not leave the runtime on an intermediate agent.
+                    if let Err(rb_err) = rt.set_current_agent(ctx, &original_agent) {
+                        tracing::warn!(
+                            original_agent = %original_agent,
+                            stuck_on = %s.target,
+                            error = %rb_err,
+                            "failed to restore agent after switch error; session may be on wrong agent"
+                        );
+                    }
+                    // Go: fmt.Errorf("switch agent to %q: %w", s.target, err).
+                    // Deviation (docs/port/server.md §5): anyhow flattens
+                    // the cause into the message, pinning Go's rendered
+                    // text; errors.Is has no typed counterpart here.
+                    return Err(Error::Other(anyhow::anyhow!(
+                        "switch agent to {:?}: {err}",
+                        s.target
+                    )));
+                }
+            }
+            messages[s.idx].content = s.content.clone();
+        }
+        Ok(())
+    }
+
+    /// The injected [`CommandResolver`], defaulting to Go's "agent declares
+    /// no commands" miss.
+    #[allow(dead_code)] // consumed by apply_agent_switch_commands (slice 2e)
+    fn command_resolver(&self) -> &dyn CommandResolver {
+        static NO_COMMANDS: NoCommandResolver = NoCommandResolver;
+        self.command_resolver.as_deref().unwrap_or(&NO_COMMANDS)
     }
 }
 

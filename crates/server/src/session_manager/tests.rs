@@ -1,8 +1,12 @@
 //! Ports of `pkg/server/session_workingdir_test.go` (all five top-level
-//! tests plus their subtests) and the `CreateSession` tests of
+//! tests plus their subtests), the `CreateSession` tests of
 //! `pkg/server/session_models_test.go` (`_KeepsModelOverrides`,
-//! `_CarriesTitle`). The `applyStoredOverrides` tests in the same Go file
-//! belong to the runtime-construction slice, not to CreateSession.
+//! `_CarriesTitle`), the fork tests of
+//! `pkg/server/session_manager_test.go` (`TestForkSession_*` +
+//! `TestUserMessageOrdinalToItemIndex`) and the
+//! `TestApplyAgentSwitchCommands_*` tests of the same file. The
+//! `applyStoredOverrides` tests in session_models_test.go belong to the
+//! runtime-construction slice, not to CreateSession.
 //!
 //! Test-harness deviations (docs/port/server.md §5):
 //! - Go's `require.ErrorIs(err, ErrSentinel)` becomes
@@ -14,19 +18,30 @@
 //! - Go's `symlinkOrSkip` skips on Windows; [`symlink_or_skip`] returns
 //!   false there so the test returns early (skip semantics).
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use ruagent_configload::config::{RunConfig, RuntimeConfig, Sources};
-use ruagent_core::chat::Message as ChatMessage;
-use ruagent_core::{Context, Error};
+use ruagent_core::chat::{Message as ChatMessage, MessageRole};
+use ruagent_core::tools::Tool;
+use ruagent_core::{Context, Error, Result};
+use ruagent_runtime::runtime::{
+    CurrentAgentInfo, ElicitationAction, Event, EventSink, ResumeRequest, Runtime,
+};
 use ruagent_runtime::session::store::{InMemorySessionStore, Store};
-use ruagent_runtime::session::{Item, Message, Session};
+use ruagent_runtime::session::{Item, Message, Session, SharedSession};
+use tokio::sync::mpsc;
+
+use crate::api::Message as ApiMessage;
+use crate::seams::{CommandMatch, CommandResolver, ServerRuntime};
 
 use super::{
     abs_path, is_session_error, new_session_manager, user_message_ordinal_to_item_index,
-    with_session_working_dir_root, SessionError, SessionManager, SessionManagerOpt,
+    with_command_resolver, with_session_working_dir_root, SessionError, SessionManager,
+    SessionManagerOpt,
 };
 
 // ---------------------------------------------------------------------------
@@ -1004,4 +1019,514 @@ async fn user_message_ordinal_in_sub_session_rejected() {
     let err = user_message_ordinal_to_item_index(&parent, 3).unwrap_err();
     assert!(err_is_fork_out_of_range(&err));
     assert!(err.to_string().contains("out of range: 3"));
+}
+
+// ---------------------------------------------------------------------------
+// applyAgentSwitchCommands tests — Go TestApplyAgentSwitchCommands_*
+// (session_manager_test.go:2412-2637).
+// ---------------------------------------------------------------------------
+
+/// Go `commandFakeRuntime` (session_manager_test.go:2367): records
+/// SetCurrentAgent calls — including failed ones; Go appends to `setCalls`
+/// before the error checks — and fails per configured agent. Go's
+/// `CurrentAgentInfo` carries the command tables; Rust's `CurrentAgentInfo`
+/// has no `Commands` field yet (deferred until config types land), so the
+/// tables live on the fake [`FakeCommandResolver`] below and are selected
+/// by `rt.current_agent_name` — the same table Go's lookup reads.
+struct CommandFakeRuntime {
+    inner: StdMutex<FakeCommandState>,
+}
+
+#[derive(Default)]
+struct FakeCommandState {
+    current_agent: String,
+    set_calls: Vec<String>,
+    /// Go `setErr`: every SetCurrentAgent fails with this message.
+    set_err: Option<String>,
+    /// Go `setErrForAgent`: per-target failure, takes priority over
+    /// `set_err`.
+    set_err_for_agent: HashMap<String, String>,
+}
+
+impl CommandFakeRuntime {
+    fn new(current_agent: &str) -> Arc<Self> {
+        Arc::new(Self {
+            inner: StdMutex::new(FakeCommandState {
+                current_agent: current_agent.to_string(),
+                ..FakeCommandState::default()
+            }),
+        })
+    }
+
+    fn current_agent(&self) -> String {
+        self.inner.lock().unwrap().current_agent.clone()
+    }
+
+    /// Go `rt.setCalls`.
+    fn set_calls(&self) -> Vec<String> {
+        self.inner.lock().unwrap().set_calls.clone()
+    }
+}
+
+#[async_trait]
+impl Runtime for CommandFakeRuntime {
+    fn current_agent_info(&self, ctx: &Context) -> CurrentAgentInfo {
+        // Go fake returns CurrentAgentInfo{Name: currentAgent, Commands: …};
+        // the Commands field does not exist in Rust yet — the resolver fake
+        // carries the tables.
+        CurrentAgentInfo {
+            name: self.current_agent_name(ctx),
+            ..CurrentAgentInfo::default()
+        }
+    }
+    fn current_agent_name(&self, _ctx: &Context) -> String {
+        self.current_agent()
+    }
+    fn set_current_agent(&self, _ctx: &Context, agent_name: &str) -> Result<()> {
+        let mut st = self.inner.lock().unwrap();
+        st.set_calls.push(agent_name.to_string());
+        if let Some(msg) = st.set_err_for_agent.get(agent_name) {
+            return Err(Error::Other(anyhow::anyhow!("{}", msg)));
+        }
+        if let Some(msg) = &st.set_err {
+            return Err(Error::Other(anyhow::anyhow!("{}", msg)));
+        }
+        st.current_agent = agent_name.to_string();
+        Ok(())
+    }
+    async fn current_agent_tools(&self, _ctx: &Context) -> Result<Vec<Tool>> {
+        Ok(Vec::new())
+    }
+    async fn restart_toolset(&self, _ctx: &Context, _name: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn emit_startup_info(&self, _ctx: &Context, _sess: &SharedSession, _events: &EventSink) {
+    }
+    fn emit_agent_info(&self, _ctx: &Context, _events: &EventSink) {}
+    fn reset_startup_info(&self) {}
+    fn run_stream(&self, _ctx: &Context, _sess: SharedSession) -> mpsc::UnboundedReceiver<Event> {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        rx
+    }
+    async fn run(&self, _ctx: &Context, _sess: SharedSession) -> Result<Vec<Message>> {
+        Ok(Vec::new())
+    }
+    fn resume(&self, _ctx: &Context, _req: ResumeRequest) {}
+    fn resume_elicitation(
+        &self,
+        _ctx: &Context,
+        _action: ElicitationAction,
+        _content: serde_json::Map<String, serde_json::Value>,
+        _elicitation_id: Option<&str>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn session_store(&self) -> Arc<dyn Store> {
+        Arc::new(InMemorySessionStore::new())
+    }
+    async fn summarize(
+        &self,
+        _ctx: &Context,
+        _sess: &SharedSession,
+        _additional_prompt: &str,
+        _events: &EventSink,
+    ) {
+    }
+    async fn update_session_title(
+        &self,
+        _ctx: &Context,
+        _sess: &SharedSession,
+        _title: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn close(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl ServerRuntime for CommandFakeRuntime {}
+
+/// Go `commandFakeRuntime.commands` / `commandsByAgent` reached through
+/// `runtime.LookupSessionCommand` / `ResolveSessionCommand`
+/// (pkg/runtime/commands.go:216,259): `/head tail` parsing, per-agent
+/// tables with a fallback table, agent-only commands (no instruction)
+/// resolve to the trailing args verbatim. Deviation (docs/port/server.md
+/// §5): Go's JS/tool-expansion path for instruction commands is not
+/// reproduced — no server test reaches it through
+/// applyAgentSwitchCommands (those commands carry no agent and are skipped
+/// before resolve); the fake returns the instruction verbatim.
+struct FakeCommandResolver {
+    /// Go `commandsByAgent`: agent name → command name → (agent target,
+    /// instruction).
+    tables: HashMap<String, BTreeMap<String, (String, String)>>,
+    /// Go `commands`: used when the per-agent table lookup misses.
+    fallback: BTreeMap<String, (String, String)>,
+}
+
+impl CommandResolver for FakeCommandResolver {
+    fn lookup_session_command(
+        &self,
+        _ctx: &Context,
+        rt: &dyn ServerRuntime,
+        _sess: Option<&SharedSession>,
+        user_input: &str,
+    ) -> Option<CommandMatch> {
+        // Go: !strings.HasPrefix(userInput, "/") → miss.
+        if !user_input.starts_with('/') {
+            return None;
+        }
+        // Go: head, tail, _ := strings.Cut(userInput, " "); commandName := head[1:].
+        let (head, tail) = match user_input.find(' ') {
+            Some(pos) => (&user_input[..pos], &user_input[pos + 1..]),
+            None => (user_input, ""),
+        };
+        let command_name = &head[1..];
+        // Go: commands = rt.CurrentAgentInfo(ctx).Commands (fake runtime:
+        // per-agent table when present, else the fallback table).
+        let table = self
+            .tables
+            .get(&rt.current_agent_name(_ctx))
+            .unwrap_or(&self.fallback);
+        let (agent, instruction) = table.get(command_name)?;
+        Some(CommandMatch {
+            command: serde_json::json!({
+                "agent": agent,
+                "instruction": instruction,
+            }),
+            rest: tail.to_string(),
+        })
+    }
+
+    fn resolve_session_command(
+        &self,
+        ctx: &Context,
+        rt: &dyn ServerRuntime,
+        sess: Option<&SharedSession>,
+        user_input: &str,
+    ) -> String {
+        // Go ResolveSessionCommand: lookup miss → input unchanged;
+        // agent-only command (no instruction) → trailing args verbatim.
+        let Some(m) = self.lookup_session_command(ctx, rt, sess, user_input) else {
+            return user_input.to_string();
+        };
+        let instruction = m
+            .command
+            .get("instruction")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if instruction.is_empty() {
+            m.rest
+        } else {
+            instruction.to_string()
+        }
+    }
+}
+
+/// Go's tests build a zero-value `&SessionManager{}` and let the
+/// package-level command functions reach the runtime directly; ruagent
+/// injects the resolver seam instead (docs/port/server.md §5).
+async fn manager_with_commands(resolver: FakeCommandResolver) -> Arc<SessionManager> {
+    new_session_manager(
+        &Context::background(),
+        Sources::new(),
+        Arc::new(InMemorySessionStore::new()),
+        Duration::ZERO,
+        RuntimeConfig::default(),
+        vec![with_command_resolver(Arc::new(resolver))],
+    )
+    .await
+}
+
+fn user_msg(content: &str) -> ApiMessage {
+    ApiMessage {
+        role: MessageRole::User,
+        content: content.to_string(),
+        multi_content: Vec::new(),
+    }
+}
+
+// Go TestApplyAgentSwitchCommands_SwitchesAndStripsPrefix (:2412).
+#[tokio::test]
+async fn apply_agent_switch_commands_switches_and_strips_prefix() {
+    let rt = CommandFakeRuntime::new("root");
+    let sm = manager_with_commands(FakeCommandResolver {
+        tables: HashMap::new(),
+        fallback: BTreeMap::from([(
+            "plan".to_string(),
+            ("planner".to_string(), String::new()),
+        )]),
+    })
+    .await;
+
+    let mut messages = vec![user_msg("/plan explain X")];
+
+    sm.apply_agent_switch_commands(&Context::background(), &*rt, None, &mut messages)
+        .unwrap();
+
+    assert_eq!(rt.set_calls(), ["planner"]);
+    assert_eq!(rt.current_agent(), "planner");
+    assert_eq!(messages[0].content, "explain X");
+}
+
+// Go TestApplyAgentSwitchCommands_SkipsSetWhenAlreadyOnTarget (:2436):
+// callers rely on this idempotence to re-assert the desired agent every
+// turn instead of tracking applied state themselves.
+#[tokio::test]
+async fn apply_agent_switch_commands_skips_set_when_already_on_target() {
+    let rt = CommandFakeRuntime::new("planner");
+    let sm = manager_with_commands(FakeCommandResolver {
+        tables: HashMap::new(),
+        fallback: BTreeMap::from([(
+            "plan".to_string(),
+            ("planner".to_string(), String::new()),
+        )]),
+    })
+    .await;
+
+    let mut messages = vec![user_msg("/plan another step")];
+
+    sm.apply_agent_switch_commands(&Context::background(), &*rt, None, &mut messages)
+        .unwrap();
+
+    assert!(rt.set_calls().is_empty());
+    assert_eq!(rt.current_agent(), "planner");
+    assert_eq!(messages[0].content, "another step");
+}
+
+// Go TestApplyAgentSwitchCommands_LeavesInstructionCommandsAlone (:2460):
+// rewriting instruction-expansion commands here would silently reinterpret
+// text that existing HTTP callers may be sending as literal user input.
+#[tokio::test]
+async fn apply_agent_switch_commands_leaves_instruction_commands_alone() {
+    let rt = CommandFakeRuntime::new("root");
+    let sm = manager_with_commands(FakeCommandResolver {
+        tables: HashMap::new(),
+        fallback: BTreeMap::from([(
+            "help".to_string(),
+            (String::new(), "Give me help on ${args}".to_string()),
+        )]),
+    })
+    .await;
+
+    let mut messages = vec![user_msg("/help me")];
+
+    sm.apply_agent_switch_commands(&Context::background(), &*rt, None, &mut messages)
+        .unwrap();
+
+    assert!(
+        rt.set_calls().is_empty(),
+        "instruction-expansion commands must not switch agents"
+    );
+    assert_eq!(rt.current_agent(), "root");
+    assert_eq!(messages[0].content, "/help me", "content must be preserved verbatim");
+}
+
+// Go TestApplyAgentSwitchCommands_PassesThroughUnknownCommands (:2484).
+#[tokio::test]
+async fn apply_agent_switch_commands_passes_through_unknown_commands() {
+    let rt = CommandFakeRuntime::new("root");
+    let sm = manager_with_commands(FakeCommandResolver {
+        tables: HashMap::new(),
+        fallback: BTreeMap::from([(
+            "plan".to_string(),
+            ("planner".to_string(), String::new()),
+        )]),
+    })
+    .await;
+
+    let mut messages = vec![user_msg("/random-command with args")];
+
+    sm.apply_agent_switch_commands(&Context::background(), &*rt, None, &mut messages)
+        .unwrap();
+
+    assert!(rt.set_calls().is_empty());
+    assert_eq!(messages[0].content, "/random-command with args");
+}
+
+// Go TestApplyAgentSwitchCommands_IgnoresNonUserRoles (:2504): only
+// user-authored input should be able to steer the active agent.
+#[tokio::test]
+async fn apply_agent_switch_commands_ignores_non_user_roles() {
+    let rt = CommandFakeRuntime::new("root");
+    let sm = manager_with_commands(FakeCommandResolver {
+        tables: HashMap::new(),
+        fallback: BTreeMap::from([(
+            "plan".to_string(),
+            ("planner".to_string(), String::new()),
+        )]),
+    })
+    .await;
+
+    let mut messages = vec![ApiMessage {
+        role: MessageRole::Assistant,
+        content: "/plan should not switch".to_string(),
+        multi_content: Vec::new(),
+    }];
+
+    sm.apply_agent_switch_commands(&Context::background(), &*rt, None, &mut messages)
+        .unwrap();
+
+    assert!(rt.set_calls().is_empty());
+    assert_eq!(messages[0].content, "/plan should not switch");
+}
+
+// Go TestApplyAgentSwitchCommands_PropagatesSetCurrentAgentError (:2524):
+// a failed switch must surface so RunSession can refuse the turn instead
+// of silently proceeding on the wrong agent with a rewritten message.
+// Deviation (docs/port/server.md §5): Go's `require.ErrorIs(err, boom)`
+// becomes a pin on the rendered Go text — anyhow flattens the cause into
+// the message, so there is no typed error left to compare against.
+#[tokio::test]
+async fn apply_agent_switch_commands_propagates_set_current_agent_error() {
+    let rt = CommandFakeRuntime::new("root");
+    rt.inner.lock().unwrap().set_err = Some("no such agent".to_string());
+    let sm = manager_with_commands(FakeCommandResolver {
+        tables: HashMap::new(),
+        fallback: BTreeMap::from([(
+            "plan".to_string(),
+            ("planner".to_string(), String::new()),
+        )]),
+    })
+    .await;
+
+    let mut messages = vec![user_msg("/plan explain X")];
+
+    let err = sm
+        .apply_agent_switch_commands(&Context::background(), &*rt, None, &mut messages)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "switch agent to \"planner\": no such agent");
+    assert_eq!(
+        messages[0].content, "/plan explain X",
+        "content must be untouched when the switch failed"
+    );
+}
+
+// Go TestApplyAgentSwitchCommands_ResolvesUsingPreSwitchAgent (:2548):
+// routing commands live on the source agent (`/plan` on root, targeting
+// planner) and are not re-declared on the destination. Resolving after
+// the switch would leak the prefix into history.
+#[tokio::test]
+async fn apply_agent_switch_commands_resolves_using_pre_switch_agent() {
+    let rt = CommandFakeRuntime::new("root");
+    let sm = manager_with_commands(FakeCommandResolver {
+        tables: HashMap::from([
+            (
+                "root".to_string(),
+                BTreeMap::from([(
+                    "plan".to_string(),
+                    ("planner".to_string(), String::new()),
+                )]),
+            ),
+            ("planner".to_string(), BTreeMap::new()),
+        ]),
+        fallback: BTreeMap::new(),
+    })
+    .await;
+
+    let mut messages = vec![user_msg("/plan explain X")];
+
+    sm.apply_agent_switch_commands(&Context::background(), &*rt, None, &mut messages)
+        .unwrap();
+
+    assert_eq!(rt.set_calls(), ["planner"]);
+    assert_eq!(rt.current_agent(), "planner");
+    assert_eq!(messages[0].content, "explain X");
+}
+
+// Go TestApplyAgentSwitchCommands_MultiBatchLookupUsesPreBatchAgent (:2575):
+// each message's command lookup must consult the agent that owned the
+// session at the start of the batch, not whichever agent an earlier switch
+// has left the runtime on. Otherwise a batch like [/plan …, /build …]
+// silently drops the second prefix when the target sub-agent doesn't
+// re-declare `/build` in its own table.
+#[tokio::test]
+async fn apply_agent_switch_commands_multi_batch_lookup_uses_pre_batch_agent() {
+    let rt = CommandFakeRuntime::new("root");
+    let sm = manager_with_commands(FakeCommandResolver {
+        tables: HashMap::from([
+            (
+                "root".to_string(),
+                BTreeMap::from([
+                    (
+                        "plan".to_string(),
+                        ("planner".to_string(), String::new()),
+                    ),
+                    ("build".to_string(), ("root".to_string(), String::new())),
+                ]),
+            ),
+            ("planner".to_string(), BTreeMap::new()),
+        ]),
+        fallback: BTreeMap::new(),
+    })
+    .await;
+
+    let mut messages = vec![user_msg("/plan step one"), user_msg("/build step two")];
+
+    sm.apply_agent_switch_commands(&Context::background(), &*rt, None, &mut messages)
+        .unwrap();
+
+    assert_eq!(messages[0].content, "step one");
+    assert_eq!(
+        messages[1].content, "step two",
+        "/build must be recognized against root's table even after /plan already switched the runtime"
+    );
+    assert_eq!(rt.current_agent(), "root");
+    assert_eq!(rt.set_calls(), ["planner", "root"]);
+}
+
+// Go TestApplyAgentSwitchCommands_RollsBackOnBatchFailure (:2607): a
+// failed switch mid-batch must not leave the runtime pointing at the
+// intermediate agent — the caller aborts the turn, so the next request
+// would arrive on the wrong agent otherwise.
+#[tokio::test]
+async fn apply_agent_switch_commands_rolls_back_on_batch_failure() {
+    let rt = CommandFakeRuntime::new("root");
+    rt.inner.lock().unwrap().set_err_for_agent =
+        HashMap::from([("nonexistent".to_string(), "no such agent".to_string())]);
+    let sm = manager_with_commands(FakeCommandResolver {
+        tables: HashMap::from([
+            (
+                "root".to_string(),
+                BTreeMap::from([
+                    (
+                        "plan".to_string(),
+                        ("planner".to_string(), String::new()),
+                    ),
+                    (
+                        "bad".to_string(),
+                        ("nonexistent".to_string(), String::new()),
+                    ),
+                ]),
+            ),
+            (
+                "planner".to_string(),
+                BTreeMap::from([
+                    (
+                        "plan".to_string(),
+                        ("planner".to_string(), String::new()),
+                    ),
+                    (
+                        "bad".to_string(),
+                        ("nonexistent".to_string(), String::new()),
+                    ),
+                ]),
+            ),
+        ]),
+        fallback: BTreeMap::new(),
+    })
+    .await;
+
+    let mut messages = vec![user_msg("/plan step one"), user_msg("/bad step two")];
+
+    let err = sm
+        .apply_agent_switch_commands(&Context::background(), &*rt, None, &mut messages)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "switch agent to \"nonexistent\": no such agent");
+    assert_eq!(
+        rt.current_agent(),
+        "root",
+        "runtime must be restored to the pre-batch agent"
+    );
+    assert_eq!(rt.set_calls(), ["planner", "nonexistent", "root"]);
 }
