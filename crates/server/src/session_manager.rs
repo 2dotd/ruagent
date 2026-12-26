@@ -258,8 +258,9 @@ pub(crate) struct ActiveRuntimes {
     pub(crate) runtime: Arc<dyn ServerRuntime>,
     /// Go `team`: the team the server built for this runtime (RunSession),
     /// stopped on deletion. None for attached runtimes: their embedder owns
-    /// the team.
-    pub(crate) team: Option<Team>,
+    /// the team. `Arc` so the server-built team can be shared with the
+    /// runtime and disposed by pointer on deletion (Go holds `*team.Team`).
+    pub(crate) team: Option<Arc<Team>>,
     /// Go `done`: closed when the session is deleted/detached. None for
     /// sessions without lifetime tracking (server-owned).
     pub(crate) done: Option<CancellationToken>,
@@ -299,7 +300,7 @@ impl ActiveRuntimes {
     /// fields; the constructor keeps the manager and test literals short.
     pub(crate) fn new(
         runtime: Arc<dyn ServerRuntime>,
-        team: Option<Team>,
+        team: Option<Arc<Team>>,
         done: Option<CancellationToken>,
         cancel: Option<CancellationToken>,
         session: Option<SharedSession>,

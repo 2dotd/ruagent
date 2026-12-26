@@ -282,7 +282,7 @@ async fn delete_session_releases_server_owned_runtime_and_stops_team_toolsets() 
         sess.id.clone(),
         ActiveRuntimes::new(
             rt_seam,
-            Some(team),
+            Some(Arc::new(team)),
             None, // Go: done == nil — server-owned
             Some(CancellationToken::new()),
             Some(Arc::new(RwLock::new(sess.clone()))),
@@ -318,7 +318,7 @@ async fn delete_session_leaves_attached_runtime_alone() {
         sess.id.clone(),
         ActiveRuntimes::new(
             rt_seam,
-            Some(team),
+            Some(Arc::new(team)),
             Some(CancellationToken::new()),
             Some(CancellationToken::new()),
             Some(Arc::new(RwLock::new(sess.clone()))),
@@ -441,7 +441,7 @@ async fn delete_session_waits_for_in_flight_stream_before_release() {
     let rt_seam: Arc<dyn ServerRuntime> = rt.clone();
     let rs = ActiveRuntimes::new(
         rt_seam,
-        Some(team),
+        Some(Arc::new(team)),
         None,
         Some(CancellationToken::new()),
         Some(Arc::new(RwLock::new(sess.clone()))),
@@ -489,7 +489,7 @@ async fn batch_delete_sessions_releases_server_owned_runtimes() {
             sess.id.clone(),
             ActiveRuntimes::new(
                 rt_seam,
-                Some(team),
+                Some(Arc::new(team)),
                 None,
                 Some(CancellationToken::new()),
                 Some(Arc::new(RwLock::new(sess.clone()))),

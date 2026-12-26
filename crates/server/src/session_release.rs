@@ -62,7 +62,7 @@ pub(crate) async fn release_runtime(
     // cancellation semantics for the nested task.
     let ctx = ctx.clone();
     let handle = tokio::spawn(async move {
-        release_runtime_resources(&ctx, &sid, &rt, team.as_ref()).await;
+        release_runtime_resources(&ctx, &sid, &rt, team.as_deref()).await;
     });
     if let Err(e) = handle.await {
         error!(

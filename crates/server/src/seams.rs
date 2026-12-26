@@ -54,25 +54,11 @@ pub type RecallHandler =
 
 /// Go `runtime.WithRecall` / `runtime.IsRecall` (pkg/runtime/message_queue.go):
 /// the recall flag rides on the context so an injector can tell a recalled
-/// turn from a user-typed one. `crates/runtime` has no `with_recall` yet
-/// (frozen trait territory, qw-d1), so the server crate keys the value
-/// itself; switch to the runtime helper when it lands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecallFlag(pub bool);
-
-/// Go `runtime.WithRecall`: marks (or unmarks) ctx as carrying a
-/// tool-produced recall. Like Go, an unchanged flag returns ctx as-is.
-pub fn with_recall(ctx: &Context, recall: bool) -> Context {
-    if is_recall(ctx) == recall {
-        return ctx.clone();
-    }
-    ctx.with_value(RecallFlag(recall))
-}
-
-/// Go `runtime.IsRecall`.
-pub fn is_recall(ctx: &Context) -> bool {
-    ctx.value::<RecallFlag>().is_some_and(|f| f.0)
-}
+/// turn from a user-typed one. These now live in `crates/runtime` (qw-d1
+/// landed `runtime/message_queue.rs`, keyed by its own `RecallKey`); they are
+/// re-exported here so the recall pump's `seams::with_recall` call site is
+/// unchanged and the server no longer keys a parallel stopgap flag.
+pub use ruagent_runtime::runtime::message_queue::{is_recall, with_recall};
 
 // ---------------------------------------------------------------------------
 // Team loading (slice 2: runtimeForSession).
