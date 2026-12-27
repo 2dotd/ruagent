@@ -3206,6 +3206,7 @@ dependencies = [
  "async-trait",
  "clap",
  "clap_complete",
+ "futures",
  "hex",
  "libc",
  "predicates",
