@@ -86,9 +86,10 @@ pub type ContextSinkHandler = Arc<dyn Fn(&Context, Event) + Send + Sync>;
 /// (PendingMessageCanceler), MirrorsElicitationOnRunStream,
 /// IsRemoteRuntime, RetireBackgroundEvents, CancelElicitations,
 /// OnElicitationRequestWithContext, OnBackgroundEventWithContext.
-/// Deferred until the skills package is ported: CurrentAgentSkillsToolset,
-/// RunSkillFork (their signatures need skills.ToolSet /
-/// skills.RunSkillArgs, which do not exist in Rust yet).
+/// Deferred (wiring, not types): CurrentAgentSkillsToolset,
+/// RunSkillFork — the needed types have landed as
+/// `builtin::skills::{SkillsToolSet, RunSkillArgs, PreparedSkillFork}`;
+/// what remains is the Runtime-side fork launch (child-session dispatch).
 #[async_trait]
 pub trait Runtime: Send + Sync {
     fn current_agent_info(&self, ctx: &Context) -> CurrentAgentInfo;

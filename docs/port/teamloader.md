@@ -18,7 +18,7 @@ Owner: qw-a1 (herdr `qw-a1`).
 | `cache.go` | `src/cache.rs` | ported (`resolve_cache_path` + `build_agent_cache` against `platform::cache`; the teamloader.go:495-501 `Load` wiring landed in `load::load_with_config`) |
 | `skill_loading.go` | `src/skill_loading.rs` | ported (const) |
 | `strict.go` `checkResolvedModels` (:17) | `src/loader.rs` `check_resolved_models` | ported (staged: `pub(crate)`; the call site landed with the model-resolution stage — `resolve_models` runs it under `load_opts.strict` (teamloader.go:419); the `Load` body has since landed as staged `load::load_with_config` (which calls `resolve_models`) — the fn takes Go's injected `autoModel` closure as a param; `auto_model_config` has landed in configload) |
-| `teamloader.go` `disposalRegistry` (:1399) + `disposeCreatedTools` (:1415) | `src/loader.rs` `DisposalRegistry` / `dispose_created_tools` | ported (staged: `pub(crate)`; only consumer is `agentToolOptions` (:887), waiting on the skillstool gap. Go's `context.WithTimeout(context.WithoutCancel(ctx), 5s)` → `Context::without_cancel` + `tokio::time::timeout`; `Cargo.toml` gains `tokio` (features `time`) as a prod dep for the budget) |
+| `teamloader.go` `disposalRegistry` (:1399) + `disposeCreatedTools` (:1415) | `src/loader.rs` `DisposalRegistry` / `dispose_created_tools` | ported (staged: `pub(crate)`; consumer is `agentToolOptions` — its skills half has landed, `load.rs` :280-337. Go's `context.WithTimeout(context.WithoutCancel(ctx), 5s)` → `Context::without_cancel` + `tokio::time::timeout`; `Cargo.toml` gains `tokio` (features `time`) as a prod dep for the budget) |
 | `teamloader.go` (pure helpers: `compactionThresholdForAgent` :876, `configUsesCatalogRefs` :1216, `configNameFromSource` :1240; `loadOptions` seam :46-232, `LoadResult` :208, `inheritOptions` :1363; `expander.go` `WithExpander` :29) | `src/loader.rs` | ported (`LoadResult.team` pending pipeline) |
 | `teamloader.go` `LoadWithConfig` front half (:271-379: clone, working-dir, config load, encrypted-config adoption, provider/hook merge, evaluator/hook validation, models.dev store, model overrides, strict audit, skill gate, first-available snapshot) | `src/loader.rs` `prepare_config` / `PreparedConfig` | ported (staged: `pub(crate)` until `Load` calls it) |
 | `teamloader.go` model-resolution stage (:381-421: `ResolveFirstAvailableModels`, `PreferLocalDMRModels`, `ResolveModelAliases`, `ValidateContextWindows`, `ValidateContextWindowCaps`, `CheckRequiredEnvVars`, strict `checkResolvedModels` call) | `src/loader.rs` `resolve_models` | ported (staged: `pub(crate)` until `Load` calls it; returns Go's `dmrFallbackSelectors` for the not-yet-wired `getModelsForAgent` consumers (:510/:760); deviations 8 — hardcoded `dmrmodels.ListModels` → `Option<&dyn DmrModelLister>` seam, `autoModel` `sync.OnceValue` → injected closure) |
@@ -188,9 +188,11 @@ Owner: qw-a1 (herdr `qw-a1`).
   consumed by `prepare_config` (:271-379), which is ported), and the
   model-resolution stage (teamloader.go:381-421) is ported too —
   `resolve_models` (staged `pub(crate)` until `Load` calls it) — so the
-  remaining blockers are the features `reject_unsupported` (load.rs:225) bails
-  on: evaluator construction (:424-435), `harness` agents, external agent
-  refs (OCI/URL), and the skills toolset half of `agentToolOptions`; the
+  remaining blockers are the features `reject_unsupported` (load.rs:410)
+  bails on: evaluator construction (:424-435); `harness` agents, external
+  agent refs (OCI/URL) and the skills toolset half of `agentToolOptions`
+  have since landed (the skills MCP half stays BLOCKED — no ruagent-mcp
+  skill API); the
   `Load` body itself has landed as staged `load::load_with_config` (the row
   above). `checkResolvedModels` (strict.go:17) is ported as
   `check_resolved_models` and runs inside `resolve_models` under
@@ -220,25 +222,33 @@ Owner: qw-a1 (herdr `qw-a1`).
   `registry::tests::create_tool_shell_real_creator` wires it; the remaining
   `DefaultToolsetCreators` modules — a2a, api, agent, file, mcpcatalog,
   modelpicker, openapi, rag, mcp — are still pending.)
-- `tools` skillstool (Go `pkg/tools/builtin/skills`): the skills `ToolSet`
-  type — `New`/`SetForkToolSets`/`SetMCPProviders`/`PrepareForkSubSession`
-  + team-owned fork lifecycle. `ruagent-tools`' skills module has the
-  loaders (`load_local_skills*`/`load_remote_skills`) but no toolset type;
-  blocks `agentToolOptions` (teamloader.go:886) and
-  `skills_toolsets_test.go` (4 tests). Also needed by `agentToolOptions`:
-  a `LoadWithWarningsFromDir` warnings-returning variant (Go
-  `pkg/skills/skills.go:105` — the ruagent loaders return only `Vec<Skill>`)
-  and `AgentBuilder::with_owned_tool_sets` (runtime gap above). ~~The
-  error-path cleanup half (`disposeCreatedTools` :1415 + `disposalRegistry`)
-  is unported but small~~ DONE — ported as `dispose_created_tools` /
-  `DisposalRegistry` (staged `pub(crate)`; only consumer is
-  `agentToolOptions`).
+- ~~`tools` skillstool (Go `pkg/tools/builtin/skills`)~~ DONE (qw-b1,
+  2026-12-27) — `builtin::skills::{SkillsToolSet, PreparedSkillFork,
+  RunSkillArgs}` ports `New`/`SetForkToolSets`/`PrepareForkSubSession` +
+  the read_skill/read_skill_file/run_skill tools and the team-owned fork
+  lifecycle; `load_with_warnings_from_dir` (+ `_with_http` injection)
+  landed in `ruagent-tools::skills`; the `agentToolOptions` skills half
+  (teamloader.go:886-940) is wired in `load.rs` (:280-337). BLOCKED
+  remainder: `SetMCPProviders` + the MCP-skills half (:942-951) — Go
+  `pkg/skills/mcp.go` `MCPSkillProvider` has no ruagent counterpart
+  (`ruagent-mcp` implements no MCP skill discovery); see
+  `docs/port/skills.md`. Tests: `builtin/skills/skills_tests.rs` (54,
+  Go `skills_test.go`/`build_user_message_test.go`/`guard_test.go`/
+  `read_file_test.go`; `mcp_skills_test.go` blocked with the half) +
+  `load_skills_tests.rs` (17). ~~Also needed by `agentToolOptions`:
+  a `LoadWithWarningsFromDir` warnings-returning variant~~ DONE —
+  `load_with_warnings_from_dir` (Go `pkg/skills/skills.go:105`).
+  ~~The error-path cleanup half (`disposeCreatedTools` :1415 +
+  `disposalRegistry`) is unported but small~~ DONE — ported as
+  `dispose_created_tools` / `DisposalRegistry` (staged `pub(crate)`;
+  only consumer is `agentToolOptions`).
 - ~~`skills` (glm-c4): `Skill` type + loaders~~ DONE — `ruagent-tools`'
   skills module ports `Skill`, frontmatter, expand, http, local and remote
   loaders (`load_local_skills*`/`load_remote_skills`), consumed by
   `filter_skills_by_name`/`inline_skills`/`override_with_inline_skills`.
-  Remaining gap: the warnings-returning `LoadWithWarningsFromDir` variant
-  (see the skillstool row above).
+  ~~Remaining gap: the warnings-returning `LoadWithWarningsFromDir` variant
+  (see the skillstool row above)~~ DONE — `load_with_warnings_from_dir`
+  (+ `_with_http`), consumed by the `agentToolOptions` skills half.
 
 ## Test ledger
 
@@ -325,9 +335,9 @@ only `ported`/`adapted` as covered. Rust tests live beside the code
 | (extra) `withToon` (:1175) branches | `loader::tests::{get_tools_for_agent_toon_needs_wrap, get_tools_for_agent_applies_toon_wrap}` | adapted (missing-wrap error + wrap receives inner/spec; Go covers `toon.Wrap` itself in the toon package, not here) |
 | (extra) code-mode branch (:1050-1061) | `loader::tests::{get_tools_for_agent_code_mode_needs_wrap, get_tools_for_agent_code_mode_wraps}` | adapted (missing-wrap error; agent flag and `GlobalCodeMode` both collapse to the single wrapped set) |
 | (extra) `wrapToolset` app-filters step (:1159-1163) | `loader::tests::get_tools_for_agent_applies_app_filters` | adapted (test-local `AppFilterSet` fake is the only observable for the `dyn AppFilters` downcast until the MCP toolset lands; toolset- and agent-level readonly both asserted) |
-| `skills_filter_test.go`: TestFilterSkillsByName_NoFilterReturnsAll, TestFilterSkillsByName_KeepsMatchingSkills, TestFilterSkillsByName_PreservesOriginalOrder, TestFilterSkillsByName_IgnoresUnknownNames, TestFilterSkillsByName_EmptyLoaded, TestFilterSkillsByName_KeepsAllDuplicateNameMatches | `loader::tests::filter_skills_by_name_*` (6) | ported (Go's nil-vs-empty include distinction collapses to one empty slice — same `len == 0` path) |
-| `skills_filter_test.go`: TestInlineSkills_Conversion, TestInlineSkills_Empty | `loader::tests::inline_skills_{conversion,empty}` | ported (Go returns nil for empty defs, Rust an empty vec) |
-| `skills_filter_test.go`: TestOverrideWithInlineSkills_NoInlineKeepsLoaded, TestOverrideWithInlineSkills_InlineWinsOverDiscovered, TestOverrideWithInlineSkills_DropsEveryShadowedDuplicate, TestOverrideWithInlineSkills_DisjointNamesAreConcatenated, TestOverrideWithInlineSkills_NoLoadedSkills | `loader::tests::override_with_inline_skills_*` (5) | ported |
+| `skills_filter_test.go`: TestFilterSkillsByName_NoFilterReturnsAll, TestFilterSkillsByName_KeepsMatchingSkills, TestFilterSkillsByName_PreservesOriginalOrder, TestFilterSkillsByName_IgnoresUnknownNames, TestFilterSkillsByName_EmptyLoaded, TestFilterSkillsByName_KeepsAllDuplicateNameMatches | `loader::tests::filter_skills_by_name_*` (6); also 1:1 in `load::load_skills_tests::filter_skills_by_name_*` | ported (Go's nil-vs-empty include distinction collapses to one empty slice — same `len == 0` path; the `load_skills_tests.rs` copies are intentional file parity with `skills_filter_test.go`, see that file's header) |
+| `skills_filter_test.go`: TestInlineSkills_Conversion, TestInlineSkills_Empty | `loader::tests::inline_skills_{conversion,empty}`; also 1:1 in `load::load_skills_tests::*` | ported (Go returns nil for empty defs, Rust an empty vec) |
+| `skills_filter_test.go`: TestOverrideWithInlineSkills_NoInlineKeepsLoaded, TestOverrideWithInlineSkills_InlineWinsOverDiscovered, TestOverrideWithInlineSkills_DropsEveryShadowedDuplicate, TestOverrideWithInlineSkills_DisjointNamesAreConcatenated, TestOverrideWithInlineSkills_NoLoadedSkills | `loader::tests::override_with_inline_skills_*` (5); also 1:1 in `load::load_skills_tests::*` | ported |
 | (adapted) `forkSkillToolSets` (:1104) | `loader::tests::fork_skill_tool_sets_builds_wraps_and_warns` | adapted (no direct Go teamloader test — only exercised through `Load`; adapted coverage: startable-wrapped built sets via `graph::as_::<StartableToolSet>`, warnings in declaration order, non-fork / toolset-less skills skipped) |
 | `teamloader_test.go` `TestAgentModelTokenLimits` (:252) | `loader::tests::agent_model_token_limits` | adapted (Go drives `Load` + agent wiring; the Rust test drives the four cluster fns directly with the same YAML/store data — max_tokens 0/8192/32000/8192 plus the `WithMaxTokens(42)` override variant, both read off `base_config().model_options`; `assert.Same(store, …)` → `models_dev_store().is_some()`) |
 | `teamloader_test.go` `TestTitleModelResolution`: named title model (:298), inline title model (:330), no title model (:378) | `loader::tests::{title_model_named, title_model_inline, title_model_none}` | adapted (resolution + construction via `get_title_model_for_agent` driven directly; the `TitleModels(ctx)` ordering/fallback assertions are AgentBuilder wiring — deferred with it) |
@@ -358,9 +368,9 @@ only `ported`/`adapted` as covered. Rust tests live beside the code
 | `main_test.go` TestMain | — | n/a (harness only: temp-home isolation + fake MCP catalog seeding; no test case) |
 | `routing_evaluators_test.go`: TestLoadRoutingRejectsExternalTargets (:138), TestLoadRejectsRoutedImport (:157) | `load::load_external_tests::{routing_rejects_external_target_before_resolution, routed_import_is_rejected}` | adapted (Go's `routedConfig` binds a routing evaluator hook; evaluators are not ported, so the ports use a `before_agent_run` command hook to satisfy the same routing-hook requirement. Test 1: `allowed_agents: [child:example/imported]` → `unknown local agent` from config validation, resolver NOT called (0 calls). Test 2: routed import → `routed agents cannot be imported because their route targets are not part of the importing team`; the Go parent's own `helper` is declared and never reached) |
 | `routing_evaluators_test.go`: TestLoadRoutedImportKeepsItsOwnEvaluatorBindings | — | deferred (needs evaluator construction + inherited-hooks preflight — the evaluator gaps above) |
-| `skills_toolsets_test.go`: TestForkSkillToolsets_Resolved, TestForkSkillToolsets_AllowedToolsThreaded, TestForkSkillToolsets_ReadonlyAgentFiltersMutatingTools, TestForkSkillToolsetsOwnedUntilTeamShutdown (4) | — | deferred (assert through `skillstool.ToolSet` — Go `pkg/tools/builtin/skills`: `New`/`SetForkToolSets`/`SetMCPProviders`/`PrepareForkSubSession` + team-owned lifecycle; `ruagent-tools`' skills module has the loaders but no toolset type. `fork_skill_tool_sets` itself is ported + covered by the adapted fork test) |
+| `skills_toolsets_test.go`: TestForkSkillToolsets_Resolved, TestForkSkillToolsets_AllowedToolsThreaded, TestForkSkillToolsets_ReadonlyAgentFiltersMutatingTools, TestForkSkillToolsetsOwnedUntilTeamShutdown (4) | `load::load_skills_tests::{fork_skill_toolsets_resolved, fork_skill_toolsets_allowed_tools_threaded, fork_skill_toolsets_readonly_agent_filters_mutating_tools, fork_skill_toolsets_owned_until_team_shutdown}` | ported (qw-b1, 2026-12-27 — assert through the ported `SkillsToolSet`; Go's `require.Same` → `Arc::ptr_eq`, `t.Setenv` openai key not needed (lazy resolution), `t.Cleanup(tm.StopToolSets)` → inline stop; deviations listed in `load_skills_tests.rs`' header) |
 | `stream_idle_timeout_test.go` TestStreamIdleTimeoutImportedAgentAndWorkspace | `load::load_external_tests::imported_agent_keeps_its_own_stream_idle_timeout` | adapted (agent-level half only: parent 9s / imported 22s via `agent.stream_idle_timeout()` — the import keeps its own `runtime` section. The `ForWorkingDir` assertions are runtime-workspace territory (the imported agent gets a workspace like any local one) and stay deferred with the workspace pipeline) |
-| `workspace_disposal_test.go`: TestWorkspaceDisposesNeverStartedFilesystemAndFork, TestWorkspaceConstructionRollback, TestWorkspaceRejectsPostLoadToolChanges; `workspace_failure_test.go`: TestWorkspaceRejectsForkToolCreationWarnings; `workspace_graph_test.go`: TestWorkspaceLoaderRebindsEveryAgent, TestWorkspaceInitialSkillsDefaultToProcessDirectory; `workspace_test.go`: TestWorkspaceIsolatesShellFilesystemAndReusesModels, TestWorkspacePreservesToolAndSkillFilters, TestWorkspaceRejectsToolCreationWarnings, TestWorkspaceConcurrentFactories (10) | — | deferred (re-audited 2026-12-27: the hub blocker is `Team::for_working_dir` — runtime keeps it blocked because Go's graph rebuild + link rebind mutates built agents (`agent.WithSubAgents(...)(rebuilt)` in pkg/team/workspace.go), unrepresentable on immutable `Agent`s, and it is "not on mgr-a's consumer list" (runtime `team/workspace.rs` header). Since this row was written the shell/filesystem creators landed (`ShellToolSet`, `FilesystemToolSet::new_from_config`) and `Agent::for_working_dir`/`Agent::dispose`/`Team::dispose` are ported — they unblock nothing here without the team-level rebind. The five skills tests (PreservesToolAndSkillFilters, DisposesNeverStartedFilesystemAndFork, ConstructionRollback's fork subtest, RejectsForkToolCreationWarnings, InitialSkillsDefaultToProcessDirectory) additionally need `skillstool.ToolSet`; RejectsPostLoadToolChanges additionally needs post-build agent-option mutation. The `disposalRegistry` rollback half is ported as `DisposalRegistry`/`dispose_created_tools`, staged, with extra edge tests — see its row) |
+| `workspace_disposal_test.go`: TestWorkspaceDisposesNeverStartedFilesystemAndFork, TestWorkspaceConstructionRollback, TestWorkspaceRejectsPostLoadToolChanges; `workspace_failure_test.go`: TestWorkspaceRejectsForkToolCreationWarnings; `workspace_graph_test.go`: TestWorkspaceLoaderRebindsEveryAgent, TestWorkspaceInitialSkillsDefaultToProcessDirectory; `workspace_test.go`: TestWorkspaceIsolatesShellFilesystemAndReusesModels, TestWorkspacePreservesToolAndSkillFilters, TestWorkspaceRejectsToolCreationWarnings, TestWorkspaceConcurrentFactories (10) | — | deferred (re-audited 2026-12-27: the hub blocker is `Team::for_working_dir` — runtime keeps it blocked because Go's graph rebuild + link rebind mutates built agents (`agent.WithSubAgents(...)(rebuilt)` in pkg/team/workspace.go), unrepresentable on immutable `Agent`s, and it is "not on mgr-a's consumer list" (runtime `team/workspace.rs` header). Since this row was written the shell/filesystem creators landed (`ShellToolSet`, `FilesystemToolSet::new_from_config`) and `Agent::for_working_dir`/`Agent::dispose`/`Team::dispose` are ported — they unblock nothing here without the team-level rebind. The five skills tests (PreservesToolAndSkillFilters, DisposesNeverStartedFilesystemAndFork, ConstructionRollback's fork subtest, RejectsForkToolCreationWarnings, InitialSkillsDefaultToProcessDirectory) additionally wanted `skillstool.ToolSet` (since landed — `builtin::skills::SkillsToolSet`, qw-b1); RejectsPostLoadToolChanges additionally needs post-build agent-option mutation. The `disposalRegistry` rollback half is ported as `DisposalRegistry`/`dispose_created_tools`, staged, with extra edge tests — see its row) |
 | `workspace_recovery_test.go`: TestWorkspaceNestedOwnersRecoverUnhealthyTools (2 subtests: plain, code mode) | — | deferred (re-audited 2026-12-27: distinct blockers from the row above — this test uses the AGENT-level `ForWorkingDir`, which is ported, but (1) `load_with_config` does not install the working-dir factory (Go :583-591, staged with the `agentToolOptions` assembly — see the Load-pipeline row), so a loaded agent's `for_working_dir` errors "no working directory factory", and (2) the code-mode subtest needs `codemode.Wrap` (`pkg/tools/codemode`, unported). The recovery mechanics themselves are already covered: `StartableToolSet` restart/recover-on-unhealthy semantics (tools `startable_tests.rs`: `recovers_dead_underlying_with_restart` etc.) and the `Agent::for_working_dir` factory rebuild + model/harness snapshot (runtime `agent/workspace.rs` tests)) |
 | `pkg/creator/agent_test.go`: TestBuildCreatorConfigYAML, TestBuildInstructions, TestBuildInstructions_CustomProviders (2 subtests), TestLoad, TestBuildCreatorConfigYAML_MultilineStrings (5) | `creator::tests::{test_build_creator_config_yaml, test_build_instructions, test_build_instructions_custom_providers_without_model_override, test_build_instructions_custom_providers_with_model_override, test_load, test_build_creator_config_yaml_multiline_strings}` | ported 5/5 + Rust-only `test_build_creator_config_yaml_roundtrips_trailing_newline` (serde_yaml tab/trailing-newline round trip). Deviations: Go's `testutil.RunWithTempHome` → per-test `env_provider_for_tests` injection (no home touched); Go's nil-map providers iteration → `Option<BTreeMap>` `None` guard; custom-provider guidance asserts `ruagent models --provider` (binary renamed); Go's `t.Logf` YAML dump → `eprintln!` (diagnostics only) |
 

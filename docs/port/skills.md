@@ -24,7 +24,7 @@ Status: **in progress** — slice-by-slice; see "Slice log" at the bottom.
 | `cache.go` | `skills/cache.rs` (✅ wired + real-tree green) |
 | `remote.go` | `skills/remote.rs` (✅ wired + real-tree green) |
 | `github.go` + `github_archive.go` | `skills/github.rs` (parsing slice ✅; download/archive/load pending) |
-| `mcp.go` | `skills/mcp.rs` (pending) |
+| `mcp.go` | `skills/mcp.rs` (⛔ BLOCKED — `ruagent-mcp` has no skill-provider API; see slice 7) |
 | `skillsHTTPClient` package var (`cache.go:31-43`) + no-redirect GitHub copy (`github.go:238-240`) | `skills/http.rs` (✅ wired + real-tree green) |
 
 Go `Skill` struct → Rust `skills::Skill` (snake_case fields; `Metadata` is `BTreeMap<String,String>`
@@ -240,10 +240,17 @@ checks read the raw input authority; `url.PathUnescape`/`QueryUnescape` reject i
 (strictly safer; untested in Go). `is_valid_skill_name` in `remote.rs` made `pub(crate)` and
 reused (no duplicate regex).
 
-### mcp.go — slice 7 ⏳
+### mcp.go — slice 7 ⛔ BLOCKED
 
-No dedicated Go test file (`mcp.go` is covered indirectly); port `FormatMCPSkillRef` /
-`ParseMCPSkillRef` round-trip + edge tests.
+Go's `MCPSkillProvider` (and the `FormatMCPSkillRef`/`ParseMCPSkillRef`
+helpers around it) has no ruagent counterpart: `ruagent-mcp` implements no
+MCP skill discovery (verified by grep 2026-12-27 — no skill-provider API,
+only passing mentions in `creator.rs`/`oauthflow.rs`), so there is no
+provider to attach and no `mcp:` skill to discover. The consumer side is
+equally blocked: teamloader's `agentToolOptions` MCP-skills half
+(teamloader.go:942-951, `SetMCPProviders`) is not wired (see
+`docs/port/teamloader.md`), and Go's `mcp_skills_test.go` (2 tests) is
+unported with it. Revisit when `ruagent-mcp` grows a skill-discovery API.
 
 ### main_test.go — test infra ⏳
 
