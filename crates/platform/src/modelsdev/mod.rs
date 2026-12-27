@@ -69,6 +69,9 @@ pub struct Modalities {
 pub struct Model {
     pub id: String,
     pub name: String,
+    /// Go `modelsdev.Model.Family` (e.g. "text-embedding"): feeds the
+    /// embedding filter in the models listing.
+    pub family: String,
     pub reasoning: bool,
     pub tool_call: bool,
     pub limit: Limit,
@@ -109,6 +112,19 @@ impl Store {
             }
         }
         Err(format!("model {id} not found"))
+    }
+
+    /// Go `db.Providers` walk (`cmd/root/models.go` collectModels): every
+    /// stored model as `(provider, model, model)`, sorted for determinism
+    /// (Go's map iteration order is random but the caller sorts rows anyway).
+    pub fn all_models(&self) -> Vec<(&str, &str, &Model)> {
+        let mut out: Vec<(&str, &str, &Model)> = self
+            .models
+            .iter()
+            .map(|(id, m)| (id.provider.as_str(), id.model.as_str(), m))
+            .collect();
+        out.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        out
     }
 
     /// Go `ResolveModelAlias` (pkg/modelsdev/store.go:545): resolves a model

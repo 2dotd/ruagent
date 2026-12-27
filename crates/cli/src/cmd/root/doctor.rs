@@ -781,7 +781,8 @@ fn global_hooks(cfg: &userconfig::Config) -> Option<latest::HooksConfig> {
 /// Converts userconfig's raw YAML provider values into typed configs. Go
 /// parses them during `userconfig.Load`; invalid entries are skipped here with
 /// a warning, mirroring `MergeGlobalProviders`' own validation skip.
-fn typed_providers(
+/// Shared with models.rs (sibling command), hence pub(super).
+pub(super) fn typed_providers(
     providers: Option<&BTreeMap<String, serde_yaml::Value>>,
 ) -> BTreeMap<String, ProviderConfig> {
     let mut out = BTreeMap::new();
