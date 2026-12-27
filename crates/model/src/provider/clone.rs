@@ -210,6 +210,23 @@ fn merge_clone_options(cfg: &Config, opts: &[Opt]) -> (ModelConfig, Vec<Opt>) {
     (model_config, merged_opts)
 }
 
+// 1:1 ports of the remaining `pkg/model/provider/clone*_test.go` files.
+// Each file's header documents the deviations from Go.
+#[cfg(test)]
+mod tests_checked;
+#[cfg(test)]
+mod tests_matrix;
+#[cfg(test)]
+mod tests_merge;
+#[cfg(test)]
+mod tests_numeric;
+#[cfg(test)]
+mod tests_routed;
+#[cfg(test)]
+mod tests_thinking;
+#[cfg(test)]
+mod tests_vertex;
+
 #[cfg(test)]
 mod tests {
     use super::*;

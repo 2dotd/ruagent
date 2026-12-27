@@ -779,7 +779,7 @@ tests' `CHAT_SSE` template); `captureNamedCustomProviderRequestBody`/`drainStrea
 | clone_test.go TestCloneWithOptions_OverridesMaxTokens | clone::tests::clone_with_options_overrides_max_tokens | ported |
 | clone_test.go TestCloneWithOptions_PreservesOpenAIVendorBit_NamedCustomProvider | clone::tests::clone_with_options_preserves_openai_vendor_bit_named_custom_provider | ported (named custom `my_openai` provider, gpt-5.6: base + clone keep the vendor bit; wire `reasoning_effort: "none"` asserted on the clone's request) |
 | clone_test.go TestCloneWithOptions_KeepsOpenAIVendorFalse_UnrelatedAlias | clone::tests::clone_with_options_keeps_openai_vendor_false_unrelated_alias | ported (xai alias, gpt-5.6: vendor bit stays false; wire `reasoning_effort: "low"`) |
-| — | clone::tests::rebuild_failure_is_wrapped_in_clone_error | new: rebuild failure wraps into `CloneError` carrying the provider ID; `clone_with_options` then returns a failed-clone provider whose `id()` is the original's and whose stream creation fails with the clone error (Go `clone_checked_test.go` covers the same ground but is out of this slice's file scope) |
+| — | clone::tests::rebuild_failure_is_wrapped_in_clone_error | new: rebuild failure wraps into `CloneError` carrying the provider ID; `clone_with_options` then returns a failed-clone provider whose `id()` is the original's and whose stream creation fails with the clone error (Go `clone_checked_test.go` `TestCloneErrors` is ported 1:1 as `tests_checked::clone_errors_carry_provider_id` — see `### clone*_test.go (qw-g3)` below) |
 | — | clone::tests::missing_rebuilder_fails_with_no_rebuilder_error | new: missing rebuilder fails with the `ErrNoRebuilder` message; `merge_clone_options` snapshots base model options and leaves `max_tokens` unset when no cap applies |
 
 Deviations (clone.go):
@@ -809,6 +809,56 @@ Deviations (clone.go):
    (`dispatch_config: None`, `rebuild_provider: None`, env/base_url from the source
    provider's config).
 
+### clone*_test.go (qw-g3) — `provider::clone::{tests_checked, tests_matrix, tests_merge, tests_numeric, tests_routed, tests_thinking, tests_vertex}` (27)
+
+The seven remaining `pkg/model/provider/clone*_test.go` files (30 Go test funcs)
+are ported 1:1 as child modules of `clone.rs` (`mod tests_<file>;` under
+`#[cfg(test)]`; each file header lists its deviations). 25 Go funcs ported, 5
+skipped as unportable, plus 2 new edge cases → 27 Rust tests. With the round-7
+inline `tests` above that is 32 of the 37 Go clone funcs (36 Rust tests under the
+`provider::clone::` filter).
+
+Helpers: Go `fakeProvider` → `factory::tests::FakeProvider`; `fullTestRegistry()` →
+`providers::new_default_registry()`; `NewRegistry(map[string]Factory{…})` →
+`Registry::new([…])` + `factory::adapt`; `instrumentTestProvider` → `FakeProvider`
+built by a logging factory; `thinkingRoundTripper` / `cloneRoundTripper` (canned
+400 / SSE responses) → a short-circuiting `options::with_http_transport_wrapper`
+middleware (reqwest has no `RoundTripper`); `yaml.Unmarshal` →
+`ruagent_config::strict::from_slice` (already a dependency; stricter on unknown
+keys, which the test documents do not contain).
+
+| Go | Rust | Status |
+|---|---|---|
+| clone_checked_test.go TestCloneErrors | tests_checked::clone_errors_carry_provider_id | ported, both table rows: `missing` → `ErrNoRebuilder` found through `Error::source` (Go `ErrorIs`); `reconstruction` → error text; `ErrorAs(CloneError)` → `downcast_ref::<CloneError>`; the `CloneWithOptions` stand-in fails the stream with the same error and keeps the disabled thinking sentinel. Skipped legs: the optional-interface probes (`EmbeddingProvider`, `ConversationCompactor`, `ContextWindowResolver` — no interface assertions on the Rust clone path) and `Clone(nil)` (`Arc` is never null) |
+| clone_checked_test.go TestCloneCumulativeOptionsAreIsolated | tests_checked::clone_cumulative_options_are_isolated | adapted: Go mutates the clone's `BaseConfig()` maps and pointers in place, then re-reads the original; Rust `base_config()` hands out a shared reference over owned state, so both sides are value-asserted before and after the clone chain |
+| clone_checked_test.go TestCloneRestrictedRegistryReturnsActionableError | tests_checked::clone_restricted_registry_returns_actionable_error | ported (`Registry::empty()`; `unknown provider type "google"` + `CloneError` downcast) |
+| clone_checked_test.go TestClonePreservesEmbeddingCapability | — | skipped: exercises the `instrument.go` wrapper (type-asserted capability), which is not ported yet (`factory.rs` "wave 4") |
+| clone_matrix_test.go TestCloneOptionMatrixOnWire (5 shapes) | tests_matrix::clone_option_matrix_on_wire | ported (literal / environment / inherited / custom / routed; `reasoning_effort: "none"`, no `response_format`, 256 floor, `providers()` kept) |
+| clone_matrix_test.go TestCloneCopiesYAMLAndHiddenFields | tests_matrix::clone_copies_yaml_and_hidden_fields | ported (YAML legs); the reflection leg (every `json:"-"` field survives) is covered for `name`/`display_model` by `config::tests::model_config_json_tags` |
+| clone_matrix_test.go TestClonePreservesStructuredOutputOnWire | tests_matrix::clone_preserves_structured_output_on_wire | ported |
+| clone_matrix_test.go TestCloneConfiguredOpenAIThinkingOffOnWire (o3/gpt-4o × 3 shapes × 2 budgets) | tests_matrix::clone_configured_openai_thinking_off_on_wire | ported |
+| clone_matrix_test.go TestCloneNumericPrecisionOnWire | tests_matrix::clone_numeric_precision_on_wire | ported (`9007199254740993` reaches the wire as an integer in `extra_body` and in the schema `minimum`) |
+| clone_matrix_test.go TestCloneRoutedTokenCapsPreserveConstructionDefaults | tests_matrix::clone_routed_token_caps_preserve_construction_defaults | ported |
+| clone_matrix_test.go TestCloneRejectsUncopyableConfigWithoutPanic | — | skipped: `ErrUncopyableConfig` (closures, channels, reference cycles) has no Rust counterpart — deviation 2 above |
+| clone_merge_test.go TestMergeCloneOptions_{NoOverrides, MaxTokensOverride, NoThinking, PreservesBaseOptions, LaterOverridesWin} | tests_merge::merge_{no_overrides, max_tokens_override, no_thinking, preserves_base_options, later_overrides_win} | ported (the Go `err` return has no counterpart) |
+| clone_merge_test.go TestCloneWithOptions_ErrorProvider | tests_merge::clone_with_options_error_provider | ported (`NotSame` → `!Arc::ptr_eq` + concrete-type check) |
+| clone_numeric_test.go TestClonePreservesNumericTypesCumulatively | tests_numeric::clone_preserves_numeric_types_cumulatively | adapted: Go's `IsType` over int8/int64/uint64/float32 maps onto serde_json's number classes (`is_u64` / `is_i64` / `is_f64`); the in-place mutation leg runs on a detached copy |
+| clone_numeric_test.go TestClonePreservesYAMLNumericTypes | tests_numeric::clone_preserves_yaml_numeric_types | ported (+ edge case: the nested flow-style list keeps its element classes) |
+| clone_numeric_test.go TestCloneRoutedPreservesNumericTypes | tests_numeric::clone_routed_preserves_numeric_types | ported (4 constructed children; mutating `children[3]` leaves `children[0]` and the source untouched) |
+| clone_numeric_test.go TestClonePreservesNonFiniteConfigurationScalars | — | skipped: `serde_json::Value` cannot hold NaN/Inf (`Number::from_f64` is `None`) |
+| clone_routed_test.go TestCloneRoutedConfigurationsAreIsolated | tests_routed::clone_routed_configurations_are_isolated | ported minus the `chan int` "unused" entry (uncopyable — see the edge case below) and the per-child in-place mutation leg (owned snapshots) |
+| clone_routed_test.go TestCloneRejectsUncopyableRoutedChild | — | skipped: `ErrUncopyableConfig`, and its second leg needs `Registry::attach_rebuilder`, which is private in Rust; the `calls == 0` property survives as the edge case below |
+| clone_thinking_test.go TestCloneRoutedClaudeStrictOffOnWire (anthropic, amazon-bedrock) | tests_thinking::clone_routed_claude_strict_off_on_wire | ported (400 short-circuit middleware; exactly one wire call per request; bedrock `inferenceConfig.maxTokens` vs anthropic `max_tokens`) |
+| clone_thinking_test.go TestCloneConfiguredThinkingOffOnWire (8 shapes) | tests_thinking::clone_configured_thinking_off_on_wire | ported |
+| clone_thinking_test.go TestCloneDirectClaudeRetainsExplicitCapOnZero | tests_thinking::clone_direct_claude_retains_explicit_cap_on_zero | ported |
+| clone_thinking_test.go TestCloneWithoutThinkingKeepsFallbacks + "configured thinking off still fails" | tests_thinking::clone_without_thinking_keeps_fallbacks | ported (including the startup error text `sends top_k, which fallback "claude-sonnet-5-5" rejects`) |
+| clone_vertex_test.go TestCloneVertexNativeDispatch ("contextual token source", 3 locations) | tests_vertex::clone_vertex_contextual_token_source | ported: requests are attributed by `session_id_from_context` (= Go `SessionIDFromContext(req.Context())`); per-location host and path, bearer header, `top_k`/`thinking` split, `sessions == ["", "", "", "base-session", "clone-session"]`, plus the dispatch-config checks (`Provider == "anthropic"`, `CloneSource().Provider == "google"`, project/location, `NoThinking()`) |
+| clone_vertex_test.go TestCloneVertexNativeDispatch ("ADC") | — | skipped: no Google auth stack, `GOOGLE_APPLICATION_CREDENTIALS` is never read (see the vertexai deviation list) |
+| clone_vertex_test.go TestCloneModelGardenCompatibleTransportAndSiblingAuth | tests_vertex::clone_model_garden_compatible_transport_and_sibling_auth | adapted: (1) the router's google factory rebuilds a client with the injected token source instead of returning the shared leaf (factories are `'static`); (2) no `Authorization` assertion on the Vertex transport — there the wrapper is the outermost middleware and runs before the bearer middleware sets the header, and `openai_base_url` is hard-coded so the request cannot be sent to a mock server; replaced by the token-source counter. The sibling-auth wiremock check is unchanged |
+| clone_vertex_test.go TestCloneVertexRejectsUncopyableConfiguration | — | skipped: `ErrUncopyableConfig` (a `func()` provider opt) |
+| — | tests_merge::merge_skips_none_opts | new: Go skips nil opts when collecting the explicit cap; two `None` entries leave the base cap and thinking state untouched |
+| — | tests_routed::unreferenced_routed_models_are_never_constructed | new: an entry no routing rule references never reaches a factory, at construction or on clone |
+
 ## 7. Handoff notes
 
 State (round 2): `provider::{oaistream, openai, anthropic, providers}` ported; `anthropic` is registered in `provider::providers::default_factories`. Next in the coordinator's order: (2) rulebased + base/catalog gaps, (3) gemini, (4) vertexai, (5) bedrock, (6) dmr.
@@ -824,6 +874,8 @@ State (round 6, qw-b4): `provider::vertexai::modelgarden` ported (`mod.rs` + `mo
 State (round 5, qw-b1): `provider::gemini` slice b LANDED — production wiring (`create_chat_completion_stream` eager dispatch + `api_error` non-2xx classification, Provider/ModelProvider/EmbeddingProvider/BatchEmbeddingProvider impls, `new_client` factory, `providers.rs` `"google"` row + 2 registry tests, `#![allow(dead_code)]` removed) + 12 client-coupled wire tests in `client::wire_tests` (streaming 5 — keepalive carries the x-goog-api-key wire assertion, wrap_transport 4, service_tier wire 1, url_context wire 1, audio 1); `cargo test -p ruagent-model` = 707 passed, clippy `--all-targets -D warnings` clean. Rerank deferred (needs unported `pkg/rag/prompts/rerank.go`; `as_reranking` → None). Vertex AI publisher routing in `providers.rs` (non-google `publisher` → vertexai) waits for the vertexai module. Next: vertexai (`modelgarden.rs` + anthropic-publisher local client), then dmr factory row if pending.
 
 State (round 7, qw-b4): `provider::clone` ported (`clone.rs`, 9 tests mirroring `clone_test.go`'s 7 funcs + 2 new edge cases; `provider/mod.rs` gained `pub mod clone;` + re-exports). `ErrUncopyableConfig`/deepcopy paths dropped (Rust deep clone is infallible), nil guards N/A (`Arc`), `CloneError` boxes its inner error (`Arc<dyn Error>`) so failed clones can repeat it. `cargo test -p ruagent-model` = 771 passed, clippy `--all-targets -D warnings` clean, `rustfmt` clean on the new files. No `Cargo.toml` dependency additions (anyhow/thiserror/wiremock already present).
+
+State (qw-g3): the remaining seven `clone*_test.go` files ported as `provider::clone::tests_*` child modules (27 tests: 25 Go funcs + 2 edge cases; 5 Go funcs and the ADC subtest skipped as unportable — see `### clone*_test.go (qw-g3)`). `cargo test -p ruagent-model` = 845 passed, clippy `--all-targets -- -D warnings` clean. No `Cargo.toml` dependency additions (YAML decoding reuses `ruagent_config::strict::from_slice`). Build note: sibling worktrees share `target-wt`, and cargo hashes workspace members relative to the workspace root, so identical layouts share one fingerprint slot — a build there can look "fresh" with another tree's binary. Touch a tracked file (e.g. `clone.rs`) before building and confirm the crate's dep-info lists the files you edited. `tests_thinking.rs` matched Go with no edits and is left byte-identical to how it was found (not rustfmt-formatted; left alone); the six edited test files are rustfmt-clean.
 
 Reusable pieces for the next providers:
 - HTTP: `ruagent_platform::httpclient::{HttpClient, Middleware, Next, RetryPolicy}`, `oaistream::events_from_response` (bytes ? SSE events). `anthropic::client::Client::{post, send}` show the non-OpenAI pattern: build a `reqwest::Request`, send through `HttpClient::send` with `RetryPolicy::none()` for titles, turn non-2xx into a provider error type.
