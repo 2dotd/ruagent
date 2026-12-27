@@ -1,8 +1,13 @@
 //! Port of `pkg/model/provider/openai`: the OpenAI client (Chat Completions
 //! and Responses API over SSE). See docs/port/model.md for what is pending.
 
+pub mod chatgpt;
 pub mod client;
 mod embed;
+#[cfg(test)]
+mod chatgpt_tests;
+#[cfg(test)]
+mod chatgpt_overload_tests;
 #[cfg(test)]
 mod opencode_tests;
 pub mod headers;
