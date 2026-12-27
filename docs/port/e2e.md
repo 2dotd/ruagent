@@ -31,15 +31,24 @@ binary's package.
 
 ## Test inventory
 
-`cargo test -p ruagent-cli --test e2e`: **46 passed, 7 ignored** (the 53-test
+`cargo test -p ruagent-cli --test e2e`: **51 passed, 2 ignored** (the 53-test
 total includes the harness unit tests).
 
 Ignored, with the reason carried in each `#[ignore]` attribute:
 
 | Test | Reason |
 |---|---|
-| `exec_openai_tool_call`, `exec_openai_hide_tool_calls`, `exec_anthropic_tool_call`, `exec_mistral_tool_call`, `exec_tool_calls_need_acceptance` | builtin toolset registry: Go `pkg/teamloader/toolsets` `DefaultToolsetCreators` is not ported, so `filesystem`/`write_file` toolsets fail to resolve at load (docs/port/teamloader.md) |
 | `exec_gemini`, `exec_gemini_tool_call` | Gemini wire path mismatch: cassettes target `streamGenerateContent`, the ported Rust client POSTs `{base}/v1beta/interactions` (genai SDK not ported) |
+
+The five tool-call tests (`exec_openai_tool_call`,
+`exec_openai_hide_tool_calls`, `exec_anthropic_tool_call`,
+`exec_mistral_tool_call`, `exec_tool_calls_need_acceptance`) un-ignored
+2026-12-27 (qw-f3): the builtin toolset registry
+(`teamloader::toolsets::new_default_toolset_registry`) is wired into
+`run_exec.rs` `LoadOptions`, and the wire shapes were made
+cassette-faithful (toolset instructions as system messages; `read_file`
+`line`/`limit` `["null","integer"]`; `additionalProperties:false` parameter
+objects; Anthropic ExtraFields carry-over — see docs/port/teamloader.md).
 
 ## Deviations
 

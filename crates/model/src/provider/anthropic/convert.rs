@@ -391,7 +391,9 @@ fn order_tools_for_deferred_loading(tools: &[Tool]) -> (Vec<Tool>, usize) {
 
 /// Go `ConvertParametersToSchema`: the SDK input schema keeps `type`,
 /// `properties` (declaration order), `required` and the `$defs` /
-/// `definitions` extras; other top-level keys are not part of the param type.
+/// `definitions` extras; every other top-level key (e.g.
+/// `additionalProperties`) lands in the SDK type's `ExtraFields` and is
+/// re-emitted on marshal, so carry those over too.
 pub fn convert_parameters_to_schema(params: &Value) -> Result<Value> {
     let mut m = ruagent_core::schema::schema_to_map(params)?;
     ruagent_core::schema::ordered_schema_properties(&mut m);
@@ -409,6 +411,14 @@ pub fn convert_parameters_to_schema(params: &Value) -> Result<Value> {
     for key in ["$defs", "definitions"] {
         if let Some(defs) = m.get(key) {
             schema.insert(key.into(), defs.clone());
+        }
+    }
+    for (key, value) in m {
+        if !matches!(
+            key.as_str(),
+            "type" | "properties" | "required" | "$defs" | "definitions"
+        ) {
+            schema.insert(key, value);
         }
     }
     Ok(Value::Object(schema))

@@ -27,8 +27,8 @@ Owner: qw-a1 (herdr `qw-a1`).
 | `teamloader.go` model factory cluster (`agentModelFactory` :714, `getModelsForAgent` :740, `getFallbackModelsForAgent` :784, `getTitleModelForAgent` :815, `getCompactionModelForAgent` :846; `defaultMaxTokens` :44) | `src/loader.rs` `build_model_provider` / `get_models_for_agent` / `get_fallback_models_for_agent` / `get_title_model_for_agent` / `get_compaction_model_for_agent` + `ModelEnvBridge` + `DEFAULT_MAX_TOKENS` | ported (staged: `pub(crate)` until `Load` calls it; `AutoModelFallbackError` wrapping omitted, see deviation 7) |
 | `teamloader.go` (Load pipeline, :245-714) | `load::load_with_config` | **staged**: prepare_config + resolve_models + per-agent options, agent cache (:495-501, `build_agent_cache` → `AgentBuilder::with_cache`), harness agents (:503-508, `harness_config_for`), models, fallback/title/compaction models, toolsets, the skills toolset half of `agentToolOptions` (:911-940 — `load_with_warnings_from_dir` + filter/inline/fork-skill-toolsets + `SkillsToolSet` wrapped in `StartableToolSet`; qw-b1, 2026-12-27), sub_agents/handoffs/force_handoff/routing, permissions, `LoadResult`. Not yet: evaluators (fail loudly with "… is not supported yet") and the MCP-skills half of `agentToolOptions` (:942-951 — BLOCKED: `ruagent-mcp` has no skill-provider API, so there is no provider to attach; `mcp:` skills are silently absent, see `docs/port/skills.md`). Also not yet: the working-dir factory install (Go :583-591 `agent.WithWorkingDirFactory` — the factory re-runs `agentToolOptions` with `requireTools` per workspace; the skills half has landed but the factory install has not; `load_with_config` installs no factory, so `Agent::for_working_dir` on a loaded agent reports "no working directory factory" — see the workspace_recovery ledger row). Agents are built children-first; cyclic sub_agents/handoffs are rejected (Go wires them after construction) |
 | `teamloader.go` external-agent flow (`resolveAgentRefs` :1259, `loadExternalAgent` :1313, `inheritOptions` :1363, depth helpers :1379-1397) | `src/external.rs` `ExternalResolver` (`preload`/`resolve_refs`/`lookup`/`take_appended` + `load_external_agent`) | ported (staged: `pub(crate)`; cache keyed by ref string, name-collision check, depth guard, `rename_default_agent` build-time rename — see deviation 9) |
-| `toolsets/`, `defaults/` | `src/toolsets/` (catalog only) | catalog ported earlier; rest pending |
-| `pkg/creator/agent.go` + `instructions.txt` | `src/creator.rs` + `src/creator/instructions.txt` | ported (`load`/`build_instructions`/`append_custom_provider_instructions`/`build_creator_config_yaml`); Go's `loaderdefaults.Opts()` full toolset registry + JS expander + code-mode/toon/deferred not ported — registry carries only `shell`+`filesystem` (the two types the generated YAML declares, via production `ShellToolSet`/`FilesystemToolSet` adapters), legacy config versions + default provider registry + env expander kept; `build_instructions` async (Rust env provider is async); custom-provider guidance says `ruagent models --provider` where Go says `docker agent models --provider` (binary renamed) |
+| `toolsets/`, `defaults/` | `src/toolsets/` | catalog + `creators.rs` ported (staged: `default_toolset_creators` registers `filesystem`/`shell`/`think`/`todo` — the four types with real `ruagent-tools` impls; `think`/`todo` ported alongside, qw-f3 2026-12-27, and wired into `run_exec.rs` `LoadOptions`); rest pending (see the pending-modules note under the ledger) |
+| `pkg/creator/agent.go` + `instructions.txt` | `src/creator.rs` + `src/creator/instructions.txt` | ported (`load`/`build_instructions`/`append_custom_provider_instructions`/`build_creator_config_yaml`); Go's `loaderdefaults.Opts()` full toolset registry + JS expander + code-mode/toon/deferred not ported — registry is now `toolsets::new_default_toolset_registry()` (filesystem/shell/think/todo; qw-f3 2026-12-27), legacy config versions + default provider registry + env expander kept; `build_instructions` async (Rust env provider is async); custom-provider guidance says `ruagent models --provider` where Go says `docker agent models --provider` (binary renamed) |
 
 ## Deviations from Go (documented)
 
@@ -223,7 +223,8 @@ Owner: qw-a1 (herdr `qw-a1`).
   DONE — `ShellToolSet` impls core `ToolSet` and
   `registry::tests::create_tool_shell_real_creator` wires it; the remaining
   `DefaultToolsetCreators` modules — a2a, api, agent, file, mcpcatalog,
-  modelpicker, openapi, rag, mcp — are still pending.)
+  modelpicker, openapi, rag, mcp — are still pending (think/todo landed with
+  `toolsets/creators.rs`, qw-f3 2026-12-27).)
 - ~~`tools` skillstool (Go `pkg/tools/builtin/skills`)~~ DONE (qw-b1,
   2026-12-27) — `builtin::skills::{SkillsToolSet, PreparedSkillFork,
   RunSkillArgs}` ports `New`/`SetForkToolSets`/`PrepareForkSubSession` +
@@ -480,3 +481,27 @@ create the real `background_jobs` toolset instead of the test-local fake
 supersedes the qw-a1 note above, which still lists this row as blocked). The
 `lsp` rows stay blocked (name-constants only). 265 tests pass (+1), clippy
 clean `--all-targets -- -D warnings`. (Per-module counts: registry 15 → 16.)
+
+Re-audit 2026-12-27 (qw-f3 builtin-toolset-registry slice 1):
+`src/toolsets/creators.rs` ports Go `pkg/teamloader/toolsets/toolsets.go`
+`DefaultToolsetCreators` + `NewDefaultToolsetRegistry` (staged subset):
+`filesystem`/`shell` via the production `ShellToolSet`/`FilesystemToolSet`
+adapters, `think`/`todo` via the new `builtin::think::ThinkToolSet` and
+`builtin::todo::TodoToolSet` ports (Go `pkg/tools/builtin/{think,todo}`,
+including the `todo_test.go` storage-path tests 1:1 — conversation-lists and
+scratchpad tests stay in Go, see the module docs). `creator.rs` now consumes
+`toolsets::new_default_toolset_registry()` (its private duplicate adapters
+removed); `run_exec.rs` installs the registry into `LoadOptions`, so both
+`ruagent run` and `ruagent run --exec` resolve builtin toolsets. `mcp` stays
+out of the production registry (dev-dependency only — coordinator call).
+`build_invariant_system_messages` (runtime `session/mod.rs`) gained Go's
+per-toolset `GetInstructions` system-message loop (session.go:2486), without
+which loaded toolsets contributed no prompts; the OpenAI/Anthropic wire
+shapes were made cassette-faithful (`read_file` `line`/`limit`
+`["null","integer"]`, `excludePatterns` `["null","array"]`,
+`additionalProperties:false` on parameter objects — Go `MustSchemaFor`
+emits them — and the Anthropic `convert_parameters_to_schema` carries
+ExtraFields-style top-level keys like the Go SDK does). The five ignored
+tool-call e2e tests un-ignored (docs/port/e2e.md). teamloader 291 tests,
+tools 818, runtime 541, model 472, cli 421+50 e2e all pass; clippy clean
+`--all-targets -- -D warnings`.

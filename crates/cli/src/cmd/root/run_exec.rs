@@ -24,21 +24,24 @@ use ruagent_model::provider::providers::new_default_registry;
 use ruagent_runtime::agent::Agent;
 use ruagent_runtime::runtime::payload::CreateSessionRequest;
 use ruagent_runtime::runtime::{Event, LocalRuntime};
-use ruagent_runtime::session::store::{is_not_found, Store, SqliteSessionStore};
+use ruagent_runtime::session::store::{is_not_found, SqliteSessionStore, Store};
 use ruagent_runtime::session::{SafetyPolicy, Session};
 use ruagent_runtime::team::Team;
 use ruagent_teamloader::load::load_with_config;
 use ruagent_teamloader::loader::LoadOptions;
+use ruagent_teamloader::toolsets::new_default_toolset_registry;
 
 use super::flags::{first_arg, session_db_path, RuntimeConfig};
-use super::run::{parse_on_event_flags, resolve_sandbox_default, runtime_opts, RunCmd, RunExecFlags};
+use super::run::{
+    parse_on_event_flags, resolve_sandbox_default, runtime_opts, RunCmd, RunExecFlags,
+};
 use super::run_event_hooks::EventHooks;
+use super::run_listen::{start_session_coordinator, CoordinatorWiring, LocalRuntimeServer};
+use super::run_state::{alias_options, effective_new_session_safety, RunFlags};
 use super::run_worktree::{
     cleanup_worktree, dispatch_worktree_create, load_team_in_worktree, print_worktree_status,
     WorktreeFlags,
 };
-use super::run_listen::{start_session_coordinator, CoordinatorWiring, LocalRuntimeServer};
-use super::run_state::{alias_options, effective_new_session_safety, RunFlags};
 use super::Ctx;
 use crate::error::{CliError, Result};
 use crate::runner::printer::Printer;
@@ -120,10 +123,12 @@ impl RunCmd {
         // model traffic through it. Deviation: Go's evaluator transport
         // wrapper (record.go:22-24) has no Rust counterpart — the gateway
         // override sends evaluator traffic to the proxy as well.
-        let fake =
-            ruagent_fake::recording::setup_fake_proxy(&self.flags.fake, self.flags.fake_stream.max(0) as u64)
-                .await
-                .map_err(|e| CliError::Runtime(format!("starting fake proxy: {e}")))?;
+        let fake = ruagent_fake::recording::setup_fake_proxy(
+            &self.flags.fake,
+            self.flags.fake_stream.max(0) as u64,
+        )
+        .await
+        .map_err(|e| CliError::Runtime(format!("starting fake proxy: {e}")))?;
         let res = self
             .exec_backend(ctx, rc, flags, agent_file, messages, fake.as_ref())
             .await;
@@ -212,13 +217,14 @@ impl RunCmd {
                         .with_provider_registry(Some(new_default_registry()))
                         // Go loaderdefaults.LoaderOpts(): WithConfigVersions(legacy.Register)
                         .with_config_versions(Some(ruagent_config::legacy::register))
+                        // Go run.go:1000 builds on loaderdefaults.Opts(), which
+                        // registers the full default toolset registry
+                        // (toolsets.NewDefaultToolsetRegistry()); the ruagent
+                        // port registers the builtins with real implementations
+                        // (docs/port/teamloader.md).
+                        .with_toolset_registry(new_default_toolset_registry())
                         .with_model_overrides(model_overrides.clone())
-                        .with_prompt_files(prompt_files.clone())
-                        // Go run.go:1000 builds on loaderdefaults.Opts(),
-                        // whose only content is
-                        // teamloader.WithConfigVersions(legacy.Register) for
-                        // historical agent-file versions.
-                        .with_config_versions(Some(ruagent_config::legacy::register));
+                        .with_prompt_files(prompt_files.clone());
                     // The worktree (if any) rewrote run_config.working_dir;
                     // LoadOptions.working_dir would override it back, so the
                     // settled value is what goes into the loader.
@@ -245,7 +251,9 @@ impl RunCmd {
         // selected — before the dry-run check — so even a dry run
         // initializes the database. --session resume and relative refs
         // resolve against this store.
-        let session_db = session_db_path(&f.session_db).to_string_lossy().into_owned();
+        let session_db = session_db_path(&f.session_db)
+            .to_string_lossy()
+            .into_owned();
         let store: Arc<dyn Store> = Arc::new(
             SqliteSessionStore::open(&session_db)
                 .map_err(|e| CliError::Runtime(format!("creating session store: {e}")))?,
@@ -353,7 +361,10 @@ impl RunCmd {
             &*rt,
             sess,
             messages,
-            Input { reader: &mut reader, is_tty: stdin_tty },
+            Input {
+                reader: &mut reader,
+                is_tty: stdin_tty,
+            },
             Some(&observer),
         )
         .await;
@@ -425,12 +436,14 @@ pub(super) async fn create_local_runtime_and_session(
     let hook_registry = Arc::new(ruagent_hooks::Registry::new());
     ruagent_hooks::builtins::register_runtime(&hook_registry)
         .map_err(|e| CliError::Runtime(format!("registering hook builtins: {e}")))?;
-    let hooks = Arc::new(ruagent_runtime::runtime::hooks_executor::HooksExecutors::new(
-        team,
-        &req.working_dir,
-        None,
-        Some(hook_registry),
-    ));
+    let hooks = Arc::new(
+        ruagent_runtime::runtime::hooks_executor::HooksExecutors::new(
+            team,
+            &req.working_dir,
+            None,
+            Some(hook_registry),
+        ),
+    );
 
     let rt = runtime_opts(team, store.clone(), agt.name())
         .with_hooks(hooks)
@@ -443,7 +456,10 @@ pub(super) async fn create_local_runtime_and_session(
         let resolved_id = resolve_session_id(store.as_ref(), &req.resume_session_id)
             .await
             .map_err(|e| {
-                CliError::Runtime(format!("resolving session {:?}: {e}", req.resume_session_id))
+                CliError::Runtime(format!(
+                    "resolving session {:?}: {e}",
+                    req.resume_session_id
+                ))
             })?;
         match store.get_session(&resolved_id).await {
             Ok(mut sess) => {
@@ -663,10 +679,9 @@ mod tests {
             ..Default::default()
         };
 
-        let (_, sess) =
-            create_local_runtime_and_session(&test_team(), &req, store.clone(), false)
-                .await
-                .unwrap();
+        let (_, sess) = create_local_runtime_and_session(&test_team(), &req, store.clone(), false)
+            .await
+            .unwrap();
         assert_eq!(sess.id, "board-card-42");
 
         // Not persisted yet: creation stays lazy until first content.
@@ -689,10 +704,9 @@ mod tests {
             ..Default::default()
         };
 
-        let (_, sess) =
-            create_local_runtime_and_session(&test_team(), &req, store, false)
-                .await
-                .unwrap();
+        let (_, sess) = create_local_runtime_and_session(&test_team(), &req, store, false)
+            .await
+            .unwrap();
         assert_eq!(sess.id, "existing");
     }
 
@@ -796,17 +810,11 @@ mod tests {
             }
             let team = safety_test_team(row.root_safety, row.runtime_safety);
 
-            let (_, sess) =
-                create_local_runtime_and_session(&team, &req, mem_store(), false)
-                    .await
-                    .unwrap();
+            let (_, sess) = create_local_runtime_and_session(&team, &req, mem_store(), false)
+                .await
+                .unwrap();
             assert_eq!(sess.safety_policy, row.want_stored, "{}", row.name);
-            assert_eq!(
-                sess.get_safety_policy(),
-                row.want_effective,
-                "{}",
-                row.name
-            );
+            assert_eq!(sess.get_safety_policy(), row.want_effective, "{}", row.name);
         }
     }
 
@@ -832,10 +840,9 @@ mod tests {
             ..Default::default()
         };
 
-        let (_, sess) =
-            create_local_runtime_and_session(&test_team(), &req, store, true)
-                .await
-                .unwrap();
+        let (_, sess) = create_local_runtime_and_session(&test_team(), &req, store, true)
+            .await
+            .unwrap();
         assert!(sess.tools_approved);
         assert_eq!(sess.safety_policy, SafetyPolicy::Autonomous);
     }
@@ -860,10 +867,9 @@ mod tests {
             ..Default::default()
         };
 
-        let (_, sess) =
-            create_local_runtime_and_session(&test_team(), &req, store, false)
-                .await
-                .unwrap();
+        let (_, sess) = create_local_runtime_and_session(&test_team(), &req, store, false)
+            .await
+            .unwrap();
         assert_eq!(sess.safety_policy, SafetyPolicy::Balanced);
     }
 
@@ -888,10 +894,9 @@ mod tests {
             ..Default::default()
         };
 
-        let (_, sess) =
-            create_local_runtime_and_session(&test_team(), &req, store, false)
-                .await
-                .unwrap();
+        let (_, sess) = create_local_runtime_and_session(&test_team(), &req, store, false)
+            .await
+            .unwrap();
         assert_eq!(sess.safety_policy, SafetyPolicy::Autonomous);
         assert!(
             sess.tools_approved,
@@ -918,10 +923,9 @@ mod tests {
             ..Default::default()
         };
 
-        let (_, sess) =
-            create_local_runtime_and_session(&test_team(), &req, store, false)
-                .await
-                .unwrap();
+        let (_, sess) = create_local_runtime_and_session(&test_team(), &req, store, false)
+            .await
+            .unwrap();
         assert!(
             sess.tools_approved,
             "plain resume must keep the legacy blanket approval"
@@ -961,10 +965,9 @@ mod tests {
             ..Default::default()
         };
 
-        let (_, sess) =
-            create_local_runtime_and_session(&test_team(), &req, store, true)
-                .await
-                .unwrap();
+        let (_, sess) = create_local_runtime_and_session(&test_team(), &req, store, true)
+            .await
+            .unwrap();
         assert_eq!(sess.safety_policy, SafetyPolicy::Autonomous);
         assert!(sess.tools_approved);
     }
@@ -988,10 +991,9 @@ mod tests {
             ..Default::default()
         };
 
-        let (_, sess) =
-            create_local_runtime_and_session(&test_team(), &req, store, true)
-                .await
-                .unwrap();
+        let (_, sess) = create_local_runtime_and_session(&test_team(), &req, store, true)
+            .await
+            .unwrap();
         assert_eq!(sess.safety_policy, SafetyPolicy::Strict);
         assert!(
             !sess.tools_approved,
@@ -1025,10 +1027,9 @@ mod tests {
             ..Default::default()
         };
 
-        let (_, sess) =
-            create_local_runtime_and_session(&test_team(), &req, store, false)
-                .await
-                .unwrap();
+        let (_, sess) = create_local_runtime_and_session(&test_team(), &req, store, false)
+            .await
+            .unwrap();
         assert_eq!(
             sess.safety_policy,
             SafetyPolicy::Balanced,
@@ -1057,10 +1058,9 @@ mod tests {
             resume_session_id: "existing".into(),
             ..Default::default()
         };
-        let (_, sess) =
-            create_local_runtime_and_session(&team, &req, store.clone(), false)
-                .await
-                .unwrap();
+        let (_, sess) = create_local_runtime_and_session(&team, &req, store.clone(), false)
+            .await
+            .unwrap();
         assert_eq!(sess.safety_policy, SafetyPolicy::Strict);
         assert!(!sess.tools_approved);
 
@@ -1069,8 +1069,9 @@ mod tests {
             resume_session_id: "empty".into(),
             ..Default::default()
         };
-        let (_, sess) =
-            create_local_runtime_and_session(&team, &req, store, false).await.unwrap();
+        let (_, sess) = create_local_runtime_and_session(&team, &req, store, false)
+            .await
+            .unwrap();
         assert_eq!(
             sess.safety_policy,
             SafetyPolicy::Legacy,
@@ -1111,7 +1112,10 @@ mod tests {
             safety: SafetyMode::new("balanced"),
             ..Default::default()
         });
-        assert!(flags.auto_approve, "the legacy boolean still applies for compatibility");
+        assert!(
+            flags.auto_approve,
+            "the legacy boolean still applies for compatibility"
+        );
 
         let req = CreateSessionRequest {
             agent_name: "root".into(),
@@ -1119,10 +1123,9 @@ mod tests {
             safety_policy: flags.user_safety_policy(),
             ..Default::default()
         };
-        let (_, sess) =
-            create_local_runtime_and_session(&test_team(), &req, mem_store(), false)
-                .await
-                .unwrap();
+        let (_, sess) = create_local_runtime_and_session(&test_team(), &req, mem_store(), false)
+            .await
+            .unwrap();
         assert_eq!(sess.get_safety_policy(), SafetyPolicy::Balanced);
 
         let f = run_flags(&["--exec"]);
@@ -1147,10 +1150,9 @@ mod tests {
             safety_policy: flags.user_safety_policy(),
             ..Default::default()
         };
-        let (_, sess) =
-            create_local_runtime_and_session(&test_team(), &req, mem_store(), false)
-                .await
-                .unwrap();
+        let (_, sess) = create_local_runtime_and_session(&test_team(), &req, mem_store(), false)
+            .await
+            .unwrap();
 
         let f = run_flags(&["--exec"]);
         assert!(exec_cli_config(&f, &sess).auto_approve);
@@ -1208,7 +1210,10 @@ mod tests {
         assert_eq!(err, "session offset 1 out of range (have 0 sessions)");
 
         for id in ["s1", "s2", "s3"] {
-            store.add_session(&Session::new().with_id(id)).await.unwrap();
+            store
+                .add_session(&Session::new().with_id(id))
+                .await
+                .unwrap();
         }
         assert_eq!(resolve_session_id(&store, "-1").await.unwrap(), "s3");
         assert_eq!(resolve_session_id(&store, "-2").await.unwrap(), "s2");

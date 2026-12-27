@@ -5,8 +5,6 @@
 //! Go gates the Gemini tests behind `geminiintegration.Require` (a real API
 //! key); the cassettes would make them hermetic, but they stay `#[ignore]`d
 //! until the Gemini wire path matches the cassettes (see each test).
-//! The tool-call tests are `#[ignore]`d until the builtin toolset registry
-//! lands (see each test).
 
 use super::harness;
 
@@ -46,7 +44,7 @@ fn exec_openai_with_thinking_budget() {
 }
 
 /// Go `TestExec_OpenAI_ToolCall` (exec_test.go:37).
-#[ignore = "needs builtin toolset registry: Go pkg/teamloader/toolsets DefaultToolsetCreators is not ported yet, so `filesystem`/`write_file` toolsets fail to resolve and are skipped at load (docs/port/teamloader.md)"]
+
 #[test]
 fn exec_openai_tool_call() {
     let out = harness::run_cli(
@@ -65,7 +63,7 @@ fn exec_openai_tool_call() {
 }
 
 /// Go `TestExec_OpenAI_HideToolCalls` (exec_test.go:44).
-#[ignore = "needs builtin toolset registry: Go pkg/teamloader/toolsets DefaultToolsetCreators is not ported yet, so `filesystem`/`write_file` toolsets fail to resolve and are skipped at load (docs/port/teamloader.md)"]
+
 #[test]
 fn exec_openai_hide_tool_calls() {
     let out = harness::run_cli(
@@ -146,7 +144,7 @@ fn exec_anthropic() {
 }
 
 /// Go `TestExec_Anthropic_ToolCall` (exec_test.go:82).
-#[ignore = "needs builtin toolset registry: Go pkg/teamloader/toolsets DefaultToolsetCreators is not ported yet, so `filesystem`/`write_file` toolsets fail to resolve and are skipped at load (docs/port/teamloader.md)"]
+
 #[test]
 fn exec_anthropic_tool_call() {
     let out = harness::run_cli(
@@ -167,10 +165,7 @@ fn exec_anthropic_tool_call() {
         out.contains("list_directory response → \"FILE README.me\\n\""),
         "{out:?}"
     );
-    assert!(
-        out.ends_with('1'),
-        "response should end with '1': {out:?}"
-    );
+    assert!(out.ends_with('1'), "response should end with '1': {out:?}");
 }
 
 /// Go `TestExec_Anthropic_AgentsMd` (exec_test.go:93).
@@ -250,7 +245,7 @@ fn exec_mistral() {
 }
 
 /// Go `TestExec_Mistral_ToolCall` (exec_test.go:130).
-#[ignore = "needs builtin toolset registry: Go pkg/teamloader/toolsets DefaultToolsetCreators is not ported yet, so `filesystem`/`write_file` toolsets fail to resolve and are skipped at load (docs/port/teamloader.md)"]
+
 #[test]
 fn exec_mistral_tool_call() {
     let out = harness::run_cli(
@@ -271,7 +266,7 @@ fn exec_mistral_tool_call() {
 
 /// Go `TestExec_ToolCallsNeedAcceptance` (exec_test.go:137): without a
 /// terminal the confirmation prompt is still printed, then rejected.
-#[ignore = "needs builtin toolset registry: Go pkg/teamloader/toolsets DefaultToolsetCreators is not ported yet, so `filesystem`/`write_file` toolsets fail to resolve and are skipped at load (docs/port/teamloader.md)"]
+
 #[test]
 fn exec_tool_calls_need_acceptance() {
     let out = harness::run_cli(

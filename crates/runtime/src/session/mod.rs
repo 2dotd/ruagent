@@ -17,9 +17,13 @@ pub mod store;
 pub mod title;
 pub mod working_dir;
 
-pub use branch::{branch_session, fork_session, generate_branch_title, generate_fork_title, next_fork_title};
+pub use branch::{
+    branch_session, fork_session, generate_branch_title, generate_fork_title, next_fork_title,
+};
 pub use safety::{PermissionsConfig, SafetyPolicy};
-pub use title::{TitleOrder, TitleSource, TitleState, MAX_AUTO_TITLE_ATTEMPTS, AUTO_TITLE_REFINEMENT_TURN};
+pub use title::{
+    TitleOrder, TitleSource, TitleState, AUTO_TITLE_REFINEMENT_TURN, MAX_AUTO_TITLE_ATTEMPTS,
+};
 pub use working_dir::{
     capture_local_working_dir, is_working_dir_unavailable, resolve_working_dir, Lookup,
     ERR_WORKING_DIR_UNAVAILABLE,
@@ -668,10 +672,7 @@ impl Session {
     /// sub-sessions so delegated agents inherit the parent's file context.
     /// Empty, relative and duplicate paths are dropped by
     /// [`Self::add_attached_file`]; order is preserved.
-    pub fn with_attached_files(
-        mut self,
-        paths: impl IntoIterator<Item = impl AsRef<str>>,
-    ) -> Self {
+    pub fn with_attached_files(mut self, paths: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
         for path in paths {
             self.add_attached_file(path.as_ref());
         }
@@ -683,12 +684,17 @@ impl Session {
     /// Go `ModelStateSnapshot`: independent copies of the session's model
     /// state.
     pub fn model_state_snapshot(&self) -> (BTreeMap<String, String>, Vec<String>) {
-        (self.agent_model_overrides.clone(), self.custom_models_used.clone())
+        (
+            self.agent_model_overrides.clone(),
+            self.custom_models_used.clone(),
+        )
     }
 
     /// Go `AgentModelOverride`: the override for `agent_name`, if present.
     pub fn agent_model_override(&self, agent_name: &str) -> Option<&str> {
-        self.agent_model_overrides.get(agent_name).map(String::as_str)
+        self.agent_model_overrides
+            .get(agent_name)
+            .map(String::as_str)
     }
 
     /// Go `SetAgentModelOverride`: updates an override and custom-model
@@ -707,7 +713,11 @@ impl Session {
 
     /// Go `ReplaceModelState`: atomically restores model state from
     /// independent copies.
-    pub fn replace_model_state(&mut self, overrides: BTreeMap<String, String>, custom_models: Vec<String>) {
+    pub fn replace_model_state(
+        &mut self,
+        overrides: BTreeMap<String, String>,
+        custom_models: Vec<String>,
+    ) {
         self.agent_model_overrides = overrides;
         self.custom_models_used = custom_models;
     }
@@ -1031,6 +1041,12 @@ pub fn build_invariant_system_messages(a: &Agent) -> Vec<ChatMessage> {
     }
     if !a.instruction().is_empty() {
         out.push(ChatMessage::system(a.instruction()));
+    }
+    for toolset in a.tool_sets() {
+        let instructions = ruagent_tools::capabilities::get_instructions(toolset);
+        if !instructions.is_empty() {
+            out.push(ChatMessage::system(instructions));
+        }
     }
     out
 }

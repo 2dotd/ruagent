@@ -497,7 +497,7 @@ fn test_request_stays_within_cache_breakpoint_limit() {
 fn test_convert_parameters_to_schema() {
     let params = json!({
         "type": "object",
-        "description": "dropped by the SDK param type",
+        "description": "kept: the SDK param type's ExtraFields re-emit it",
         "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
         "required": ["path"],
         "$defs": {"X": {"type": "string"}},
@@ -506,7 +506,14 @@ fn test_convert_parameters_to_schema() {
     let got = convert_parameters_to_schema(&params).unwrap();
     assert_eq!(
         got,
-        json!({"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path"], "$defs": {"X": {"type": "string"}}})
+        json!({
+            "type": "object",
+            "description": "kept: the SDK param type's ExtraFields re-emit it",
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path"],
+            "$defs": {"X": {"type": "string"}},
+            "additionalProperties": false
+        })
     );
     let keys: Vec<&String> = got["properties"].as_object().unwrap().keys().collect();
     assert_eq!(keys, ["path", "content"], "declaration order kept");

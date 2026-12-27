@@ -14,25 +14,19 @@
 //! - `build_instructions` is async: Go's `config.AvailableProviders` is
 //!   sync, the Rust port resolves credentials through an async env provider.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use anyhow::{Context as _, Result};
 use ruagent_config::latest::parse_model_ref;
 use ruagent_config::legacy;
 use ruagent_configload::config::{
-    RuntimeConfig, available_providers, default_models, new_bytes_source, preferred_max_tokens,
+    available_providers, default_models, new_bytes_source, preferred_max_tokens, RuntimeConfig,
 };
-use ruagent_core::tools::ToolSet;
-use ruagent_core::{Context, Error};
+use ruagent_core::Context;
 use ruagent_model::provider::providers::new_default_registry;
-use ruagent_tools::builtin::filesystem::FilesystemToolSet;
-use ruagent_tools::builtin::shell::ShellToolSet;
 use serde_yaml::{Mapping, Value};
 
 use crate::load::load_with_config;
 use crate::loader::{LoadOptions, LoadResult};
-use crate::registry::{ToolsetCreator, ToolsetRegistry, new_toolset_registry};
+use crate::toolsets::new_default_toolset_registry;
 
 /// Go `agentBuilderInstructions` (`go:embed instructions.txt`).
 const AGENT_BUILDER_INSTRUCTIONS: &str = include_str!("creator/instructions.txt");
@@ -66,7 +60,7 @@ pub async fn load(
         build_creator_config_yaml(&instructions).context("building creator config")?;
 
     let opts = LoadOptions::new()
-        .with_toolset_registry(creator_toolset_registry())
+        .with_toolset_registry(new_default_toolset_registry())
         .with_provider_registry(Some(new_default_registry()))
         .with_config_versions(Some(legacy::register))
         // Go passes the override list even when the flag is empty; empty
@@ -219,54 +213,6 @@ fn mapping(pairs: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
         m.insert(Value::String(k.to_string()), v);
     }
     Value::Mapping(m)
-}
-
-/// The toolset registry the creator loads with. Go's `loaderdefaults`
-/// registers the full default toolset registry; the generated YAML declares
-/// only `shell` and `filesystem`, and the rest of the ruagent catalog is not
-/// ported yet (see the module docs), so those two are registered here.
-fn creator_toolset_registry() -> Arc<dyn ToolsetRegistry> {
-    new_toolset_registry(HashMap::from([
-        ("shell".to_string(), shell_creator()),
-        ("filesystem".to_string(), filesystem_creator()),
-    ]))
-}
-
-/// Go `shell.Creator` (builtin/shell/creator.go): the YAML declaration plus
-/// the runtime config's working dir and env provider build the set. Same
-/// adapter as `testutil::shell_creator` (test-only there); the creator needs
-/// it in production builds.
-fn shell_creator() -> ToolsetCreator {
-    Arc::new(|ctx, toolset, _parent_dir, run_config, _agent_name| {
-        // The boxed future is 'static, so it owns clones of the borrowed
-        // inputs instead of referencing them.
-        let ctx = ctx.clone();
-        let toolset = toolset.clone();
-        let working_dir = run_config.working_dir.clone();
-        let env = run_config.env_provider();
-        Box::pin(async move {
-            match ShellToolSet::create(&ctx, &toolset, &working_dir, env.as_ref()).await {
-                Ok(ts) => Ok(ts as Arc<dyn ToolSet>),
-                Err(e) => Err(Error::Other(anyhow::anyhow!(e))),
-            }
-        })
-    })
-}
-
-/// Go `filesystem.Creator` (builtin/filesystem/creator.go): ignores the
-/// context and parent dir; `CreateToolSet(toolset, runConfig)` roots the set
-/// at the runtime config's working directory.
-fn filesystem_creator() -> ToolsetCreator {
-    Arc::new(|_ctx, toolset, _parent_dir, run_config, _agent_name| {
-        let toolset = toolset.clone();
-        let working_dir = run_config.working_dir.clone();
-        Box::pin(async move {
-            match FilesystemToolSet::new_from_config(&toolset, &working_dir) {
-                Ok(ts) => Ok(ts as Arc<dyn ToolSet>),
-                Err(e) => Err(Error::Other(anyhow::anyhow!(e))),
-            }
-        })
-    })
 }
 
 #[cfg(test)]

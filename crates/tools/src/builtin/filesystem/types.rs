@@ -39,7 +39,11 @@ pub struct SearchFilesContentArgs {
     pub query: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_regex: bool,
-    #[serde(default, rename = "excludePatterns", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        rename = "excludePatterns",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub exclude_patterns: Vec<String>,
 }
 
@@ -114,7 +118,9 @@ pub struct EditFileArgs {
 /// Go `ValidateReadFileRange`: explicit non-positive values are rejected.
 pub fn validate_read_file_range(line: Option<i64>, limit: Option<i64>) -> Result<(), String> {
     if let Some(l) = line.filter(|l| *l < 1) {
-        return Err(format!("invalid line {l}: line numbers are 1-based and must be >= 1"));
+        return Err(format!(
+            "invalid line {l}: line numbers are 1-based and must be >= 1"
+        ));
     }
     if let Some(l) = limit.filter(|l| *l < 1) {
         return Err(format!("invalid limit {l}: limit must be >= 1"));
@@ -137,10 +143,12 @@ pub fn parse_edit_file_args(data: &[u8]) -> Result<EditFileArgs, String> {
     let raw: RawEditArgs = match serde_json::from_slice(data) {
         Ok(r) => r,
         Err(e) => {
-            let repaired = try_repair(data).ok_or_else(|| format!("failed to parse edit_file arguments: {e}"))?;
+            let repaired = try_repair(data)
+                .ok_or_else(|| format!("failed to parse edit_file arguments: {e}"))?;
             did_repair = true;
             tracing::debug!("Repaired malformed edit_file JSON arguments");
-            serde_json::from_slice(&repaired).map_err(|e| format!("failed to parse edit_file arguments after repair: {e}"))?
+            serde_json::from_slice(&repaired)
+                .map_err(|e| format!("failed to parse edit_file arguments after repair: {e}"))?
         }
     };
     let mut args = EditFileArgs {
@@ -154,13 +162,16 @@ pub fn parse_edit_file_args(data: &[u8]) -> Result<EditFileArgs, String> {
         Ok(e) => args.edits = e,
         Err(e) => {
             let Some(inner) = edits.as_str().map(str::to_string) else {
-                return Err(format!("edits field is neither an array nor a JSON string: {e}"));
+                return Err(format!(
+                    "edits field is neither an array nor a JSON string: {e}"
+                ));
             };
             match serde_json::from_str::<Vec<Edit>>(&inner) {
                 Ok(e) => args.edits = e,
                 Err(e) => {
-                    let repaired = try_repair(inner.as_bytes())
-                        .ok_or_else(|| format!("failed to parse double-serialized edits string: {e}"))?;
+                    let repaired = try_repair(inner.as_bytes()).ok_or_else(|| {
+                        format!("failed to parse double-serialized edits string: {e}")
+                    })?;
                     args.edits = serde_json::from_slice(&repaired).map_err(|e| {
                         format!("failed to parse double-serialized edits string after repair: {e}")
                     })?;
@@ -171,7 +182,10 @@ pub fn parse_edit_file_args(data: &[u8]) -> Result<EditFileArgs, String> {
     }
     if did_repair {
         if let Some(i) = args.edits.iter().position(|e| e.old_text.is_empty()) {
-            return Err(format!("repaired edits payload is invalid: edit {} has empty oldText", i + 1));
+            return Err(format!(
+                "repaired edits payload is invalid: edit {} has empty oldText",
+                i + 1
+            ));
         }
     }
     Ok(args)
@@ -356,11 +370,19 @@ fn line_edits<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<LineEdit<'a>> {
         return vec![];
     }
     if am.len() + bm.len() > 8192 {
-        return vec![LineEdit { start: pre, end: pre + am.len(), new: bm.to_vec() }];
+        return vec![LineEdit {
+            start: pre,
+            end: pre + am.len(),
+            new: bm.to_vec(),
+        }];
     }
     myers(am, bm)
         .into_iter()
-        .map(|e| LineEdit { start: e.start + pre, end: e.end + pre, new: e.new })
+        .map(|e| LineEdit {
+            start: e.start + pre,
+            end: e.end + pre,
+            new: e.new,
+        })
         .collect()
 }
 
@@ -400,7 +422,8 @@ fn myers<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<LineEdit<'a>> {
         let v = &trace[d];
         let d = d as isize;
         let k = x - y;
-        let prev_k = if k == -d || (k != d && v[(k - 1 + off) as usize] < v[(k + 1 + off) as usize]) {
+        let prev_k = if k == -d || (k != d && v[(k - 1 + off) as usize] < v[(k + 1 + off) as usize])
+        {
             k + 1
         } else {
             k - 1
@@ -439,11 +462,19 @@ fn myers<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<LineEdit<'a>> {
                 }
             }
             OpKind::Delete => {
-                let e = cur.get_or_insert(LineEdit { start: ai, end: ai, new: vec![] });
+                let e = cur.get_or_insert(LineEdit {
+                    start: ai,
+                    end: ai,
+                    new: vec![],
+                });
                 e.end = ai + 1;
             }
             OpKind::Insert => {
-                let e = cur.get_or_insert(LineEdit { start: ai, end: ai, new: vec![] });
+                let e = cur.get_or_insert(LineEdit {
+                    start: ai,
+                    end: ai,
+                    new: vec![],
+                });
                 e.new.push(b[bi]);
             }
         }
@@ -469,7 +500,10 @@ fn to_hunks(lines: &[&str], edits: &[LineEdit], context: usize) -> Vec<Hunk> {
             if i as usize >= lines.len() {
                 return delta;
             }
-            h.lines.push(HunkLine { kind: OpKind::Equal, content: lines[i as usize].to_string() });
+            h.lines.push(HunkLine {
+                kind: OpKind::Equal,
+                content: lines[i as usize].to_string(),
+            });
             delta += 1;
         }
         delta
@@ -487,7 +521,11 @@ fn to_hunks(lines: &[&str], edits: &[LineEdit], context: usize) -> Vec<Hunk> {
                     hunks.push(prev);
                 }
                 to_line += start - last;
-                let mut nh = Hunk { from_line: start + 1, to_line: to_line + 1, lines: vec![] };
+                let mut nh = Hunk {
+                    from_line: start + 1,
+                    to_line: to_line + 1,
+                    lines: vec![],
+                };
                 let delta = add_equal(&mut nh, start as isize - context as isize, start as isize);
                 nh.from_line -= delta;
                 nh.to_line -= delta;
@@ -497,11 +535,17 @@ fn to_hunks(lines: &[&str], edits: &[LineEdit], context: usize) -> Vec<Hunk> {
         let hh = h.as_mut().unwrap();
         last = start;
         for line in &lines[start..end] {
-            hh.lines.push(HunkLine { kind: OpKind::Delete, content: line.to_string() });
+            hh.lines.push(HunkLine {
+                kind: OpKind::Delete,
+                content: line.to_string(),
+            });
             last += 1;
         }
         for l in &e.new {
-            hh.lines.push(HunkLine { kind: OpKind::Insert, content: l.to_string() });
+            hh.lines.push(HunkLine {
+                kind: OpKind::Insert,
+                content: l.to_string(),
+            });
             to_line += 1;
         }
     }
@@ -545,7 +589,9 @@ pub fn new_edit_file_meta(path: &str, before: &str, after: &str) -> Result<EditF
     let mut budget = MAX_EDIT_FILE_META_BYTES - header - 2;
     let mut kept = Vec::new();
     for h in to_hunks(&a, &edits, 0) {
-        let n = serde_json::to_vec(&h).map(|v| v.len()).unwrap_or(usize::MAX);
+        let n = serde_json::to_vec(&h)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
         if n + 1 > budget {
             continue;
         }

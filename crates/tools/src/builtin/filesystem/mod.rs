@@ -17,7 +17,10 @@ use async_trait::async_trait;
 use base64::Engine;
 use ruagent_config::latest;
 use ruagent_core::context::Context;
-use ruagent_core::tools::{MediaContent, Tool, ToolAnnotations, ToolCall, ToolCallResult, ToolHandler, ToolRuntime, ToolSet as CoreToolSet};
+use ruagent_core::tools::{
+    MediaContent, Tool, ToolAnnotations, ToolCall, ToolCallResult, ToolHandler, ToolRuntime,
+    ToolSet as CoreToolSet,
+};
 use ruagent_core::Result;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -147,7 +150,10 @@ impl FilesystemToolSet {
     }
 
     /// Go `NewFromConfig`: VCS ignore on by default, `.agentsignore` from the working dir.
-    pub fn new_from_config(toolset: &latest::Toolset, working_dir: &str) -> std::result::Result<Arc<Self>, String> {
+    pub fn new_from_config(
+        toolset: &latest::Toolset,
+        working_dir: &str,
+    ) -> std::result::Result<Arc<Self>, String> {
         let wd = if working_dir.is_empty() {
             std::env::current_dir().map_err(|e| format!("failed to get working directory: {e}"))?
         } else {
@@ -164,7 +170,10 @@ impl FilesystemToolSet {
                 toolset
                     .post_edit
                     .iter()
-                    .map(|p| PostEditConfig { path: p.path.clone(), cmd: p.cmd.clone() })
+                    .map(|p| PostEditConfig {
+                        path: p.path.clone(),
+                        cmd: p.cmd.clone(),
+                    })
                     .collect(),
             );
         Ok(Self::new(wd, opts))
@@ -176,7 +185,10 @@ impl FilesystemToolSet {
 
     /// Go `AgentsIgnorePatterns`.
     pub fn agents_ignore_patterns(&self) -> Vec<String> {
-        self.agents_ignore.as_ref().map(|m| m.patterns()).unwrap_or_default()
+        self.agents_ignore
+            .as_ref()
+            .map(|m| m.patterns())
+            .unwrap_or_default()
     }
 
     /// Go `HasPostEditCommands`.
@@ -185,7 +197,11 @@ impl FilesystemToolSet {
     }
 
     /// Go `ExecutePostEditCommands`: for transports that wrote a checked path.
-    pub async fn execute_post_edit_commands(&self, ctx: &Context, path: &Path) -> std::result::Result<(), String> {
+    pub async fn execute_post_edit_commands(
+        &self,
+        ctx: &Context,
+        path: &Path,
+    ) -> std::result::Result<(), String> {
         if self.post_edit_commands.is_empty() {
             return Ok(());
         }
@@ -198,7 +214,11 @@ impl FilesystemToolSet {
     fn resolve_path(&self, p: &str) -> PathBuf {
         let p = crate::support::path::expand_home_dir(p).unwrap_or_else(|_| p.to_string());
         let path = Path::new(&p);
-        let joined = if path.is_absolute() { path.to_path_buf() } else { self.working_dir.join(path) };
+        let joined = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.working_dir.join(path)
+        };
         crate::support::ignore::lexical_abs(&joined)
     }
 
@@ -206,11 +226,21 @@ impl FilesystemToolSet {
     /// allow/deny lists, without touching file contents.
     pub fn resolve_and_check_path(&self, p: &str) -> std::result::Result<PathBuf, String> {
         if self.sandbox_broken {
-            return Err("filesystem toolset is disabled due to invalid allow/deny list configuration".into());
+            return Err(
+                "filesystem toolset is disabled due to invalid allow/deny list configuration"
+                    .into(),
+            );
         }
         let resolved = self.resolve_path(p);
-        if self.agents_ignore.as_ref().is_some_and(|m| m.matches(&resolved)) {
-            return Err(format!("path {p:?} is excluded by {}", crate::support::fsx::AGENTS_IGNORE_FILE));
+        if self
+            .agents_ignore
+            .as_ref()
+            .is_some_and(|m| m.matches(&resolved))
+        {
+            return Err(format!(
+                "path {p:?} is excluded by {}",
+                crate::support::fsx::AGENTS_IGNORE_FILE
+            ));
         }
         self.check_lists(p, &resolved)?;
         Ok(resolved)
@@ -220,15 +250,22 @@ impl FilesystemToolSet {
         if self.allow_list.is_none() && self.deny_list.is_none() {
             return Ok(());
         }
-        let real = paths::resolve_real_path(resolved).map_err(|e| format!("resolving {p:?}: {e}"))?;
+        let real =
+            paths::resolve_real_path(resolved).map_err(|e| format!("resolving {p:?}: {e}"))?;
         if let Some(d) = &self.deny_list {
             if d.contains(&real) {
-                return Err(format!("path {p:?} is inside a denied directory ({})", d.describe()));
+                return Err(format!(
+                    "path {p:?} is inside a denied directory ({})",
+                    d.describe()
+                ));
             }
         }
         if let Some(a) = &self.allow_list {
             if !a.contains(&real) {
-                return Err(format!("path {p:?} is outside the allowed directories ({})", a.describe()));
+                return Err(format!(
+                    "path {p:?} is outside the allowed directories ({})",
+                    a.describe()
+                ));
             }
         }
         Ok(())
@@ -264,7 +301,9 @@ impl FilesystemToolSet {
         if norm.contains("/.git/") || norm.ends_with("/.git") {
             return true;
         }
-        let m = self.repo_matcher.get_or_init(|| VcsMatcher::new(&crate::support::ignore::lexical_abs(&self.working_dir)));
+        let m = self.repo_matcher.get_or_init(|| {
+            VcsMatcher::new(&crate::support::ignore::lexical_abs(&self.working_dir))
+        });
         m.as_ref().is_some_and(|m| m.should_ignore(p))
     }
 
@@ -275,7 +314,11 @@ impl FilesystemToolSet {
         postedit::run(ctx, &self.working_dir, &self.post_edit_commands, p).await
     }
 
-    pub async fn handle_directory_tree(&self, ctx: &Context, a: DirectoryTreeArgs) -> Result<ToolCallResult> {
+    pub async fn handle_directory_tree(
+        &self,
+        ctx: &Context,
+        a: DirectoryTreeArgs,
+    ) -> Result<ToolCallResult> {
         let resolved = match self.resolve_and_check_path(&a.path) {
             Ok(r) => r,
             Err(e) => return Ok(err(e)),
@@ -290,7 +333,11 @@ impl FilesystemToolSet {
         let out = serde_json::to_string(&tree).unwrap_or_default();
         Ok(meta(
             ToolCallResult::success(out),
-            &DirectoryTreeMeta { file_count: files, dir_count: dirs, truncated: files + dirs >= MAX_FILES },
+            &DirectoryTreeMeta {
+                file_count: files,
+                dir_count: dirs,
+                truncated: files + dirs >= MAX_FILES,
+            },
         ))
     }
 
@@ -325,7 +372,11 @@ impl FilesystemToolSet {
             let final_content = match self.read(&resolved) {
                 Ok(c) => String::from_utf8_lossy(&c).into_owned(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(e) => return Ok(err(format!("File edited but could not read post-edit contents: {e}"))),
+                Err(e) => {
+                    return Ok(err(format!(
+                        "File edited but could not read post-edit contents: {e}"
+                    )))
+                }
             };
             m = match new_edit_file_meta(&a.path, &original, &final_content) {
                 Ok(m) => m,
@@ -333,17 +384,29 @@ impl FilesystemToolSet {
             };
         }
         let mut r = if changes.len() == 1 {
-            ToolCallResult::success(format!("File edited successfully. {}", changes[0].trim_start_matches("Edit 1: ")))
+            ToolCallResult::success(format!(
+                "File edited successfully. {}",
+                changes[0].trim_start_matches("Edit 1: ")
+            ))
         } else {
-            ToolCallResult::success(format!("File edited successfully. Changes:\n{}", changes.join("\n")))
+            ToolCallResult::success(format!(
+                "File edited successfully. Changes:\n{}",
+                changes.join("\n")
+            ))
         };
         if let Some(e) = post_err {
-            r = err(format!("File edited successfully but post-edit command failed: {e}"));
+            r = err(format!(
+                "File edited successfully but post-edit command failed: {e}"
+            ));
         }
         Ok(meta(r, &m))
     }
 
-    pub async fn handle_list_directory(&self, _ctx: &Context, a: ListDirectoryArgs) -> Result<ToolCallResult> {
+    pub async fn handle_list_directory(
+        &self,
+        _ctx: &Context,
+        a: ListDirectoryArgs,
+    ) -> Result<ToolCallResult> {
         let resolved = match self.resolve_and_check_path(&a.path) {
             Ok(r) => r,
             Err(e) => return Ok(err(e)),
@@ -393,8 +456,21 @@ impl FilesystemToolSet {
         Ok(meta(ToolCallResult::success(out), &m))
     }
 
-    pub async fn handle_read_file(&self, _ctx: &Context, a: ReadFileArgs) -> Result<ToolCallResult> {
-        let fail = |path: &str, e: String| meta(err(e.clone()), &ReadFileMeta { path: path.into(), error: e, ..Default::default() });
+    pub async fn handle_read_file(
+        &self,
+        _ctx: &Context,
+        a: ReadFileArgs,
+    ) -> Result<ToolCallResult> {
+        let fail = |path: &str, e: String| {
+            meta(
+                err(e.clone()),
+                &ReadFileMeta {
+                    path: path.into(),
+                    error: e,
+                    ..Default::default()
+                },
+            )
+        };
         if let Err(e) = validate_read_file_range(a.line, a.limit) {
             return Ok(fail(&a.path, e));
         }
@@ -402,10 +478,17 @@ impl FilesystemToolSet {
             Ok(r) => r,
             Err(e) => return Ok(fail(&a.path, e)),
         };
-        let info = match self.guard(&resolved).and_then(|_| std::fs::metadata(&resolved)) {
+        let info = match self
+            .guard(&resolved)
+            .and_then(|_| std::fs::metadata(&resolved))
+        {
             Ok(i) => i,
             Err(e) => {
-                let msg = if e.kind() == std::io::ErrorKind::NotFound { "not found".to_string() } else { e.to_string() };
+                let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                    "not found".to_string()
+                } else {
+                    e.to_string()
+                };
                 return Ok(fail("", msg));
             }
         };
@@ -421,7 +504,11 @@ impl FilesystemToolSet {
             return Ok(match self.read_line_range(&resolved, a.line, a.limit) {
                 Ok((sel, total)) => meta(
                     ToolCallResult::success(String::from_utf8_lossy(&sel).into_owned()),
-                    &ReadFileMeta { path: a.path, line_count: total, ..Default::default() },
+                    &ReadFileMeta {
+                        path: a.path,
+                        line_count: total,
+                        ..Default::default()
+                    },
                 ),
                 Err(e) => fail(&a.path, e.to_string()),
             });
@@ -430,7 +517,14 @@ impl FilesystemToolSet {
             Ok(c) => {
                 let text = String::from_utf8_lossy(&c).into_owned();
                 let lines = text.matches('\n').count() + 1;
-                Ok(meta(ToolCallResult::success(text), &ReadFileMeta { path: a.path, line_count: lines, ..Default::default() }))
+                Ok(meta(
+                    ToolCallResult::success(text),
+                    &ReadFileMeta {
+                        path: a.path,
+                        line_count: lines,
+                        ..Default::default()
+                    },
+                ))
             }
             Err(e) => Ok(fail("", e.to_string())),
         }
@@ -438,7 +532,12 @@ impl FilesystemToolSet {
 
     /// Go `readFileLineRange`: exact bytes of the 1-based range plus the
     /// file's total line count.
-    fn read_line_range(&self, p: &Path, line: Option<i64>, limit: Option<i64>) -> std::io::Result<(Vec<u8>, usize)> {
+    fn read_line_range(
+        &self,
+        p: &Path,
+        line: Option<i64>,
+        limit: Option<i64>,
+    ) -> std::io::Result<(Vec<u8>, usize)> {
         use std::io::BufRead;
         self.guard(p)?;
         let start = line.unwrap_or(1) as usize;
@@ -467,37 +566,70 @@ impl FilesystemToolSet {
     fn read_image(&self, resolved: &Path, original: &str, mime: &'static str) -> ToolCallResult {
         let data = match self.read(resolved) {
             Ok(d) => d,
-            Err(e) => return meta(err(e.to_string()), &ReadFileMeta { error: e.to_string(), ..Default::default() }),
+            Err(e) => {
+                return meta(
+                    err(e.to_string()),
+                    &ReadFileMeta {
+                        error: e.to_string(),
+                        ..Default::default()
+                    },
+                )
+            }
         };
         if data.len() > MAX_IMAGE_BYTES {
             return meta(
-                err(format!("Error: Image file too large ({} bytes, max {MAX_IMAGE_BYTES} bytes)", data.len())),
-                &ReadFileMeta { path: original.into(), error: "image too large".into(), ..Default::default() },
+                err(format!(
+                    "Error: Image file too large ({} bytes, max {MAX_IMAGE_BYTES} bytes)",
+                    data.len()
+                )),
+                &ReadFileMeta {
+                    path: original.into(),
+                    error: "image too large".into(),
+                    ..Default::default()
+                },
             );
         }
-        let mut r = ToolCallResult::success(format!("Read image file {original} [{mime}] ({} bytes)", data.len()));
+        let mut r = ToolCallResult::success(format!(
+            "Read image file {original} [{mime}] ({} bytes)",
+            data.len()
+        ));
         r.images = vec![MediaContent {
             data: base64::engine::general_purpose::STANDARD.encode(&data),
             mime_type: mime.into(),
         }];
-        meta(r, &ReadFileMeta { path: original.into(), ..Default::default() })
+        meta(
+            r,
+            &ReadFileMeta {
+                path: original.into(),
+                ..Default::default()
+            },
+        )
     }
 
-    pub async fn handle_read_multiple_files(&self, ctx: &Context, a: ReadMultipleFilesArgs) -> Result<ToolCallResult> {
+    pub async fn handle_read_multiple_files(
+        &self,
+        ctx: &Context,
+        a: ReadMultipleFilesArgs,
+    ) -> Result<ToolCallResult> {
         let mut contents: Vec<(String, String)> = Vec::new();
         let mut m = ReadMultipleFilesMeta::default();
         for p in &a.paths {
             if ctx.is_cancelled() {
                 return Err(ruagent_core::Error::Cancelled);
             }
-            let mut entry = ReadFileMeta { path: p.clone(), ..Default::default() };
-            let res = self
-                .resolve_and_check_path(p)
-                .and_then(|r| {
-                    self.read(&r).map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::NotFound { "not found".to_string() } else { e.to_string() }
-                    })
-                });
+            let mut entry = ReadFileMeta {
+                path: p.clone(),
+                ..Default::default()
+            };
+            let res = self.resolve_and_check_path(p).and_then(|r| {
+                self.read(&r).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        "not found".to_string()
+                    } else {
+                        e.to_string()
+                    }
+                })
+            });
             match res {
                 Ok(c) => {
                     let text = String::from_utf8_lossy(&c).into_owned();
@@ -512,15 +644,25 @@ impl FilesystemToolSet {
             m.files.push(entry);
         }
         let out = if a.json {
-            let v: Vec<Value> = contents.iter().map(|(p, c)| json!({"path": p, "content": c})).collect();
+            let v: Vec<Value> = contents
+                .iter()
+                .map(|(p, c)| json!({"path": p, "content": c}))
+                .collect();
             serde_json::to_string(&v).unwrap_or_default()
         } else {
-            contents.iter().map(|(p, c)| format!("=== {p} ===\n{c}\n\n")).collect()
+            contents
+                .iter()
+                .map(|(p, c)| format!("=== {p} ===\n{c}\n\n"))
+                .collect()
         };
         Ok(meta(ToolCallResult::success(out), &m))
     }
 
-    pub async fn handle_search_files_content(&self, ctx: &Context, a: SearchFilesContentArgs) -> Result<ToolCallResult> {
+    pub async fn handle_search_files_content(
+        &self,
+        ctx: &Context,
+        a: SearchFilesContentArgs,
+    ) -> Result<ToolCallResult> {
         let resolved = match self.resolve_and_check_path(&a.path) {
             Ok(r) => r,
             Err(e) => return Ok(err(e)),
@@ -536,7 +678,9 @@ impl FilesystemToolSet {
         let mut out = String::new();
         let mut files = std::collections::BTreeSet::new();
         let (mut count, mut truncated) = (0usize, false);
-        let mut walker = walkdir::WalkDir::new(&resolved).sort_by_file_name().into_iter();
+        let mut walker = walkdir::WalkDir::new(&resolved)
+            .sort_by_file_name()
+            .into_iter();
         while let Some(entry) = walker.next() {
             if ctx.is_cancelled() {
                 return Err(ruagent_core::Error::Cancelled);
@@ -550,8 +694,15 @@ impl FilesystemToolSet {
                 }
                 continue;
             }
-            let rel = path.strip_prefix(&resolved).unwrap_or(path).to_string_lossy().into_owned();
-            if a.exclude_patterns.iter().any(|x| match_exclude_pattern(x, &rel)) {
+            let rel = path
+                .strip_prefix(&resolved)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned();
+            if a.exclude_patterns
+                .iter()
+                .any(|x| match_exclude_pattern(x, &rel))
+            {
                 if is_dir {
                     walker.skip_current_dir();
                 }
@@ -560,14 +711,21 @@ impl FilesystemToolSet {
             if is_dir {
                 continue;
             }
-            if self.resolve_and_check_path(&path.to_string_lossy()).is_err() {
+            if self
+                .resolve_and_check_path(&path.to_string_lossy())
+                .is_err()
+            {
                 continue;
             }
-            let Ok(info) = std::fs::metadata(path) else { continue };
+            let Ok(info) = std::fs::metadata(path) else {
+                continue;
+            };
             if !info.is_file() || info.len() > MAX_SEARCH_FILE_SIZE {
                 continue;
             }
-            let Ok(content) = self.read(path) else { continue };
+            let Ok(content) = self.read(path) else {
+                continue;
+            };
             if is_binary(&content[..content.len().min(MAX_BINARY_SNIFF_BYTES)]) {
                 continue;
             }
@@ -594,7 +752,12 @@ impl FilesystemToolSet {
                 if count > 0 {
                     out.push('\n');
                 }
-                out.push_str(&format!("{}:{}:{}: {preview}", path.display(), i + 1, ms + 1));
+                out.push_str(&format!(
+                    "{}:{}:{}: {preview}",
+                    path.display(),
+                    i + 1,
+                    ms + 1
+                ));
                 count += 1;
                 if out.len() >= MAX_SEARCH_OUTPUT_BYTES {
                     truncated = true;
@@ -605,7 +768,10 @@ impl FilesystemToolSet {
                 break;
             }
         }
-        let m = SearchFilesContentMeta { match_count: count, file_count: files.len() };
+        let m = SearchFilesContentMeta {
+            match_count: count,
+            file_count: files.len(),
+        };
         if count == 0 {
             return Ok(meta(ToolCallResult::success("No results found"), &m));
         }
@@ -615,7 +781,11 @@ impl FilesystemToolSet {
         Ok(meta(ToolCallResult::success(out), &m))
     }
 
-    pub async fn handle_write_file(&self, ctx: &Context, a: WriteFileArgs) -> Result<ToolCallResult> {
+    pub async fn handle_write_file(
+        &self,
+        ctx: &Context,
+        a: WriteFileArgs,
+    ) -> Result<ToolCallResult> {
         let resolved = match self.resolve_and_check_path(&a.path) {
             Ok(r) => r,
             Err(e) => return Ok(err(e)),
@@ -629,17 +799,41 @@ impl FilesystemToolSet {
             return Ok(err(format!("Error writing file: {e}")));
         }
         if let Err(e) = self.post_edit(ctx, &resolved).await {
-            return Ok(err(format!("File written successfully but post-edit command failed: {e}")));
+            return Ok(err(format!(
+                "File written successfully but post-edit command failed: {e}"
+            )));
         }
-        Ok(ToolCallResult::success(format!("File written successfully: {} ({} bytes)", a.path, a.content.len())))
+        Ok(ToolCallResult::success(format!(
+            "File written successfully: {} ({} bytes)",
+            a.path,
+            a.content.len()
+        )))
     }
 
-    pub async fn handle_create_directory(&self, _ctx: &Context, a: PathsArgs) -> Result<ToolCallResult> {
-        self.batch(&a.paths, "created", |r| self.guard(r).and_then(|_| std::fs::create_dir_all(r)), "Error creating directory")
+    pub async fn handle_create_directory(
+        &self,
+        _ctx: &Context,
+        a: PathsArgs,
+    ) -> Result<ToolCallResult> {
+        self.batch(
+            &a.paths,
+            "created",
+            |r| self.guard(r).and_then(|_| std::fs::create_dir_all(r)),
+            "Error creating directory",
+        )
     }
 
-    pub async fn handle_remove_directory(&self, _ctx: &Context, a: PathsArgs) -> Result<ToolCallResult> {
-        self.batch(&a.paths, "removed", |r| self.guard(r).and_then(|_| std::fs::remove_dir(r)), "Error removing directory")
+    pub async fn handle_remove_directory(
+        &self,
+        _ctx: &Context,
+        a: PathsArgs,
+    ) -> Result<ToolCallResult> {
+        self.batch(
+            &a.paths,
+            "removed",
+            |r| self.guard(r).and_then(|_| std::fs::remove_dir(r)),
+            "Error removing directory",
+        )
     }
 
     fn batch(
@@ -651,7 +845,9 @@ impl FilesystemToolSet {
     ) -> Result<ToolCallResult> {
         let mut done = Vec::new();
         for (i, p) in paths.iter().enumerate() {
-            let res = self.resolve_and_check_path(p).and_then(|r| op(&r).map_err(|e| format!("{err_prefix} {p}: {e}")));
+            let res = self
+                .resolve_and_check_path(p)
+                .and_then(|r| op(&r).map_err(|e| format!("{err_prefix} {p}: {e}")));
             if let Err(e) = res {
                 return Ok(err(batch_abort(&done, &e, &paths[i + 1..])));
             }
@@ -714,7 +910,9 @@ pub fn match_exclude_pattern(pattern: &str, rel: &str) -> bool {
 fn image_mime(p: &Path) -> Option<&'static str> {
     use std::io::Read;
     let mut buf = [0u8; 16];
-    let n = std::fs::File::open(p).and_then(|mut f| f.read(&mut buf)).ok()?;
+    let n = std::fs::File::open(p)
+        .and_then(|mut f| f.read(&mut buf))
+        .ok()?;
     let b = &buf[..n];
     if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some("image/jpeg")
@@ -754,10 +952,20 @@ const INSTRUCTIONS: &str = "## Filesystem Tools
 impl Instructable for FilesystemToolSet {
     fn instructions(&self) -> String {
         let mut s = INSTRUCTIONS.to_string();
-        if let Some(d) = self.allow_list.as_ref().map(|a| a.describe()).filter(|d| !d.is_empty()) {
+        if let Some(d) = self
+            .allow_list
+            .as_ref()
+            .map(|a| a.describe())
+            .filter(|d| !d.is_empty())
+        {
             s.push_str(&format!("\n- These tools are restricted to paths under: {d}. Any other path is rejected without touching the filesystem."));
         }
-        if let Some(d) = self.deny_list.as_ref().map(|a| a.describe()).filter(|d| !d.is_empty()) {
+        if let Some(d) = self
+            .deny_list
+            .as_ref()
+            .map(|a| a.describe())
+            .filter(|d| !d.is_empty())
+        {
             s.push_str(&format!("\n- These tools must not access paths under: {d}. Such paths are rejected without touching the filesystem."));
         }
         s
@@ -776,15 +984,28 @@ struct EditHandler(Arc<FilesystemToolSet>);
 
 #[async_trait]
 impl ToolHandler for EditHandler {
-    async fn call(&self, ctx: &Context, call: &ToolCall, _: &dyn ToolRuntime) -> Result<ToolCallResult> {
-        let data = if call.function.arguments.is_empty() { "{}" } else { call.function.arguments.as_str() };
-        let args = parse_edit_file_args(data.as_bytes()).map_err(|e| ruagent_core::Error::Other(anyhow::anyhow!(e)))?;
+    async fn call(
+        &self,
+        ctx: &Context,
+        call: &ToolCall,
+        _: &dyn ToolRuntime,
+    ) -> Result<ToolCallResult> {
+        let data = if call.function.arguments.is_empty() {
+            "{}"
+        } else {
+            call.function.arguments.as_str()
+        };
+        let args = parse_edit_file_args(data.as_bytes())
+            .map_err(|e| ruagent_core::Error::Other(anyhow::anyhow!(e)))?;
         self.0.handle_edit_file(ctx, args).await
     }
 }
 
+/// Go's schema generator (`google/jsonschema-go` via `MustSchemaFor`) emits
+/// `additionalProperties: false` on every object node; keep the hand-written
+/// parameter schemas equal so provider-side conversions see the same input.
 fn obj(props: Value, required: &[&str]) -> Value {
-    json!({"type": "object", "properties": props, "required": required})
+    json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
 }
 
 fn str_schema() -> Value {
@@ -804,9 +1025,22 @@ macro_rules! h {
 #[async_trait]
 impl CoreToolSet for FilesystemToolSet {
     async fn tools(&self, _: &Context) -> Result<Vec<Tool>> {
-        let me = self.me.upgrade().expect("FilesystemToolSet is always held in an Arc");
-        let path = |d: &str| obj(json!({"path": {"type": "string", "description": d}}), &["path"]);
-        let paths = |d: &str| obj(json!({"paths": {"type": "array", "items": {"type": "string"}, "description": d}}), &["paths"]);
+        let me = self
+            .me
+            .upgrade()
+            .expect("FilesystemToolSet is always held in an Arc");
+        let path = |d: &str| {
+            obj(
+                json!({"path": {"type": "string", "description": d}}),
+                &["path"],
+            )
+        };
+        let paths = |d: &str| {
+            obj(
+                json!({"paths": {"type": "array", "items": {"type": "string"}, "description": d}}),
+                &["paths"],
+            )
+        };
         let tree_out = json!({
             "type": "object",
             "properties": {
@@ -820,8 +1054,11 @@ impl CoreToolSet for FilesystemToolSet {
         let read_params = obj(
             json!({
                 "path": {"type": "string", "description": "File to read"},
-                "line": {"type": "integer", "description": "1-based line number to start reading from (text files only; defaults to the first line)"},
-                "limit": {"type": "integer", "description": "Maximum number of lines to read (text files only; defaults to reading through the end of the file)"}
+                // Go `*int` fields: the schema generator emits `["null",
+                // "integer"]`, which `makeAllRequired` then leaves untouched
+                // (array types are not scalars). Keep the null first.
+                "line": {"type": ["null", "integer"], "description": "1-based line number to start reading from (text files only; defaults to the first line)"},
+                "limit": {"type": ["null", "integer"], "description": "Maximum number of lines to read (text files only; defaults to reading through the end of the file)"}
             }),
             &["path"],
         );
@@ -837,7 +1074,9 @@ impl CoreToolSet for FilesystemToolSet {
                 "path": {"type": "string", "description": "Starting directory"},
                 "query": {"type": "string", "description": "Text or regex to search"},
                 "is_regex": {"type": "boolean", "description": "Treat query as regex"},
-                "excludePatterns": {"type": "array", "items": {"type": "string"}, "description": "Patterns to exclude"}
+                // Go `[]string` with `omitempty`: the schema generator emits
+                // `["null", "array"]`.
+                "excludePatterns": {"type": ["null", "array"], "items": {"type": "string"}, "description": "Patterns to exclude"}
             }),
             &["path", "query"],
         );
@@ -858,14 +1097,25 @@ impl CoreToolSet for FilesystemToolSet {
             }),
             &["path", "edits"],
         );
-        let tool = |name: &str, desc: &str, params: Value, out: Value, h: Arc<dyn ToolHandler>, title: &str, ro: bool, add_desc: bool| Tool {
+        let tool = |name: &str,
+                    desc: &str,
+                    params: Value,
+                    out: Value,
+                    h: Arc<dyn ToolHandler>,
+                    title: &str,
+                    ro: bool,
+                    add_desc: bool| Tool {
             name: name.into(),
             category: "filesystem".into(),
             description: desc.into(),
             parameters: params,
             output_schema: out,
             handler: Some(h),
-            annotations: ToolAnnotations { title: title.into(), read_only_hint: ro.then_some(true), ..Default::default() },
+            annotations: ToolAnnotations {
+                title: title.into(),
+                read_only_hint: ro.then_some(true),
+                ..Default::default()
+            },
             add_description_parameter: add_desc,
             ..Default::default()
         };
