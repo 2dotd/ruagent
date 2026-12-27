@@ -27,6 +27,7 @@ use ruagent_model::provider::providers::new_default_registry;
 use ruagent_platform::environment::MapEnvProvider;
 use ruagent_runtime::runtime::payload::CreateSessionRequest;
 use ruagent_runtime::runtime::Runtime;
+use ruagent_runtime::session::store::{InMemorySessionStore, Store};
 use ruagent_runtime::session::SafetyPolicy;
 use ruagent_teamloader::load::load_with_config;
 use ruagent_teamloader::loader::LoadOptions;
@@ -234,7 +235,9 @@ async fn selected_agent_session_defaults_and_working_dir() {
             working_dir: working_dir.clone(),
             ..Default::default()
         };
-        let (rt, sess) = create_local_runtime_and_session(&team, &req).unwrap();
+        let store: Arc<dyn Store> = Arc::new(InMemorySessionStore::new());
+        let (rt, sess) =
+            create_local_runtime_and_session(&team, &req, store, false).await.unwrap();
 
         let gctx = Context::background();
         assert_eq!(rt.current_agent_name(&gctx), want_agent, "{name}");

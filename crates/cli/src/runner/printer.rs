@@ -37,6 +37,12 @@ impl<'a> Printer<'a> {
         self.print("\n");
     }
 
+    /// The underlying writer, for output that bypasses the printer's
+    /// formatting (Go `last.print(out.out, ...)`).
+    pub fn writer(&mut self) -> &mut dyn Write {
+        &mut *self.out
+    }
+
     fn bold(&self, s: &str) -> String {
         bold(s, self.tty)
     }

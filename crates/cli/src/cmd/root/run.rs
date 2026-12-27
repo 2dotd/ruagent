@@ -549,6 +549,69 @@ mod tests {
         assert!(cmd.flags.last && cmd.flags.json && cmd.flags.exec);
     }
 
+    /// Go `TestRunLastWithRecordedThinking` (run_last_test.go:40): a full
+    /// `--exec --last` run over a recorded cassette prints only the final
+    /// answer ("4"), in text and JSON form. The config dir is redirected to
+    /// a temp dir so the machine's user settings cannot leak into the run.
+    ///
+    /// DEFERRED: the run fails at provider construction — the OpenAI client
+    /// rejects a non-empty gateway ("models gateway is not supported yet for
+    /// OpenAI clients", openai/client.rs) because Go's `base.NewGatewayClient`
+    /// wiring (client.go:176) is a pending crates/model item (docs/port/model.md
+    /// "gateway client pending"). The `--fake` proxy wiring in run_exec.rs is
+    /// ported and compiles; flip this test on when the model slice lands.
+    #[ignore = "needs openai gateway client (crates/model pending, docs/port/model.md)"]
+    #[test]
+    fn run_last_with_recorded_thinking() {
+        let _lock = crate::test_lock::lock_blocking();
+        let dir = tempfile::tempdir().unwrap();
+        ruagent_support::paths::set_config_dir(dir.path().join("config"));
+
+        for output_json in [false, true] {
+            // Go re-derives a fresh temp dir (env file + session DB) per row.
+            let row = tempfile::tempdir().unwrap();
+            let env_file = row.path().join(".env");
+            std::fs::write(&env_file, "OPENAI_API_KEY=DUMMY\n").unwrap();
+            let testdata = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/testdata");
+            let mut args = vec![
+                "--exec".to_string(),
+                "--last".to_string(),
+                "--env-from-file".to_string(),
+                env_file.to_string_lossy().into_owned(),
+                "--fake".to_string(),
+                format!("{testdata}/cassettes/TestExec_OpenAI_WithThinkingBudget.yaml"),
+                "--session-db".to_string(),
+                row.path().join("session.db").to_string_lossy().into_owned(),
+                format!("{testdata}/basic_with_thinking.yaml"),
+                "What's 2+2?".to_string(),
+            ];
+            if output_json {
+                args.push("--json".to_string());
+            }
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (cmd, m) = parse(&arg_refs).map_err(|e| CliError::usage(e.to_string())).unwrap();
+            let (mut i, mut o, mut e) = (std::io::empty(), Vec::new(), Vec::new());
+            let mut io = Io {
+                stdin: &mut i,
+                stdout: &mut o,
+                stderr: &mut e,
+            };
+            let mut ctx = Ctx {
+                io: &mut io,
+                root: RootFlags::default(),
+                changed: Changed(Some(&m)),
+            };
+            cmd.run(&mut ctx).unwrap();
+            let out = String::from_utf8(o).unwrap();
+            assert_eq!(out, "4\n");
+            if output_json {
+                assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
+            }
+        }
+
+        ruagent_support::paths::set_config_dir("");
+    }
+
     #[test]
     fn remote_auth_token_requires_remote() {
         let err = validate(&["--remote-auth-token", "tok", "a.yaml"])

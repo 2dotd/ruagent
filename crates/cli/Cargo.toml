@@ -30,8 +30,8 @@ ruagent-platform-ext.workspace = true
 # (cmd/root/run_listen.rs): SessionManager, the listener dispatcher and the
 # control-plane router; by `serve api` (cmd/root/serve.rs).
 ruagent-server = { path = "../server" }
-# setupFakeProxy/setupRecordingProxy for `serve api --fake/--record` (Go
-# cmd/root/record.go; pkg/recording).
+# setupFakeProxy/setupRecordingProxy for `run --fake` (run.go runOrExec) and
+# `serve api --fake/--record` (Go cmd/root/record.go; pkg/recording).
 ruagent-fake.workspace = true
 # serve mcp (cmd/root/mcp.rs): the ported MCP servers (stdio + streamable
 # HTTP) and the --attach client live in ruagent-serve; path dep mirrors

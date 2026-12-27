@@ -1,18 +1,24 @@
 //! Port of `pkg/cli/runner.go`: drives a runtime without the TUI (`run
 //! --exec`, or `run` when stdout is not a terminal).
 //!
-//! Deviations (staged): slash commands and `/attach` in user input are sent
-//! as plain text (Go `PrepareSessionUserMessage` resolves them), `--last` is
-//! not supported yet, and confirmations read a line instead of a raw key.
+//! Deviations (staged): confirmations read a line instead of a raw key, and
+//! command `${...}` expressions expand only the positional `${args[N]}` form
+//! (Go's JS evaluator — `pkg/js` — is not ported; other `${...}` stay
+//! verbatim, and `!tool(...)` execution awaits the runtime's tool machinery).
+//! See `prepare` for details.
 
+pub mod last;
+pub mod prepare;
 pub mod printer;
 
 use std::io::BufRead;
 
 use ruagent_core::Context;
 use ruagent_runtime::runtime::{ElicitationAction, Event, ResumeRequest, Runtime};
-use ruagent_runtime::session::{Message, SafetyPolicy, SharedSession};
+use ruagent_runtime::session::{SafetyPolicy, SharedSession};
 
+use last::LastResponse;
+use prepare::SessionCommandLookup;
 use printer::{Confirmation, Printer};
 
 /// Go `maxAutoExtensions`.
@@ -22,9 +28,12 @@ const MAX_AUTO_EXTENSIONS: i32 = 5;
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     pub app_name: String,
+    /// Go `cli.Config.AttachmentPath` (the `--attach` flag).
+    pub attachment_path: String,
     pub auto_approve: bool,
     pub hide_tool_calls: bool,
     pub output_json: bool,
+    pub last: bool,
 }
 
 /// Go `RuntimeError`: the agent failed; printed once by the command layer.
@@ -68,7 +77,7 @@ fn handle_max_iterations_auto_approve(auto_approve: bool, extensions: &mut i32) 
 /// `--on-event` hooks subscribe to (`cmd/root/run_event_hooks.go`): it is
 /// called for every event before the runner handles it.
 #[allow(clippy::too_many_arguments)] // Go's 7 + the staged event_hooks observer
-pub async fn run<R: Runtime + ?Sized>(
+pub async fn run<R: Runtime + SessionCommandLookup + ?Sized>(
     ctx: &Context,
     out: &mut Printer<'_>,
     cfg: &Config,
@@ -81,6 +90,10 @@ pub async fn run<R: Runtime + ?Sized>(
     let ctx = ctx.child();
     sess.write().unwrap().set_title("Running agent");
     let Input { reader, is_tty } = input;
+
+    // Go keeps the --last answer across turns (reset per turn inside
+    // one_loop) and prints it once, at the very end.
+    let mut last = LastResponse::default();
 
     let read_stdin = user_messages.len() == 1 && user_messages[0] == "-";
     if read_stdin || (user_messages.is_empty() && !is_tty) {
@@ -95,34 +108,48 @@ pub async fn run<R: Runtime + ?Sized>(
                 r#"no message provided and stdin is not a terminal: pass a message (ruagent run <agent> "<message>"), pipe one on stdin, or run from an interactive terminal"#.into()
             }));
         }
-        return one_loop(&ctx, out, cfg, rt, &sess, &buf, reader, event_hooks).await;
-    }
-    if !user_messages.is_empty() {
+        one_loop(&ctx, out, cfg, rt, &sess, &buf, reader, &mut last, event_hooks).await?;
+    } else if !user_messages.is_empty() {
         for msg in user_messages {
-            one_loop(&ctx, out, cfg, rt, &sess, msg, reader, event_hooks).await?;
+            one_loop(&ctx, out, cfg, rt, &sess, msg, reader, &mut last, event_hooks).await?;
         }
-        return Ok(());
+    } else {
+        // Go: --last has no interactive loop to attach to.
+        if cfg.last {
+            return Err(RunError::Usage(
+                "--last requires a message argument or piped input".into(),
+            ));
+        }
+        out.print_welcome_message(&cfg.app_name);
+        let mut first = true;
+        loop {
+            if !first {
+                out.println("");
+                out.println("");
+            }
+            out.print("> ");
+            first = false;
+            let Some(line) = printer::read_line(reader) else {
+                break;
+            };
+            one_loop(&ctx, out, cfg, rt, &sess, &line, reader, &mut last, event_hooks).await?;
+        }
     }
 
-    out.print_welcome_message(&cfg.app_name);
-    let mut first = true;
-    loop {
-        if !first {
-            out.println("");
-            out.println("");
+    if cfg.last {
+        // Go checks ctx.Err() before printing; a cancelled run has no answer.
+        if ctx.is_cancelled() {
+            return Err(RunError::Runtime("context canceled".into()));
         }
-        out.print("> ");
-        first = false;
-        let Some(line) = printer::read_line(reader) else {
-            return Ok(());
-        };
-        one_loop(&ctx, out, cfg, rt, &sess, &line, reader, event_hooks).await?;
+        return last.print(out.writer(), cfg.output_json).map_err(RunError::Runtime);
     }
+    Ok(())
 }
 
-/// One user turn (Go `oneLoop`).
-#[allow(clippy::too_many_arguments)] // Go's 7 + the staged event_hooks observer
-async fn one_loop<R: Runtime + ?Sized>(
+/// One user turn (Go `oneLoop`). The parameter list mirrors Go's, which
+/// passes each dependency separately; grouping them would obscure the port.
+#[allow(clippy::too_many_arguments)] // Go's 7 + the staged event_hooks observer + the --last tracker
+async fn one_loop<R: Runtime + SessionCommandLookup + ?Sized>(
     ctx: &Context,
     out: &mut Printer<'_>,
     cfg: &Config,
@@ -130,25 +157,56 @@ async fn one_loop<R: Runtime + ?Sized>(
     sess: &SharedSession,
     text: &str,
     reader: &mut dyn BufRead,
+    last: &mut LastResponse,
     event_hooks: Option<&(dyn Fn(&Event) + '_)>,
 ) -> Result<(), RunError> {
     let user_input = text.trim();
     if user_input.is_empty() {
         return Ok(());
     }
-    sess.write().unwrap().add_message(Message::user(user_input));
+
+    // Go oneLoop: resolve /commands and /attach before the turn runs.
+    let (user_msg, attached_path) = match prepare::prepare_session_user_message(
+        ctx,
+        rt,
+        Some(sess),
+        user_input,
+        &cfg.attachment_path,
+    ) {
+        Ok(prepared) => prepared,
+        Err(e) => return Err(RunError::Runtime(format!("failed to prepare message: {e}"))),
+    };
+    let Some(user_msg) = user_msg else {
+        // Agent-only command with no content - agent switched but no message
+        // to send.
+        return Ok(());
+    };
+
+    if cfg.last {
+        // Reset per turn: only the final turn's answer prints (Go
+        // TestRunLastOnlyPrintsFinalTurn).
+        *last = LastResponse::new(sess.read().unwrap().id.clone());
+    }
+    {
+        let mut session = sess.write().unwrap();
+        session.add_message(user_msg);
+        session.add_attached_file(&attached_path);
+    }
 
     let run_ctx = ctx.child();
     let mut events = rt.run_stream(&run_ctx, sess.clone());
     let mut extensions = 0;
     let mut last_err: Option<String> = None;
 
-    if cfg.output_json {
+    if cfg.output_json || cfg.last {
         while let Some(event) = events.recv().await {
             // Go: the App fan-out delivers every event to the --on-event
             // hooks before the UI handles it.
             if let Some(hooks) = event_hooks {
                 hooks(&event);
+            }
+            if cfg.last {
+                last.observe(&event);
             }
             match &event {
                 // JSON mode has no user at stdin: reject unconditionally.
@@ -166,6 +224,11 @@ async fn one_loop<R: Runtime + ?Sized>(
                         MaxIter::Continue => rt.resume(&run_ctx, ResumeRequest::approve()),
                         _ => {
                             rt.resume(&run_ctx, ResumeRequest::reject(""));
+                            if cfg.last {
+                                return Err(RunError::Runtime(
+                                    "agent produced no final answer: max iterations reached".into(),
+                                ));
+                            }
                             return Ok(());
                         }
                     }
@@ -173,8 +236,14 @@ async fn one_loop<R: Runtime + ?Sized>(
                 Event::Error { error, .. } => return Err(RunError::Runtime(error.clone())),
                 _ => {}
             }
+            if cfg.last {
+                continue;
+            }
             let line = serde_json::to_string(&event).map_err(|e| RunError::Runtime(e.to_string()))?;
             out.println(&line);
+        }
+        if cfg.last {
+            return last.validate().map_err(RunError::Runtime);
         }
         return Ok(());
     }

@@ -1,15 +1,17 @@
 //! Port of the local-runtime path of `cmd/root/run.go` (`runOrExec`,
-//! `loadAgentFrom`, `createLocalRuntimeAndSession`, `handleExecMode`) and
-//! `payload.go` (`createSessionRequest`).
+//! `loadAgentFrom`, `createLocalRuntimeAndSession`, `handleExecMode`,
+//! `execCLIConfig`), the session-request payload of `cmd/root/payload.go`,
+//! the local backend's session store of `cmd/root/backend.go`
+//! (`sessionStore`), the `--fake` cassette proxy of `cmd/root/record.go`
+//! and the session-ref resolution of `pkg/session/store.go`.
 //!
 //! Staged: the TUI is not ported, so an interactive `run` uses the CLI
-//! runner's prompt loop. Remote runtimes, sandboxes, sessions resume
-//! (`--session`), `--last` and `--dry-run` fail with a clear error. The
-//! `--worktree` family is ported (see `run_worktree`); the session working
-//! directory (Go `createSessionRequest(wd)`) is not, so the loaded `wd` is
-//! not yet threaded into the session. `--listen` exposes the control plane
-//! for the duration of the run (`run_listen.rs`); the run ends with the
-//! first response set, so the control plane does not outlive the runner.
+//! runner's prompt loop. Remote runtimes, sandboxes and `--record` fail with
+//! a clear error. Global-permissions merging and the keep-awake/snapshot
+//! builtin opts are not ported, and `applyStoredModelOverrides` is a no-op
+//! (model switching is not wired) — see docs/port/cli.md. The `--worktree`
+//! family is ported (see `run_worktree`); `--listen` exposes the control
+//! plane for the duration of the run (`run_listen.rs`).
 
 use std::io::{BufReader, IsTerminal};
 use std::sync::Arc;
@@ -19,16 +21,17 @@ use ruagent_configload::config::sources::{resolve, ResolveOptions};
 use ruagent_configload::config::{RunConfig as LoaderConfig, RuntimeConfig as LoaderRuntimeConfig};
 use ruagent_core::Context;
 use ruagent_model::provider::providers::new_default_registry;
+use ruagent_runtime::agent::Agent;
 use ruagent_runtime::runtime::payload::CreateSessionRequest;
 use ruagent_runtime::runtime::{Event, LocalRuntime};
-use ruagent_runtime::session::store::InMemorySessionStore;
+use ruagent_runtime::session::store::{is_not_found, Store, SqliteSessionStore};
 use ruagent_runtime::session::{SafetyPolicy, Session};
 use ruagent_runtime::team::Team;
 use ruagent_teamloader::load::load_with_config;
 use ruagent_teamloader::loader::LoadOptions;
 
-use super::flags::{first_arg, RuntimeConfig};
-use super::run::{parse_on_event_flags, resolve_sandbox_default, runtime_opts, RunCmd};
+use super::flags::{first_arg, session_db_path, RuntimeConfig};
+use super::run::{parse_on_event_flags, resolve_sandbox_default, runtime_opts, RunCmd, RunExecFlags};
 use super::run_event_hooks::EventHooks;
 use super::run_worktree::{
     cleanup_worktree, dispatch_worktree_create, load_team_in_worktree, print_worktree_status,
@@ -68,9 +71,7 @@ impl RunCmd {
         for (set, name) in [
             (!f.remote.is_empty(), "--remote"),
             (f.sandbox || f.cloud, "--sandbox/--cloud"),
-            (!f.session.is_empty(), "--session"),
-            (f.last, "--last"),
-            (f.dry_run, "--dry-run"),
+            (!f.record.is_empty(), "--record"),
         ] {
             if set {
                 return Err(CliError::not_implemented(
@@ -114,6 +115,37 @@ impl RunCmd {
         agent_file: &str,
         messages: &[String],
     ) -> Result<()> {
+        // Go runOrExec (run.go:502-512): --fake replays AI responses from a
+        // cassette through a local proxy; making it the models gateway routes
+        // model traffic through it. Deviation: Go's evaluator transport
+        // wrapper (record.go:22-24) has no Rust counterpart — the gateway
+        // override sends evaluator traffic to the proxy as well.
+        let fake =
+            ruagent_fake::recording::setup_fake_proxy(&self.flags.fake, self.flags.fake_stream.max(0) as u64)
+                .await
+                .map_err(|e| CliError::Runtime(format!("starting fake proxy: {e}")))?;
+        let res = self
+            .exec_backend(ctx, rc, flags, agent_file, messages, fake.as_ref())
+            .await;
+        if let Some(proxy) = &fake {
+            if let Err(e) = proxy.cleanup().await {
+                // Go logs cleanup failures and continues.
+                tracing::error!(error = %e, "Failed to cleanup fake proxy");
+            }
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exec_backend(
+        &self,
+        ctx: &mut Ctx<'_, '_>,
+        rc: &RuntimeConfig,
+        flags: RunFlags,
+        agent_file: &str,
+        messages: &[String],
+        fake: Option<&ruagent_fake::Proxy>,
+    ) -> Result<()> {
         let f = &self.flags;
         let gctx = Context::background();
 
@@ -136,6 +168,10 @@ impl RunCmd {
         let source = resolve(agent_file, None, &ResolveOptions::default())
             .map_err(|e| CliError::Runtime(e.to_string()))?;
         let mut run_config = loader_runtime_config(rc)?;
+        if let Some(proxy) = fake {
+            // Go record.go:21: the fake proxy becomes the models gateway.
+            run_config.models_gateway = proxy.url().to_string();
+        }
 
         // Go run.go :562 — the base directory is the process working
         // directory, which already reflects --working-dir (the gateway
@@ -175,7 +211,12 @@ impl RunCmd {
                     let mut opts = LoadOptions::new()
                         .with_provider_registry(Some(new_default_registry()))
                         .with_model_overrides(model_overrides.clone())
-                        .with_prompt_files(prompt_files.clone());
+                        .with_prompt_files(prompt_files.clone())
+                        // Go run.go:1000 builds on loaderdefaults.Opts(),
+                        // whose only content is
+                        // teamloader.WithConfigVersions(legacy.Register) for
+                        // historical agent-file versions.
+                        .with_config_versions(Some(ruagent_config::legacy::register));
                     // The worktree (if any) rewrote run_config.working_dir;
                     // LoadOptions.working_dir would override it back, so the
                     // settled value is what goes into the loader.
@@ -191,14 +232,41 @@ impl RunCmd {
         )
         .await?;
 
-        let io = &mut *ctx.io;
         let stdout_tty = std::io::stdout().is_terminal();
-        let stdin_tty = std::io::stdin().is_terminal();
-        let mut printer = Printer::new(&mut *io.stdout, stdout_tty);
 
         let Some(team) = team else {
             return Err(CliError::Runtime("agent file produced no team".into()));
         };
+
+        // Go backend.go sessionStore: the local backend opens the sqlite
+        // store from the resolved --session-db path when the backend is
+        // selected — before the dry-run check — so even a dry run
+        // initializes the database. --session resume and relative refs
+        // resolve against this store.
+        let session_db = session_db_path(&f.session_db).to_string_lossy().into_owned();
+        let store: Arc<dyn Store> = Arc::new(
+            SqliteSessionStore::open(&session_db)
+                .map_err(|e| CliError::Runtime(format!("creating session store: {e}")))?,
+        );
+
+        if f.dry_run {
+            // Go runOrExec (run.go:539): a dry run initializes the team but
+            // runs nothing — no session, no worktree hooks, no runner. Go's
+            // stopToolSets has no Rust toolsets to stop yet. statusOut is
+            // the stdout printer, or the stderr diagnostics printer when
+            // --last keeps stdout machine-readable.
+            let mut status = if f.last {
+                Printer::new(&mut *ctx.io.stderr, stdout_tty)
+            } else {
+                Printer::new(&mut *ctx.io.stdout, stdout_tty)
+            };
+            status.println("Dry run mode enabled. Agent initialized but will not execute.");
+            return Ok(());
+        }
+
+        let io = &mut *ctx.io;
+        let stdin_tty = std::io::stdin().is_terminal();
+        let mut printer = Printer::new(&mut *io.stdout, stdout_tty);
 
         // Go run.go :580-591 — announce the worktree and fire its
         // worktree_create hooks before the session exists.
@@ -217,18 +285,33 @@ impl RunCmd {
 
         // Go createSessionRequest (payload.go:24): SafetyPolicy carries the
         // user-owned mode only; author-declared YAML defaults are resolved
-        // when the fresh session is built.
+        // when the fresh session is built. SessionDB/ResumeSessionID carry
+        // the resolved --session-db path and the --session ref.
         let req = CreateSessionRequest {
             agent_name: f.agent.clone(),
             tools_approved: flags.auto_approve,
             safety_policy: flags.user_safety_policy(),
             hide_tool_results: flags.hide_tool_results,
+            session_db,
+            resume_session_id: f.session.clone(),
             working_dir: session_working_dir,
             ..Default::default()
         };
-        let (rt, sess) = create_local_runtime_and_session(&team, &req)?;
+        // Go payload.go SafetyExplicit (json:"-", so it stays CLI-side):
+        // resuming a stored session only honours explicitly passed flags.
+        let safety_explicit = !flags.explicit_cli_safety().is_legacy();
+        let (rt, sess) =
+            create_local_runtime_and_session(&team, &req, store, safety_explicit).await?;
         let rt = Arc::new(rt);
-        let auto_approve = sess.get_safety_policy() == SafetyPolicy::Autonomous;
+
+        // Go handleExecMode (run.go:1145): a read-only session needs the TUI
+        // to display anything, and the TUI is not ported.
+        if f.session_read_only {
+            return Err(CliError::usage(
+                "--session-read-only cannot be used with --exec: there is nothing to display without a TUI",
+            ));
+        }
+        let cfg = exec_cli_config(f, &sess);
         let sess = sess.shared();
 
         // Go: `withEventHooks(parseOnEventFlags(f.onEventSpecs))` appended to
@@ -241,12 +324,6 @@ impl RunCmd {
             }
         };
 
-        let cfg = runner::Config {
-            app_name: APP_NAME.into(),
-            auto_approve,
-            hide_tool_calls: f.hide_tool_results,
-            output_json: f.json,
-        };
         let mut reader = BufReader::new(&mut *io.stdin);
 
         // Go run.go: startSessionCoordinator wires the recall path and, with
@@ -312,14 +389,20 @@ impl RunCmd {
     }
 }
 
-/// Go `createLocalRuntimeAndSession` (run.go:1055, fresh-session path) with
-/// `buildSessionOpts` (run.go:1334) and `effectiveNewSessionSafety`
-/// (run.go:1358). Deviation: the session store, the global-permissions
-/// merge, the builtin runtime opts and the resume path are not ported yet;
-/// only the fresh-session branch exists.
-pub(super) fn create_local_runtime_and_session(
+/// Go `(*runExecFlags).createLocalRuntimeAndSession` with `buildSessionOpts`
+/// (run.go:1334) and `effectiveNewSessionSafety` (run.go:1358). Deviations:
+/// the global-permissions merge and the builtin keep-awake/snapshot opts are
+/// not ported, and `applyStoredModelOverrides` is a no-op because model
+/// switching is not wired (docs/port/cli.md).
+///
+/// `safety_explicit` carries Go's `CreateSessionRequest.SafetyExplicit`
+/// (json:"-", so the runtime payload omits it): only an explicit CLI
+/// --safety/--yolo may override a resumed session's stored mode.
+pub(super) async fn create_local_runtime_and_session(
     team: &Team,
     req: &CreateSessionRequest,
+    store: Arc<dyn Store>,
+    safety_explicit: bool,
 ) -> Result<(LocalRuntime, Session)> {
     // Go t.AgentOrDefault(req.AgentName).
     let agt = if req.agent_name.is_empty() {
@@ -329,26 +412,129 @@ pub(super) fn create_local_runtime_and_session(
     }
     .map_err(|e| CliError::Runtime(format!("{e:#}")))?;
 
-    let rt = runtime_opts(team, Arc::new(InMemorySessionStore::new()), agt.name())
+    let rt = runtime_opts(team, store.clone(), agt.name())
         .build()
         .map_err(|e| CliError::Runtime(format!("creating runtime: {e}")))?;
 
+    let sess = if !req.resume_session_id.is_empty() {
+        // Resolve relative session references (e.g., "-1" for the last
+        // session), then load.
+        let resolved_id = resolve_session_id(store.as_ref(), &req.resume_session_id)
+            .await
+            .map_err(|e| {
+                CliError::Runtime(format!("resolving session {:?}: {e}", req.resume_session_id))
+            })?;
+        match store.get_session(&resolved_id).await {
+            Ok(mut sess) => {
+                // Only an explicit CLI flag (--safety / --yolo, both resolved
+                // into req.SafetyPolicy with --safety winning) may override
+                // the mode a resumed session carries: alias options, user
+                // settings and author-declared YAML defaults are defaults
+                // for NEW sessions and must never replace persisted state.
+                // Without an explicit flag the stored state is left
+                // untouched — a plain resume must not reset ToolsApproved
+                // out from under a stored autonomous policy.
+                if safety_explicit && !req.safety_policy.is_legacy() {
+                    sess.set_safety_policy(req.safety_policy);
+                }
+                sess.hide_tool_results = req.hide_tool_results;
+                // Go applyStoredModelOverrides: model switching is not wired.
+                sess
+            }
+            // An explicit, caller-chosen ID that doesn't exist yet: create
+            // the session with that ID rather than failing. A relative ref
+            // (-1, -2, ...) never lands here: it must resolve against
+            // existing sessions.
+            Err(e) if is_not_found(&e) && !is_relative_session_ref(&req.resume_session_id) => {
+                build_session_opts(agt.as_ref(), team, req).with_id(resolved_id)
+            }
+            Err(e) => {
+                return Err(CliError::Runtime(format!(
+                    "loading session {:?}: {e}",
+                    resolved_id
+                )));
+            }
+        }
+    } else {
+        // Session is stored lazily on first UpdateSession call (when content
+        // is added); this avoids creating empty sessions in the database.
+        build_session_opts(agt.as_ref(), team, req)
+    };
+    Ok((rt, sess))
+}
+
+/// Go `(*runExecFlags).buildSessionOpts` (run.go:1334). WithToolsApproved
+/// before the safety policy so a resolved safety policy wins over the legacy
+/// yolo boolean; an empty (Legacy) policy is a no-op and leaves the
+/// yolo-derived state alone.
+fn build_session_opts(agt: &Agent, team: &Team, req: &CreateSessionRequest) -> Session {
     let mut sess = Session::new()
         .with_max_iterations(agt.max_iterations())
         .with_max_consecutive_tool_calls(agt.max_consecutive_tool_calls())
         .with_max_old_tool_call_tokens(agt.max_old_tool_call_tokens())
         .with_max_tool_result_tokens(agt.max_tool_result_tokens())
-        // WithToolsApproved before the safety policy so a resolved policy
-        // wins over the legacy yolo boolean; a Legacy policy is a no-op and
-        // leaves the yolo-derived state alone.
         .with_tools_approved(req.tools_approved)
         .with_hide_tool_results(req.hide_tool_results)
         .with_working_dir(req.working_dir.clone());
-    let policy = effective_new_session_safety(req, Some(agt.as_ref()), Some(team));
+    let policy = effective_new_session_safety(req, Some(agt), Some(team));
     if !policy.is_legacy() {
         sess.set_safety_policy(policy);
     }
-    Ok((rt, sess))
+    sess
+}
+
+/// Go `(*runExecFlags).execCLIConfig` (run.go:1167). AutoApprove is derived
+/// from the session's resolved safety mode rather than the raw --yolo flag:
+/// when a legacy yolo boolean and a typed safety default coexist
+/// (settings/alias), the typed mode wins for the session, and
+/// max-iteration auto-extension must match that resolved mode.
+fn exec_cli_config(f: &RunExecFlags, sess: &Session) -> runner::Config {
+    runner::Config {
+        app_name: APP_NAME.into(),
+        attachment_path: f.attach.clone(),
+        auto_approve: sess.get_safety_policy() == SafetyPolicy::Autonomous,
+        hide_tool_calls: f.hide_tool_calls,
+        output_json: f.json,
+        last: f.last,
+    }
+}
+
+/// Go `session.parseRelativeSessionRef` (pkg/session/store.go:44-58):
+/// `Some(offset)` for "-1", "-2", ... Ported into the CLI because the
+/// runtime crate's session store has no ref resolution; move it down when
+/// the runtime crate claims it.
+fn parse_relative_session_ref(ref_: &str) -> Option<i64> {
+    let rest = ref_.strip_prefix('-')?;
+    let n: i64 = rest.parse().ok()?;
+    // Go: `n >= 0` is not a relative ref, so "-0" is an explicit ID.
+    (n > 0).then_some(n)
+}
+
+/// Go `session.IsRelativeSessionRef`.
+fn is_relative_session_ref(ref_: &str) -> bool {
+    parse_relative_session_ref(ref_).is_some()
+}
+
+/// Go `session.ResolveSessionID` (pkg/session/store.go:65-83): resolves a
+/// session reference to an actual session ID. Relative refs ("-1" = last
+/// session) resolve against the store's summaries; anything else passes
+/// through unchanged.
+async fn resolve_session_id(store: &dyn Store, ref_: &str) -> std::result::Result<String, String> {
+    let Some(offset) = parse_relative_session_ref(ref_) else {
+        return Ok(ref_.to_string());
+    };
+    let summaries = store
+        .get_session_summaries()
+        .await
+        .map_err(|e| format!("getting session summaries: {e}"))?;
+    let index = offset as usize - 1;
+    if index >= summaries.len() {
+        return Err(format!(
+            "session offset {offset} out of range (have {} sessions)",
+            summaries.len()
+        ));
+    }
+    Ok(summaries[index].id.clone())
 }
 
 /// Maps the CLI's runtime flags onto the loader's `config.RuntimeConfig`.
@@ -391,4 +577,646 @@ pub(crate) fn loader_runtime_config(rc: &RuntimeConfig) -> Result<LoaderRuntimeC
         ..Default::default()
     }
     .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::FromArgMatches;
+
+    use ruagent_config::latest::SafetyMode;
+    use ruagent_runtime::session::store::InMemorySessionStore;
+    use ruagent_runtime::testutil::FakeProvider;
+
+    /// The team of Go `newSessionTestLoadResult`: a single "root" agent.
+    fn test_team() -> Team {
+        let agt = Agent::builder("root", "instructions")
+            .with_model(FakeProvider::new("p/base"))
+            .build();
+        Team::new(vec![agt])
+    }
+
+    /// Go `newSafetyTestLoadResult`: a two-agent team carrying
+    /// author-declared safety defaults — "root" gets `root_safety`,
+    /// "other" declares none, and the team carries the config-wide
+    /// `runtime.safety` default.
+    fn safety_test_team(root_safety: SafetyMode, runtime_safety: SafetyMode) -> Team {
+        let root = Agent::builder("root", "instructions")
+            .with_model(FakeProvider::new("p/base"))
+            .with_safety(root_safety)
+            .build();
+        let other = Agent::builder("other", "instructions")
+            .with_model(FakeProvider::new("p/base"))
+            .build();
+        Team::new(vec![root, other]).with_runtime_safety(runtime_safety)
+    }
+
+    fn mem_store() -> Arc<InMemorySessionStore> {
+        Arc::new(InMemorySessionStore::new())
+    }
+
+    /// A `RunExecFlags` with default flag values plus `args`, parsed through
+    /// the real CLI (the struct has no `Default` derive).
+    fn run_flags(args: &[&str]) -> RunExecFlags {
+        let m = crate::cmd::root::build_command()
+            .try_get_matches_from(
+                std::iter::once("ruagent")
+                    .chain(std::iter::once("run"))
+                    .chain(args.iter().copied()),
+            )
+            .unwrap();
+        let sub = m.subcommand_matches("run").unwrap().clone();
+        RunCmd::from_arg_matches(&sub).unwrap().flags
+    }
+
+    /// Go `TestCreateLocalRuntimeAndSession_ExplicitUnknownIDCreatesWithThatID`:
+    /// an explicit --session ID that doesn't exist yet creates a session
+    /// with that exact ID instead of failing, so a caller can own the ID
+    /// across runs.
+    #[tokio::test]
+    async fn explicit_unknown_id_creates_with_that_id() {
+        let store = mem_store();
+        let req = CreateSessionRequest {
+            agent_name: "root".into(),
+            resume_session_id: "board-card-42".into(),
+            ..Default::default()
+        };
+
+        let (_, sess) =
+            create_local_runtime_and_session(&test_team(), &req, store.clone(), false)
+                .await
+                .unwrap();
+        assert_eq!(sess.id, "board-card-42");
+
+        // Not persisted yet: creation stays lazy until first content.
+        let err = store.get_session("board-card-42").await.unwrap_err();
+        assert!(is_not_found(&err), "{err}");
+    }
+
+    /// Go `TestCreateLocalRuntimeAndSession_ExplicitExistingIDResumes`.
+    #[tokio::test]
+    async fn explicit_existing_id_resumes() {
+        let store = mem_store();
+        store
+            .add_session(&Session::new().with_id("existing"))
+            .await
+            .unwrap();
+
+        let req = CreateSessionRequest {
+            agent_name: "root".into(),
+            resume_session_id: "existing".into(),
+            ..Default::default()
+        };
+
+        let (_, sess) =
+            create_local_runtime_and_session(&test_team(), &req, store, false)
+                .await
+                .unwrap();
+        assert_eq!(sess.id, "existing");
+    }
+
+    /// Go `TestCreateLocalRuntimeAndSession_FreshSessionSafetyResolution`:
+    /// a fresh session resolves its safety mode from the user-owned request
+    /// value first, then the selected agent's author default, then the
+    /// config-wide runtime.safety default.
+    #[tokio::test]
+    async fn fresh_session_safety_resolution() {
+        struct Row {
+            name: &'static str,
+            root_safety: SafetyMode,
+            runtime_safety: SafetyMode,
+            req: CreateSessionRequest,
+            want_stored: SafetyPolicy,
+            want_effective: SafetyPolicy,
+        }
+        let rows = vec![
+            Row {
+                name: "unset everywhere keeps the historical empty default",
+                root_safety: SafetyMode::default(),
+                runtime_safety: SafetyMode::default(),
+                req: CreateSessionRequest::default(),
+                want_stored: SafetyPolicy::Legacy,
+                want_effective: SafetyPolicy::Legacy,
+            },
+            Row {
+                name: "runtime safety applies when nothing else is set",
+                root_safety: SafetyMode::default(),
+                runtime_safety: SafetyMode::new("balanced"),
+                req: CreateSessionRequest::default(),
+                want_stored: SafetyPolicy::Balanced,
+                want_effective: SafetyPolicy::Balanced,
+            },
+            Row {
+                name: "selected agent safety wins over runtime safety",
+                root_safety: SafetyMode::new("strict"),
+                runtime_safety: SafetyMode::new("autonomous"),
+                req: CreateSessionRequest::default(),
+                want_stored: SafetyPolicy::Strict,
+                want_effective: SafetyPolicy::Strict,
+            },
+            Row {
+                name: "agent without safety falls back to runtime safety",
+                root_safety: SafetyMode::new("strict"),
+                runtime_safety: SafetyMode::new("balanced"),
+                req: CreateSessionRequest {
+                    agent_name: "other".into(),
+                    ..Default::default()
+                },
+                want_stored: SafetyPolicy::Balanced,
+                want_effective: SafetyPolicy::Balanced,
+            },
+            Row {
+                name: "author autonomous applies when the user is silent",
+                root_safety: SafetyMode::new("autonomous"),
+                runtime_safety: SafetyMode::default(),
+                req: CreateSessionRequest::default(),
+                want_stored: SafetyPolicy::Autonomous,
+                want_effective: SafetyPolicy::Autonomous,
+            },
+            Row {
+                name: "user-owned safety wins over author defaults",
+                root_safety: SafetyMode::new("autonomous"),
+                runtime_safety: SafetyMode::new("autonomous"),
+                req: CreateSessionRequest {
+                    safety_policy: SafetyPolicy::Strict,
+                    ..Default::default()
+                },
+                want_stored: SafetyPolicy::Strict,
+                want_effective: SafetyPolicy::Strict,
+            },
+            Row {
+                name: "user-owned restricted wins over author defaults",
+                root_safety: SafetyMode::new("autonomous"),
+                runtime_safety: SafetyMode::new("autonomous"),
+                req: CreateSessionRequest {
+                    safety_policy: SafetyPolicy::Restricted,
+                    ..Default::default()
+                },
+                want_stored: SafetyPolicy::Restricted,
+                want_effective: SafetyPolicy::Restricted,
+            },
+            Row {
+                name: "legacy user yolo wins over author defaults",
+                root_safety: SafetyMode::new("strict"),
+                runtime_safety: SafetyMode::default(),
+                req: CreateSessionRequest {
+                    tools_approved: true,
+                    ..Default::default()
+                },
+                want_stored: SafetyPolicy::Autonomous,
+                want_effective: SafetyPolicy::Autonomous,
+            },
+        ];
+
+        for row in rows {
+            let mut req = row.req;
+            if req.agent_name.is_empty() {
+                req.agent_name = "root".into();
+            }
+            let team = safety_test_team(row.root_safety, row.runtime_safety);
+
+            let (_, sess) =
+                create_local_runtime_and_session(&team, &req, mem_store(), false)
+                    .await
+                    .unwrap();
+            assert_eq!(sess.safety_policy, row.want_stored, "{}", row.name);
+            assert_eq!(
+                sess.get_safety_policy(),
+                row.want_effective,
+                "{}",
+                row.name
+            );
+        }
+    }
+
+    /// Go `TestCreateLocalRuntimeAndSession_ResumeWithYoloBackfillsSafetyPolicy`:
+    /// resuming with --yolo a session created without it backfills
+    /// SafetyPolicy=autonomous (issue #3479), matching fresh --yolo
+    /// sessions. Go's flag resolution puts the autonomous mode and the
+    /// explicit signal into the request (`userSafetyPolicy` +
+    /// `SafetyExplicit`).
+    #[tokio::test]
+    async fn resume_with_yolo_backfills_safety_policy() {
+        let store = mem_store();
+        store
+            .add_session(&Session::new().with_id("existing"))
+            .await
+            .unwrap();
+
+        let req = CreateSessionRequest {
+            agent_name: "root".into(),
+            tools_approved: true,
+            safety_policy: SafetyPolicy::Autonomous,
+            resume_session_id: "existing".into(),
+            ..Default::default()
+        };
+
+        let (_, sess) =
+            create_local_runtime_and_session(&test_team(), &req, store, true)
+                .await
+                .unwrap();
+        assert!(sess.tools_approved);
+        assert_eq!(sess.safety_policy, SafetyPolicy::Autonomous);
+    }
+
+    /// Go `TestCreateLocalRuntimeAndSession_ResumeKeepsExplicitSafetyPolicy`:
+    /// an explicit stored SafetyPolicy survives a plain resume (no flags).
+    #[tokio::test]
+    async fn resume_keeps_explicit_safety_policy() {
+        let store = mem_store();
+        store
+            .add_session(
+                &Session::new()
+                    .with_id("existing")
+                    .with_safety_policy(SafetyPolicy::Balanced),
+            )
+            .await
+            .unwrap();
+
+        let req = CreateSessionRequest {
+            agent_name: "root".into(),
+            resume_session_id: "existing".into(),
+            ..Default::default()
+        };
+
+        let (_, sess) =
+            create_local_runtime_and_session(&test_team(), &req, store, false)
+                .await
+                .unwrap();
+        assert_eq!(sess.safety_policy, SafetyPolicy::Balanced);
+    }
+
+    /// Go `TestCreateLocalRuntimeAndSession_PlainResumeKeepsAutonomousInSync`:
+    /// a plain resume (no --yolo, no --safety) of a session stored as
+    /// autonomous must leave the stored state untouched.
+    #[tokio::test]
+    async fn plain_resume_keeps_autonomous_in_sync() {
+        let store = mem_store();
+        store
+            .add_session(
+                &Session::new()
+                    .with_id("existing")
+                    .with_safety_policy(SafetyPolicy::Autonomous),
+            )
+            .await
+            .unwrap();
+
+        let req = CreateSessionRequest {
+            agent_name: "root".into(),
+            resume_session_id: "existing".into(),
+            ..Default::default()
+        };
+
+        let (_, sess) =
+            create_local_runtime_and_session(&test_team(), &req, store, false)
+                .await
+                .unwrap();
+        assert_eq!(sess.safety_policy, SafetyPolicy::Autonomous);
+        assert!(
+            sess.tools_approved,
+            "plain resume must not reset the legacy flag out from under an autonomous policy"
+        );
+    }
+
+    /// Go `TestCreateLocalRuntimeAndSession_PlainResumeKeepsLegacyToolsApprovedShape`:
+    /// a plain resume of a legacy stored session — raw ToolsApproved=true
+    /// with no SafetyPolicy — must leave that raw shape untouched.
+    #[tokio::test]
+    async fn plain_resume_keeps_legacy_tools_approved_shape() {
+        let store = mem_store();
+        // WithToolsApproved(true) backfills SafetyPolicy=autonomous, so
+        // build the legacy deserialized shape via raw field writes instead.
+        let mut legacy = Session::new().with_id("existing");
+        legacy.tools_approved = true;
+        legacy.safety_policy = SafetyPolicy::Legacy;
+        store.add_session(&legacy).await.unwrap();
+
+        let req = CreateSessionRequest {
+            agent_name: "root".into(),
+            resume_session_id: "existing".into(),
+            ..Default::default()
+        };
+
+        let (_, sess) =
+            create_local_runtime_and_session(&test_team(), &req, store, false)
+                .await
+                .unwrap();
+        assert!(
+            sess.tools_approved,
+            "plain resume must keep the legacy blanket approval"
+        );
+        assert_eq!(
+            sess.safety_policy,
+            SafetyPolicy::Legacy,
+            "plain resume must not invent an explicit policy on a legacy session"
+        );
+        assert_eq!(
+            sess.get_safety_policy(),
+            SafetyPolicy::Autonomous,
+            "the legacy flag alone must stay effective as autonomous"
+        );
+    }
+
+    /// Go `TestCreateLocalRuntimeAndSession_ResumeWithYoloEscalatesStoredPolicy`:
+    /// --yolo on resume escalates even a session stored with an explicit
+    /// non-autonomous mode.
+    #[tokio::test]
+    async fn resume_with_yolo_escalates_stored_policy() {
+        let store = mem_store();
+        store
+            .add_session(
+                &Session::new()
+                    .with_id("existing")
+                    .with_safety_policy(SafetyPolicy::Balanced),
+            )
+            .await
+            .unwrap();
+
+        let req = CreateSessionRequest {
+            agent_name: "root".into(),
+            tools_approved: true,
+            safety_policy: SafetyPolicy::Autonomous,
+            resume_session_id: "existing".into(),
+            ..Default::default()
+        };
+
+        let (_, sess) =
+            create_local_runtime_and_session(&test_team(), &req, store, true)
+                .await
+                .unwrap();
+        assert_eq!(sess.safety_policy, SafetyPolicy::Autonomous);
+        assert!(sess.tools_approved);
+    }
+
+    /// Go `TestCreateLocalRuntimeAndSession_ResumeSafetyFlagWinsOverYolo`:
+    /// when both --safety and --yolo are given, the more explicit --safety
+    /// wins (Go resolves both into req.SafetyPolicy with --safety winning).
+    #[tokio::test]
+    async fn resume_safety_flag_wins_over_yolo() {
+        let store = mem_store();
+        store
+            .add_session(&Session::new().with_id("existing"))
+            .await
+            .unwrap();
+
+        let req = CreateSessionRequest {
+            agent_name: "root".into(),
+            tools_approved: true,
+            safety_policy: SafetyPolicy::Strict,
+            resume_session_id: "existing".into(),
+            ..Default::default()
+        };
+
+        let (_, sess) =
+            create_local_runtime_and_session(&test_team(), &req, store, true)
+                .await
+                .unwrap();
+        assert_eq!(sess.safety_policy, SafetyPolicy::Strict);
+        assert!(
+            !sess.tools_approved,
+            "explicit strict must revoke the blanket approval"
+        );
+    }
+
+    /// Go `TestCreateLocalRuntimeAndSession_ResumeUserDefaultDoesNotOverride`:
+    /// a safety default from user settings or an alias is not an explicit
+    /// CLI flag: it seeds NEW sessions only.
+    #[tokio::test]
+    async fn resume_user_default_does_not_override() {
+        let store = mem_store();
+        store
+            .add_session(
+                &Session::new()
+                    .with_id("existing")
+                    .with_safety_policy(SafetyPolicy::Balanced),
+            )
+            .await
+            .unwrap();
+
+        // The settings/alias shape after applyUserSettings: auto_approve and
+        // the resolved default are set, but no CLI flag was passed, so the
+        // request carries the default policy without the explicit signal.
+        let req = CreateSessionRequest {
+            agent_name: "root".into(),
+            tools_approved: true,
+            safety_policy: SafetyPolicy::Autonomous,
+            resume_session_id: "existing".into(),
+            ..Default::default()
+        };
+
+        let (_, sess) =
+            create_local_runtime_and_session(&test_team(), &req, store, false)
+                .await
+                .unwrap();
+        assert_eq!(
+            sess.safety_policy,
+            SafetyPolicy::Balanced,
+            "settings/alias defaults must not escalate a resumed session"
+        );
+        assert!(!sess.tools_approved);
+    }
+
+    /// Go `TestCreateLocalRuntimeAndSession_ResumeAuthorDefaultDoesNotOverride`:
+    /// author-declared YAML defaults seed NEW sessions only: a resumed
+    /// session keeps its stored mode.
+    #[tokio::test]
+    async fn resume_author_default_does_not_override() {
+        let store = mem_store();
+        let stored = Session::new()
+            .with_id("existing")
+            .with_safety_policy(SafetyPolicy::Strict);
+        let empty = Session::new().with_id("empty");
+        store.add_session(&stored).await.unwrap();
+        store.add_session(&empty).await.unwrap();
+
+        let team = safety_test_team(SafetyMode::new("autonomous"), SafetyMode::new("autonomous"));
+
+        let req = CreateSessionRequest {
+            agent_name: "root".into(),
+            resume_session_id: "existing".into(),
+            ..Default::default()
+        };
+        let (_, sess) =
+            create_local_runtime_and_session(&team, &req, store.clone(), false)
+                .await
+                .unwrap();
+        assert_eq!(sess.safety_policy, SafetyPolicy::Strict);
+        assert!(!sess.tools_approved);
+
+        let req = CreateSessionRequest {
+            agent_name: "root".into(),
+            resume_session_id: "empty".into(),
+            ..Default::default()
+        };
+        let (_, sess) =
+            create_local_runtime_and_session(&team, &req, store, false).await.unwrap();
+        assert_eq!(
+            sess.safety_policy,
+            SafetyPolicy::Legacy,
+            "author defaults must not be written onto a resumed session"
+        );
+    }
+
+    /// Go `TestCreateLocalRuntimeAndSession_RelativeRefDoesNotCreate`: a
+    /// relative ref (e.g. -1) is resume-only: it must resolve against
+    /// existing sessions and never creates one.
+    #[tokio::test]
+    async fn relative_ref_does_not_create() {
+        let req = CreateSessionRequest {
+            agent_name: "root".into(),
+            resume_session_id: "-1".into(),
+            ..Default::default()
+        };
+
+        let err = create_local_runtime_and_session(&test_team(), &req, mem_store(), false)
+            .await
+            .err()
+            .expect("a relative ref against an empty store must fail")
+            .to_string();
+        assert!(
+            err.contains("session offset 1 out of range (have 0 sessions)"),
+            "{err}"
+        );
+    }
+
+    /// Go `TestExecCLIConfig_TypedSafetyWinsOverLegacyYolo`: --exec derives
+    /// its auto-approve behaviour from the session's resolved safety mode,
+    /// not the raw legacy yolo boolean.
+    #[tokio::test]
+    async fn exec_cli_config_typed_safety_wins_over_legacy_yolo() {
+        let mut flags = RunFlags::default();
+        flags.apply_user_settings(&userconfig::Settings {
+            yolo: true,
+            safety: SafetyMode::new("balanced"),
+            ..Default::default()
+        });
+        assert!(flags.auto_approve, "the legacy boolean still applies for compatibility");
+
+        let req = CreateSessionRequest {
+            agent_name: "root".into(),
+            tools_approved: flags.auto_approve,
+            safety_policy: flags.user_safety_policy(),
+            ..Default::default()
+        };
+        let (_, sess) =
+            create_local_runtime_and_session(&test_team(), &req, mem_store(), false)
+                .await
+                .unwrap();
+        assert_eq!(sess.get_safety_policy(), SafetyPolicy::Balanced);
+
+        let f = run_flags(&["--exec"]);
+        assert!(
+            !exec_cli_config(&f, &sess).auto_approve,
+            "exec auto-approve must follow the resolved session mode, not the raw --yolo flag"
+        );
+    }
+
+    /// Go `TestExecCLIConfig_AutonomousSessionAutoApproves`.
+    #[tokio::test]
+    async fn exec_cli_config_autonomous_session_auto_approves() {
+        let flags = RunFlags {
+            auto_approve: true,
+            yolo_changed: true,
+            ..Default::default()
+        };
+
+        let req = CreateSessionRequest {
+            agent_name: "root".into(),
+            tools_approved: flags.auto_approve,
+            safety_policy: flags.user_safety_policy(),
+            ..Default::default()
+        };
+        let (_, sess) =
+            create_local_runtime_and_session(&test_team(), &req, mem_store(), false)
+                .await
+                .unwrap();
+
+        let f = run_flags(&["--exec"]);
+        assert!(exec_cli_config(&f, &sess).auto_approve);
+    }
+
+    /// Go `TestRunLastFlagConfig` (cmd/root/run_last_test.go): the
+    /// --last/--json flags reach the runner config (the
+    /// `--last requires --exec` validation half lives in `run::tests`).
+    #[test]
+    fn last_flag_config_exec_cli() {
+        let f = run_flags(&["--exec", "--last", "--json"]);
+        let cfg = exec_cli_config(&f, &Session::new());
+        assert!(cfg.last);
+        assert!(cfg.output_json);
+    }
+
+    /// Go `session.IsRelativeSessionRef` / `parseRelativeSessionRef`
+    /// (pkg/session/store.go) edge rows Go's own tests do not cover.
+    #[test]
+    fn relative_session_ref_rows() {
+        for (s, want) in [
+            ("-1", Some(1)),
+            ("-2", Some(2)),
+            ("-10", Some(10)),
+            // "-0" parses to 0: Go treats n >= 0 as not relative.
+            ("-0", None),
+            ("", None),
+            ("abc", None),
+            ("1", None),
+            ("--1", None),
+            ("- 1", None),
+            ("-1.5", None),
+            // i64 overflow: Go's Atoi errors too, so both reject.
+            ("-99999999999999999999", None),
+        ] {
+            assert_eq!(parse_relative_session_ref(s), want, "{s}");
+            assert_eq!(is_relative_session_ref(s), want.is_some(), "{s}");
+        }
+    }
+
+    /// Go `session.ResolveSessionID`: non-relative refs pass through;
+    /// relative refs index the summaries (offset-1).
+    #[tokio::test]
+    async fn resolve_session_id_rows() {
+        let store = InMemorySessionStore::new();
+        // Explicit IDs pass through unchanged, even when unknown.
+        assert_eq!(
+            resolve_session_id(&store, "board-card-42").await.unwrap(),
+            "board-card-42"
+        );
+        assert_eq!(resolve_session_id(&store, "").await.unwrap(), "");
+
+        // Out of range against an empty store.
+        let err = resolve_session_id(&store, "-1").await.unwrap_err();
+        assert_eq!(err, "session offset 1 out of range (have 0 sessions)");
+
+        for id in ["s1", "s2", "s3"] {
+            store.add_session(&Session::new().with_id(id)).await.unwrap();
+        }
+        assert_eq!(resolve_session_id(&store, "-1").await.unwrap(), "s3");
+        assert_eq!(resolve_session_id(&store, "-2").await.unwrap(), "s2");
+        assert_eq!(resolve_session_id(&store, "-3").await.unwrap(), "s1");
+        let err = resolve_session_id(&store, "-4").await.unwrap_err();
+        assert_eq!(err, "session offset 4 out of range (have 3 sessions)");
+    }
+
+    /// `build_session_opts` carries the agent's iteration/tool-call limits
+    /// and the request's working dir (Go's option set).
+    #[test]
+    fn build_session_opts_carries_agent_limits() {
+        let agt = Agent::builder("root", "instructions")
+            .with_model(FakeProvider::new("p/base"))
+            .build();
+        let team = Team::new(vec![agt.clone()]);
+        let req = CreateSessionRequest {
+            tools_approved: true,
+            hide_tool_results: true,
+            working_dir: "/wd".into(),
+            ..Default::default()
+        };
+        let sess = build_session_opts(agt.as_ref(), &team, &req);
+        assert_eq!(sess.max_iterations, agt.max_iterations());
+        assert!(sess.tools_approved);
+        assert!(sess.hide_tool_results);
+        assert_eq!(sess.working_dir, "/wd");
+        // Legacy yolo with no resolved policy keeps the autonomous
+        // backfill (Go's WithToolsApproved-before-WithSafetyPolicy order).
+        assert_eq!(sess.get_safety_policy(), SafetyPolicy::Autonomous);
+    }
 }
