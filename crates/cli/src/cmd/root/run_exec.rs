@@ -352,7 +352,8 @@ pub(super) fn create_local_runtime_and_session(
 }
 
 /// Maps the CLI's runtime flags onto the loader's `config.RuntimeConfig`.
-fn loader_runtime_config(rc: &RuntimeConfig) -> Result<LoaderRuntimeConfig> {
+/// `pub(super)`: shared with `serve` (the a2a server wiring).
+pub(super) fn loader_runtime_config(rc: &RuntimeConfig) -> Result<LoaderRuntimeConfig> {
     let providers = match &rc.providers {
         None => None,
         Some(m) => Some(

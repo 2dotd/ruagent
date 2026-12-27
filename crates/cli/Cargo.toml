@@ -38,6 +38,8 @@ axum = "0.8"
 time = { version = "0.3", features = ["serde-human-readable"] }
 ruagent-platform.workspace = true
 async-trait.workspace = true
+# serve a2a backend (Go a2a.go).
+ruagent-a2a = { path = "../a2a" }
 tracing.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
@@ -45,6 +47,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4.5"
 regex = "1"

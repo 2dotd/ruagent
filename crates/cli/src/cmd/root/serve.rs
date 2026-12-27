@@ -1,23 +1,34 @@
 //! Port of `cmd/root/serve.go` and its subcommands (`a2a.go`, `acp.go`,
-//! `agui.go`, `ahp.go`, `api.go`, `chat.go`, `mcp.go`): complete flag surface
-//! and the validation each RunE performs before starting a server. The servers
-//! are later-wave crates and report not implemented yet.
+//! `agui.go`, `ahp.go`, `api.go`, `chat.go`, `mcp.go`): complete flag surface,
+//! the validation each RunE performs before starting a server, and the
+//! `serve a2a` wiring into `ruagent-a2a`. `serve acp` ports the CLI half of
+//! `acp.go` (agent arg + session-db expansion); its backend (`ruagent_acp::run`,
+//! pkg/acp `agent.go`/`run.go`, qw-a4) is not ported yet. The remaining
+//! servers are later-wave crates and report not implemented yet.
 
+use std::io::Write;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use regex::Regex;
+use tokio_util::sync::CancellationToken;
 
 use super::flags::{
-    gateway_pre_run, parse_go_duration, validate_session_working_dir_root, RuntimeConfig,
-    RuntimeConfigFlags,
+    gateway_pre_run, parse_go_duration, session_db_path, validate_session_working_dir_root,
+    RuntimeConfig, RuntimeConfigFlags,
 };
 use super::run::validate_safety_flag;
+use super::run_exec::loader_runtime_config;
 use super::Ctx;
+use crate::compat::path as pathx;
 use crate::compat::references::{is_oci_reference, is_url_reference};
 use crate::error::{CliError, Result};
 use crate::userconfig;
+use ruagent_core::Context;
+use ruagent_runtime::session::SafetyPolicy;
+use ruagent_teamloader::servesafety::Resolved;
 
 pub const ATTACH_LATEST: &str = "latest";
 
@@ -591,6 +602,118 @@ impl A2aCmd {
         }
         Ok(())
     }
+
+    /// Go `runA2ACommand` body after validation: listen (Go `newListener`),
+    /// announce, and run the A2A server until `token` cancels.
+    pub(super) async fn serve_async(
+        &self,
+        token: CancellationToken,
+        rc: &RuntimeConfig,
+        out: &mut dyn std::io::Write,
+    ) -> Result<()> {
+        // Deviation: the A2A backend serves TCP only (`ruagent-a2a`'s `run`
+        // takes a `TcpListener`; Go's newListener also accepts unix://).
+        // Refuse before binding so a rejected config leaves no stale socket
+        // file behind.
+        if self.listen.starts_with("unix://") {
+            return Err(unix_listen_unsupported());
+        }
+        let listener = ruagent_server::listen::listen(&Context::background(), &self.listen)
+            .await
+            .map_err(|e| {
+                CliError::Runtime(format!("failed to listen on {}: {e}", self.listen))
+            })?;
+        let ln = match listener {
+            ruagent_server::listen::Listener::Tcp(ln) => ln,
+            // Unreachable behind the unix:// guard above; kept exhaustive.
+            #[cfg(unix)]
+            ruagent_server::listen::Listener::Unix(_) => return Err(unix_listen_unsupported()),
+        };
+        let addr = ln.local_addr().map_err(CliError::Io)?;
+        // Go: out.Println("Listening on", ln.Addr().String())
+        writeln!(out, "Listening on {addr}")?;
+
+        let run_config = loader_runtime_config(rc)?;
+        // Go passes sessionDBPath(f.sessionDB); the backend expands `~`
+        // itself (Go a2a.Run does the same).
+        let session_db = session_db_path(&self.session_db)
+            .to_string_lossy()
+            .into_owned();
+        let options = ruagent_a2a::server::RunOptions {
+            cli_safety: SafetyPolicy::parse(&self.safety),
+            // Deviation: RunOptions' callback must be 'static + Send + Sync,
+            // so it writes the process stdout — the same fd the command
+            // printer wraps in production — instead of the ctx writer.
+            on_safety_policy: Some(Arc::new(|resolved: Resolved| {
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "Tool safety policy: {} (source: {})",
+                    resolved.policy.as_str(),
+                    resolved.source.as_str()
+                );
+            })),
+            auth_token: self.auth_token.clone(),
+            cors_origin: self.cors_origin.clone(),
+            push_allow_private_networks: self.push_allow_private,
+            tool_approval: self.tool_approval,
+            approvals: None,
+        };
+        ruagent_a2a::server::run(
+            token,
+            &self.agent_file,
+            &self.agent,
+            &session_db,
+            &run_config,
+            ln,
+            options,
+        )
+        .await
+        .map_err(|e| CliError::Runtime(format!("{e:#}")))
+    }
+
+    /// Go `runA2ACommand`: validation runs before dispatch (`validate`), then
+    /// the tokio-runtime + `block_on` pattern of `run_exec` drives
+    /// `serve_async`. The SIGINT wiring stands in for Go's `main.go`
+    /// `signal.NotifyContext(SIGINT, SIGTERM)` — the CLI has no ctx
+    /// plumbing yet (deviation: docs/port/cli.md; SIGTERM is not handled).
+    pub(super) fn serve(&self, ctx: &mut Ctx<'_, '_>, rc: &RuntimeConfig) -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(CliError::Io)?;
+        let token = CancellationToken::new();
+        let signal = token.clone();
+        runtime.spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                signal.cancel();
+            }
+        });
+        runtime.block_on(self.serve_async(token, rc, ctx.out()))
+    }
+}
+
+fn unix_listen_unsupported() -> CliError {
+    CliError::not_implemented(
+        "serve a2a --listen unix://",
+        "the A2A server backend accepts TCP listeners only",
+    )
+}
+
+impl AcpCmd {
+    /// Go `runACPCommand`'s CLI half: the agent argument ("" when omitted)
+    /// and the tilde-expanded session-db path, resolved before `acp.Run`.
+    /// The backend (`ruagent_acp::run`, pkg/acp `agent.go`/`run.go` — qw-a4)
+    /// is not ported yet, so the dispatch stops at this seam; when it lands,
+    /// `serve` drives it with the same tokio-runtime pattern as
+    /// `A2aCmd::serve`.
+    pub(super) fn prepare(&self) -> Result<(String, String)> {
+        let agent_file = self.agent_file.clone().unwrap_or_default();
+        let session_db = pathx::expand_home_dir(
+            &session_db_path(&self.session_db).to_string_lossy(),
+        )
+        .map_err(CliError::Runtime)?;
+        Ok((agent_file, session_db))
+    }
 }
 
 impl AgUiCmd {
@@ -737,12 +860,17 @@ impl ServeCmd {
     pub fn run(self, ctx: &mut Ctx<'_, '_>) -> Result<()> {
         match self.command {
             ServeSubcommand::A2a(c) => {
-                pre_run(&c.runtime)?;
+                let rc = pre_run(&c.runtime)?;
                 c.validate()?;
-                Err(not_implemented("a2a"))
+                c.serve(ctx, &rc)
             }
             ServeSubcommand::Acp(c) => {
                 pre_run(&c.runtime)?;
+                // Go acp.go resolves the agent arg and the tilde-expanded
+                // session-db before acp.Run. The backend seam
+                // (ruagent_acp::run, qw-a4) is not ported yet, so the
+                // resolved values are computed for parity and dropped.
+                let _ = c.prepare()?;
                 Err(not_implemented("acp"))
             }
             ServeSubcommand::AgUi(c) => {
@@ -828,6 +956,157 @@ mod tests {
             let r = serve(&[&["acp"], args.as_slice()].concat());
             assert_eq!(r.is_err(), want_err, "{name}");
         }
+    }
+
+    /// Extra (Rust-only, no Go counterpart at this layer — Go covers the
+    /// server itself in pkg/a2a): the `serve a2a` CLI half end to end.
+    /// Mirrors the a2a crate's `run_stops_on_context_cancel`: bind an
+    /// ephemeral 127.0.0.1 port, announce it, serve the agent card, create
+    /// the session db, and stop cleanly on cancellation.
+    #[tokio::test]
+    async fn serve_a2a_binds_serves_and_stops_on_cancel() {
+        // Async entry point: the blocking `test_support::lock` shim may not
+        // be called from inside a runtime.
+        let _lock = crate::test_lock::lock().await;
+        // Go `t.Setenv("OPENAI_API_KEY", "DUMMY")`: the loader's
+        // required-env check must pass before the team loads.
+        let _key = EnvGuard::set("OPENAI_API_KEY", "DUMMY");
+
+        let dir = tempfile::tempdir().unwrap();
+        let session_db = dir.path().join("session.db");
+
+        let cmd = match serve(&[
+            "a2a",
+            "tests/testdata/basic.yaml",
+            "-l",
+            "127.0.0.1:0",
+            "-s",
+            session_db.to_str().unwrap(),
+        ])
+        .unwrap()
+        {
+            ServeSubcommand::A2a(c) => c,
+            _ => unreachable!(),
+        };
+        let rc = RuntimeConfig::default();
+
+        // Go runs Run in a goroutine; `load_with_config`'s future is not
+        // `Send`, so the test mirrors the goroutine with `spawn_local`
+        // inside a `LocalSet` (same as the a2a crate's own test).
+        let token = CancellationToken::new();
+        let out = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let served = tokio::task::LocalSet::new();
+        served
+            .run_until(async move {
+                let done = {
+                    let mut task_out = SharedOut(out.clone());
+                    let cancel = token.clone();
+                    tokio::task::spawn_local(async move {
+                        cmd.serve_async(cancel, &rc, &mut task_out).await
+                    })
+                };
+
+                // Wait for the "Listening on 127.0.0.1:<port>" announcement,
+                // then poll the agent card so the test exercises a
+                // mid-serve shutdown rather than a pre-start one.
+                let addr = {
+                    let mut announced = None;
+                    for _ in 0..1500 {
+                        let text =
+                            String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+                        if let Some((_, rest)) = text.split_once("Listening on ") {
+                            let line = rest.lines().next().unwrap_or("").trim();
+                            if !line.is_empty() {
+                                announced = Some(line.to_string());
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    announced.expect("serve a2a never announced its listen address")
+                };
+                let card_url = format!("http://{addr}/.well-known/agent-card.json");
+                let client = test_client();
+                let mut started = false;
+                for _ in 0..1500 {
+                    if matches!(
+                        client.get(&card_url).send().await,
+                        Ok(response) if response.status().is_success()
+                    ) {
+                        started = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert!(started, "A2A server never started serving");
+
+                token.cancel();
+                let result = tokio::time::timeout(Duration::from_secs(30), done)
+                    .await
+                    .expect("serve_async did not return after cancellation")
+                    .expect("serve_async task panicked");
+                assert!(
+                    result.is_ok(),
+                    "serve_async must return Ok on cancellation: {result:?}"
+                );
+                assert!(
+                    session_db.exists(),
+                    "session.db must be created at startup"
+                );
+            })
+            .await;
+    }
+
+    /// Capture sink for the e2e test above: the announced listen address is
+    /// read back from the shared buffer to derive the agent-card URL.
+    struct SharedOut(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for SharedOut {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("test client")
+    }
+
+    /// Extra (Rust-only): the CLI half of Go `runACPCommand` — the agent
+    /// argument defaults to "" and the session-db path is tilde-expanded
+    /// before the (unported) backend runs. Go covers this through
+    /// `TestACPWithoutAgent`, which needs that backend.
+    #[test]
+    fn acp_prepare_expands_session_db() {
+        let _lock = lock();
+        let home = tempfile::tempdir().unwrap();
+        let _h = EnvGuard::set("HOME", home.path().to_str().unwrap());
+
+        let cmd = match serve(&["acp", "-s", "~/agent/session.db"]).unwrap() {
+            ServeSubcommand::Acp(c) => c,
+            _ => unreachable!(),
+        };
+        let (agent_file, session_db) = cmd.prepare().unwrap();
+        assert_eq!(agent_file, "", "omitted agent arg resolves to \"\"");
+        assert_eq!(
+            session_db,
+            home.path().join("agent/session.db").to_string_lossy()
+        );
+
+        let cmd = match serve(&["acp", "myorg/agent:tag", "-s", "/abs/session.db"]).unwrap()
+        {
+            ServeSubcommand::Acp(c) => c,
+            _ => unreachable!(),
+        };
+        let (agent_file, session_db) = cmd.prepare().unwrap();
+        assert_eq!(agent_file, "myorg/agent:tag");
+        assert_eq!(session_db, "/abs/session.db", "absolute paths pass through");
     }
 
     #[test]
