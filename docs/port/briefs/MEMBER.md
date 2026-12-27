@@ -26,3 +26,5 @@ Then wait. The coordinator replies in your pane with the next task.
 - Before READY: `cargo test -p <crate>` passes and `cargo clippy -p <crate> --all-targets -- -D warnings` is clean.
 - Port Go tests 1:1, plus edge cases Go doesn't cover. Never hand-write crypto primitives.
 - Never modify `../docker-agent`.
+
+- Never set `CARGO_TARGET_DIR` or `CARGO_INCREMENTAL`, even if another member's inbox line does. `.cargo/config.toml` already sets the shared target dir.
