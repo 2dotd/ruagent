@@ -107,7 +107,8 @@ pub(crate) async fn pull_docker_model_if_needed(ctx: &Context, model: &str) -> R
 /// it directly. It skips the pull when the model is already available
 /// locally and returns a [`PullFailedError`] on failure.
 ///
-/// The RU setup flow (the only Go consumer) is not ported yet.
+/// No CLI consumer yet (the Go `ruagent models pull` command is unported);
+/// kept for that port.
 #[allow(dead_code)]
 pub(crate) async fn pull(ctx: &Context, model: &str) -> Result<()> {
     let mut stdout = std::io::stdout();
@@ -115,11 +116,9 @@ pub(crate) async fn pull(ctx: &Context, model: &str) -> Result<()> {
     pull_to(ctx, model, &mut stdout, &mut stderr).await
 }
 
-/// Go `PullTo`: `pull` with caller-controlled output streams.
-///
-/// The RU setup flow (the only Go consumer) is not ported yet.
-#[allow(dead_code)]
-pub(crate) async fn pull_to(
+/// Go `PullTo`: `pull` with caller-controlled output streams. The setup
+/// wizard (Go `setupLocalModel`) is the caller.
+pub async fn pull_to(
     ctx: &Context,
     model: &str,
     stdout: &mut (dyn Write + Send),

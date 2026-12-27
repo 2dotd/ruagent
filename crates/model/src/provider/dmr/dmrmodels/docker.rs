@@ -112,6 +112,12 @@ impl DockerCli for CliDockerRunner {
     async fn run(&self, _ctx: &Context, args: &[String]) -> Result<String, DockerCliError> {
         let mut cmd = tokio::process::Command::new("docker");
         cmd.args(args).kill_on_drop(true);
+        // Go `DockerModelEndpointAndEngine` pipes the child's stdout/stderr
+        // into buffers: unpiped stdio is inherited by the terminal and
+        // `wait_with_output` then reports empty streams, so the CLI's usage
+        // error never reaches `is_not_installed_error`.
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
         let child = cmd.spawn().map_err(|e| DockerCliError {
             args: args.to_vec(),
             stderr: String::new(),
@@ -135,5 +141,54 @@ impl DockerCli for CliDockerRunner {
             });
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::dmr::testutil::{env_lock, EnvGuard};
+
+    /// Go `DockerModelEndpointAndEngine` captures the child's stderr, so the
+    /// `unknown flag: --json` usage error reaches `is_not_installed_error`.
+    /// Without piped stdio the fake CLI's stderr leaked to the terminal and
+    /// `wait_with_output` returned an empty stream, so doctor fell through to
+    /// `unreachable` instead of `not-installed`.
+    #[allow(clippy::await_holding_lock)] // serializes env mutation, as list.rs does
+    #[tokio::test]
+    async fn cli_runner_captures_child_stderr() {
+        let _lock = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("docker");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\necho 'unknown flag: --json' >&2\necho 'Usage: docker model list' >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _g = EnvGuard::set("PATH", &path);
+
+        let args: Vec<String> = ["model", "list", "--json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let err = CliDockerRunner
+            .run(&Context::background(), &args)
+            .await
+            .expect_err("the fake docker must fail");
+        assert!(
+            err.stderr.contains("unknown flag: --json"),
+            "child stderr must be captured, got {err:?}"
+        );
+        assert_eq!(err.exit, "exit status 1");
     }
 }

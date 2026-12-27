@@ -1136,7 +1136,7 @@ fn print_claude_harness_status(s: &mut String, status: Option<&ClaudeCliStatus>)
 
 /// Go `codingharness.ProbeClaudeCLI` with the default seams. It never starts a
 /// login or a browser; it only observes.
-async fn probe_claude_cli(_ctx: &Context) -> ClaudeCliStatus {
+pub(crate) async fn probe_claude_cli(_ctx: &Context) -> ClaudeCliStatus {
     if look_path("claude").is_none() {
         return ClaudeCliStatus {
             state: CLAUDE_STATE_NOT_INSTALLED.to_string(),
