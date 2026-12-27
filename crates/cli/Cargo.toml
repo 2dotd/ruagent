@@ -74,3 +74,5 @@ predicates = "3"
 wiremock = "0.6"
 # run_config_propagation_test: async ToolSet/ToolHandler stubs and a static
 # env provider for the loader fixture (ruagent-platform is a normal dep).
+# new_tests: the providerNameStub's empty MessageStream.
+futures.workspace = true

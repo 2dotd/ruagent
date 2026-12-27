@@ -45,7 +45,7 @@ use crate::runner::printer::Printer;
 use crate::runner::{self, Input, RunError};
 use crate::userconfig;
 
-const APP_NAME: &str = "ruagent";
+pub(super) const APP_NAME: &str = "ruagent";
 
 impl RunCmd {
     /// Go `runOrExec` for a local agent file.

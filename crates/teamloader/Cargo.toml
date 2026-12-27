@@ -18,8 +18,11 @@ ruagent-support.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 futures.workspace = true
+# `creator` emits the agent-builder YAML with an insertion-ordered mapping
+# (Go's yaml.MapSlice), so serde_yaml is a production dependency here.
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml.workspace = true
 tracing.workspace = true
 regex = "1.11"
 sha2 = "0.10"
@@ -33,6 +36,5 @@ pretty_assertions.workspace = true
 # (registry_test.go:31) with the real `ruagent-mcp` creator; the production
 # registry wiring lands with the app layer.
 ruagent-mcp.workspace = true
-serde_yaml.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
