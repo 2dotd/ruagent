@@ -3214,6 +3214,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "ruagent-a2a",
+ "ruagent-acp",
  "ruagent-config",
  "ruagent-configload",
  "ruagent-core",
