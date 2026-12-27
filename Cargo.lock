@@ -3736,6 +3736,7 @@ dependencies = [
  "futures",
  "libc",
  "pretty_assertions",
+ "reqwest 0.12.28",
  "ruagent-config",
  "ruagent-configload",
  "ruagent-core",
@@ -3750,6 +3751,7 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
+ "url",
 ]
 
 [[package]]
