@@ -501,8 +501,12 @@ fn sql_err(e: rusqlite::Error) -> CoreError {
 }
 
 impl SqliteSessionStore {
+    /// Go `sqlitestore.open`: goes through `sqliteutil.OpenDB`, which creates
+    /// the parent directory (a fresh `~/.cagent`) and sets the shared pragmas.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_connection(Connection::open(path).map_err(sql_err)?)
+        let conn = ruagent_support::sqliteutil::open_db(path)
+            .map_err(|e| CoreError::Other(anyhow::Error::new(e)))?;
+        Self::from_connection(conn)
     }
 
     pub fn in_memory() -> Result<Self> {
@@ -1408,6 +1412,14 @@ impl Store for SqliteSessionStore {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn sqlite_open_creates_missing_parent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh-home").join(".cagent").join("session.db");
+        SqliteSessionStore::open(&path).expect("open must create the parent dir");
+        assert!(path.exists());
+    }
     use super::*;
     use crate::session::MAX_AUTO_TITLE_ATTEMPTS;
     use ruagent_core::chat::{Message as ChatMessage, MessageRole, Usage};
