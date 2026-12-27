@@ -118,19 +118,24 @@ async fn acp_session_persistence() {
     // Go (agent_test.go:187-191): NewAgent(nil, &config.RuntimeConfig{}, sessStore), then override loadTeam.
     let agent = Agent::new(None, Default::default(), sess_store.clone()).with_load_team(
         move |_ctx, _working_dir| {
-            Ok(LoadResult {
-                team: Some(team.clone()),
-                models: Default::default(),
-                providers: Default::default(),
-                provider_registry: ruagent_model::provider::factory::Registry::new(
-                    Default::default(),
-                ),
-                agent_default_models: Default::default(),
-                budget: None,
-                budgets: Default::default(),
-                agent_budgets: Default::default(),
-                encrypted_config: String::new(),
-            })
+            // Clone before the async block: the seam closure is Fn, so each
+            // call captures a fresh clone.
+            let team = team.clone();
+            async move {
+                Ok(LoadResult {
+                    team: Some(team),
+                    models: Default::default(),
+                    providers: Default::default(),
+                    provider_registry: ruagent_model::provider::factory::Registry::new(
+                        Default::default(),
+                    ),
+                    agent_default_models: Default::default(),
+                    budget: None,
+                    budgets: Default::default(),
+                    agent_budgets: Default::default(),
+                    encrypted_config: String::new(),
+                })
+            }
         },
     );
 

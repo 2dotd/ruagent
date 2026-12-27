@@ -27,8 +27,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use ruagent_core::Context;
 use ruagent_runtime::runtime::LocalRuntime;
 use ruagent_runtime::session::store::Store;
@@ -38,6 +42,9 @@ use ruagent_teamloader::loader::LoadResult;
 
 use crate::filesystem::{abs_path, clean, resolve_path_in_roots, FsPathError};
 use crate::pathcase::normalize_path_for_comparison;
+use crate::sdk::agent::Agent as SdkAgent;
+use crate::sdk::errors::RequestError;
+use crate::sdk::types_gen::*;
 
 // Re-export for convenience.
 pub use ruagent_configload::config::source::DynSource;
@@ -284,6 +291,12 @@ struct AgentOperation {
     lifecycle: Option<Arc<SessionLifecycle>>,
 }
 
+/// Go `a.loadTeam func(context.Context, string) (*teamloader.LoadResult, error)`
+/// (agent.go:39): the team-loading seam. The Rust team loader is async, so
+/// the seam boxes the future (the crate's convention for async seams).
+pub type LoadTeamFuture = Pin<Box<dyn Future<Output = anyhow::Result<LoadResult>> + Send>>;
+pub type LoadTeam = Arc<dyn Fn(Context, String) -> LoadTeamFuture + Send + Sync>;
+
 /// Go `Agent` (agent.go:30-64): the ACP agent managing sessions and team loading.
 #[allow(dead_code)]
 pub struct Agent {
@@ -297,8 +310,17 @@ pub struct Agent {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// Go `a.team`: the initialization validation team.
     team: Option<Arc<Team>>,
-    /// Go `a.loadTeam`: the team-loading seam.
-    load_team: Box<dyn Fn(Context, String) -> anyhow::Result<LoadResult> + Send + Sync>,
+    /// Go `a.clientTerminal` (agent.go:38): set from the client's initialize
+    /// capabilities. The Initialize RPC is pending, so the flag stays false
+    /// until that chunk lands; the toolset registry (registry.go) reads it
+    /// per CreateTool.
+    client_terminal: AtomicBool,
+    /// Go `a.loadTeam`: the team-loading seam. Go assigns the closure inside
+    /// `NewAgent` (agent.go:320-326); Rust wires it after construction —
+    /// `run.rs` needs the `Arc<Agent>` first because the ACP toolset registry
+    /// holds a weak handle back to the agent (registry.go:23-26) — hence the
+    /// `OnceLock` rather than a plain field.
+    load_team: std::sync::OnceLock<LoadTeam>,
     /// Go `a.stopped`: whether the agent is stopped.
     stopped: Mutex<bool>,
     /// Go `a.initializing`: whether initialization is in progress.
@@ -320,23 +342,55 @@ impl Agent {
             session_store,
             sessions: Mutex::new(HashMap::new()),
             team: None,
-            load_team: Box::new(|_ctx, _working_dir| {
-                // Default seam: no-op, returns empty team.
-                // Tests override this.
-                Err(anyhow::anyhow!("team loading not configured"))
-            }),
+            client_terminal: AtomicBool::new(false),
+            // Unset seam: `NewAgent` errors at NewSession time ("team
+            // loading not configured"), like a Go embedder that never
+            // assigns `a.loadTeam`. `run.rs` and the tests set it.
+            load_team: std::sync::OnceLock::new(),
             stopped: Mutex::new(false),
             initializing: Mutex::new(false),
             initialized: Mutex::new(false),
         }
     }
 
-    /// Override the team-loading seam (for tests).
-    pub fn with_load_team<F>(mut self, f: F) -> Self
+    /// Go `a.clientTerminal` (agent.go:38), read under `a.mu` by the
+    /// toolset registry's CreateTool (registry.go:31-33). Set by the
+    /// Initialize RPC once ported.
+    pub fn client_terminal(&self) -> bool {
+        self.client_terminal.load(Ordering::Acquire)
+    }
+
+    /// Go `a.clientTerminal = ...` under `a.mu` (Initialize, agent.go:337+):
+    /// the setter lands with the Initialize chunk; exposed now so the
+    /// registry's client-terminal branches are testable.
+    pub fn set_client_terminal(&self, terminal: bool) {
+        self.client_terminal.store(terminal, Ordering::Release);
+    }
+
+    /// Set the team-loading seam. Go builds the closure inline in
+    /// `NewAgent` (defaults + ACP toolset registry + working dir); the seam
+    /// keeps the injection point for `run.rs` and tests. Returns false when
+    /// already set (the seam is one-shot, like Go's single assignment).
+    pub fn set_load_team<F, Fut>(&self, f: F) -> bool
     where
-        F: Fn(Context, String) -> anyhow::Result<LoadResult> + Send + Sync + 'static,
+        F: Fn(Context, String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = anyhow::Result<LoadResult>> + Send + 'static,
     {
-        self.load_team = Box::new(f);
+        self.load_team
+            .set(Arc::new(move |ctx, working_dir| {
+                Box::pin(f(ctx, working_dir))
+            }))
+            .is_ok()
+    }
+
+    /// Set the team-loading seam before the agent is shared (tests, and any
+    /// caller that does not need the post-`Arc` wiring `run.rs` uses).
+    pub fn with_load_team<F, Fut>(self, f: F) -> Self
+    where
+        F: Fn(Context, String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = anyhow::Result<LoadResult>> + Send + 'static,
+    {
+        assert!(self.set_load_team(f), "load_team configured twice");
         self
     }
 
@@ -372,7 +426,12 @@ impl Agent {
         // Go: a.newRuntime(ctx, sess.ID, workingDir, servers) — loadTeam is
         // the seam (Go's closure calls teamloader.LoadWithConfig with the ACP
         // toolset registry); the runtime is session-owned, per-session team.
-        let load_result = (self.load_team)(ctx.clone(), cwd.clone())
+        let load_team = self
+            .load_team
+            .get()
+            .ok_or_else(|| NewSessionError::Runtime("team loading not configured".to_string()))?;
+        let load_result = load_team(ctx.clone(), cwd.clone())
+            .await
             .map_err(|e| NewSessionError::Runtime(format!("failed to load session team: {e}")))?;
 
         let team = load_result
@@ -434,7 +493,15 @@ impl Agent {
 
         // TODO: refreshCommands (agent.go:592) — pending.
 
-        Ok(NewSessionResponse { session_id })
+        // Go returns `acp.NewSessionResponse{SessionId, ConfigOptions,
+        // Modes}`; the configuration snapshot (agent.go:585) lands with the
+        // configuration.go chunk, so Options/Modes stay empty.
+        Ok(NewSessionResponse {
+            meta: None,
+            config_options: Vec::new(),
+            modes: None,
+            session_id,
+        })
     }
 
     /// Get a session by ID (for testing).
@@ -459,10 +526,121 @@ impl Agent {
     }
 }
 
-/// Go `NewSessionResponse` (acp-go-sdk types_gen.go:3280).
-#[derive(Debug, Clone)]
-pub struct NewSessionResponse {
-    pub session_id: String,
+/// Go `var _ acp.Agent = (*Agent)(nil)` (agent.go:66): the Rust SDK trait is
+/// the dispatch surface `AgentSideConnection` drives.
+///
+/// Staged port: `new_session` delegates to [`Agent::new_session`]; the
+/// remaining methods belong to the pending RPC-handler chunks
+/// (Initialize/auth/prompt/steering/...) and answer with an internal error
+/// naming the method, so a client that calls one learns the layer is not
+/// wired yet instead of hanging. The optional-interface defaults
+/// (`load_session`, experimental methods) stay `method_not_found`, like Go's
+/// failed type assertions.
+#[async_trait]
+impl SdkAgent for Agent {
+    /// Go `(*Agent).NewSession` (agent.go:520): validates the client MCP
+    /// servers, then delegates. Go passes the validated servers into
+    /// `newRuntime` (`prepareClientMCP`); that wiring lands with the MCP
+    /// process/session chunk, so the validated list is dropped here.
+    async fn new_session(
+        &self,
+        ctx: Context,
+        params: NewSessionRequest,
+    ) -> Result<NewSessionResponse, RequestError> {
+        crate::mcp::validate_client_mcp_servers(&params.mcp_servers)?;
+        match self.new_session(&ctx, params.cwd).await {
+            Ok(resp) => Ok(resp),
+            Err(e) => Err(RequestError::internal_error(Some(
+                serde_json::json!({"error": e.to_string()}),
+            ))),
+        }
+    }
+
+    /// Staged: the Initialize RPC (agent.go:337) is pending.
+    async fn initialize(
+        &self,
+        _: Context,
+        _: InitializeRequest,
+    ) -> Result<InitializeResponse, RequestError> {
+        Err(staged("initialize"))
+    }
+
+    /// Staged: authentication.go is pending.
+    async fn authenticate(
+        &self,
+        _: Context,
+        _: AuthenticateRequest,
+    ) -> Result<AuthenticateResponse, RequestError> {
+        Err(staged("authenticate"))
+    }
+
+    /// Staged: authentication.go is pending.
+    async fn logout(&self, _: Context, _: LogoutRequest) -> Result<LogoutResponse, RequestError> {
+        Err(staged("logout"))
+    }
+
+    /// Staged: the session/prompt + steering chunks are pending.
+    async fn cancel(&self, _: Context, _: CancelNotification) -> Result<(), RequestError> {
+        Err(staged("session/cancel"))
+    }
+
+    /// Staged: the CloseSession handler is pending.
+    async fn close_session(
+        &self,
+        _: Context,
+        _: CloseSessionRequest,
+    ) -> Result<CloseSessionResponse, RequestError> {
+        Err(staged("session/close"))
+    }
+
+    /// Staged: the list.go RPC wiring is pending (core is ported).
+    async fn list_sessions(
+        &self,
+        _: Context,
+        _: ListSessionsRequest,
+    ) -> Result<ListSessionsResponse, RequestError> {
+        Err(staged("session/list"))
+    }
+
+    /// Staged: the Prompt handler is pending.
+    async fn prompt(&self, _: Context, _: PromptRequest) -> Result<PromptResponse, RequestError> {
+        Err(staged("session/prompt"))
+    }
+
+    /// Staged: the resume.go RPC wiring is pending (core is ported).
+    async fn resume_session(
+        &self,
+        _: Context,
+        _: ResumeSessionRequest,
+    ) -> Result<ResumeSessionResponse, RequestError> {
+        Err(staged("session/resume"))
+    }
+
+    /// Staged: configuration.go is pending.
+    async fn set_session_config_option(
+        &self,
+        _: Context,
+        _: SetSessionConfigOptionRequest,
+    ) -> Result<SetSessionConfigOptionResponse, RequestError> {
+        Err(staged("session/set_config_option"))
+    }
+
+    /// Staged: configuration.go is pending.
+    async fn set_session_mode(
+        &self,
+        _: Context,
+        _: SetSessionModeRequest,
+    ) -> Result<SetSessionModeResponse, RequestError> {
+        Err(staged("session/set_mode"))
+    }
+}
+
+/// The staged answer for RPC handlers whose chunk has not landed: an
+/// internal error naming the method.
+fn staged(method: &str) -> RequestError {
+    RequestError::internal_error(Some(serde_json::json!({
+        "error": format!("{method} is not ported yet (staged ruagent-acp; see docs/port/acp.md)")
+    })))
 }
 
 /// Errors from `NewSession`.

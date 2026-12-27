@@ -23,8 +23,8 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | SDK `testdata/json_golden/` (33 files) + `json_parity_test.go` | `sdk::types_tests` + `testdata/json_golden/` | done (5 tests) |
 | acp-go-sdk `extensions.go` | `sdk::extensions` | done (13 tests) |
 | acp-go-sdk `agent_gen.go` (agent-side dispatch), `client_gen.go` (client side) | `sdk::agent`, `sdk::client` | done (9 + 2 tests) |
-| `agent.go` (session path resolution: `resolveSessionPath`, `defaultWorkingDir`, `workspaceSnapshot`, `pathRoots`, `dedupePaths`, `resolveWorkingDir`; Agent layer: `Agent` struct, `NewAgent`, `NewSession` RPC, session-lifecycle skeleton, `loadTeam` seam) | `agent` | done (9 tests: 2 Go tests 1:1 + 7 edge) — remaining RPC handlers (`Initialize`/`LoadSession`/`Prompt`/`Steer`/`CloseSession`), full `lifecycle.go` operation tracking, `Stop` draining, real `teamloader` wiring pending |
-| `run.go`, `registry.go` | `run`, `registry` | todo |
+| `agent.go` (session path resolution: `resolveSessionPath`, `defaultWorkingDir`, `workspaceSnapshot`, `pathRoots`, `dedupePaths`, `resolveWorkingDir`; Agent layer: `Agent` struct, `NewAgent`, `NewSession` RPC, session-lifecycle skeleton, `loadTeam` seam) | `agent` | done (9 tests: 2 Go tests 1:1 + 7 edge) — remaining RPC handlers (`Initialize`/`LoadSession`/`Prompt`/`Steer`/`CloseSession`), full `lifecycle.go` operation tracking, `Stop` draining pending (real `teamloader` wiring landed in chunk 4's `run.rs`) |
+| `run.go`, `registry.go` (`Run` entry: source resolve + SQLite store + agent/connection + shutdown joins; `createToolsetRegistry`: ACP toolset registry wrap) | `run`, `registry` | done (5 tests: 1 Go test 1:1 + 4 edge) — elicitation transport wrapper (`NewConnection`), terminal/filesystem toolset branches staged |
 | `authentication.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `replay.go`, `terminal*.go`, `tracing.go` | one module per file, same names | todo |
 | `toolcall.go` (pure wire content builders: start/complete/update payloads, title+detail, tool kind, locations, argument parsing, todo plan-update trio) | `toolcall` | done (19 tests) — `*fileChange` diff branch of `buildToolCallComplete` pending with filesystem.go |
 | `steering.go` (pure wire types, `parseSteerRequest`, `turnSteering` state machine only) | `steering` | done (21 tests) — `Agent.Steer` RPC, `runSteeredTurn`, session lock/ctx wiring pending |
@@ -51,7 +51,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 
 ## Dependencies still missing (Rust)
 
-- `crates/teamloader` landed (`load_with_config`, `LoadOptions::with_toolset_registry`); the acp `loadTeam` seam still injects a test team — the real `teamloader` wiring (defaults + ACP toolset registry from `registry.go`) lands with chunk 4's `run.go`.
+- `crates/teamloader` landed (`load_with_config`, `LoadOptions::with_toolset_registry`); chunk 4's `run.rs` wires the real `loadTeam` closure (default provider registry + ACP toolset registry + per-session working dir). Follow-up worth requesting: `load_with_config`'s future is !Send (it holds `&dyn Fn() -> ModelConfig` across await points — loader.rs:661); adding `+ Sync` to that param would let `run.rs` drop its worker-thread bridge.
 - `tools` filesystem/shell tool-name constants and wrappable toolsets (`FilesystemToolset` intercepts by tool name): to request from `ru-tools-mcp`.
 - `session` SQLite store available from `crates/runtime` (used by `agent_tests.rs`); still missing: `modelcatalog`; `telemetry/genai`, `upstream`, `js` (unassigned). `promptattach` is available from `crates/platform` (used by `content.rs`).
 
@@ -496,7 +496,7 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | runagent_test.go | TestRunAgent_ContextCancellationStopsEventLoop | | pending |
 | runtime_config_test.go | TestACPRuntimeConfig_ModelSwitchingIsSessionOwned | | pending |
 | runtime_config_test.go | TestACPRuntimeConfig_DeclaredBudgetsRemainOmittedAcrossTurns | | pending |
-| run_test.go | TestRunMalformedInput | | pending |
+| run_test.go | TestRunMalformedInput | `run::run_tests::run_malformed_input` | ported (chunk 4: `run` entry + SDK connection + `:memory:` store; stdin fed via a duplex stream) |
 | steering_test.go | TestInitializeAdvertisesSteering | | pending (Agent `Initialize` wire; `_meta.steering.supported` constants ported) |
 | steering_test.go | TestSteerRejectsInvalidRequests | `steering::steering_tests::parse_steer_request_rejects_missing_session_id` + `parse_steer_request_rejects_empty_prompt` (+ malformed-JSON and idleBehavior tables) | partial (parse half ported; unknown-session `-32002` + slash-command `-32602` pending on session layer) |
 | steering_test.go | TestSteerInjectsIntoRunningTurn | `steering::steering_tests::steer_injects_into_running_turn` | partial (state-machine half; runtime drain wire pending) |
@@ -1074,9 +1074,9 @@ free functions over the session-map state; chunk 3 adds the Agent layer:
 the `Agent` struct (agent.go:30-64), `NewAgent` (310-328), the `NewSession`
 RPC (520-600) and the session-lifecycle skeleton. Still pending:
 `Initialize`/`LoadSession`/`Prompt`/`Steer`/`CloseSession` RPC handlers,
-the full `lifecycle.go` operation tracking, `Stop` draining, `loadTeam`'s
-real `teamloader.LoadWithConfig` wiring (chunk 4's `run.go`/`registry.go`
-consume the seam), elicitation/auth/terminal state, and `refreshCommands`.
+the full `lifecycle.go` operation tracking, `Stop` draining, elicitation/
+auth/terminal state, and `refreshCommands` (the `loadTeam` closure's real
+`teamloader.LoadWithConfig` wiring landed in chunk 4's `run.rs`).
 
 | Go (agent.go / agent_test.go) | Rust |
 | --- | --- |
@@ -1088,7 +1088,7 @@ consume the seam), elicitation/auth/terminal state, and `refreshCommands`.
 | `(a *Agent).defaultWorkingDir` (1152) | `default_working_dir` — run-config dir when set, else the process cwd (lossy `PathBuf`, cleaned; raw cwd on normalization failure) |
 | `(a *Agent).resolveSessionPath` (1140) | `resolve_session_path` — map lookup + `path_roots` + the ported `resolve_path_in_roots`; `ResolveSessionPathError::SessionNotFound` mirrors `fmt.Errorf("session %s not found")` |
 | `Agent` (30-64) | `Agent` — `agent_source`/`run_config`/`session_store`/`sessions` map (std `Mutex`)/`load_team` seam/`stopped`+`initializing`+`initialized` flags; the auth/logout/elicitation/operation fields land with their chunks |
-| `NewAgent` (310) | `Agent::new` + `with_load_team` — Go builds the `loadTeam` closure inline (defaults + ACP toolset registry + working dir); Rust takes the seam as a `Box<dyn Fn>` so tests (and chunk 4's `run`) inject it |
+| `NewAgent` (310) | `Agent::new` + `with_load_team`/`set_load_team` — Go builds the `loadTeam` closure inline (defaults + ACP toolset registry + working dir); Rust takes the seam as an async `Arc<dyn Fn>` in a `OnceLock` (tests set it pre-`Arc` via `with_load_team`; `run.rs` post-`Arc` via `set_load_team`, because the registry holds a weak handle back to the agent) |
 | `NewSession` (520-600) | `Agent::new_session` — working-dir pass-through (request validation pending), `session.New(WithWorkingDir)`, `newRuntime` via the `load_team` seam, default-agent limits copy (571-574), `SetTitle("ACP Session "+id)` (576), `AddSession` (578), `registerSessionIfAbsent` duplicate → error (586) |
 | `sessionLifecycle`/`agentOperation` (lifecycle.go:10-26) | skeleton structs (`#[allow(dead_code)]`) — `beginSessionConstruction`/`finishOperation`/`discardSession` tracking lands with the full lifecycle chunk |
 | `(*Agent).Stop` (lifecycle.go:211) | `Agent::stop` — sets the stopped flag; pending-operation draining lands with the lifecycle chunk |
@@ -1110,10 +1110,46 @@ becomes a lossy `PathBuf`. The 7 edge tests are additive
 message). New dependencies: `ruagent-configload`, `ruagent-teamloader`,
 `ruagent-model`, `anyhow`.
 
-pkg/acp totals so far: **163 tests** (`tool_name` 3 + `message_ids` 7 +
+### `src/run.rs` + `src/registry.rs` — `pkg/acp/run.go` + `registry.go` — 5 tests (`run_tests.rs` 1:1 + `registry_tests.rs` edge)
+
+Chunk 4 ports the `Run` entry point `ruagent serve acp` will call and the
+ACP toolset registry. Still pending: the elicitation transport wrapper
+(`NewConnection` in elicitation_transport.go) and the terminal/filesystem
+toolset branches.
+
+| Go (run.go / registry.go) | Rust |
+| --- | --- |
+| `Run` (run.go:16-44) | `run` — `sources::resolve` → `SqliteSessionStore::open` (`:memory:` is SQLite's special-cased filename, so Go's driver path is covered) → `Agent::new` + `set_load_team` → `AgentSideConnection::new` → `select` ctx-cancel/conn-done → deferred `stop` + store `close` joined into the return |
+| `NewConnection` (elicitation_transport.go:27) | seam: plain SDK `AgentSideConnection` — the elicitation reader/writer + tool-name adapters are unported |
+| loadTeam closure (agent.go:320-326, consumed via run) | `run.rs`'s closure: `load_with_config` with `LoadOptions::new().with_working_dir(session dir).with_toolset_registry(ACP registry).with_provider_registry(default)` |
+| `createToolsetRegistry` (registry.go:16) | `create_toolset_registry(&Arc<Agent>)` — holds a `Weak<Agent>` (breaks the agent→registry→load_team `Arc` cycle), upgrades per `CreateTool`; a dropped agent errors |
+| `acpToolsetRegistry.CreateTool` (registry.go:30) | `AcpToolsetRegistry::create_tool` — branch order 1:1 (client-terminal shell → environment → filesystem → wrapped default registry); the terminal + filesystem branches answer a typed "not ported" error — the filesystem branch must NOT delegate, that would serve an uncontained toolset |
+| `Has` (registry.go:57) | `has` — "filesystem" always claimed, every other type deferred |
+| `TestRunMalformedInput` (run_test.go:12) | `run_malformed_input` — 1:1: 100 "not JSON" lines on stdin, `io.Discard` stdout, the "minimal" builtin agent, a `:memory:` store; parse errors are logged, EOF ends the run, no error |
+
+Deviations: Go `Run` is synchronous; `run` is async (the SDK connection is
+tokio-driven). Go's named-return `errors.Join` becomes a "; "-joined error
+list; the deferred order (agent stop, then store close) is preserved. Go's
+`*config.RuntimeConfig` (nil-able) becomes a by-value `RuntimeConfig`
+(`Default` = Go's `&RuntimeConfig{}`). The teamloader's load future is
+**!Send** (it holds `&dyn Fn() -> ModelConfig` across await points —
+loader.rs:661; the CLI's `LoadFuture` is likewise !Send) while the SDK
+`Agent` trait requires Send futures, so the `loadTeam` closure bridges each
+load onto a short-lived worker thread (`acp-load-team`) and returns the
+oneshot receiver — a `+ Sync` bound at teamloader would remove the bridge.
+The registry holds `Weak<Agent>` instead of Go's `*Agent` (cycle avoidance);
+`CreateTool` upgrades it where Go would nil-check. The test feeds stdin via
+a duplex stream (this workspace's tokio-util `SyncIoBridge` bridges
+async→sync, the opposite direction). The SDK trait impl answers the pending
+RPC handlers with `internal_error` naming the method (staged); `NewSession`
+delegates to `Agent::new_session` after `validate_client_mcp_servers` (the
+validated servers reach `newRuntime` with the MCP chunk). The 4 registry
+tests are additive (Go has none).
+
+pkg/acp totals so far: **168 tests** (`tool_name` 3 + `message_ids` 7 +
 `pathcase` 2 + `filesystem` 10 + `content` 7 + `mcp` 9 + `resume` 11 +
 `outcome` 15 + `commands` 10 + `usage` 7 + `list` 8 + `steering` 21 +
-`tool_lifecycle` 15 + 9 wire + 1 ignored + `toolcall` 19 + `agent` 9),
-passing under `cargo test -p ruagent-acp`
-(80 SDK + 163 `pkg/acp` = 243; 242 passing + 1 ignored); `cargo clippy
+`tool_lifecycle` 15 + 9 wire + 1 ignored + `toolcall` 19 + `agent` 9 +
+`run` 1 + `registry` 4), passing under `cargo test -p ruagent-acp`
+(80 SDK + 168 `pkg/acp` = 248; 247 passing + 1 ignored); `cargo clippy
 -p ruagent-acp --all-targets -- -D warnings` clean.
