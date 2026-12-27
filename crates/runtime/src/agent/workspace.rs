@@ -15,9 +15,40 @@ use std::sync::Arc;
 use ruagent_core::tools::ToolSet;
 use ruagent_core::{Context, Error, Result};
 
-use super::Agent;
+use super::{Agent, Routing};
 
 impl Agent {
+    /// Replace an already-built agent's graph links — the Rust counterpart
+    /// of Go's `WithSubAgents` + `WithHandoffs` + `WithForceHandoff` +
+    /// `WithRouting` opts applied post-build in `Team.ForWorkingDir`
+    /// (workspace.go:54-61). Go mutates `*Agent` through pointers, so graph
+    /// cycles are free; Rust agents are immutable behind `Arc`, so the links
+    /// live behind locks and are replaced in place — a cycle-safe rebind
+    /// with no uniqueness or clone-rebuild games.
+    ///
+    /// `routing` must be a deep copy of the original agent's routing (Go's
+    /// `WithRouting` defensively clones `AllowedAgents`, opts.go:200); the
+    /// team rebind supplies one via [`Agent::routing`].
+    pub(crate) fn relink_workspace_graph(
+        self: Arc<Self>,
+        subs: Vec<Arc<Agent>>,
+        handoffs: Vec<Arc<Agent>>,
+        force_handoff: Option<Arc<Agent>>,
+        routing: Routing,
+    ) {
+        // Go's WithSubAgents (opts.go:175) also registers the parent on each
+        // child (`subAgent.parents = append(...)`); WithHandoffs and
+        // WithForceHandoff leave parents untouched. The Arc receiver gives
+        // the Weak the children store — same as `AgentBuilder::build`.
+        let me = Arc::downgrade(&self);
+        for sub in &subs {
+            sub.parents.write().unwrap().push(me.clone());
+        }
+        *self.sub_agents.write().unwrap() = subs;
+        *self.handoffs.write().unwrap() = handoffs;
+        *self.force_handoff.write().unwrap() = force_handoff;
+        *self.routing.write().unwrap() = routing;
+    }
     /// Go `Agent.ForWorkingDir` (workspace.go:13): builds an independent agent
     /// for `dir`, reusing provider clients and snapshotting runtime model and
     /// harness-effort overrides.

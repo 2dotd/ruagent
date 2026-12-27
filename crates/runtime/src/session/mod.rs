@@ -1028,13 +1028,13 @@ fn agent_roster(agents: &[Arc<Agent>]) -> (String, String) {
 pub fn build_invariant_system_messages(a: &Agent) -> Vec<ChatMessage> {
     let mut out = Vec::new();
     if a.has_sub_agents() {
-        let (text, ids) = agent_roster(a.sub_agents());
+        let (text, ids) = agent_roster(&a.sub_agents());
         out.push(ChatMessage::system(format!(
             "You are a multi-agent system, make sure to answer the user query in the most helpful way possible. You have access to these sub-agents:\n{text}\nIMPORTANT: You can ONLY transfer tasks to the agents listed above using their ID. The valid agent names are: {ids}. You MUST NOT attempt to transfer to any other agent IDs - doing so will cause system errors.\n\nIf you are the best to answer the question according to your description, you can answer it.\n\nIf another agent is better for answering the question according to its description, call `transfer_task` function to transfer the question to that agent using the agent's ID. When transferring, do not generate any text other than the function call.\n\nWhen the task involves files, always include their absolute paths in the `task` description (never just bare filenames). Sub-agents start in a fresh session and do not see the conversation history or files attached by the user, so a non-absolute path may resolve to the wrong file or force the sub-agent to scan the filesystem.\n\n"
         )));
     }
     if !a.handoffs().is_empty() {
-        let (text, ids) = agent_roster(a.handoffs());
+        let (text, ids) = agent_roster(&a.handoffs());
         out.push(ChatMessage::system(format!(
             "You are part of a multi-agent team. Your goal is to answer the user query in the most helpful way possible.\n\nAvailable agents in your team:\n{text}\nYou can hand off the conversation to any of these agents at any time by using the `handoff` function with their ID. The valid agent IDs are: {ids}.\n\nWhen to hand off:\n- If another agent's description indicates they are better suited for the current task or question\n- If the user explicitly asks for a specific agent\n- If you need specialized capabilities that another agent provides\n\nIf you are the best agent to handle the current request based on your capabilities, respond directly. When handing off to another agent, only handoff without talking about the handoff."
         )));

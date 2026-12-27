@@ -187,7 +187,7 @@ impl RuntimeToolHandler for TransferTaskHandler {
             .parse_arguments()
             .map_err(|e| Error::Other(anyhow::anyhow!("invalid arguments: {e}")))?;
         let a = &self.caller;
-        if let Some(r) = validate_agent_in_list(a.name(), &p.agent, "transfer task to", "sub-agents list", a.sub_agents()) {
+        if let Some(r) = validate_agent_in_list(a.name(), &p.agent, "transfer task to", "sub-agents list", &a.sub_agents()) {
             return Ok(r);
         }
         let lineage = match validate_delegation(&sess.read().unwrap(), a.name(), &p.agent) {
@@ -234,7 +234,7 @@ impl RuntimeToolHandler for HandoffHandler {
         if !sess.read().unwrap().agent_name.is_empty() {
             return Ok(ToolCallResult::error("handoffs are disabled for this pinned session"));
         }
-        if let Some(r) = validate_agent_in_list(ca, &p.agent, "hand off to", "handoffs list", self.caller.handoffs()) {
+        if let Some(r) = validate_agent_in_list(ca, &p.agent, "hand off to", "handoffs list", &self.caller.handoffs()) {
             return Ok(r);
         }
         let next = self.rt.team().agent(&p.agent)?;

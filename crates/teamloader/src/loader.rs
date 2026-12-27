@@ -29,43 +29,43 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
 use ruagent_config::latest::{
-    parse_model_ref, AgentConfig, BudgetConfig, Config, InlineSkill, ModelConfig,
-    ProviderConfig, Toolset,
+    AgentConfig, BudgetConfig, Config, InlineSkill, ModelConfig, ProviderConfig, Toolset,
+    parse_model_ref,
 };
 use ruagent_config::versions::VersionRegistrar;
 use ruagent_configload::config::effective::{
     effective_compaction_model_ref, effective_title_model_ref,
 };
-use ruagent_configload::config::requirements::{requires, Feature, Requirements};
+use ruagent_configload::config::requirements::{Feature, Requirements, requires};
 use ruagent_configload::config::{
+    DmrModelLister, DynSource, LoadOptions as ConfigLoadOptions, RuntimeConfig,
     apply_model_override_policy, apply_model_overrides, check_required_env_vars,
     load as load_config, merge_agent_hooks, merge_global_providers, merge_hooks,
     prefer_local_dmr_models, resolve_first_available_models, resolve_model_aliases,
-    validate_context_window_caps, validate_context_windows, DmrModelLister, DynSource,
-    LoadOptions as ConfigLoadOptions, RuntimeConfig,
+    validate_context_window_caps, validate_context_windows,
 };
 use ruagent_core::tools::ToolSet;
 use ruagent_core::{Context, Result};
-use ruagent_tools::disposal::dispose;
-use ruagent_tools::errors::deadline_exceeded;
 use ruagent_model::provider::defaults::resolve_type;
 use ruagent_model::provider::factory::Registry;
 use ruagent_model::provider::options::Opt as ModelOpt;
-use ruagent_model::provider::{options, ModelProvider};
+use ruagent_model::provider::{ModelProvider, options};
 use ruagent_platform::environment::{DynProvider, Provider};
-use ruagent_platform::modelsdev::{new_id, Store};
+use ruagent_platform::modelsdev::{Store, new_id};
 use ruagent_runtime::team::Team;
-use ruagent_tools::capabilities::{Mergeable, MergeSibling};
+use ruagent_tools::capabilities::{MergeSibling, Mergeable};
+use ruagent_tools::disposal::dispose;
+use ruagent_tools::errors::deadline_exceeded;
 use ruagent_tools::graph;
 use ruagent_tools::skills::Skill;
 use ruagent_tools::startable::{StartableOpts, StartableToolSet};
 
-use crate::expander::{Expander, EnvExpander};
+use crate::expander::{EnvExpander, Expander};
 use crate::filter::{with_no_tools_filter, with_tools_exclude_filter, with_tools_filter};
 use crate::instructions::with_instructions;
 use crate::model_override::with_model_override;
 use crate::readonly::with_read_only_filter;
-use crate::registry::{new_default_toolset_registry, ToolsetRegistry};
+use crate::registry::{ToolsetRegistry, new_default_toolset_registry};
 use crate::skill_loading::SKILL_LOADING_ENABLED;
 
 /// Port of `filepath.Base` (teamloader.go:1241): the last path element, with
@@ -164,7 +164,10 @@ pub fn compaction_threshold_for_agent(
             );
         }
     }
-    (agent.compaction_threshold, agent.compaction_threshold_tokens)
+    (
+        agent.compaction_threshold,
+        agent.compaction_threshold_tokens,
+    )
 }
 
 // ---- loadOptions seam (teamloader.go:46-204, expander.go:29) ---------------
@@ -173,28 +176,24 @@ pub fn compaction_threshold_for_agent(
 /// (OCI reference or URL) into a source. The full-featured implementation is
 /// `pkg/config/sources.Resolve`; teamloader deliberately has no default so
 /// embedders only link the source types they use.
-pub type SourceResolver =
-    Arc<dyn Fn(&str, Arc<dyn Provider>) -> Result<DynSource> + Send + Sync>;
+pub type SourceResolver = Arc<dyn Fn(&str, Arc<dyn Provider>) -> Result<DynSource> + Send + Sync>;
 
 /// Go `loadOptions.newExpander` factory (`func(environment.Provider)
 /// Expander`, set by `WithExpander` in expander.go:29). Deviation: Go's
 /// `Expander` methods are synchronous; ruagent's are async, but construction
 /// stays synchronous like [`EnvExpander::new`].
-pub type ExpanderFactory =
-    Arc<dyn Fn(Arc<dyn Provider>) -> Box<dyn Expander> + Send + Sync>;
+pub type ExpanderFactory = Arc<dyn Fn(Arc<dyn Provider>) -> Box<dyn Expander> + Send + Sync>;
 
 /// Go `WithCodeMode` wrap (teamloader.go:156): applied to an agent's
 /// toolsets so the model calls them from a single JavaScript tool. Pass
 /// `codemode.Wrap` from `pkg/tools/codemode`. Without it, configs asking for
 /// code mode fail to load.
-pub type CodeModeWrap =
-    Arc<dyn Fn(Vec<Arc<dyn ToolSet>>) -> Arc<dyn ToolSet> + Send + Sync>;
+pub type CodeModeWrap = Arc<dyn Fn(Vec<Arc<dyn ToolSet>>) -> Arc<dyn ToolSet> + Send + Sync>;
 
 /// Go `WithToon` wrap (teamloader.go:166): re-encodes matching tools' JSON
 /// output in the compact TOON format. Pass `toon.Wrap` from `pkg/tools/toon`.
 /// Without it, configs using `toon` fail to load.
-pub type ToonWrap =
-    Arc<dyn Fn(Arc<dyn ToolSet>, &str) -> Arc<dyn ToolSet> + Send + Sync>;
+pub type ToonWrap = Arc<dyn Fn(Arc<dyn ToolSet>, &str) -> Arc<dyn ToolSet> + Send + Sync>;
 
 /// Go `DeferredToolSet` (teamloader.go:175): collects tools declared with
 /// `defer` so the model discovers and activates them on demand.
@@ -221,8 +220,9 @@ pub type DeferredFactory = Arc<dyn Fn() -> Arc<dyn DeferredToolSet> + Send + Syn
 /// Deviation: Go uses functional options (`Opt func(*loadOptions) error`);
 /// this port uses a struct with `with_*` builder methods (the established
 /// ruagent port pattern). Fields are crate-private, mirroring Go's unexported
-/// struct — only the `With*` equivalents touch them.
-#[derive(Default)]
+/// struct — only the `With*` equivalents touch them. Clone backs Go's
+/// `localOpts := *loadOpts` copy in `agentToolOptions`.
+#[derive(Default, Clone)]
 pub struct LoadOptions {
     pub(crate) working_dir: Option<String>,
     pub(crate) model_overrides: Vec<String>,
@@ -540,8 +540,7 @@ pub(crate) async fn prepare_config(
         )
         .as_ref(),
     );
-    cfg.validate_evaluators()
-        .map_err(|e| anyhow::anyhow!(e))?;
+    cfg.validate_evaluators().map_err(|e| anyhow::anyhow!(e))?;
     for a in cfg.agents.iter() {
         // Go calls `a.Hooks.Validate()` unconditionally; a nil receiver's
         // `Events()` is empty, so skipping `None` is equivalent.
@@ -563,8 +562,7 @@ pub(crate) async fn prepare_config(
     };
 
     // Apply model overrides from CLI flags before checking required env vars
-    apply_model_overrides(&mut cfg, &load_opts.model_overrides)
-        .map_err(|e| anyhow::anyhow!(e))?;
+    apply_model_overrides(&mut cfg, &load_opts.model_overrides).map_err(|e| anyhow::anyhow!(e))?;
 
     // Strict mode audits the config before anything reaches the network or
     // the environment, so an unsupported provider is reported as such rather
@@ -754,9 +752,9 @@ pub trait AppFilters: Send + Sync {
 /// Returns the toolsets plus per-toolset creation warnings — a toolset whose
 /// creator fails is skipped and the load continues (Go :975-980).
 ///
-/// Staged port: `pub(crate)` + `#[allow(dead_code)]` until the `Load` body
-/// calls it (see `docs/port/teamloader.md`).
-#[allow(dead_code)]
+/// Deviation: Go appends `transfertask.New()` / `handoff.New()` for agents
+/// with `sub_agents` / `handoffs` (:1043-1048); the ruagent-tools modules for
+/// those are name-constants only, so the two appends are omitted for now.
 pub(crate) async fn get_tools_for_agent(
     ctx: &Context,
     agent: &AgentConfig,
@@ -802,8 +800,15 @@ pub(crate) async fn get_tools_for_agent(
             }
         };
 
-        let mut wrapped =
-            wrap_toolset(load_opts, ctx, tool.clone(), toolset, agent.read_only, expander).await?;
+        let mut wrapped = wrap_toolset(
+            load_opts,
+            ctx,
+            tool.clone(),
+            toolset,
+            agent.read_only,
+            expander,
+        )
+        .await?;
 
         // Handle deferred tools
         if !toolset.defer.is_empty() {
@@ -826,8 +831,7 @@ pub(crate) async fn get_tools_for_agent(
             wrapped = if toolset.defer.defer_all {
                 with_no_tools_filter(wrapped)
             } else {
-                let excluded: Vec<&str> =
-                    toolset.defer.tools.iter().map(String::as_str).collect();
+                let excluded: Vec<&str> = toolset.defer.tools.iter().map(String::as_str).collect();
                 with_tools_exclude_filter(wrapped, &excluded)
             };
         }
@@ -910,7 +914,9 @@ async fn wrap_toolset(
     let wrapped = with_tools_filter(inner, &tool_names);
     let wrapped = with_read_only_filter(wrapped, cfg.read_only || agent_read_only);
     // Go passes `nil` expansion values (:1167).
-    let instruction = expander.expand(ctx, &cfg.instruction, &HashMap::new()).await;
+    let instruction = expander
+        .expand(ctx, &cfg.instruction, &HashMap::new())
+        .await;
     let wrapped = with_instructions(wrapped, &instruction);
     let wrapped = apply_toon(load_opts, wrapped, &cfg.toon)?;
     Ok(with_model_override(wrapped, &cfg.model))
@@ -1105,7 +1111,8 @@ pub(crate) async fn fork_skill_tool_sets(
             // agent.WithToolSets. skillSubSessionTools calls Start() on
             // every run-loop iteration, so the toolset must tolerate
             // repeated starts.
-            built.push(StartableToolSet::new(wrapped, StartableOpts::default()) as Arc<dyn ToolSet>);
+            built
+                .push(StartableToolSet::new(wrapped, StartableOpts::default()) as Arc<dyn ToolSet>);
         }
         if !built.is_empty() {
             result.insert(skill.name.clone(), built);
@@ -1178,13 +1185,15 @@ async fn build_model_provider(
     }
     opts.extend_from_slice(model_opts);
     // The registry map is a HashMap; `latest::Config` holds a BTreeMap.
-    let models: HashMap<String, ModelConfig> =
-        cfg.models.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    let env =
-        Arc::new(ModelEnvBridge {
-            ctx: ctx.clone(),
-            inner: run_config.env_provider(),
-        }) as Arc<dyn ruagent_model::config::environment::Provider>;
+    let models: HashMap<String, ModelConfig> = cfg
+        .models
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let env = Arc::new(ModelEnvBridge {
+        ctx: ctx.clone(),
+        inner: run_config.env_provider(),
+    }) as Arc<dyn ruagent_model::config::environment::Provider>;
     registry
         .new_with_models(ctx, model, Some(&models), env, opts)
         .await
@@ -1236,8 +1245,10 @@ pub(crate) async fn get_models_for_agent(
         // hints). The cause propagates unchanged until it lands.
         let _ = dmr_fallback_selectors;
         models.push(
-            build_model_provider(ctx, cfg, agent, run_config, registry, model_opts, &model_cfg)
-                .await?,
+            build_model_provider(
+                ctx, cfg, agent, run_config, registry, model_opts, &model_cfg,
+            )
+            .await?,
         );
     }
 
@@ -1284,9 +1295,11 @@ pub(crate) async fn get_fallback_models_for_agent(
         };
         model_cfg.name = name.clone();
         fallback_models.push(
-            build_model_provider(ctx, cfg, agent, run_config, registry, model_opts, &model_cfg)
-                .await
-                .map_err(|e| e.context(format!("failed to create fallback model '{name}'")))?,
+            build_model_provider(
+                ctx, cfg, agent, run_config, registry, model_opts, &model_cfg,
+            )
+            .await
+            .map_err(|e| e.context(format!("failed to create fallback model '{name}'")))?,
         );
     }
 
@@ -1326,9 +1339,11 @@ pub(crate) async fn get_title_model_for_agent(
     };
     model_cfg.name = title_ref.clone();
 
-    let model = build_model_provider(ctx, cfg, agent, run_config, registry, model_opts, &model_cfg)
-        .await
-        .map_err(|e| e.context(format!("failed to create title model '{title_ref}'")))?;
+    let model = build_model_provider(
+        ctx, cfg, agent, run_config, registry, model_opts, &model_cfg,
+    )
+    .await
+    .map_err(|e| e.context(format!("failed to create title model '{title_ref}'")))?;
     Ok(Some(model))
 }
 
@@ -1366,12 +1381,15 @@ pub(crate) async fn get_compaction_model_for_agent(
     };
     model_cfg.name = compaction_ref.clone();
 
-    let model =
-        build_model_provider(ctx, cfg, agent, run_config, registry, model_opts, &model_cfg)
-            .await
-            .map_err(|e| {
-                e.context(format!("failed to create compaction model '{compaction_ref}'"))
-            })?;
+    let model = build_model_provider(
+        ctx, cfg, agent, run_config, registry, model_opts, &model_cfg,
+    )
+    .await
+    .map_err(|e| {
+        e.context(format!(
+            "failed to create compaction model '{compaction_ref}'"
+        ))
+    })?;
     Ok(Some(model))
 }
 
@@ -1445,16 +1463,11 @@ pub(crate) fn check_resolved_models(
 /// that retains canonical owners — [`StartableToolSet`]s built with Go's
 /// `tools.NewStartable` — before any filtering or composite wrapping can
 /// hide a resource from rollback or final workspace cleanup.
-///
-/// Staged: the only consumer is `agentToolOptions` (:887), which waits on
-/// the skillstool gap; wire it when `Load` lands.
-#[allow(dead_code)]
 pub(crate) struct DisposalRegistry {
     inner: Arc<dyn ToolsetRegistry>,
     created: Mutex<Vec<Arc<StartableToolSet>>>,
 }
 
-#[allow(dead_code)]
 impl DisposalRegistry {
     /// Wrap `inner`, recording every toolset it creates as a canonical owner.
     pub(crate) fn new(inner: Arc<dyn ToolsetRegistry>) -> Arc<Self> {
@@ -1475,7 +1488,6 @@ impl DisposalRegistry {
 }
 
 #[async_trait]
-#[allow(dead_code)] // staged until agentToolOptions/Load wires it
 impl ToolsetRegistry for DisposalRegistry {
     async fn create_tool(
         &self,
@@ -1513,7 +1525,6 @@ impl ToolsetRegistry for DisposalRegistry {
 /// [`Context::without_cancel`] + `tokio::time::timeout`; the budget-exceeded
 /// branch returns the same `DeadlineExceeded` sentinel the ported startable
 /// code uses (startable.rs:451).
-#[allow(dead_code)]
 pub(crate) async fn dispose_created_tools(
     ctx: &Context,
     created: &[Arc<StartableToolSet>],
@@ -1557,23 +1568,24 @@ pub(crate) fn context_with_external_depth(ctx: &Context, depth: usize) -> Contex
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::{creator, new_toolset_registry, ToolsetCreator};
+    use crate::registry::{ToolsetCreator, creator, new_toolset_registry};
     use crate::testutil::{
-        all_tool_names, background_jobs_creator, read_only_tool, shell_creator, tool, tool_names, MockToolSet,
+        MockToolSet, all_tool_names, background_jobs_creator, read_only_tool, shell_creator, tool,
+        tool_names,
     };
     use async_trait::async_trait;
     use ruagent_config::latest::{Agents, DeferConfig, ModelConfig, Toolset};
     use ruagent_config::types::Commands;
     use ruagent_configload::config::requirements::UnsupportedError;
-    use ruagent_configload::config::{new_bytes_source, EncryptedConfigSource, Source};
-    use ruagent_core::tools::Tool;
+    use ruagent_configload::config::{EncryptedConfigSource, Source, new_bytes_source};
     use ruagent_core::Context;
-    use ruagent_tools::capabilities::Closer;
-    use ruagent_model::provider::providers::new_default_registry;
+    use ruagent_core::tools::Tool;
     use ruagent_model::provider::anthropic;
     use ruagent_model::provider::factory::adapt;
+    use ruagent_model::provider::providers::new_default_registry;
     use ruagent_platform::environment::MapEnvProvider;
     use ruagent_platform::modelsdev::{Limit, Model};
+    use ruagent_tools::capabilities::Closer;
     use std::any::{Any, TypeId};
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -1644,7 +1656,10 @@ mod tests {
         let cfg = cfg_with_models(&[]);
         let mut a = agent("openai/gpt-4o");
         a.compaction_threshold_tokens = Some(50_000);
-        assert_eq!(compaction_threshold_for_agent(&cfg, &a), (None, Some(50_000)));
+        assert_eq!(
+            compaction_threshold_for_agent(&cfg, &a),
+            (None, Some(50_000))
+        );
     }
 
     #[test]
@@ -1652,7 +1667,10 @@ mod tests {
         let cfg = cfg_with_models(&[("primary", model(None, Some(60_000)))]);
         let mut a = agent("primary");
         a.compaction_threshold = Some(0.75);
-        assert_eq!(compaction_threshold_for_agent(&cfg, &a), (None, Some(60_000)));
+        assert_eq!(
+            compaction_threshold_for_agent(&cfg, &a),
+            (None, Some(60_000))
+        );
     }
 
     #[test]
@@ -1675,7 +1693,10 @@ mod tests {
         let mut a = agent("first,second");
         a.compaction_threshold = Some(0.9);
         // "first" sets tokens → its pair wins, agent fraction ignored.
-        assert_eq!(compaction_threshold_for_agent(&cfg, &a), (None, Some(10_000)));
+        assert_eq!(
+            compaction_threshold_for_agent(&cfg, &a),
+            (None, Some(10_000))
+        );
     }
 
     #[test]
@@ -1886,7 +1907,9 @@ mod tests {
         let expander = (opts.new_expander.unwrap())(env);
         let ctx = Context::background();
         assert_eq!(
-            expander.expand(&ctx, "in ${env.REGION}", &HashMap::new()).await,
+            expander
+                .expand(&ctx, "in ${env.REGION}", &HashMap::new())
+                .await,
             "in eu"
         );
     }
@@ -1940,8 +1963,7 @@ mod tests {
 
     #[tokio::test]
     async fn with_expander_replaces_factory() {
-        let env =
-            Arc::new(MapEnvProvider::new([] as [(&str, &str); 0])) as Arc<dyn Provider>;
+        let env = Arc::new(MapEnvProvider::new([] as [(&str, &str); 0])) as Arc<dyn Provider>;
         let opts = LoadOptions::new().with_expander(Arc::new(|_env| {
             Box::new(RecordingExpander) as Box<dyn Expander>
         }));
@@ -2040,9 +2062,8 @@ agents:
     /// never touches the real environment.
     fn test_runtime_config() -> RuntimeConfig {
         let mut rc = RuntimeConfig::default();
-        rc.env_provider_for_tests = Some(
-            Arc::new(MapEnvProvider::new([] as [(&str, &str); 0])) as Arc<dyn Provider>,
-        );
+        rc.env_provider_for_tests =
+            Some(Arc::new(MapEnvProvider::new([] as [(&str, &str); 0])) as Arc<dyn Provider>);
         rc
     }
 
@@ -2152,7 +2173,12 @@ agents:
             "anthropic/claude-sonnet-4-5"
         );
         // `ensure_models_exist` registered the inline spec.
-        assert!(prepared.cfg.models.contains_key("anthropic/claude-sonnet-4-5"));
+        assert!(
+            prepared
+                .cfg
+                .models
+                .contains_key("anthropic/claude-sonnet-4-5")
+        );
     }
 
     #[tokio::test]
@@ -2215,7 +2241,10 @@ agents:
             msg.contains("toolset type \"shell\" at agents.root.toolsets[1]"),
             "{msg}"
         );
-        assert!(msg.contains("feature \"hooks\" at agents.root.hooks"), "{msg}");
+        assert!(
+            msg.contains("feature \"hooks\" at agents.root.hooks"),
+            "{msg}"
+        );
         assert!(!msg.contains("\"anthropic\""), "{msg}");
         assert!(!msg.contains("\"think\""), "{msg}");
     }
@@ -2295,7 +2324,8 @@ agents:
             "must be the audit error, not a credentials error: {err}"
         );
         assert!(
-            err.to_string().contains("provider \"openai\" at models.main"),
+            err.to_string()
+                .contains("provider \"openai\" at models.main"),
             "{err}"
         );
     }
@@ -2323,10 +2353,7 @@ agents:
             .await
             .err()
             .expect("empty config errors");
-        assert!(
-            err.to_string().contains("at least one agent"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("at least one agent"), "{err}");
     }
 
     #[tokio::test]
@@ -2340,8 +2367,10 @@ agents:
             base_url: "https://example.com/v1".to_string(),
             ..Default::default()
         };
-        rc.config.providers =
-            Some(BTreeMap::from([("user-provider".to_string(), user_provider)]));
+        rc.config.providers = Some(BTreeMap::from([(
+            "user-provider".to_string(),
+            user_provider,
+        )]));
         let prepared = prepare_config(&ctx, &source, &rc, &LoadOptions::new())
             .await
             .expect("prepares");
@@ -2364,9 +2393,8 @@ agents:
     fn hermetic_run_config(working_dir: &str) -> RuntimeConfig {
         let mut rc = RuntimeConfig::default();
         rc.config.working_dir = working_dir.to_string();
-        rc.env_provider_for_tests = Some(
-            Arc::new(MapEnvProvider::new([] as [(&str, &str); 0])) as Arc<dyn Provider>,
-        );
+        rc.env_provider_for_tests =
+            Some(Arc::new(MapEnvProvider::new([] as [(&str, &str); 0])) as Arc<dyn Provider>);
         rc
     }
 
@@ -2424,9 +2452,9 @@ agents:
     fn mergeable_creator() -> ToolsetCreator {
         Arc::new(|_ctx, toolset, _parent_dir, _run_config, _agent_name| {
             let command = toolset.command.clone();
-            Box::pin(async move {
-                Ok(Arc::new(MergeableSet { name: command }) as Arc<dyn ToolSet>)
-            })
+            Box::pin(
+                async move { Ok(Arc::new(MergeableSet { name: command }) as Arc<dyn ToolSet>) },
+            )
         })
     }
 
@@ -2467,17 +2495,10 @@ agents:
         };
         let load_opts = LoadOptions::new().with_toolset_registry(merge_test_registry());
 
-        let (got, warnings) = get_tools_for_agent(
-            &ctx,
-            &agent,
-            ".",
-            &run_config,
-            "cfg",
-            &load_opts,
-            &expander,
-        )
-        .await
-        .expect("loads");
+        let (got, warnings) =
+            get_tools_for_agent(&ctx, &agent, ".", &run_config, "cfg", &load_opts, &expander)
+                .await
+                .expect("loads");
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(got.len(), 2);
         let mut names = all_tool_names(&got).await;
@@ -2513,17 +2534,10 @@ agents:
         };
         let load_opts = LoadOptions::new().with_toolset_registry(merge_test_registry());
 
-        let (got, _warnings) = get_tools_for_agent(
-            &ctx,
-            &agent,
-            ".",
-            &run_config,
-            "cfg",
-            &load_opts,
-            &expander,
-        )
-        .await
-        .expect("loads");
+        let (got, _warnings) =
+            get_tools_for_agent(&ctx, &agent, ".", &run_config, "cfg", &load_opts, &expander)
+                .await
+                .expect("loads");
         assert_eq!(got.len(), 2);
         assert_eq!(all_tool_names(&got).await, vec!["plain", "merged"]);
         let merged = graph::as_::<MergedSet>(&got[1]).expect("second set is the merged set");
@@ -2673,7 +2687,11 @@ agents:
         names.sort();
         assert_eq!(
             names,
-            vec!["list_background_jobs", "view_background_job", "wait_background_job"]
+            vec![
+                "list_background_jobs",
+                "view_background_job",
+                "wait_background_job"
+            ]
         );
     }
 
@@ -2716,7 +2734,11 @@ agents:
         names.sort();
         assert_eq!(
             names,
-            vec!["list_background_jobs", "view_background_job", "wait_background_job"]
+            vec![
+                "list_background_jobs",
+                "view_background_job",
+                "wait_background_job"
+            ]
         );
     }
 
@@ -2975,7 +2997,8 @@ agents:
         .err()
         .expect("defer without factory errors");
         assert!(
-            err.to_string().contains("needs LoadOptions::with_deferred_tools"),
+            err.to_string()
+                .contains("needs LoadOptions::with_deferred_tools"),
             "{err}"
         );
     }
@@ -2997,18 +3020,10 @@ agents:
         };
         let load_opts = LoadOptions::new().with_toolset_registry(merge_test_registry());
 
-        let err = get_tools_for_agent(
-            &ctx,
-            &agent,
-            ".",
-            &run_config,
-            "cfg",
-            &load_opts,
-            &expander,
-        )
-        .await
-        .err()
-        .expect("toon without wrap errors");
+        let err = get_tools_for_agent(&ctx, &agent, ".", &run_config, "cfg", &load_opts, &expander)
+            .await
+            .err()
+            .expect("toon without wrap errors");
         assert!(
             err.to_string().contains("needs LoadOptions::with_toon"),
             "{err}"
@@ -3040,17 +3055,10 @@ agents:
             .with_toolset_registry(merge_test_registry())
             .with_toon(toon);
 
-        let (got, warnings) = get_tools_for_agent(
-            &ctx,
-            &agent,
-            ".",
-            &run_config,
-            "cfg",
-            &load_opts,
-            &expander,
-        )
-        .await
-        .expect("loads");
+        let (got, warnings) =
+            get_tools_for_agent(&ctx, &agent, ".", &run_config, "cfg", &load_opts, &expander)
+                .await
+                .expect("loads");
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(got.len(), 1);
         assert_eq!(tool_names(&got[0]).await, vec!["toon-marker"]);
@@ -3074,20 +3082,13 @@ agents:
         };
         let load_opts = LoadOptions::new().with_toolset_registry(merge_test_registry());
 
-        let err = get_tools_for_agent(
-            &ctx,
-            &agent,
-            ".",
-            &run_config,
-            "cfg",
-            &load_opts,
-            &expander,
-        )
-        .await
-        .err()
-        .expect("code mode without wrap errors");
+        let err = get_tools_for_agent(&ctx, &agent, ".", &run_config, "cfg", &load_opts, &expander)
+            .await
+            .err()
+            .expect("code mode without wrap errors");
         assert!(
-            err.to_string().contains("needs LoadOptions::with_code_mode"),
+            err.to_string()
+                .contains("needs LoadOptions::with_code_mode"),
             "{err}"
         );
     }
@@ -3117,17 +3118,10 @@ agents:
         let load_opts = LoadOptions::new()
             .with_toolset_registry(merge_test_registry())
             .with_code_mode(code_mode.clone());
-        let (got, warnings) = get_tools_for_agent(
-            &ctx,
-            &agent,
-            ".",
-            &run_config,
-            "cfg",
-            &load_opts,
-            &expander,
-        )
-        .await
-        .expect("loads");
+        let (got, warnings) =
+            get_tools_for_agent(&ctx, &agent, ".", &run_config, "cfg", &load_opts, &expander)
+                .await
+                .expect("loads");
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(got.len(), 1);
         assert_eq!(tool_names(&got[0]).await, vec!["code-mode"]);
@@ -3145,17 +3139,10 @@ agents:
         let load_opts = LoadOptions::new()
             .with_toolset_registry(merge_test_registry())
             .with_code_mode(code_mode);
-        let (got, _warnings) = get_tools_for_agent(
-            &ctx,
-            &agent,
-            ".",
-            &global_rc,
-            "cfg",
-            &load_opts,
-            &expander,
-        )
-        .await
-        .expect("loads");
+        let (got, _warnings) =
+            get_tools_for_agent(&ctx, &agent, ".", &global_rc, "cfg", &load_opts, &expander)
+                .await
+                .expect("loads");
         assert_eq!(got.len(), 1);
         assert_eq!(tool_names(&got[0]).await, vec!["code-mode"]);
     }
@@ -3216,17 +3203,10 @@ agents:
             }],
             ..Default::default()
         };
-        let (got, warnings) = get_tools_for_agent(
-            &ctx,
-            &agent,
-            ".",
-            &run_config,
-            "cfg",
-            &load_opts,
-            &expander,
-        )
-        .await
-        .expect("loads");
+        let (got, warnings) =
+            get_tools_for_agent(&ctx, &agent, ".", &run_config, "cfg", &load_opts, &expander)
+                .await
+                .expect("loads");
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(got.len(), 1);
         assert_eq!(
@@ -3257,17 +3237,10 @@ agents:
             }],
             ..Default::default()
         };
-        let (_got, warnings) = get_tools_for_agent(
-            &ctx,
-            &agent,
-            ".",
-            &run_config,
-            "cfg",
-            &load_opts,
-            &expander,
-        )
-        .await
-        .expect("loads");
+        let (_got, warnings) =
+            get_tools_for_agent(&ctx, &agent, ".", &run_config, "cfg", &load_opts, &expander)
+                .await
+                .expect("loads");
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(
             *apps2.applied.lock().expect("poisoned"),
@@ -3492,10 +3465,7 @@ agents:
             inline_content: "body".into(),
             ..Default::default()
         }];
-        assert_eq!(
-            override_with_inline_skills(vec![], inline.clone()),
-            inline
-        );
+        assert_eq!(override_with_inline_skills(vec![], inline.clone()), inline);
     }
 
     /// Adapted coverage for `forkSkillToolSets` (teamloader.go:1104) — no
@@ -3610,18 +3580,16 @@ agents:
     /// `modelsdev.NewDatabaseStore` with `openai/known` capped at 8192 output
     /// tokens (Go teamloader_test.go:268-270).
     fn cluster_store() -> Arc<Store> {
-        Arc::new(
-            Store::new().with_model(
-                new_id("openai", "known"),
-                Model {
-                    limit: Limit {
-                        output: 8192,
-                        ..Default::default()
-                    },
+        Arc::new(Store::new().with_model(
+            new_id("openai", "known"),
+            Model {
+                limit: Limit {
+                    output: 8192,
                     ..Default::default()
                 },
-            ),
-        )
+                ..Default::default()
+            },
+        ))
     }
 
     /// Go `TestAgentModelTokenLimits` (teamloader_test.go:252).
@@ -3679,10 +3647,16 @@ agents:
             )
             .await
             .expect("primary models");
-            let fallbacks =
-                get_fallback_models_for_agent(&ctx, &cfg, &agent, &run_config, &registry, &model_opts)
-                    .await
-                    .expect("fallback models");
+            let fallbacks = get_fallback_models_for_agent(
+                &ctx,
+                &cfg,
+                &agent,
+                &run_config,
+                &registry,
+                &model_opts,
+            )
+            .await
+            .expect("fallback models");
             assert_eq!(fallbacks.len(), 1);
             models.extend(fallbacks);
             models.push(
@@ -3707,7 +3681,11 @@ agents:
             assert_eq!(models.len(), 4);
             for (i, m) in models.iter().enumerate() {
                 let opts = &m.base_config().model_options;
-                assert_eq!(opts.max_tokens(), want[i], "model {i}, override={with_override}");
+                assert_eq!(
+                    opts.max_tokens(),
+                    want[i],
+                    "model {i}, override={with_override}"
+                );
                 assert!(
                     opts.models_dev_store().is_some(),
                     "store threaded through, model {i}, override={with_override}"
@@ -4024,7 +4002,8 @@ agents:
         .err()
         .expect("expected failure");
         assert!(
-            err.to_string().contains("compaction model 'typo' not found"),
+            err.to_string()
+                .contains("compaction model 'typo' not found"),
             "{err}"
         );
     }
@@ -4236,7 +4215,8 @@ agents:
         .err()
         .expect("expected failure");
         assert!(
-            err.to_string().contains("model 'typo' not found in configuration"),
+            err.to_string()
+                .contains("model 'typo' not found in configuration"),
             "{err}"
         );
     }
@@ -4500,8 +4480,7 @@ agents:
     instruction: hi
 "#,
         );
-        let load_opts =
-            LoadOptions::new().with_provider_registry(Some(anthropic_only_registry()));
+        let load_opts = LoadOptions::new().with_provider_registry(Some(anthropic_only_registry()));
         let auto = || ModelConfig {
             provider: "openai".to_string(),
             model: "gpt-4o-mini".to_string(),
@@ -4511,9 +4490,8 @@ agents:
         let err = check_resolved_models(&cfg, &BTreeMap::new(), &load_opts, &auto)
             .expect_err("expected rejection");
         assert!(
-            err.to_string().contains(
-                "provider \"openai\" at agents.root.model (auto → openai/gpt-4o-mini)"
-            ),
+            err.to_string()
+                .contains("provider \"openai\" at agents.root.model (auto → openai/gpt-4o-mini)"),
             "{err}"
         );
     }
@@ -4541,19 +4519,12 @@ agents:
 "#,
         );
         let selectors = BTreeMap::from([("pick".to_string(), true)]);
-        let load_opts =
-            LoadOptions::new().with_provider_registry(Some(anthropic_only_registry()));
+        let load_opts = LoadOptions::new().with_provider_registry(Some(anthropic_only_registry()));
         let auto = || ModelConfig::default();
 
         // "selector landing on a registered provider passes" (:236).
-        cfg.models
-            .get_mut("pick")
-            .expect("pick model")
-            .provider = "anthropic".to_string();
-        cfg.models
-            .get_mut("pick")
-            .expect("pick model")
-            .model = "claude-sonnet-5-5".to_string();
+        cfg.models.get_mut("pick").expect("pick model").provider = "anthropic".to_string();
+        cfg.models.get_mut("pick").expect("pick model").model = "claude-sonnet-5-5".to_string();
         assert!(check_resolved_models(&cfg, &selectors, &load_opts, &auto).is_ok());
 
         // "selector landing on an unregistered provider is rejected" (:245).
@@ -4585,9 +4556,7 @@ agents:
 "#,
         );
         let load_opts = LoadOptions::new();
-        let auto = || -> ModelConfig {
-            panic!("auto_model must not resolve harness agents")
-        };
+        let auto = || -> ModelConfig { panic!("auto_model must not resolve harness agents") };
 
         assert!(check_resolved_models(&cfg, &BTreeMap::new(), &load_opts, &auto).is_ok());
     }
@@ -4598,14 +4567,10 @@ agents:
     #[test]
     fn check_resolved_models_skips_providerless_first_available() {
         let mut cfg = Config::default();
-        cfg.models =
-            [("empty".to_string(), ModelConfig::default())]
-                .into_iter()
-                .collect();
-        let selectors = BTreeMap::from([
-            ("empty".to_string(), true),
-            ("ghost".to_string(), true),
-        ]);
+        cfg.models = [("empty".to_string(), ModelConfig::default())]
+            .into_iter()
+            .collect();
+        let selectors = BTreeMap::from([("empty".to_string(), true), ("ghost".to_string(), true)]);
         let load_opts = LoadOptions::new();
         let auto = || ModelConfig::default();
 
@@ -4898,7 +4863,10 @@ agents:
             _run_config: &RuntimeConfig,
             agent_name: &str,
         ) -> Result<Arc<dyn ToolSet>> {
-            self.calls.lock().expect("calls mutex").push(agent_name.to_string());
+            self.calls
+                .lock()
+                .expect("calls mutex")
+                .push(agent_name.to_string());
             if self.fail {
                 return Err(anyhow::anyhow!("creation failed").into());
             }
@@ -4962,7 +4930,10 @@ agents:
         let owner = graph::as_::<StartableToolSet>(&created_tool).expect("owner is startable");
         let recorded = registry.created();
         assert_eq!(recorded.len(), 1);
-        assert!(Arc::ptr_eq(&recorded[0], &owner), "returned owner is recorded");
+        assert!(
+            Arc::ptr_eq(&recorded[0], &owner),
+            "returned owner is recorded"
+        );
 
         assert!(registry.has("mock"));
         assert!(!registry.has("shell"));

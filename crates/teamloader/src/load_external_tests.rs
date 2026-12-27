@@ -6,7 +6,7 @@
 //! | `TestConfigVersionsAndExternalInheritance` (config_versions_test.go:16) | [`config_versions_and_external_inheritance`] |
 //! | `TestLoadRoutingRejectsExternalTargets` (routing_evaluators_test.go:138) | [`routing_rejects_external_target_before_resolution`] |
 //! | `TestLoadRejectsRoutedImport` (routing_evaluators_test.go:157) | [`routed_import_is_rejected`] |
-//! | `TestStreamIdleTimeoutImportedAgentAndWorkspace` (stream_idle_timeout_test.go:14) | [`imported_agent_keeps_its_own_stream_idle_timeout`] — agent-level half only |
+//! | `TestStreamIdleTimeoutImportedAgentAndWorkspace` (stream_idle_timeout_test.go:14) | [`imported_agent_keeps_its_own_stream_idle_timeout`] — full port incl. the `ForWorkingDir` halves |
 //!
 //! Deviations from the Go tests:
 //! - The routing tests' `routedConfig` binds a routing evaluator hook; the
@@ -36,10 +36,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ruagent_config::versions::VersionRegistrar;
-use ruagent_configload::config::requirements::Feature;
 use ruagent_configload::config::new_bytes_source;
-use ruagent_core::tools::ToolSet;
+use ruagent_configload::config::requirements::Feature;
 use ruagent_core::Context;
+use ruagent_core::tools::ToolSet;
 use ruagent_model::provider::providers::new_default_registry;
 use ruagent_platform::environment::MapEnvProvider;
 
@@ -70,7 +70,7 @@ async fn load_root<const N: usize>(
     let mut rc = RuntimeConfig::default();
     rc.config.working_dir = dir.path().to_string_lossy().to_string();
     rc.env_provider_for_tests = Some(
-        Arc::new(MapEnvProvider::new(env)) as Arc<dyn ruagent_platform::environment::Provider>,
+        Arc::new(MapEnvProvider::new(env)) as Arc<dyn ruagent_platform::environment::Provider>
     );
     let source = new_bytes_source("root.yaml", root_yaml);
     let res = load_with_config(&Context::background(), &source, &rc, opts).await;
@@ -84,9 +84,7 @@ async fn load_root<const N: usize>(
 fn think_registry() -> Arc<dyn crate::registry::ToolsetRegistry> {
     new_toolset_registry(HashMap::from([(
         "think".to_string(),
-        creator(|| async {
-            Ok(Arc::new(MockToolSet::with_tools(vec![])) as Arc<dyn ToolSet>)
-        }),
+        creator(|| async { Ok(Arc::new(MockToolSet::with_tools(vec![])) as Arc<dyn ToolSet>) }),
     )]))
 }
 
@@ -130,10 +128,12 @@ agents:
 "#;
 
 fn helper_resolver() -> SourceResolver {
-    Arc::new(|r: &str, _env: Arc<dyn ruagent_platform::environment::Provider>| {
-        assert_eq!(r, "myorg/helper", "unexpected external reference");
-        Ok(new_bytes_source("helper.yaml", HELPER_YAML))
-    })
+    Arc::new(
+        |r: &str, _env: Arc<dyn ruagent_platform::environment::Provider>| {
+            assert_eq!(r, "myorg/helper", "unexpected external reference");
+            Ok(new_bytes_source("helper.yaml", HELPER_YAML))
+        },
+    )
 }
 
 const STRICT_ENV: [(&str, &str); 2] = [("ANTHROPIC_API_KEY", "dummy"), ("REGION", "eu")];
@@ -158,8 +158,8 @@ async fn external_agent_without_toon_feature_is_rejected_like_the_parent() {
 #[tokio::test]
 async fn external_agent_inherits_expander_and_toon_wrap() {
     let toon: ToonWrap = Arc::new(|inner: Arc<dyn ToolSet>, _spec: &str| inner);
-    let opts = strict_opts(helper_resolver(), [Feature::ExternalAgents, Feature::Toon])
-        .with_toon(toon);
+    let opts =
+        strict_opts(helper_resolver(), [Feature::ExternalAgents, Feature::Toon]).with_toon(toon);
     let res = load_root(ROOT_YAML, STRICT_ENV, opts)
         .await
         .expect("the inherited options must carry the external agent's load");
@@ -175,7 +175,8 @@ async fn external_agent_inherits_expander_and_toon_wrap() {
 
 // ---- Go TestConfigVersionsAndExternalInheritance (config_versions_test.go:16)
 
-const AGENT_YAML: &str = "agents:\n  root:\n    model: anthropic/test-model\n    instruction: hello\n";
+const AGENT_YAML: &str =
+    "agents:\n  root:\n    model: anthropic/test-model\n    instruction: hello\n";
 
 /// Go's table: the version registrar is per-load capability state, and an
 /// external agent's load inherits it (`inheritOptions`, teamloader.go:1372).
@@ -184,11 +185,7 @@ async fn config_versions_and_external_inheritance() {
     let cases: Vec<(&str, Vec<Option<VersionRegistrar>>, bool)> = vec![
         ("default", vec![], false),
         ("nil", vec![None], false),
-        (
-            "legacy",
-            vec![Some(ruagent_config::legacy::register)],
-            true,
-        ),
+        ("legacy", vec![Some(ruagent_config::legacy::register)], true),
         (
             "reset",
             vec![Some(ruagent_config::legacy::register), None],
@@ -254,7 +251,10 @@ async fn config_versions_and_external_inheritance() {
                 if external {
                     assert_eq!(
                         got_refs,
-                        vec!["example/child".to_string(), "example/grandchild".to_string()],
+                        vec![
+                            "example/child".to_string(),
+                            "example/grandchild".to_string()
+                        ],
                         "{where_}"
                     );
                     assert!(team.agent("child").is_ok(), "{where_}");
@@ -370,15 +370,18 @@ async fn routed_import_is_rejected() {
     .err()
     .expect("a routed import must be rejected");
     let chain = format!("{err:#}");
-    assert!(chain.contains("routed agents cannot be imported"), "{chain}");
+    assert!(
+        chain.contains("routed agents cannot be imported"),
+        "{chain}"
+    );
 }
 
 // ---- Go TestStreamIdleTimeoutImportedAgentAndWorkspace (stream_idle_timeout_test.go:14)
 
 /// The imported agent keeps the `runtime` section of its own config — the
-/// parent's `stream_idle_timeout` must not leak into the import. The Go
-/// test's `ForWorkingDir` assertions are runtime-workspace territory (see
-/// the module doc).
+/// parent's `stream_idle_timeout` must not leak into the import. Both
+/// `ForWorkingDir` halves ported 2026-12-27 (qw-a1 workspace slice): the
+/// workspace copies keep each agent's own timeout.
 #[tokio::test]
 async fn imported_agent_keeps_its_own_stream_idle_timeout() {
     let parent = "runtime:
@@ -420,6 +423,25 @@ agents:
         Some(22_000_000_000),
         "the import keeps its own runtime section"
     );
+    // Go: each agent rebinds into a fresh temp dir and keeps its timeout.
+    for (a, want, who) in [
+        (root.clone(), 9_000_000_000_i64, "root"),
+        (imported.clone(), 22_000_000_000, "child"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = a
+            .for_working_dir(
+                &Context::background(),
+                dir.path().to_string_lossy().to_string(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{who}: workspace rebind: {e}"));
+        assert_eq!(
+            workspace.stream_idle_timeout().map(|s| s.0.nanos()),
+            Some(want),
+            "{who}: the workspace copy keeps its own runtime section"
+        );
+    }
 }
 
 // ---- edge cases -------------------------------------------------------------

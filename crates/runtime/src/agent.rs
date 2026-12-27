@@ -65,10 +65,15 @@ pub struct Agent {
     compaction_threshold_tokens: i64,
     session_compaction_off: bool,
     model_overrides: RwLock<Option<OverrideModels>>,
-    sub_agents: Vec<Arc<Agent>>,
-    handoffs: Vec<Arc<Agent>>,
-    force_handoff: Option<Arc<Agent>>,
-    routing: Routing,
+    // Go holds these as plain fields mutated through pointers, which makes
+    // graph cycles free. Rust agents are immutable behind `Arc`, so the
+    // links live behind locks: `Team::for_working_dir` replaces them in
+    // place (see `Agent::relink_workspace_graph`) without uniqueness or
+    // clone-rebuild games that cycles would defeat.
+    sub_agents: RwLock<Vec<Arc<Agent>>>,
+    handoffs: RwLock<Vec<Arc<Agent>>>,
+    force_handoff: RwLock<Option<Arc<Agent>>>,
+    routing: RwLock<Routing>,
     parents: RwLock<Vec<Weak<Agent>>>,
     add_date: bool,
     add_environment_info: bool,
@@ -236,23 +241,28 @@ impl Agent {
     pub fn cache(&self) -> Option<&Cache> {
         self.cache.as_deref()
     }
-    pub fn sub_agents(&self) -> &[Arc<Agent>] {
-        &self.sub_agents
+    /// Go `SubAgents` (agent.go:186): Go hands out the slice (shared
+    /// backing); the Rust getter clones the `Arc` handles — cheap, and the
+    /// rebind replaces the whole vector behind the lock.
+    pub fn sub_agents(&self) -> Vec<Arc<Agent>> {
+        self.sub_agents.read().unwrap().clone()
     }
     pub fn has_sub_agents(&self) -> bool {
-        !self.sub_agents.is_empty()
+        !self.sub_agents.read().unwrap().is_empty()
     }
-    pub fn handoffs(&self) -> &[Arc<Agent>] {
-        &self.handoffs
+    /// Go `Handoffs` (agent.go:191): clone semantics as [`Agent::sub_agents`].
+    pub fn handoffs(&self) -> Vec<Arc<Agent>> {
+        self.handoffs.read().unwrap().clone()
     }
-    /// Go `ForceHandoff` (agent.go:199).
+    /// Go `ForceHandoff` (agent.go:198).
     pub fn force_handoff(&self) -> Option<Arc<Agent>> {
-        self.force_handoff.clone()
+        self.force_handoff.read().unwrap().clone()
     }
-    /// Go `Routing` (agent.go:204). Go returns a detached copy; the Rust
-    /// getter borrows — callers that need ownership clone.
-    pub fn routing(&self) -> &Routing {
-        &self.routing
+    /// Go `Routing` (agent.go:203): Go returns the struct by value (the
+    /// `AllowedAgents` slice header shared); the Rust getter clones the
+    /// vector so callers can never write through to the stored routing.
+    pub fn routing(&self) -> Routing {
+        self.routing.read().unwrap().clone()
     }
     pub fn parents(&self) -> Vec<Arc<Agent>> {
         self.parents
@@ -460,10 +470,10 @@ impl AgentBuilder {
                 compaction_threshold_tokens: 0,
                 session_compaction_off: false,
                 model_overrides: RwLock::new(None),
-                sub_agents: Vec::new(),
-                handoffs: Vec::new(),
-                force_handoff: None,
-                routing: Routing::default(),
+                sub_agents: RwLock::new(Vec::new()),
+                handoffs: RwLock::new(Vec::new()),
+                force_handoff: RwLock::new(None),
+                routing: RwLock::new(Routing::default()),
                 parents: RwLock::new(Vec::new()),
                 add_date: false,
                 add_environment_info: false,
@@ -572,22 +582,22 @@ impl AgentBuilder {
         self.a.working_dir_factory = Some(factory);
         self
     }
-    pub fn with_sub_agents(mut self, subs: impl IntoIterator<Item = Arc<Agent>>) -> Self {
-        self.a.sub_agents.extend(subs);
+    pub fn with_sub_agents(self, subs: impl IntoIterator<Item = Arc<Agent>>) -> Self {
+        self.a.sub_agents.write().unwrap().extend(subs);
         self
     }
-    pub fn with_handoffs(mut self, h: impl IntoIterator<Item = Arc<Agent>>) -> Self {
-        self.a.handoffs.extend(h);
+    pub fn with_handoffs(self, h: impl IntoIterator<Item = Arc<Agent>>) -> Self {
+        self.a.handoffs.write().unwrap().extend(h);
         self
     }
-    pub fn with_force_handoff(mut self, target: Arc<Agent>) -> Self {
-        self.a.force_handoff = Some(target);
+    pub fn with_force_handoff(self, target: Arc<Agent>) -> Self {
+        *self.a.force_handoff.write().unwrap() = Some(target);
         self
     }
     /// Go `WithRouting` (opts.go:200) clones `AllowedAgents` defensively;
     /// the Rust by-value move already severs the caller's handle.
-    pub fn with_routing(mut self, routing: Routing) -> Self {
-        self.a.routing = routing;
+    pub fn with_routing(self, routing: Routing) -> Self {
+        *self.a.routing.write().unwrap() = routing;
         self
     }
     pub fn with_add_date(mut self, v: bool) -> Self {
@@ -677,7 +687,15 @@ impl AgentBuilder {
 
     pub fn build(self) -> Arc<Agent> {
         let me = Arc::new(self.a);
-        for child in me.sub_agents.iter().chain(me.handoffs.iter()) {
+        let children: Vec<Arc<Agent>> = me
+            .sub_agents
+            .read()
+            .unwrap()
+            .iter()
+            .chain(me.handoffs.read().unwrap().iter())
+            .cloned()
+            .collect();
+        for child in children {
             child.parents.write().unwrap().push(Arc::downgrade(&me));
         }
         me

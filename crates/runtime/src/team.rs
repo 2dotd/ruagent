@@ -1,5 +1,6 @@
 //! Port of docker-agent `pkg/team/team.go` (evaluators deferred —
-//! `pkg/evaluator` not ported; `Dispose` lives in `team/workspace.rs`).
+//! `pkg/evaluator` not ported; `Dispose`/`ForWorkingDir`/`StopToolSets`
+//! live in `team/workspace.rs`).
 
 mod workspace;
 
@@ -8,6 +9,7 @@ use std::sync::Arc;
 
 use ruagent_config::latest::{AgentConfig, SafetyMode};
 use ruagent_core::{Context, Error, Result};
+use ruagent_tools::errors::join;
 use ruagent_tools::permissions::Checker;
 
 use crate::agent::Agent;
@@ -26,6 +28,10 @@ pub struct AgentInfo {
 #[derive(Debug, Default, Clone)]
 pub struct Team {
     agents: Vec<Arc<Agent>>,
+    /// Go `linkedAgents` (team.go:23): agents reachable from members but not
+    /// listed as members themselves (imported agents linking into the team).
+    /// Only `ForWorkingDir` populates it.
+    linked_agents: Vec<Arc<Agent>>,
     /// Go `permissions *permissions.Checker` (team.go:21): nil when unset.
     permissions: Option<Checker>,
     /// Go `agentConfigs map[string]latest.AgentConfig` (team.go:34): nil map
@@ -40,6 +46,7 @@ impl Team {
     pub fn new(agents: Vec<Arc<Agent>>) -> Self {
         Self {
             agents,
+            linked_agents: Vec::new(),
             permissions: None,
             agent_configs: HashMap::new(),
             runtime_safety: SafetyMode::default(),
@@ -117,25 +124,24 @@ impl Team {
         self.agents.len()
     }
 
-    /// Go `Team.StopToolSets` (team.go:163): stop every agent's toolsets;
-    /// one agent failing to stop (e.g. a wedged toolset) must not leave
-    /// later agents' toolsets running, so keep stopping and aggregate.
-    ///
-    /// Deviation: Go also stops `linkedAgents`; ruagent's Team has no
-    /// linked-agent concept (staged port), so only `agents` are walked.
+    /// Go `Team.StopToolSets` (team.go:163): stop the toolsets of every
+    /// agent — members and linked agents. One agent failing to stop
+    /// (e.g. a wedged toolset) must not leave later agents' toolsets
+    /// running, so keep stopping and aggregate; all failures are joined.
     pub async fn stop_tool_sets(&self, ctx: &Context) -> Result<()> {
-        let mut errs: Vec<Error> = Vec::new();
-        for agent in &self.agents {
-            if let Err(e) = agent.stop_tool_sets(ctx).await {
-                errs.push(
-                    anyhow::anyhow!("failed to stop tool sets of agent {}: {e}", agent.name())
-                        .into(),
-                );
+        let mut errs = Vec::new();
+        for a in self.agents.iter().chain(self.linked_agents.iter()) {
+            if let Err(e) = a.stop_tool_sets(ctx).await {
+                errs.push(Error::Other(anyhow::anyhow!(
+                    "failed to stop tool sets of agent {}: {e}",
+                    a.name()
+                )));
             }
         }
-        ruagent_tools::errors::join(errs)
-            .map(|joined| Error::Other(anyhow::Error::new(joined)))
-            .map_or(Ok(()), Err)
+        match join(errs) {
+            Some(joined) => Err(Error::Other(anyhow::anyhow!(joined))),
+            None => Ok(()),
+        }
     }
 
     /// Go `WithPermissions` (team.go:45): installs the team permission
@@ -210,11 +216,13 @@ mod tests {
             err.contains("agent not found: zzz (available agents: a, b)"),
             "{err}"
         );
-        assert!(Team::default()
-            .agent("x")
-            .unwrap_err()
-            .to_string()
-            .contains("no agents loaded"));
+        assert!(
+            Team::default()
+                .agent("x")
+                .unwrap_err()
+                .to_string()
+                .contains("no agents loaded")
+        );
     }
 
     #[test]
@@ -287,5 +295,115 @@ mod tests {
         let mut t = t;
         t.set_permissions(None);
         assert!(t.permissions().is_none());
+    }
+
+    use std::any::{Any, TypeId};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use ruagent_core::tools::{Tool, ToolSet};
+    use ruagent_tools::capabilities::Startable;
+
+    /// Go `stopRecordingToolSet` (team_test.go:21): a Startable toolset whose
+    /// Stop records calls and returns `stop_err`. Shared with the
+    /// `team::workspace` tests via `pub(crate)`.
+    pub(crate) struct StopRecording {
+        pub(crate) stop_err: Option<String>,
+        pub(crate) stops: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ToolSet for StopRecording {
+        async fn tools(&self, _ctx: &Context) -> Result<Vec<Tool>> {
+            Ok(Vec::new())
+        }
+        fn provide(self: Arc<Self>, cap: TypeId) -> Option<Box<dyn Any + Send + Sync>> {
+            ruagent_tools::provide_caps!(self, cap, dyn Startable)
+        }
+    }
+
+    #[async_trait]
+    impl Startable for StopRecording {
+        async fn start(&self, _ctx: &Context) -> Result<()> {
+            Ok(())
+        }
+        async fn stop(&self, _ctx: &Context) -> Result<()> {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            match &self.stop_err {
+                Some(m) => Err(Error::Other(anyhow::anyhow!(m.clone()))),
+                None => Ok(()),
+            }
+        }
+    }
+
+    /// Go `TestStopToolSetsContinuesAcrossAgents` (team_test.go:39): an agent
+    /// whose toolsets fail to stop must not abandon stopping the later
+    /// agents' toolsets, and every failure surfaces in the joined error
+    /// together with the owning agent's name. Go's `ErrorIs` on the two
+    /// causes flattens into the joined message here.
+    #[tokio::test]
+    async fn stop_tool_sets_continues_across_agents() {
+        use ruagent_tools::startable::{StartableOpts, StartableToolSet};
+
+        let ctx = Context::background();
+        let mk = |stop_err: Option<&'static str>| {
+            Arc::new(StopRecording {
+                stop_err: stop_err.map(String::from),
+                stops: AtomicUsize::new(0),
+            })
+        };
+        let ts_first = mk(Some("first boom"));
+        let ts_second = mk(Some("second boom"));
+        let ts_healthy = mk(None);
+
+        // Go's WithToolSets wraps every toolset in NewStartable; the Rust
+        // plain storage does not (Agent::stop_tool_sets only stops toolsets
+        // with a Startable owner), so the fixture installs the owners itself.
+        let own = |ts: Arc<StopRecording>| {
+            StartableToolSet::new(ts as Arc<dyn ToolSet>, StartableOpts::default())
+        };
+        let owners: Vec<_> = [
+            own(ts_first.clone()),
+            own(ts_second.clone()),
+            own(ts_healthy.clone()),
+        ]
+        .into_iter()
+        .map(|o| o.clone() as Arc<dyn ToolSet>)
+        .collect();
+        let names = ["first", "second", "third"];
+        let agents: Vec<Arc<Agent>> = names
+            .iter()
+            .zip(owners)
+            .map(|(name, ts)| Agent::builder(*name, "").with_tool_sets([ts]).build())
+            .collect();
+        let tm = Team::new(agents);
+
+        // Start every toolset so StopToolSets has something to stop.
+        for name in names {
+            let a = tm.agent(name).unwrap();
+            for ts in a.disposable_tool_sets() {
+                let owner = ruagent_core::tools::as_cap::<StartableToolSet>(&ts)
+                    .expect("fixture toolset is startable");
+                owner.start(&ctx).await.unwrap();
+            }
+        }
+
+        let err = tm.stop_tool_sets(&ctx).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("first boom"), "{msg}");
+        assert!(msg.contains("second boom"), "{msg}");
+        assert!(msg.contains("agent first"), "{msg}");
+        assert!(msg.contains("agent second"), "{msg}");
+        assert_eq!(ts_first.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ts_second.stops.load(Ordering::SeqCst),
+            1,
+            "an earlier failing agent must not abandon the next agent's toolsets"
+        );
+        assert_eq!(
+            ts_healthy.stops.load(Ordering::SeqCst),
+            1,
+            "a failing earlier agent must not abandon stopping later agents' toolsets"
+        );
     }
 }

@@ -2,7 +2,7 @@ use super::*;
 use ruagent_config::legacy;
 use ruagent_configload::config::new_bytes_source;
 use ruagent_configload::config::new_file_source;
-use ruagent_configload::config::sources::{resolve, Alias, AliasStore, ResolveOptions};
+use ruagent_configload::config::sources::{Alias, AliasStore, ResolveOptions, resolve};
 use ruagent_model::provider::providers::new_default_registry;
 use ruagent_platform::environment::MapEnvProvider;
 
@@ -49,7 +49,10 @@ async fn loads_team_with_sub_agents_in_file_order() {
     assert_eq!(root.sub_agents().len(), 1);
     assert_eq!(root.sub_agents()[0].name(), "helper");
     assert!(root.model().is_some());
-    assert_eq!(res.agent_default_models.get("root").map(String::as_str), Some("m"));
+    assert_eq!(
+        res.agent_default_models.get("root").map(String::as_str),
+        Some("m")
+    );
     assert!(res.providers.contains_key("gw"));
 }
 
@@ -108,7 +111,10 @@ async fn unknown_model_reports_failed_to_get_models() {
 fn merge_prompt_files_keeps_first_occurrence_order() {
     let agent = vec!["a.md".to_string(), "b.md".to_string()];
     let cli = vec!["b.md".to_string(), "c.md".to_string()];
-    assert_eq!(merge_prompt_files(&agent, &cli), vec!["a.md", "b.md", "c.md"]);
+    assert_eq!(
+        merge_prompt_files(&agent, &cli),
+        vec!["a.md", "b.md", "c.md"]
+    );
 }
 
 #[test]
@@ -195,16 +201,24 @@ async fn load_basic(overrides: &[&str]) -> anyhow::Result<LoadResult> {
 async fn override_model_bare_spec_applies_to_every_agent() {
     let res = load_basic(&["anthropic/claude-4-6"]).await.expect("loads");
     let root = res.team.unwrap().agent("root").unwrap();
-    assert_eq!(root.model().unwrap().id().to_string(), "anthropic/claude-4-6");
+    assert_eq!(
+        root.model().unwrap().id().to_string(),
+        "anthropic/claude-4-6"
+    );
 }
 
 /// Go `TestOverrideModel` subtest "root=anthropic/claude-4-6" (:218): an
 /// `agent=`-prefixed spec targets that agent.
 #[tokio::test]
 async fn override_model_agent_prefixed_spec() {
-    let res = load_basic(&["root=anthropic/claude-4-6"]).await.expect("loads");
+    let res = load_basic(&["root=anthropic/claude-4-6"])
+        .await
+        .expect("loads");
     let root = res.team.unwrap().agent("root").unwrap();
-    assert_eq!(root.model().unwrap().id().to_string(), "anthropic/claude-4-6");
+    assert_eq!(
+        root.model().unwrap().id().to_string(),
+        "anthropic/claude-4-6"
+    );
 }
 
 /// Go `TestOverrideModel` subtest "missing=anthropic/claude-4-6" (:222): an
@@ -245,7 +259,13 @@ async fn session_compaction_enabled_by_default() {
     )
     .await
     .expect("loads");
-    assert!(res.team.unwrap().agent("root").unwrap().session_compaction());
+    assert!(
+        res.team
+            .unwrap()
+            .agent("root")
+            .unwrap()
+            .session_compaction()
+    );
 }
 
 /// Go `TestSessionCompactionKnob` "explicitly disabled" (:862).
@@ -263,7 +283,13 @@ async fn session_compaction_explicitly_disabled() {
     )
     .await
     .expect("loads");
-    assert!(!res.team.unwrap().agent("root").unwrap().session_compaction());
+    assert!(
+        !res.team
+            .unwrap()
+            .agent("root")
+            .unwrap()
+            .session_compaction()
+    );
 }
 
 /// Go `TestSessionCompactionKnob` "explicitly enabled" (:878).
@@ -281,7 +307,13 @@ async fn session_compaction_explicitly_enabled() {
     )
     .await
     .expect("loads");
-    assert!(res.team.unwrap().agent("root").unwrap().session_compaction());
+    assert!(
+        res.team
+            .unwrap()
+            .agent("root")
+            .unwrap()
+            .session_compaction()
+    );
 }
 
 /// Go `TestLoadWithConfig_CachePathTraversal` (teamloader_test.go:1241): a
@@ -368,12 +400,12 @@ use async_trait::async_trait;
 use ruagent_config::latest::{
     HookDefinition, HookMatcherConfig, HooksConfig, ProviderConfig, StructuredOutput,
 };
-use ruagent_configload::config::{EncryptedConfigSource, Source};
 use ruagent_configload::Result as ConfigloadResult;
+use ruagent_configload::config::{EncryptedConfigSource, Source};
 use ruagent_core::tools::ToolSet;
 use ruagent_tools::capabilities::get_instructions;
 
-use crate::registry::{new_toolset_registry, ToolsetCreator};
+use crate::registry::{ToolsetCreator, new_toolset_registry};
 use crate::testutil::{InstructableToolSet, MockToolSet};
 
 /// Go `require.ErrorContains` over the whole anyhow chain: load errors are
@@ -748,10 +780,7 @@ fn fetch_creator() -> ToolsetCreator {
 /// Go `TestToolsetInstructions` (:922, testdata/tool-instruction.yaml).
 #[tokio::test]
 async fn toolset_instructions_reach_the_toolset() {
-    let registry = new_toolset_registry(HashMap::from([(
-        "fetch".to_string(),
-        fetch_creator(),
-    )]));
+    let registry = new_toolset_registry(HashMap::from([("fetch".to_string(), fetch_creator())]));
     let source = new_bytes_source(
         "tool-instruction.yaml",
         "version: \"2\"
@@ -792,10 +821,7 @@ agents:
 /// test sets ENVIRONMENT explicitly and keeps the dual-surface assertion.
 #[tokio::test]
 async fn instruction_expansion_in_agent_and_toolset() {
-    let registry = new_toolset_registry(HashMap::from([(
-        "fetch".to_string(),
-        fetch_creator(),
-    )]));
+    let registry = new_toolset_registry(HashMap::from([("fetch".to_string(), fetch_creator())]));
     let source = new_bytes_source(
         "instruction-expansion.yaml",
         "agents:
@@ -851,7 +877,9 @@ async fn prompt_files_without_cli_override_are_empty() {
 
 #[tokio::test]
 async fn prompt_files_single_cli_file() {
-    let res = load_basic_with_prompt_files(&["AGENTS.md"]).await.expect("loads");
+    let res = load_basic_with_prompt_files(&["AGENTS.md"])
+        .await
+        .expect("loads");
     let root = res.team.unwrap().agent("root").unwrap();
     assert_eq!(root.add_prompt_files(), &["AGENTS.md".to_string()]);
 }
@@ -1068,8 +1096,14 @@ agents:
     .err()
     .expect("rejects invalid safety");
     let msg = err.to_string();
-    assert!(msg.contains("runtime.safety: invalid safety mode \"yolo\""), "{msg}");
-    assert!(msg.contains("strict, balanced, restricted, autonomous"), "{msg}");
+    assert!(
+        msg.contains("runtime.safety: invalid safety mode \"yolo\""),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("strict, balanced, restricted, autonomous"),
+        "{msg}"
+    );
 }
 
 /// Go `TestLoadRejectsInvalidSafety` "agent scope" (:1624).
@@ -1093,7 +1127,10 @@ async fn rejects_invalid_safety_agent_scope() {
         msg.contains("agents.root.safety: invalid safety mode \"safe-auto\""),
         "{msg}"
     );
-    assert!(msg.contains("strict, balanced, restricted, autonomous"), "{msg}");
+    assert!(
+        msg.contains("strict, balanced, restricted, autonomous"),
+        "{msg}"
+    );
 }
 
 /// Go's user-level `myprovider` (teamloader_test.go:1672): a corp provider
@@ -1109,8 +1146,10 @@ fn global_provider() -> ProviderConfig {
 
 fn rc_with_global_provider(envs: &[(&str, &str)]) -> RuntimeConfig {
     let mut rc = run_config_with_env(envs);
-    rc.config.providers =
-        Some(BTreeMap::from([("myprovider".to_string(), global_provider())]));
+    rc.config.providers = Some(BTreeMap::from([(
+        "myprovider".to_string(),
+        global_provider(),
+    )]));
     rc
 }
 
@@ -1134,7 +1173,10 @@ async fn global_providers_resolve_inline_model_reference() {
         root.model().expect("model").id().to_string(),
         "myprovider/corp-model"
     );
-    let pc = res.providers.get("myprovider").expect("global provider kept");
+    let pc = res
+        .providers
+        .get("myprovider")
+        .expect("global provider kept");
     assert_eq!(pc.base_url, "https://llm.corp.example.com/v1");
 }
 
@@ -1318,8 +1360,7 @@ async fn working_dir_does_not_leak() {
     let session = tempfile::tempdir().unwrap();
     let caller_dir = caller.path().to_string_lossy().to_string();
     let mut rc = RuntimeConfig::default();
-    rc.env_provider_override =
-        Some(Arc::new(MapEnvProvider::new([("OPENAI_API_KEY", "dummy")])));
+    rc.env_provider_override = Some(Arc::new(MapEnvProvider::new([("OPENAI_API_KEY", "dummy")])));
     rc.config.working_dir = caller_dir.clone();
     let data = "agents:
   root:
@@ -1370,8 +1411,7 @@ async fn working_dir_is_concurrency_safe() {
     let caller = tempfile::tempdir().unwrap();
     let caller_dir = caller.path().to_string_lossy().to_string();
     let mut rc = RuntimeConfig::default();
-    rc.env_provider_override =
-        Some(Arc::new(MapEnvProvider::new([("OPENAI_API_KEY", "dummy")])));
+    rc.env_provider_override = Some(Arc::new(MapEnvProvider::new([("OPENAI_API_KEY", "dummy")])));
     rc.config.working_dir = caller_dir.clone();
 
     let seen: Arc<Mutex<HashMap<String, String>>> = Arc::default();
@@ -1391,12 +1431,10 @@ async fn working_dir_is_concurrency_safe() {
             .boxed()
         }
     });
-    let registry =
-        new_toolset_registry(HashMap::from([("recorder".to_string(), creator)]));
+    let registry = new_toolset_registry(HashMap::from([("recorder".to_string(), creator)]));
 
     const LOADS: usize = 8;
-    let dirs: Vec<tempfile::TempDir> =
-        (0..LOADS).map(|_| tempfile::tempdir().unwrap()).collect();
+    let dirs: Vec<tempfile::TempDir> = (0..LOADS).map(|_| tempfile::tempdir().unwrap()).collect();
     let data = "agents:
   root:
     model: openai/gpt-4o
@@ -1438,8 +1476,7 @@ async fn working_dir_is_concurrency_safe() {
 #[tokio::test]
 async fn shared_runtime_config_is_concurrency_safe() {
     let mut rc = RuntimeConfig::default();
-    rc.env_provider_override =
-        Some(Arc::new(MapEnvProvider::new([("OPENAI_API_KEY", "dummy")])));
+    rc.env_provider_override = Some(Arc::new(MapEnvProvider::new([("OPENAI_API_KEY", "dummy")])));
     let data = "agents:
   root:
     model: openai/gpt-4o
@@ -1562,7 +1599,7 @@ use ruagent_core::tools::Tool;
 use ruagent_model::provider::contracts::{self, ModelProvider};
 use ruagent_model::provider::factory::Factory;
 use ruagent_platform::environment::NoEnvProvider;
-use ruagent_platform::modelsdev::{new_id, Limit, Model as CatalogModel, Store};
+use ruagent_platform::modelsdev::{Limit, Model as CatalogModel, Store, new_id};
 
 /// Stands in for a real provider client: construction succeeds, serving
 /// fails. Never invoked by the ports below.
@@ -1627,8 +1664,7 @@ fn capture_factory(captured: Captured) -> Factory {
 /// proves validation passed and construction was attempted.
 fn failing_factory(message: &'static str) -> Factory {
     Arc::new(move |_ctx, _cfg, _env, _opts| {
-        async move { Err(ruagent_core::Error::Provider(message.into())) }
-            .boxed()
+        async move { Err(ruagent_core::Error::Provider(message.into())) }.boxed()
     })
 }
 
@@ -1787,8 +1823,7 @@ agents:
 
     // Go: the stored (not built) configs keep their own policy.
     assert_eq!(
-        res.models["openai/replacement"].parallel_tool_calls,
-        None,
+        res.models["openai/replacement"].parallel_tool_calls, None,
         "inline replacement carries no policy of its own"
     );
     assert_eq!(res.models["named_nil"].parallel_tool_calls, None);
@@ -1915,8 +1950,7 @@ async fn validates_effective_context_windows() {
             failing_factory("provider construction reached"),
         )]));
         let mut rc = run_config_with_env(&[("OPENAI_API_KEY", "test")]);
-        rc.config.providers =
-            Some(BTreeMap::from([("local".to_string(), case.provider)]));
+        rc.config.providers = Some(BTreeMap::from([("local".to_string(), case.provider)]));
         rc.models_dev_store_override = Some(Arc::new(Store::new()));
         let opts = LoadOptions::new()
             .with_provider_registry(Some(registry))
@@ -1927,11 +1961,7 @@ async fn validates_effective_context_windows() {
             .err()
             .unwrap_or_else(|| panic!("{}: expected an error", case.name));
         match case.want_err {
-            Some(needle) => assert!(
-                chain_contains(&err, needle),
-                "{}: {err:?}",
-                case.name
-            ),
+            Some(needle) => assert!(chain_contains(&err, needle), "{}: {err:?}", case.name),
             None => assert!(
                 chain_contains(&err, "provider construction reached"),
                 "{}: {err:?}",
@@ -2149,10 +2179,7 @@ async fn auxiliary_models_unused_references_not_traversed() {
     for kind in ["fallback", "title", "compaction"] {
         let calls: Arc<Mutex<usize>> = Arc::default();
         let registry = Registry::new(HashMap::from([
-            (
-                "openai".to_string(),
-                counting_factory(Arc::clone(&calls)),
-            ),
+            ("openai".to_string(), counting_factory(Arc::clone(&calls))),
             ("dmr".to_string(), counting_factory(Arc::clone(&calls))),
         ]));
 
@@ -2211,56 +2238,43 @@ async fn auxiliary_models_unused_references_not_traversed() {
             ("MODEL", "gpt-4o"),
             ("OPENAI_API_KEY", "test"),
         ])));
-        rc.models_dev_store_override = Some(Arc::new(
-            Store::new().with_model(
-                new_id("openai", "gpt-4o"),
-                CatalogModel {
-                    limit: Limit {
-                        context: 128000,
-                        ..Default::default()
-                    },
+        rc.models_dev_store_override = Some(Arc::new(Store::new().with_model(
+            new_id("openai", "gpt-4o"),
+            CatalogModel {
+                limit: Limit {
+                    context: 128000,
                     ..Default::default()
                 },
-            ),
-        ));
+                ..Default::default()
+            },
+        )));
 
         let built = match kind {
-            "fallback" => {
-                get_fallback_models_for_agent(
-                    &Context::background(),
-                    &cfg,
-                    &agent,
-                    &rc,
-                    &registry,
-                    &[],
-                )
-                .await
-                .map(|models| models.len())
-            }
+            "fallback" => get_fallback_models_for_agent(
+                &Context::background(),
+                &cfg,
+                &agent,
+                &rc,
+                &registry,
+                &[],
+            )
+            .await
+            .map(|models| models.len()),
             "title" => {
-                get_title_model_for_agent(
-                    &Context::background(),
-                    &cfg,
-                    &agent,
-                    &rc,
-                    &registry,
-                    &[],
-                )
-                .await
-                .map(|model| usize::from(model.is_some()))
+                get_title_model_for_agent(&Context::background(), &cfg, &agent, &rc, &registry, &[])
+                    .await
+                    .map(|model| usize::from(model.is_some()))
             }
-            _ => {
-                get_compaction_model_for_agent(
-                    &Context::background(),
-                    &cfg,
-                    &agent,
-                    &rc,
-                    &registry,
-                    &[],
-                )
-                .await
-                .map(|model| usize::from(model.is_some()))
-            }
+            _ => get_compaction_model_for_agent(
+                &Context::background(),
+                &cfg,
+                &agent,
+                &rc,
+                &registry,
+                &[],
+            )
+            .await
+            .map(|model| usize::from(model.is_some())),
         };
         assert_eq!(built.expect(kind), 1, "{kind}");
         assert_eq!(
@@ -2284,10 +2298,7 @@ async fn applies_user_config_anthropic_speed() {
     fn speed_provider(speed: &str) -> ProviderConfig {
         ProviderConfig {
             provider: "anthropic".into(),
-            provider_opts: BTreeMap::from([(
-                "speed".to_string(),
-                serde_json::json!(speed),
-            )]),
+            provider_opts: BTreeMap::from([("speed".to_string(), serde_json::json!(speed))]),
             ..Default::default()
         }
     }
@@ -2309,10 +2320,7 @@ async fn applies_user_config_anthropic_speed() {
         Case {
             name: "custom provider selected with --model",
             agent: auto_agent,
-            providers: BTreeMap::from([(
-                "fast-claude".to_string(),
-                speed_provider("fast"),
-            )]),
+            providers: BTreeMap::from([("fast-claude".to_string(), speed_provider("fast"))]),
             default_model: None,
             overrides: vec!["fast-claude/claude-opus-5-5".to_string()],
             want: "fast",
@@ -2348,10 +2356,7 @@ async fn applies_user_config_anthropic_speed() {
             default_model: Some(ModelConfig {
                 provider: "anthropic".into(),
                 model: "claude-opus-5-5".into(),
-                provider_opts: BTreeMap::from([(
-                    "speed".to_string(),
-                    serde_json::json!("fast"),
-                )]),
+                provider_opts: BTreeMap::from([("speed".to_string(), serde_json::json!("fast"))]),
                 ..Default::default()
             }),
             overrides: vec![],
@@ -2407,8 +2412,7 @@ async fn rejects_invalid_user_config_anthropic_speed() {
         rc: RuntimeConfig,
         overrides: Vec<String>,
     ) {
-        let mut opts =
-            LoadOptions::new().with_provider_registry(Some(new_default_registry()));
+        let mut opts = LoadOptions::new().with_provider_registry(Some(new_default_registry()));
         if !overrides.is_empty() {
             opts = opts.with_model_overrides(overrides);
         }
@@ -2442,10 +2446,7 @@ async fn rejects_invalid_user_config_anthropic_speed() {
         "built-in provider name",
         "agents:\n  root:\n    model: anthropic/claude-opus-5-5\n    instruction: test\n",
         rc_with(
-            Some(BTreeMap::from([(
-                "anthropic".to_string(),
-                invalid_turbo(),
-            )])),
+            Some(BTreeMap::from([("anthropic".to_string(), invalid_turbo())])),
             None,
         ),
         vec![],
@@ -2476,10 +2477,7 @@ async fn rejects_invalid_user_config_anthropic_speed() {
             Some(ModelConfig {
                 provider: "anthropic".into(),
                 model: "claude-opus-5-5".into(),
-                provider_opts: BTreeMap::from([(
-                    "speed".to_string(),
-                    serde_json::json!("turbo"),
-                )]),
+                provider_opts: BTreeMap::from([("speed".to_string(), serde_json::json!("turbo"))]),
                 ..Default::default()
             }),
         ),
@@ -2508,25 +2506,27 @@ async fn config_versions_matrix() {
         ("reset", false),
         ("enable", true),
     ] {
-        let mut opts =
-            LoadOptions::new().with_provider_registry(Some(new_default_registry()));
+        let mut opts = LoadOptions::new().with_provider_registry(Some(new_default_registry()));
         match name {
             "default" => {}
             "nil" => opts = opts.with_config_versions(None),
             "legacy" => opts = opts.with_config_versions(Some(legacy::register)),
-            "reset" => opts =
-                opts.with_config_versions(Some(legacy::register)).with_config_versions(None),
-            "enable" => opts =
-                opts.with_config_versions(None).with_config_versions(Some(legacy::register)),
+            "reset" => {
+                opts = opts
+                    .with_config_versions(Some(legacy::register))
+                    .with_config_versions(None)
+            }
+            "enable" => {
+                opts = opts
+                    .with_config_versions(None)
+                    .with_config_versions(Some(legacy::register))
+            }
             _ => unreachable!(),
         }
-        let mut rc = run_config_with_env(&[
-            ("ANTHROPIC_API_KEY", "dummy"),
-            ("OPENAI_API_KEY", "dummy"),
-        ]);
+        let mut rc =
+            run_config_with_env(&[("ANTHROPIC_API_KEY", "dummy"), ("OPENAI_API_KEY", "dummy")]);
         rc.models_dev_store_override = Some(Arc::new(Store::new()));
-        let source =
-            new_bytes_source("root.yaml", format!("version: '2'\n{AGENT}").as_str());
+        let source = new_bytes_source("root.yaml", format!("version: '2'\n{AGENT}").as_str());
         match want_legacy {
             true => {
                 let res = load_with_config(&Context::background(), &source, &rc, opts)
@@ -2548,4 +2548,750 @@ async fn config_versions_matrix() {
     }
 }
 
+// ===========================================================================
+// 1:1 ports of the docker-agent `pkg/teamloader` workspace tests
+// (workspace_test.go, workspace_graph_test.go, workspace_disposal_test.go,
+// workspace_recovery_test.go). Deferred halves (docs/port/teamloader.md):
+// skills toolsets (`PreservesToolAndSkillFilters`,
+// `InitialSkillsDefaultToProcessDirectory`, `RejectsForkToolCreationWarnings`,
+// the fork half of the disposal test, the "fork warning" rollback subtest),
+// `RejectsPostLoadToolChanges` (Rust `Agent` is immutable — there is no
+// post-load mutation to invalidate) and the "code mode" recovery subtest
+// (`codemode.Wrap` not ported).
+// ===========================================================================
 
+use std::any::{Any, TypeId};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use ruagent_config::GoDuration;
+use ruagent_core::Result;
+use ruagent_core::tools::{NoopRuntime, ToolAnnotations, ToolCall, ToolCallResult, as_cap};
+use ruagent_tools::builtin::filesystem::FilesystemToolSet;
+use ruagent_tools::capabilities::{Closer, Restartable, StartReporter, Startable};
+use ruagent_tools::graph;
+
+/// Go `filesystem.Creator` (builtin/filesystem/creator.go): the YAML
+/// declaration plus the runtime config's working dir build the set.
+fn filesystem_creator() -> ToolsetCreator {
+    Arc::new(|_ctx, toolset, _parent_dir, run_config, _agent_name| {
+        let toolset = toolset.clone();
+        let working_dir = run_config.working_dir.clone();
+        Box::pin(async move {
+            match FilesystemToolSet::new_from_config(&toolset, &working_dir) {
+                Ok(ts) => Ok(ts as Arc<dyn ToolSet>),
+                Err(e) => Err(Error::Other(anyhow::anyhow!(e))),
+            }
+        })
+    })
+}
+
+/// Go `workspaceResource` (workspace_disposal_test.go:19): a toolset whose
+/// Close counts calls.
+struct ResourceFixture {
+    closes: AtomicUsize,
+}
+
+#[async_trait]
+impl ToolSet for ResourceFixture {
+    async fn tools(&self, _ctx: &Context) -> Result<Vec<Tool>> {
+        Ok(Vec::new())
+    }
+    fn provide(self: Arc<Self>, cap: TypeId) -> Option<Box<dyn Any + Send + Sync>> {
+        ruagent_tools::provide_caps!(self, cap, dyn Closer)
+    }
+}
+
+#[async_trait]
+impl Closer for ResourceFixture {
+    async fn close(&self) -> Result<()> {
+        self.closes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Go `workspaceFilesystem` (workspace_disposal_test.go:36): counts Close
+/// and delegates to the inner filesystem toolset. Opaque to disposal
+/// traversal (no `unwrap_toolset`), mirroring Go's embedded non-Unwrapper
+/// struct — the counter sees exactly the wrapper's own close.
+struct CountingFilesystem {
+    inner: Arc<FilesystemToolSet>,
+    closes: AtomicUsize,
+}
+
+#[async_trait]
+impl ToolSet for CountingFilesystem {
+    async fn tools(&self, ctx: &Context) -> Result<Vec<Tool>> {
+        self.inner.tools(ctx).await
+    }
+    fn provide(self: Arc<Self>, cap: TypeId) -> Option<Box<dyn Any + Send + Sync>> {
+        ruagent_tools::provide_caps!(self, cap, dyn Closer)
+    }
+}
+
+#[async_trait]
+impl Closer for CountingFilesystem {
+    async fn close(&self) -> Result<()> {
+        self.closes.fetch_add(1, Ordering::SeqCst);
+        self.inner.close().await
+    }
+}
+
+/// Go `workspaceRecoveringTool` (workspace_recovery_test.go:12): a
+/// Startable + StartReporter + Restartable toolset counting starts and
+/// restarts; `healthy` is the reported started state.
+#[derive(Default)]
+struct RecoveringToolSet {
+    healthy: AtomicBool,
+    starts: AtomicUsize,
+    restarts: AtomicUsize,
+}
+
+#[async_trait]
+impl ToolSet for RecoveringToolSet {
+    async fn tools(&self, _ctx: &Context) -> Result<Vec<Tool>> {
+        Ok(vec![Tool {
+            name: "recovering".into(),
+            annotations: ToolAnnotations {
+                read_only_hint: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        }])
+    }
+    fn provide(self: Arc<Self>, cap: TypeId) -> Option<Box<dyn Any + Send + Sync>> {
+        ruagent_tools::provide_caps!(self, cap, dyn Startable, dyn StartReporter, dyn Restartable)
+    }
+}
+
+#[async_trait]
+impl Startable for RecoveringToolSet {
+    async fn start(&self, _ctx: &Context) -> Result<()> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        self.healthy.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn stop(&self, _ctx: &Context) -> Result<()> {
+        self.healthy.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl StartReporter for RecoveringToolSet {
+    async fn is_started(&self) -> bool {
+        self.healthy.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Restartable for RecoveringToolSet {
+    async fn restart(&self, _ctx: &Context) -> Result<()> {
+        self.restarts.fetch_add(1, Ordering::SeqCst);
+        self.healthy.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Go `callWorkspaceTool` (workspace_test.go:224): list the agent's tools,
+/// find `name` and call it with the JSON args.
+async fn call_workspace_tool(a: &Agent, name: &str, args_json: &str) -> ToolCallResult {
+    let ctx = Context::background();
+    let listed = a.tools(&ctx).await.expect("tools list");
+    let tool = listed
+        .iter()
+        .find(|t| t.name == name)
+        .unwrap_or_else(|| panic!("missing tool {name}"));
+    let handler = tool.handler.clone().expect("tool has a handler");
+    handler
+        .call(
+            &ctx,
+            &ToolCall::function("1", name, args_json),
+            &NoopRuntime,
+        )
+        .await
+        .expect("call ok")
+}
+
+/// Go `TestWorkspaceLoaderRebindsEveryAgent` (workspace_graph_test.go:12).
+#[tokio::test]
+async fn workspace_loader_rebinds_every_agent() {
+    let yaml = "agents:
+  root:
+    model: openai/gpt-4o
+    instruction: root instruction
+    sub_agents: [worker]
+    hooks:
+      before_agent_run:
+        - type: command
+          command: 'echo {}'
+    routing:
+      allowed_agents: [worker, target]
+      default_agent: worker
+  worker:
+    model: openai/gpt-4o-mini
+    instruction: worker instruction
+    handoffs: [target]
+  target:
+    model: openai/gpt-4o
+    instruction: target instruction
+    force_handoff: final
+  final:
+    model: openai/gpt-4o
+    instruction: final instruction
+";
+    let source = new_bytes_source("graph.yaml", yaml);
+    let rc = run_config_with_env(&[("OPENAI_API_KEY", "dummy")]);
+    let opts = LoadOptions::new().with_provider_registry(Some(new_default_registry()));
+    let res = load_with_config(&Context::background(), &source, &rc, opts)
+        .await
+        .expect("loads");
+    let tm = res.team.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = tm
+        .for_working_dir(
+            &Context::background(),
+            dir.path().to_string_lossy().to_string(),
+        )
+        .await
+        .expect("rebinds");
+    let root = workspace.agent("root").unwrap();
+    let worker = workspace.agent("worker").unwrap();
+    let target = workspace.agent("target").unwrap();
+    let root_subs = root.sub_agents();
+    assert_eq!(root_subs.len(), 1);
+    assert!(Arc::ptr_eq(&worker, &root_subs[0]));
+    let worker_handoffs = worker.handoffs();
+    assert_eq!(worker_handoffs.len(), 1);
+    assert!(Arc::ptr_eq(&target, &worker_handoffs[0]));
+    let final_ = workspace.agent("final").unwrap();
+    assert!(Arc::ptr_eq(&final_, &target.force_handoff().unwrap()));
+    assert_eq!(
+        root.routing().allowed_agents,
+        vec!["worker", "target"],
+        "routing survives the rebind"
+    );
+    for name in workspace.agent_names() {
+        let original = tm.agent(&name).unwrap();
+        let rebuilt = workspace.agent(&name).unwrap();
+        assert!(
+            !Arc::ptr_eq(&original, &rebuilt),
+            "{name}: rebuilt is a new agent"
+        );
+        assert_eq!(original.instruction(), rebuilt.instruction(), "{name}");
+        // Go counts provider builds through a wrapped registry factory; the
+        // ptr-equality on the shared model handles is the stronger check.
+        assert!(
+            Arc::ptr_eq(&original.model().unwrap(), &rebuilt.model().unwrap()),
+            "{name}: workspace copies must not rebuild provider clients"
+        );
+    }
+}
+
+/// Go `TestWorkspaceIsolatesShellFilesystemAndReusesModels`
+/// (workspace_test.go:31). Go counts provider builds through a wrapped
+/// registry factory (`modelBuilds == 1`); the ptr-equality on the shared
+/// model handles below is the stronger, counter-free equivalent.
+#[tokio::test]
+async fn workspace_isolates_shell_filesystem_and_reuses_models() {
+    let original_dir = tempfile::tempdir().unwrap();
+    let workspace_dir = tempfile::tempdir().unwrap();
+    let nested_dir = tempfile::tempdir().unwrap();
+    let yaml = "runtime:
+  stream_idle_timeout: 37s
+agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+    toolsets:
+      - type: shell
+      - type: filesystem
+";
+    let creators = HashMap::from([
+        ("shell".to_string(), crate::testutil::shell_creator()),
+        ("filesystem".to_string(), filesystem_creator()),
+    ]);
+    let mut rc = run_config_with_env(&[("OPENAI_API_KEY", "dummy")]);
+    rc.config.working_dir = original_dir.path().to_string_lossy().to_string();
+    let opts = LoadOptions::new()
+        .with_provider_registry(Some(new_default_registry()))
+        .with_toolset_registry(new_toolset_registry(creators));
+    let res = load_with_config(
+        &Context::background(),
+        &new_bytes_source("workspace.yaml", yaml),
+        &rc,
+        opts,
+    )
+    .await
+    .expect("loads");
+    let tm = res.team.unwrap();
+    let original = tm.default_agent().unwrap();
+    let workspace = tm
+        .for_working_dir(
+            &Context::background(),
+            workspace_dir.path().to_string_lossy().to_string(),
+        )
+        .await
+        .expect("workspace rebinds");
+    let rebuilt = workspace.default_agent().unwrap();
+    let nested = rebuilt
+        .clone()
+        .for_working_dir(
+            &Context::background(),
+            nested_dir.path().to_string_lossy().to_string(),
+        )
+        .await
+        .expect("nested rebinds");
+
+    for a in [&original, &rebuilt, &nested] {
+        let sit = a.stream_idle_timeout().expect("stream idle timeout set");
+        assert_eq!(sit.0, GoDuration::from_secs(37));
+    }
+    let original_model = original.model().unwrap();
+    let rebuilt_model = rebuilt.model().unwrap();
+    let nested_model = nested.model().unwrap();
+    assert!(Arc::ptr_eq(&original_model, &rebuilt_model));
+    assert!(Arc::ptr_eq(&rebuilt_model, &nested_model));
+    // The shared runtime config keeps the caller's working dir.
+    assert_eq!(
+        rc.config.working_dir,
+        original_dir.path().to_string_lossy().to_string()
+    );
+
+    for (a, dir) in [
+        (original.clone(), original_dir.path()),
+        (rebuilt.clone(), workspace_dir.path()),
+        (nested.clone(), nested_dir.path()),
+    ] {
+        let r = call_workspace_tool(&a, "shell", r#"{"cmd": "echo shell > shell.txt"}"#).await;
+        assert!(!r.is_error, "{}", r.output);
+        // Go writes `a.Name()` as the file content.
+        let r = call_workspace_tool(
+            &a,
+            "write_file",
+            &format!(r#"{{"path": "filesystem.txt", "content": "{}"}}"#, a.name()),
+        )
+        .await;
+        assert!(!r.is_error, "{}", r.output);
+        let shell_content = std::fs::read_to_string(dir.join("shell.txt")).expect("shell.txt");
+        assert!(shell_content.contains("shell"), "{shell_content}");
+        let fs_content =
+            std::fs::read_to_string(dir.join("filesystem.txt")).expect("filesystem.txt");
+        assert_eq!(fs_content, a.name());
+    }
+
+    // Go compares `ToolSets()` index-wise with NotSame; Rust has no plain
+    // toolsets getter, so the (toolsets ++ owned) list is compared — the
+    // duplicate owners make it twice as long, still index-aligned.
+    let original_tools = original.disposable_tool_sets();
+    let copy_tools = rebuilt.disposable_tool_sets();
+    assert_eq!(original_tools.len(), copy_tools.len());
+    for (i, (o, c)) in original_tools.iter().zip(&copy_tools).enumerate() {
+        assert!(
+            !Arc::ptr_eq(o, c),
+            "toolset {i} must be rebuilt per workspace, not shared"
+        );
+    }
+
+    // Go t.Cleanup (LIFO): nested, workspace, then the original team stop.
+    nested
+        .stop_tool_sets(&Context::background().without_cancel())
+        .await
+        .expect("nested stops");
+    workspace
+        .stop_tool_sets(&Context::background().without_cancel())
+        .await
+        .expect("workspace team stops");
+    tm.stop_tool_sets(&Context::background().without_cancel())
+        .await
+        .expect("original team stops");
+}
+
+/// Go `TestWorkspaceRejectsToolCreationWarnings` (workspace_test.go:171):
+/// the initial load permits tool creation warnings, the workspace rebuild
+/// rejects them.
+#[tokio::test]
+async fn workspace_rejects_tool_creation_warnings() {
+    let yaml = "agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+    toolsets:
+      - type: broken
+";
+    let broken: ToolsetCreator =
+        Arc::new(|_ctx, _toolset, _parent_dir, _run_config, _agent_name| {
+            Box::pin(async {
+                Err(Error::Other(anyhow::anyhow!(
+                    "cannot create workspace tool"
+                )))
+            })
+        });
+    let registry = new_toolset_registry(HashMap::from([("broken".to_string(), broken)]));
+    let rc = run_config_with_env(&[("OPENAI_API_KEY", "dummy")]);
+    let opts = LoadOptions::new()
+        .with_provider_registry(Some(new_default_registry()))
+        .with_toolset_registry(registry);
+    let res = load_with_config(
+        &Context::background(),
+        &new_bytes_source("warning.yaml", yaml),
+        &rc,
+        opts,
+    )
+    .await
+    .expect("initial load still permits tool creation warnings");
+    let tm = res.team.unwrap();
+    let a = tm.default_agent().unwrap();
+    assert!(!a.drain_warnings().is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    let err = tm
+        .for_working_dir(
+            &Context::background(),
+            dir.path().to_string_lossy().to_string(),
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("workspace rebuild rejects tool creation warnings"));
+    // Go ErrorContains walks the anyhow chain; the factory error surfaces
+    // as a warning turned hard error inside `agent_tool_options`.
+    let aerr: anyhow::Error = err.into();
+    assert!(
+        chain_contains(&aerr, "cannot create workspace tool"),
+        "{aerr:#}"
+    );
+}
+
+/// Go `TestWorkspaceConcurrentFactories` (workspace_test.go:194): 8
+/// concurrent `ForWorkingDir` calls on one team.
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_concurrent_factories() {
+    let yaml = "agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+    toolsets:
+      - type: filesystem
+";
+    let rc = run_config_with_env(&[("OPENAI_API_KEY", "dummy")]);
+    let opts = LoadOptions::new()
+        .with_provider_registry(Some(new_default_registry()))
+        .with_toolset_registry(new_toolset_registry(HashMap::from([(
+            "filesystem".to_string(),
+            filesystem_creator(),
+        )])));
+    let res = load_with_config(
+        &Context::background(),
+        &new_bytes_source("concurrent.yaml", yaml),
+        &rc,
+        opts,
+    )
+    .await
+    .expect("loads");
+    let tm = res.team.unwrap();
+    let mut dirs = Vec::new();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().to_string();
+        dirs.push(dir);
+        let tm = Arc::clone(&tm);
+        set.spawn(async move {
+            let rebuilt = tm
+                .for_working_dir(&Context::background(), path)
+                .await
+                .expect("concurrent rebind");
+            rebuilt
+                .stop_tool_sets(&Context::background())
+                .await
+                .expect("concurrent stop");
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        joined.expect("task ok");
+    }
+}
+
+/// Go `TestWorkspaceDisposesNeverStartedFilesystemAndFork`
+/// (workspace_disposal_test.go:33), filesystem half only: the fork half
+/// (inline-skill toolsets) is deferred with skillstool.
+#[tokio::test]
+async fn workspace_disposes_never_started_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let wd = dir.path().to_string_lossy().to_string();
+    let files: Arc<Mutex<Vec<Arc<CountingFilesystem>>>> = Arc::new(Mutex::new(Vec::new()));
+    let f = files.clone();
+    let filesystem_counter: ToolsetCreator = Arc::new(
+        move |_ctx, _toolset, _parent_dir, run_config, _agent_name| {
+            let f = f.clone();
+            let wd = run_config.working_dir.clone();
+            Box::pin(async move {
+                let ts_cfg = ruagent_config::latest::Toolset {
+                    allow_list: vec![wd.clone()],
+                    ..Default::default()
+                };
+                let inner = FilesystemToolSet::new_from_config(&ts_cfg, &wd)
+                    .map_err(|e| Error::Other(anyhow::anyhow!(e)))?;
+                let wrapper = Arc::new(CountingFilesystem {
+                    inner,
+                    closes: AtomicUsize::new(0),
+                });
+                f.lock().unwrap().push(wrapper.clone());
+                Ok(wrapper as Arc<dyn ToolSet>)
+            })
+        },
+    );
+    let yaml = "agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+    toolsets:
+      - type: filesystem
+";
+    let mut rc = run_config_with_env(&[("OPENAI_API_KEY", "dummy")]);
+    rc.config.working_dir = wd.clone();
+    let opts = LoadOptions::new()
+        .with_provider_registry(Some(new_default_registry()))
+        .with_toolset_registry(new_toolset_registry(HashMap::from([(
+            "filesystem".to_string(),
+            filesystem_counter,
+        )])));
+    let res = load_with_config(
+        &Context::background(),
+        &new_bytes_source("dispose.yaml", yaml),
+        &rc,
+        opts,
+    )
+    .await
+    .expect("loads");
+    let tm = res.team.unwrap();
+    let workspace = tm
+        .for_working_dir(&Context::background(), wd.clone())
+        .await
+        .expect("workspace rebinds");
+    assert_eq!(
+        files.lock().unwrap().len(),
+        2,
+        "load + workspace each build one"
+    );
+    let a = workspace.default_agent().unwrap();
+    for ts in a.disposable_tool_sets() {
+        let owner = as_cap::<ruagent_tools::startable::StartableToolSet>(&ts)
+            .expect("loader toolsets carry a Startable owner");
+        assert!(
+            !owner.try_is_started().await,
+            "never-started toolsets stay unstarted through the workspace"
+        );
+    }
+    workspace
+        .dispose(&Context::background())
+        .await
+        .expect("dispose");
+    workspace
+        .dispose(&Context::background())
+        .await
+        .expect("dispose is idempotent");
+    {
+        let files = files.lock().unwrap();
+        assert_eq!(files[1].closes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            files[0].closes.load(Ordering::SeqCst),
+            0,
+            "the original team's toolsets stay alive"
+        );
+    }
+    // Go t.Cleanup: the original team releases its own tools.
+    tm.dispose(&Context::background().without_cancel())
+        .await
+        .expect("original team disposes");
+}
+
+/// Go `TestWorkspaceConstructionRollback` (workspace_disposal_test.go:78):
+/// the "ordinary warning" and "wrapping error" subtests. The "fork warning"
+/// subtest is deferred with skills. Go forces `o.toon = nil`; Rust
+/// `LoadOptions::new()` already defaults to `None`.
+#[tokio::test]
+async fn workspace_construction_rollback() {
+    for (name, tail, want_load_err) in [
+        ("ordinary warning", "      - type: broken\n", false),
+        (
+            "wrapping error",
+            "      - type: resource\n        toon: all\n",
+            true,
+        ),
+    ] {
+        let created: Arc<Mutex<Vec<Arc<ResourceFixture>>>> = Arc::new(Mutex::new(Vec::new()));
+        let c = created.clone();
+        let resource_creator: ToolsetCreator = Arc::new(
+            move |_ctx, _toolset, _parent_dir, _run_config, _agent_name| {
+                let c = c.clone();
+                Box::pin(async move {
+                    let r = Arc::new(ResourceFixture {
+                        closes: AtomicUsize::new(0),
+                    });
+                    c.lock().unwrap().push(r.clone());
+                    Ok(r as Arc<dyn ToolSet>)
+                })
+            },
+        );
+        let broken_creator: ToolsetCreator =
+            Arc::new(|_ctx, _toolset, _parent_dir, _run_config, _agent_name| {
+                Box::pin(async { Err(Error::Other(anyhow::anyhow!("unavailable"))) })
+            });
+        let registry = new_toolset_registry(HashMap::from([
+            ("resource".to_string(), resource_creator),
+            ("broken".to_string(), broken_creator),
+        ]));
+        let data = format!(
+            "toolsets:\n  extra:\n    type: resource\n  unavailable:\n    type: broken\nagents:\n  root:\n    model: openai/gpt-4o\n    instruction: test\n    toolsets:\n      - type: resource\n{tail}"
+        );
+        let rc = run_config_with_env(&[("OPENAI_API_KEY", "dummy")]);
+        let opts = LoadOptions::new()
+            .with_provider_registry(Some(new_default_registry()))
+            .with_toolset_registry(registry);
+        let source = new_bytes_source("rollback.yaml", data.clone());
+        let loaded = load_with_config(&Context::background(), &source, &rc, opts).await;
+        if want_load_err {
+            let err = loaded
+                .err()
+                .unwrap_or_else(|| panic!("{name}: load must fail"));
+            assert!(
+                chain_contains(&err, "toolset toon needs LoadOptions::with_toon"),
+                "{name}: {err:#}"
+            );
+            // Every toolset created before the failure is rolled back.
+            let created = created.lock().unwrap();
+            assert!(!created.is_empty(), "{name}: the load created toolsets");
+            for r in created.iter() {
+                assert_eq!(r.closes.load(Ordering::SeqCst), 1, "{name}");
+            }
+            continue;
+        }
+        let res = loaded.unwrap_or_else(|e| panic!("{name}: load succeeds with warnings: {e:#}"));
+        let tm = res.team.unwrap();
+        let original = created.lock().unwrap().len();
+        let dir = tempfile::tempdir().unwrap();
+        let err = tm
+            .for_working_dir(
+                &Context::background(),
+                dir.path().to_string_lossy().to_string(),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{name}: the rebuild must fail"));
+        // Go require.Error (no needle); the broken creator's message must
+        // surface somewhere in the chain.
+        let aerr: anyhow::Error = err.into();
+        assert!(chain_contains(&aerr, "unavailable"), "{name}: {aerr:#}");
+        {
+            // Scoped so the guard cannot be alive across the dispose await.
+            let snapshots = created.lock().unwrap();
+            assert!(
+                snapshots.len() > original,
+                "{name}: the rebuild created toolsets"
+            );
+            for r in &snapshots[..original] {
+                assert_eq!(
+                    r.closes.load(Ordering::SeqCst),
+                    0,
+                    "{name}: load-time toolsets stay alive"
+                );
+            }
+            for r in &snapshots[original..] {
+                assert_eq!(r.closes.load(Ordering::SeqCst), 1, "{name}");
+            }
+        }
+        // Go t.Cleanup: tm.Dispose(WithoutCancel) — the load-time toolsets
+        // release here (asserts already pinned their pre-dispose state).
+        tm.dispose(&Context::background().without_cancel())
+            .await
+            .unwrap_or_else(|e| panic!("{name}: original team disposes: {e}"));
+    }
+}
+
+/// Go `TestWorkspaceNestedOwnersRecoverUnhealthyTools`
+/// (workspace_recovery_test.go:31), "plain" subtest only: the "code mode"
+/// subtest is deferred (`codemode.Wrap` not ported). Go reads `a.ToolSets()`
+/// (ordinary only); Rust takes the first entry of the (toolsets ++ owned)
+/// list — the ordinary wrapped toolset — and reaches the Startable owner
+/// through the wrapper chain with [`graph::as_`] (Go's outermost type
+/// assertion works because Go wraps at agent construction, Rust at
+/// toolset creation).
+#[tokio::test]
+async fn workspace_nested_owners_recover_unhealthy_tools() {
+    let raw: Arc<Mutex<Vec<Arc<RecoveringToolSet>>>> = Arc::new(Mutex::new(Vec::new()));
+    let r = raw.clone();
+    let recovering_creator: ToolsetCreator = Arc::new(
+        move |_ctx, _toolset, _parent_dir, _run_config, _agent_name| {
+            let r = r.clone();
+            Box::pin(async move {
+                let ts = Arc::new(RecoveringToolSet::default());
+                r.lock().unwrap().push(ts.clone());
+                Ok(ts as Arc<dyn ToolSet>)
+            })
+        },
+    );
+    let yaml = "agents:
+  root:
+    model: openai/gpt-4o
+    toolsets:
+      - type: recovering
+        tools: [recovering]
+        readonly: true
+";
+    let rc = run_config_with_env(&[("OPENAI_API_KEY", "dummy")]);
+    let opts = LoadOptions::new()
+        .with_provider_registry(Some(new_default_registry()))
+        .with_toolset_registry(new_toolset_registry(HashMap::from([(
+            "recovering".to_string(),
+            recovering_creator,
+        )])));
+    let res = load_with_config(
+        &Context::background(),
+        &new_bytes_source("recovery.yaml", yaml),
+        &rc,
+        opts,
+    )
+    .await
+    .expect("loads");
+    let tm = res.team.unwrap();
+    let a = tm.default_agent().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let rebuilt = a
+        .clone()
+        .for_working_dir(
+            &Context::background(),
+            dir.path().to_string_lossy().to_string(),
+        )
+        .await
+        .expect("agent rebinds");
+    assert_eq!(raw.lock().unwrap().len(), 2, "load + rebind each build one");
+    let ctx = Context::background();
+    for (i, agent) in [a.clone(), rebuilt.clone()].into_iter().enumerate() {
+        let ts = agent
+            .disposable_tool_sets()
+            .into_iter()
+            .next()
+            .expect("one toolset");
+        let owner = graph::as_::<ruagent_tools::startable::StartableToolSet>(&ts)
+            .expect("ordinary toolset carries a Startable owner");
+        owner.start(&ctx).await.expect("start");
+        raw.lock().unwrap()[i]
+            .healthy
+            .store(false, Ordering::SeqCst);
+        assert!(
+            !owner.try_is_healthy().await,
+            "an unhealthy reporter is detected"
+        );
+        owner.start(&ctx).await.expect("start recovers");
+        assert!(owner.try_is_healthy().await, "restart restores health");
+        assert_eq!(raw.lock().unwrap()[i].starts.load(Ordering::SeqCst), 1);
+        assert_eq!(raw.lock().unwrap()[i].restarts.load(Ordering::SeqCst), 1);
+    }
+    // Go t.Cleanup (LIFO): rebuilt first, then the team.
+    rebuilt
+        .dispose(&Context::background().without_cancel())
+        .await
+        .expect("rebuilt disposes");
+    tm.dispose(&Context::background().without_cancel())
+        .await
+        .expect("team disposes");
+}
