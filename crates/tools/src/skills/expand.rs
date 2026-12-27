@@ -57,14 +57,39 @@ pub fn abort(err: impl Into<Error>) -> Error {
     Error::from(anyhow::Error::new(ExpansionAbortError(err.into())))
 }
 
+/// Unifies the owned [`Runner`] with one-shot closures for [`expand_core`].
+///
+/// Go's `Runner` is always an owned func value, so `ExpandCommandsWithError`
+/// never has to care where it came from. Rust closures that call a borrowed
+/// tool runtime (`&dyn ToolRuntime`, as the skills toolset handlers receive)
+/// cannot be `'static`, hence the lifetime-parameterized helper trait.
+pub(crate) trait RunCommand<'a> {
+    fn run(&self, ctx: &Context, command: String) -> BoxFuture<'a, Result<String, Error>>;
+}
+
+impl<'a, F> RunCommand<'a> for F
+where
+    F: Fn(&Context, String) -> BoxFuture<'a, Result<String, Error>> + ?Sized,
+{
+    fn run(&self, ctx: &Context, command: String) -> BoxFuture<'a, Result<String, Error>> {
+        self(ctx, command)
+    }
+}
+
+impl RunCommand<'static> for Runner {
+    fn run(&self, ctx: &Context, command: String) -> BoxFuture<'static, Result<String, Error>> {
+        (self.as_ref())(ctx, command)
+    }
+}
+
 /// Go `ExpandCommandsWithError`: replaces !`command` patterns in `content`.
 /// Runner errors are embedded in the result, except [`ExpansionAbortError`]
 /// and cancellation/deadline errors, which stop expansion and propagate to
 /// the caller.
-pub async fn expand_commands_with_error(
+pub(crate) async fn expand_core<'a>(
     ctx: &Context,
     content: &str,
-    run: &Runner,
+    run: &impl RunCommand<'a>,
 ) -> Result<String, Error> {
     // Go: commandPattern.FindAllStringIndex(content, -1)
     let pattern = regex::Regex::new(r"!`([^`]+)`").unwrap();
@@ -89,7 +114,7 @@ pub async fn expand_commands_with_error(
         }
         expanded.push_str(&content[last..start]);
 
-        match run(ctx, command.clone()).await {
+        match run.run(ctx, command.clone()).await {
             Ok(output) => {
                 // Go: strings.TrimRight(output, "\n")
                 expanded.push_str(output.trim_end_matches('\n'));
@@ -112,6 +137,29 @@ pub async fn expand_commands_with_error(
     }
     expanded.push_str(&content[last..]);
     Ok(expanded)
+}
+
+/// Go `ExpandCommandsWithError` with an owned [`Runner`].
+pub async fn expand_commands_with_error(
+    ctx: &Context,
+    content: &str,
+    run: &Runner,
+) -> Result<String, Error> {
+    expand_core(ctx, content, run).await
+}
+
+/// [`expand_core`] for a closure that borrows for `'a` — the skills toolset
+/// builds its confirmed runner around the handler's `&dyn ToolRuntime`,
+/// which cannot be `'static`.
+pub(crate) async fn expand_commands_with_borrowed<'a, F>(
+    ctx: &Context,
+    content: &str,
+    run: &'a F,
+) -> Result<String, Error>
+where
+    F: Fn(&Context, String) -> BoxFuture<'a, Result<String, Error>>,
+{
+    expand_core(ctx, content, run).await
 }
 
 /// Go `ShellRunner`: a [`Runner`] that executes commands with the system

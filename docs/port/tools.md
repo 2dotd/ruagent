@@ -224,4 +224,5 @@ Status: ✅ ported · 🟡 adapted · ⏭ skipped (reason) · ⏳ pending wave.
 | tools-side `support::path` re-export smoke | `tools::support::path::tests::{validate_rows, expand_env_rows, expand_path_home}` (3; `clean_cases` dropped with the local `/`-only `clean`) | ✅ |
 | `startable*_test.go`, `runnable*_test.go`, `start_coordinator_test.go`, `disposal*_test.go`, `stop_result_test.go` | — | ⏳ W2 |
 | `toon_test.go`, `workingdir_test.go` | — | ⏳ W2 |
+| `builtin/skills`: `skills_test.go` (43), `build_user_message_test.go` (4), `guard_test.go` (3), `read_file_test.go` (4) | `builtin::skills::tests::*` (54; qw-b1, 2026-12-27) | ✅ `mcp_skills_test.go` ⏭ BLOCKED (`ruagent-mcp` has no skill-provider API — see `docs/port/skills.md`). Deviations: nil-runtime variants pass `&NoopRuntime` (Rust handlers always get `&dyn ToolRuntime`); `errors.Is(err, os.ErrNotExist)` → "No such file or directory" message check (io errors are formatted into messages, not chained); `assert.Same` → value checks; Go windows skips → early returns, symlink/mode tests `#[cfg(unix)]` |
 | builtin/** | — | ⏳ W3–W5 |

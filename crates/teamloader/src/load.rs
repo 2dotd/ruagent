@@ -3,17 +3,20 @@
 //!
 //! Ported: config preparation (:271-379, `prepare_config`), model resolution
 //! (:381-421, `resolve_models`), per-agent options, agent cache
-//! (:495-501, `build_agent_cache`), harness agents
-//! (:503-508), models, fallback/title/compaction models, toolsets
-//! (`get_tools_for_agent`), sub-agents, handoffs, force_handoff, routing,
-//! permissions and the `LoadResult` assembly.
+//! (:495-501, `build_agent_cache`), harness agents (:503-508), models,
+//! fallback/title/compaction models, toolsets (`get_tools_for_agent`), the
+//! skills half of `agentToolOptions` (:911-940), sub-agents, handoffs,
+//! force_handoff, routing, permissions and the `LoadResult` assembly.
 //!
-//! Not ported yet: features below fail loudly with `… is not supported yet`
-//! instead of loading a team that silently behaves differently from Go:
-//! evaluators (:424-435) and the skills toolset half of `agentToolOptions`
-//! (:886). `harness` agents (:503-508) and external agent references
-//! (OCI/URL in `sub_agents`/`handoffs`/`force_handoff`, Go
-//! `resolveAgentRefs`, see `external.rs`) are ported. Agents are
+//! Not ported yet: evaluators (:424-435) fail loudly with
+//! `… is not supported yet` instead of loading a team that silently
+//! behaves differently from Go. The MCP-skills half of `agentToolOptions`
+//! (:942-951 — Go `pkg/skills/mcp.go` `MCPSkillProvider` has no ruagent
+//! counterpart: `ruagent-mcp` implements no skill discovery, so there is
+//! no provider to attach and `mcp:` skills are silently absent) is
+//! BLOCKED; see `docs/port/skills.md`.
+//! External agent references (OCI/URL in `sub_agents`/`handoffs`/
+//! `force_handoff`, Go `resolveAgentRefs`, see `external.rs`) are ported. Agents are
 //! immutable in Rust, so they are built children-first; a cycle through
 //! `sub_agents`/`handoffs` is rejected (Go wires them after construction).
 
@@ -26,19 +29,27 @@ use ruagent_configload::config::{
     auto_model_config, is_external_reference, DynSource, RuntimeConfig,
 };
 use ruagent_core::provider::Provider;
+use ruagent_core::tools::ToolSet;
 use ruagent_core::Context;
 use ruagent_model::provider::factory::Registry;
 use ruagent_runtime::agent::{Agent, AgentBuilder, Routing};
 use ruagent_runtime::team::Team;
+use ruagent_tools::builtin::skills::SkillsToolSet;
 use ruagent_tools::permissions::Checker;
+use ruagent_tools::skills::load_with_warnings_from_dir;
+use ruagent_tools::startable::{StartableOpts, StartableToolSet};
 
 use crate::cache::build_agent_cache;
 use crate::external::ExternalResolver;
 use crate::loader::{
     compaction_threshold_for_agent, config_name_from_source, get_compaction_model_for_agent,
     get_fallback_models_for_agent, get_models_for_agent, get_title_model_for_agent,
-    get_tools_for_agent, prepare_config, resolve_models, LoadOptions, LoadResult,
+    get_tools_for_agent, prepare_config, resolve_models, DisposalRegistry,
+    dispose_created_tools, filter_skills_by_name, fork_skill_tool_sets, inline_skills,
+    override_with_inline_skills, LoadOptions, LoadResult,
 };
+use crate::registry::ToolsetRegistry;
+use crate::skill_loading::SKILL_LOADING_ENABLED;
 
 /// Go `teamloader.LoadWithConfig`.
 pub async fn load_with_config(
@@ -230,18 +241,109 @@ pub async fn load_with_config(
             }
         }
 
-        let (tool_sets, warnings) = get_tools_for_agent(
-            ctx,
-            agent_cfg,
-            &parent_dir,
-            &run_config,
-            &config_name,
+        // Go `agentToolOptions` (teamloader.go:886-951): one disposal
+        // registry per agent wraps the load options' toolset registry;
+        // every toolset it creates is recorded for team shutdown and
+        // disposed when this agent's options fail to build. The MCP-skills
+        // half (:942-951) is not ported.
+        let disposal = load_opts
+            .toolset_registry
+            .as_ref()
+            .map(|inner| DisposalRegistry::new(inner.clone()));
+        let local_opts = with_toolset_registry(
             &load_opts,
-            expander.as_ref(),
-        )
-        .await
-        .with_context(|| format!("agent {}", agent_cfg.name))?;
-        b = b.with_tool_sets(tool_sets).with_load_time_warnings(warnings);
+            disposal
+                .as_ref()
+                .map(|d| d.clone() as Arc<dyn ToolsetRegistry>),
+        );
+
+        let (mut tool_sets, mut warnings) =
+            match get_tools_for_agent(
+                ctx,
+                agent_cfg,
+                &parent_dir,
+                &run_config,
+                &config_name,
+                &local_opts,
+                expander.as_ref(),
+            )
+            .await
+            {
+                Ok(built) => built,
+                Err(e) => {
+                    // Go's defer joins the error with disposal of the
+                    // toolsets created so far; anyhow cannot carry two
+                    // sibling causes, so the disposal failure is logged
+                    // and the load error still returns.
+                    warn_dispose_failure(ctx, &disposal).await;
+                    return Err(e.context(format!("agent {}", agent_cfg.name)));
+                }
+            };
+
+        // Go :911-940: the skills half. Build the skills toolset from the
+        // agent's configured sources plus inline definitions, then resolve
+        // each fork skill's assistive toolsets from the top-level
+        // `toolsets` section.
+        if SKILL_LOADING_ENABLED && agent_cfg.skills.enabled() {
+            let mut skill_dir = run_config.working_dir.clone();
+            if skill_dir.is_empty() {
+                // Go: `skillDir, _ = os.Getwd()` — the error is ignored.
+                skill_dir = std::env::current_dir()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+            }
+            let (loaded, skill_warnings) = load_with_warnings_from_dir(
+                ctx,
+                &agent_cfg.skills.sources,
+                &run_config.env_provider(),
+                &skill_dir,
+            )
+            .await;
+            warnings.extend(skill_warnings);
+            let loaded = filter_skills_by_name(&loaded, &agent_cfg.skills.include);
+            // Inline skills are defined in the agent config itself; they
+            // are always exposed and never subject to the include filter.
+            let loaded = override_with_inline_skills(loaded, inline_skills(&agent_cfg.skills.inline));
+            if !loaded.is_empty() {
+                let (fork_tool_sets, fork_warnings) = match fork_skill_tool_sets(
+                    ctx,
+                    &cfg,
+                    agent_cfg,
+                    &loaded,
+                    &parent_dir,
+                    &run_config,
+                    &config_name,
+                    &local_opts,
+                    expander.as_ref(),
+                )
+                .await
+                {
+                    Ok(built) => built,
+                    Err(e) => {
+                        warn_dispose_failure(ctx, &disposal).await;
+                        return Err(e.context(format!("agent {}", agent_cfg.name)));
+                    }
+                };
+                warnings.extend(fork_warnings);
+                let skill_set = SkillsToolSet::new(loaded, run_config.working_dir.clone());
+                if !fork_tool_sets.is_empty() {
+                    skill_set.set_fork_tool_sets(fork_tool_sets);
+                }
+                // Go appends the raw toolset and `WithToolSets` wraps every
+                // entry in a StartableToolSet; ruagent's builder does not
+                // wrap, so wrap here. The registry-created toolsets are
+                // already wrapped by the disposal registry.
+                tool_sets.push(
+                    StartableToolSet::new(skill_set, StartableOpts::default()) as Arc<dyn ToolSet>,
+                );
+            }
+        }
+
+        let owned = disposal.as_ref().map(|d| d.created()).unwrap_or_default();
+        b = b
+            .with_tool_sets(tool_sets)
+            .with_owned_tool_sets(owned)
+            .with_load_time_warnings(warnings);
 
         builders.insert(agent_cfg.name.clone(), b);
     }
@@ -453,6 +555,51 @@ fn clamp_i32(v: i64) -> i32 {
     v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
+/// Go `agentToolOptions` (teamloader.go:889-892): the per-agent shallow copy
+/// of the load options with the disposal-wrapped toolset registry swapped
+/// in (`localOpts := *loadOpts; localOpts.toolsetRegistry = registry`). Go
+/// copies the struct; every field here is clone-cheap (strings, vecs,
+/// `Arc`s, one fn pointer), and `None` keeps the caller's registry so
+/// `get_tools_for_agent`'s missing-registry error still fires.
+fn with_toolset_registry(
+    load_opts: &LoadOptions,
+    registry: Option<Arc<dyn ToolsetRegistry>>,
+) -> LoadOptions {
+    LoadOptions {
+        working_dir: load_opts.working_dir.clone(),
+        model_overrides: load_opts.model_overrides.clone(),
+        prompt_files: load_opts.prompt_files.clone(),
+        toolset_registry: registry.or_else(|| load_opts.toolset_registry.clone()),
+        provider_registry: load_opts.provider_registry.clone(),
+        source_resolver: load_opts.source_resolver.clone(),
+        config_versions: load_opts.config_versions,
+        new_expander: load_opts.new_expander.clone(),
+        code_mode: load_opts.code_mode.clone(),
+        toon: load_opts.toon.clone(),
+        new_deferred: load_opts.new_deferred.clone(),
+        model_opts: load_opts.model_opts.clone(),
+        strict: load_opts.strict,
+        features: load_opts.features.clone(),
+        rename_default_agent: load_opts.rename_default_agent.clone(),
+    }
+}
+
+/// Go joins the agent-options error with `disposeCreatedTools` in the
+/// `agentToolOptions` defer (teamloader.go:895-899). anyhow cannot carry two
+/// sibling causes, so the disposal failure is logged and the load error
+/// returns.
+async fn warn_dispose_failure(ctx: &Context, disposal: &Option<Arc<DisposalRegistry>>) {
+    let Some(disposal) = disposal else {
+        return;
+    };
+    if let Err(e) = dispose_created_tools(ctx, &disposal.created()).await {
+        tracing::warn!(
+            error = %e,
+            "disposal of created toolsets failed after agent tools error"
+        );
+    }
+}
+
 #[cfg(test)]
 #[path = "load_tests.rs"]
 mod tests;
@@ -463,3 +610,6 @@ mod harness_tests;
 #[cfg(test)]
 #[path = "load_external_tests.rs"]
 mod load_external_tests;
+#[cfg(test)]
+#[path = "load_skills_tests.rs"]
+mod load_skills_tests;

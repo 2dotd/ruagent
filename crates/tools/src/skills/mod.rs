@@ -36,6 +36,15 @@ pub mod remote;
 
 use std::collections::BTreeMap;
 
+use ruagent_core::context::Context;
+use ruagent_platform::environment::DynProvider;
+
+use cache::DiskCache;
+use github::parse_github_source;
+use http::Http;
+use local::load_local_skills_from_dir_into;
+use remote::load_remote_skills;
+
 /// Go `skills.Skill` (`pkg/skills/skills.go`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Skill {
@@ -92,6 +101,71 @@ impl Skill {
 /// Go `skills.isHTTPSource` (`pkg/skills/skills.go`).
 pub fn is_http_source(s: &str) -> bool {
     s.starts_with("http://") || s.starts_with("https://")
+}
+
+/// Go `skills.LoadWithWarningsFromDir` (`pkg/skills/skills.go:105`): discovers
+/// project-local skills in `dir` rather than the process cwd.
+///
+/// Deviations from Go:
+/// - `async`: remote skills are fetched over HTTP (the Go client is
+///   synchronous).
+/// - The GitHub download slice (`loadGitHubSkills`) is not ported yet, so a
+///   recognized GitHub source yields a warning instead of skills; every other
+///   failure mode matches Go's warning strings.
+/// - `env` is accepted for signature parity but unused until the GitHub
+///   download lands (`GITHUB_TOKEN` is its only consumer).
+pub async fn load_with_warnings_from_dir(
+    ctx: &Context,
+    sources: &[String],
+    _env: &DynProvider,
+    dir: &str,
+) -> (Vec<Skill>, Vec<String>) {
+    let mut skill_map: BTreeMap<String, Skill> = BTreeMap::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // Go keeps the cache (and the HTTP client) lazy: a purely-local load
+    // never touches the network or the cache directory.
+    let mut remote: Option<(Http, DiskCache)> = None;
+    for source in sources {
+        match source.as_str() {
+            "local" => load_local_skills_from_dir_into(&mut skill_map, dir),
+            _ if is_http_source(source) => {
+                let (http, cache) = remote.get_or_insert_with(|| {
+                    (Http::production(), DiskCache::new(ruagent_support::paths::get_cache_dir().join("skills")))
+                });
+                let loaded = match parse_github_source(source) {
+                    Err(err) => {
+                        // Go: fmt.Sprintf("GitHub skill source %s: %v", source, err)
+                        warnings.push(format!("GitHub skill source {source}: {err}"));
+                        continue;
+                    }
+                    Ok(Some(_github)) => {
+                        // Go would call loadGitHubSkills here; the download
+                        // slice is not ported yet.
+                        warnings.push(format!(
+                            "GitHub skill source {source}: GitHub skill download is not supported yet"
+                        ));
+                        continue;
+                    }
+                    Ok(None) => load_remote_skills(ctx, http, source, cache).await,
+                };
+                for skill in loaded {
+                    skill_map.insert(format!("{source}/{}", skill.name), skill);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Go: slices.SortedFunc(maps.Values(skillMap), ...) — Name first, then
+    // FilePath so a local and a remote skill sharing a name stay ordered.
+    let mut skills: Vec<Skill> = skill_map.into_values().collect();
+    skills.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.file_path.cmp(&b.file_path))
+    });
+    (skills, warnings)
 }
 
 #[cfg(test)]

@@ -269,6 +269,56 @@ impl Agent {
         &self.toolsets
     }
 
+    /// Go `Agent.StartToolSets` (agent.go:686): start every toolset
+    /// concurrently; one receiver per toolset, in configuration order.
+    ///
+    /// Deviation: Go's `WithToolSets` wraps every entry in a
+    /// [`StartableToolSet`] up front, so `a.toolsets` is typed
+    /// `[]*StartableToolSet`. ruagent's builder keeps entries as
+    /// `Arc<dyn ToolSet>` (the loader wraps what it creates), so entries
+    /// that are not (or do not unwrap to) a [`StartableToolSet`] are
+    /// skipped instead of wrapped on the fly — wrapping per call would
+    /// lose the lifecycle state between calls.
+    pub fn start_tool_sets(
+        &self,
+        ctx: &Context,
+        timeout: Duration,
+    ) -> Vec<tokio::sync::oneshot::Receiver<ruagent_tools::start_coordinator::StartOutcome>> {
+        let startable: Vec<Arc<StartableToolSet>> = self
+            .toolsets
+            .iter()
+            .filter_map(ruagent_tools::graph::as_::<StartableToolSet>)
+            .collect();
+        ruagent_tools::start_coordinator::start_tool_sets(ctx, &startable, timeout)
+    }
+
+    /// Go `Agent.StopToolSets` (agent.go:741): `StopIfStarted` every
+    /// toolset plus the owned (lifecycle-only) ones. One failed stop must
+    /// not abandon the rest: later toolsets are still stopped and the
+    /// failures surface together.
+    ///
+    /// Deviation: as in [`Agent::start_tool_sets`], non-startable entries
+    /// in `toolsets` are skipped (Go's up-front wrapping makes that
+    /// unreachable).
+    pub async fn stop_tool_sets(&self, ctx: &Context) -> Result<()> {
+        let listed: Vec<Arc<StartableToolSet>> = self
+            .toolsets
+            .iter()
+            .filter_map(ruagent_tools::graph::as_::<StartableToolSet>)
+            .collect();
+        let mut errs: Vec<ruagent_core::Error> = Vec::new();
+        for ts in listed.iter().chain(self.owned_toolsets.iter()) {
+            if let Err(e) = ts.stop_if_started(ctx).await {
+                let desc =
+                    ruagent_tools::named::describe_toolset(&(ts.clone() as Arc<dyn ToolSet>));
+                errs.push(anyhow::anyhow!("failed to stop toolset {desc}: {e}").into());
+            }
+        }
+        ruagent_tools::errors::join(errs)
+            .map(|joined| ruagent_core::Error::Other(anyhow::Error::new(joined)))
+            .map_or(Ok(()), Err)
+    }
+
     /// Random pick from the override pool, else from configured models (alloy).
     pub fn model(&self) -> Option<Arc<dyn Provider>> {
         let pool = match self.model_overrides.read().unwrap().clone() {

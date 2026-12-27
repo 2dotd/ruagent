@@ -1,6 +1,5 @@
 //! Port of docker-agent `pkg/team/team.go` (evaluators deferred —
-//! `pkg/evaluator` not ported; `StopToolSets` blocked on `Agent`'s
-//! stop-toolsets port; `Dispose` lives in `team/workspace.rs`).
+//! `pkg/evaluator` not ported; `Dispose` lives in `team/workspace.rs`).
 
 mod workspace;
 
@@ -8,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ruagent_config::latest::{AgentConfig, SafetyMode};
-use ruagent_core::{Error, Result};
+use ruagent_core::{Context, Error, Result};
 use ruagent_tools::permissions::Checker;
 
 use crate::agent::Agent;
@@ -116,6 +115,27 @@ impl Team {
 
     pub fn size(&self) -> usize {
         self.agents.len()
+    }
+
+    /// Go `Team.StopToolSets` (team.go:163): stop every agent's toolsets;
+    /// one agent failing to stop (e.g. a wedged toolset) must not leave
+    /// later agents' toolsets running, so keep stopping and aggregate.
+    ///
+    /// Deviation: Go also stops `linkedAgents`; ruagent's Team has no
+    /// linked-agent concept (staged port), so only `agents` are walked.
+    pub async fn stop_tool_sets(&self, ctx: &Context) -> Result<()> {
+        let mut errs: Vec<Error> = Vec::new();
+        for agent in &self.agents {
+            if let Err(e) = agent.stop_tool_sets(ctx).await {
+                errs.push(
+                    anyhow::anyhow!("failed to stop tool sets of agent {}: {e}", agent.name())
+                        .into(),
+                );
+            }
+        }
+        ruagent_tools::errors::join(errs)
+            .map(|joined| Error::Other(anyhow::Error::new(joined)))
+            .map_or(Ok(()), Err)
     }
 
     /// Go `WithPermissions` (team.go:45): installs the team permission
