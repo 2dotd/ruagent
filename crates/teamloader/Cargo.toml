@@ -29,6 +29,10 @@ tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 pretty_assertions.workspace = true
+# Test-only: the registry tests mirror Go's test-local `testToolsetRegistry`
+# (registry_test.go:31) with the real `ruagent-mcp` creator; the production
+# registry wiring lands with the app layer.
+ruagent-mcp.workspace = true
 serde_yaml.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

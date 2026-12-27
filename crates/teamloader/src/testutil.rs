@@ -10,6 +10,8 @@ use async_trait::async_trait;
 use ruagent_core::context::Context;
 use ruagent_core::tools::{Tool, ToolSet};
 use ruagent_core::{Error, Result};
+use ruagent_mcp::creator::{create_tool_set, CreateOpts};
+use ruagent_mcp::gateway::ServerSpecResolver;
 use ruagent_tools::builtin::shell::ShellToolSet;
 use ruagent_tools::capabilities::Instructable;
 
@@ -132,6 +134,37 @@ pub fn shell_creator() -> ToolsetCreator {
         Box::pin(async move {
             match ShellToolSet::create(&ctx, &toolset, &working_dir, env.as_ref()).await {
                 Ok(ts) => Ok(ts as Arc<dyn ToolSet>),
+                Err(e) => Err(Error::Other(anyhow::anyhow!(e))),
+            }
+        })
+    })
+}
+
+/// Go `testToolsetRegistry`'s `"mcp"` entry (registry_test.go:31): wraps
+/// `mcptool.CreateToolSet` (`ruagent_mcp::creator::create_tool_set`).
+/// Deviation: Go's creator reads the `docker:` catalog from the context
+/// (`gateway.WithLoader` seeded by `catalogContext`); the Rust creator takes
+/// it as an explicit `CreateOpts.gateway`, so the adapter threads the catalog
+/// in instead — `None` matches Go's no-loader context (a `ref` toolset then
+/// fails with "catalog is not available"). No subprocess is spawned and no
+/// network contacted at creation: the stdio and remote clients are lazy.
+/// Shared by the registry tests (`TestCreateMCPTool_*`).
+pub fn mcp_creator(gateway: Option<Arc<dyn ServerSpecResolver>>) -> ToolsetCreator {
+    Arc::new(move |ctx, toolset, _parent_dir, run_config, _agent_name| {
+        // The boxed future is 'static, so it owns clones of the borrowed inputs.
+        let ctx = ctx.clone();
+        let toolset = toolset.clone();
+        let working_dir = run_config.working_dir.clone();
+        let env = run_config.env_provider();
+        let gateway = gateway.clone();
+        Box::pin(async move {
+            let opts = CreateOpts {
+                working_dir,
+                env,
+                gateway,
+            };
+            match create_tool_set(&ctx, &toolset, &opts).await {
+                Ok(ts) => Ok(ts),
                 Err(e) => Err(Error::Other(anyhow::anyhow!(e))),
             }
         })
