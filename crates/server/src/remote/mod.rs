@@ -5,27 +5,31 @@
 //! Later slices land `Client` (client.go, the HTTP/Connect-RPC
 //! implementation) and `RemoteRuntime: Runtime` (remote_runtime.go).
 
+// Go `client.go` slice. `allow(dead_code)`: the client surface has no
+// caller until the `remote_runtime` slice lands (same pattern as
+// session_manager.rs slice stubs).
+#[allow(dead_code)]
+pub mod client;
 mod remote_client;
 
 pub use remote_client::Backend;
 
-// Go `defaults.go`. Unexported there; the `allow` keeps them private
-// until the client/runtime slices consume them (a lib crate lints unused
-// private items).
+// Go `defaults.go`. Unexported there; consumed by the client slice.
 
 /// Go `defaultEventChannelCapacity`.
-#[allow(dead_code)] // consumed by client.go / remote_runtime.go slices
 const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 128;
 
 /// Go `maxSSELineBytes`: a tool response may exceed bufio.Scanner's
 /// default 64 KiB line limit.
-#[allow(dead_code)] // consumed by the SSE client slice
 const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Go `firstElicitationID`: the sole-pending-request fallback — at most
 /// one elicitation ID is meaningful (see
 /// [`Backend::resume_elicitation`](remote_client::Backend::resume_elicitation)).
-#[allow(dead_code)] // consumed by client.go's ResumeElicitation
+/// The Rust `resume_elicitation` maps Go's variadic to `Option<&str>` and
+/// defaults an absent ID inline, so this helper has no caller yet; kept for
+/// parity with the Go source.
+#[allow(dead_code)]
 fn first_elicitation_id(ids: &[String]) -> &str {
     ids.first().map(String::as_str).unwrap_or_default()
 }

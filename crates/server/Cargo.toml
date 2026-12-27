@@ -23,6 +23,10 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 chrono = { version = "0.4.38", default-features = false, features = ["clock", "std", "serde"] }
+# Feature set matches the coordinator-approved crates (cli, serve, tools):
+# rustls only, no stream feature — SSE reads go through `Response::chunk`.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+url = "2"
 
 [target.'cfg(unix)'.dependencies]
 # fd:// adoption probes (SO_TYPE/getsockname) + S_IFSOCK/S_IFLNK + the
