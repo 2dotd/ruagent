@@ -8,7 +8,11 @@ license.workspace = true
 ruagent-core.workspace = true
 ruagent-runtime.workspace = true
 ruagent-config.workspace = true
+ruagent-configload.workspace = true
+ruagent-model.workspace = true
+ruagent-teamloader.workspace = true
 ruagent-platform.workspace = true
+anyhow.workspace = true
 async-trait.workspace = true
 base64 = "0.22"
 chrono = { version = "0.4.38", default-features = false, features = ["clock", "std", "serde"] }

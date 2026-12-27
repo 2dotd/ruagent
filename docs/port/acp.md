@@ -23,7 +23,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | SDK `testdata/json_golden/` (33 files) + `json_parity_test.go` | `sdk::types_tests` + `testdata/json_golden/` | done (5 tests) |
 | acp-go-sdk `extensions.go` | `sdk::extensions` | done (13 tests) |
 | acp-go-sdk `agent_gen.go` (agent-side dispatch), `client_gen.go` (client side) | `sdk::agent`, `sdk::client` | done (9 + 2 tests) |
-| `agent.go` (session path resolution: `resolveSessionPath`, `defaultWorkingDir`, `workspaceSnapshot`, `pathRoots`, `dedupePaths`, `resolveWorkingDir`) | `agent` | done (9 tests: 1 Go test 1:1 + 1 ignored + 7 edge) — `Agent` struct, RPC handlers, session lifecycle, team loading, `Stop` pending |
+| `agent.go` (session path resolution: `resolveSessionPath`, `defaultWorkingDir`, `workspaceSnapshot`, `pathRoots`, `dedupePaths`, `resolveWorkingDir`; Agent layer: `Agent` struct, `NewAgent`, `NewSession` RPC, session-lifecycle skeleton, `loadTeam` seam) | `agent` | done (9 tests: 2 Go tests 1:1 + 7 edge) — remaining RPC handlers (`Initialize`/`LoadSession`/`Prompt`/`Steer`/`CloseSession`), full `lifecycle.go` operation tracking, `Stop` draining, real `teamloader` wiring pending |
 | `run.go`, `registry.go` | `run`, `registry` | todo |
 | `authentication.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `replay.go`, `terminal*.go`, `tracing.go` | one module per file, same names | todo |
 | `toolcall.go` (pure wire content builders: start/complete/update payloads, title+detail, tool kind, locations, argument parsing, todo plan-update trio) | `toolcall` | done (19 tests) — `*fileChange` diff branch of `buildToolCallComplete` pending with filesystem.go |
@@ -51,9 +51,9 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 
 ## Dependencies still missing (Rust)
 
-- `crates/teamloader` (`LoadWithConfig`, `WithToolsetRegistry`, defaults): seam.
+- `crates/teamloader` landed (`load_with_config`, `LoadOptions::with_toolset_registry`); the acp `loadTeam` seam still injects a test team — the real `teamloader` wiring (defaults + ACP toolset registry from `registry.go`) lands with chunk 4's `run.go`.
 - `tools` filesystem/shell tool-name constants and wrappable toolsets (`FilesystemToolset` intercepts by tool name): to request from `ru-tools-mcp`.
-- `session` SQLite store from `crates/runtime`; `modelcatalog`; `telemetry/genai`, `upstream`, `js` (unassigned). `promptattach` is available from `crates/platform` (used by `content.rs`).
+- `session` SQLite store available from `crates/runtime` (used by `agent_tests.rs`); still missing: `modelcatalog`; `telemetry/genai`, `upstream`, `js` (unassigned). `promptattach` is available from `crates/platform` (used by `content.rs`).
 
 ## Deviations
 
@@ -220,7 +220,7 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | agent_test.go | TestResourceLinkNameIsSafeAndBounded | `content::content_tests::resource_link_name_is_safe_and_bounded` | ported |
 | agent_test.go | TestBuildUserMessage_ImageContent | `content::content_tests::build_user_message_image_content` | ported |
 | agent_test.go | TestResolveSessionPathUsesSessionRoots | `agent::agent_tests::resolve_session_path_uses_session_roots` | ported |
-| agent_test.go | TestACPSessionPersistence | `agent::agent_tests::acp_session_persistence` | ignored (needs Agent `NewAgent`/`NewSession` RPC + session lifecycle + team-loading seam — unported) |
+| agent_test.go | TestACPSessionPersistence | `agent::agent_tests::acp_session_persistence` | ported (chunk 3: Agent `NewAgent`/`NewSession` RPC + session lifecycle + team-loading seam landed) |
 | audio_test.go | TestPromptAudioPreservesBytesMIMEAndOrder | | pending |
 | audio_test.go | TestPromptAudioInvalidAndSizeBounds | | pending |
 | audio_test.go | TestPromptAudioProviderFilteringPersistenceAndCache | | pending |
@@ -1067,12 +1067,16 @@ integer precision where Go's `float64` would round beyond 2^53. Tests are
 additive coverage derived from the Go source (the 10 `toolcall_test.go`
 ledger rows stay pending until a 1:1 pass); no new dependencies.
 
-### `src/agent.rs` — `pkg/acp/agent.go` (session path resolution) — 8 tests + 1 ignored (`agent_tests.rs`)
+### `src/agent.rs` — `pkg/acp/agent.go` (session path resolution + Agent layer) — 9 tests (`agent_tests.rs`)
 
-The `Agent` struct, RPC handlers, session lifecycle, team loading and
-`Stop` stay pending; the session path-resolution slice (agent.go:1128-1218)
-ports as free functions over the session-map state the pending `Agent`
-owns:
+Chunk 2 ported the session path-resolution slice (agent.go:1128-1218) as
+free functions over the session-map state; chunk 3 adds the Agent layer:
+the `Agent` struct (agent.go:30-64), `NewAgent` (310-328), the `NewSession`
+RPC (520-600) and the session-lifecycle skeleton. Still pending:
+`Initialize`/`LoadSession`/`Prompt`/`Steer`/`CloseSession` RPC handlers,
+the full `lifecycle.go` operation tracking, `Stop` draining, `loadTeam`'s
+real `teamloader.LoadWithConfig` wiring (chunk 4's `run.go`/`registry.go`
+consume the seam), elicitation/auth/terminal state, and `refreshCommands`.
 
 | Go (agent.go / agent_test.go) | Rust |
 | --- | --- |
@@ -1083,20 +1087,33 @@ owns:
 | `resolveWorkingDir` (1208) | `resolve_working_dir` — acp-local normalizer (trim + `abs_path` + `clean`), distinct from the runtime's provenance `resolve_working_dir`; `ResolveWorkingDirError` mirrors `fmt.Errorf("invalid working directory: %w")` |
 | `(a *Agent).defaultWorkingDir` (1152) | `default_working_dir` — run-config dir when set, else the process cwd (lossy `PathBuf`, cleaned; raw cwd on normalization failure) |
 | `(a *Agent).resolveSessionPath` (1140) | `resolve_session_path` — map lookup + `path_roots` + the ported `resolve_path_in_roots`; `ResolveSessionPathError::SessionNotFound` mirrors `fmt.Errorf("session %s not found")` |
+| `Agent` (30-64) | `Agent` — `agent_source`/`run_config`/`session_store`/`sessions` map (std `Mutex`)/`load_team` seam/`stopped`+`initializing`+`initialized` flags; the auth/logout/elicitation/operation fields land with their chunks |
+| `NewAgent` (310) | `Agent::new` + `with_load_team` — Go builds the `loadTeam` closure inline (defaults + ACP toolset registry + working dir); Rust takes the seam as a `Box<dyn Fn>` so tests (and chunk 4's `run`) inject it |
+| `NewSession` (520-600) | `Agent::new_session` — working-dir pass-through (request validation pending), `session.New(WithWorkingDir)`, `newRuntime` via the `load_team` seam, default-agent limits copy (571-574), `SetTitle("ACP Session "+id)` (576), `AddSession` (578), `registerSessionIfAbsent` duplicate → error (586) |
+| `sessionLifecycle`/`agentOperation` (lifecycle.go:10-26) | skeleton structs (`#[allow(dead_code)]`) — `beginSessionConstruction`/`finishOperation`/`discardSession` tracking lands with the full lifecycle chunk |
+| `(*Agent).Stop` (lifecycle.go:211) | `Agent::stop` — sets the stopped flag; pending-operation draining lands with the lifecycle chunk |
 | `TestResolveSessionPathUsesSessionRoots` (agent_test.go:115) | `resolve_session_path_uses_session_roots` — 1:1 (relative → working dir, absolute-in-additional → additional dir, outside dir → "escapes the working directory") |
-| `TestACPSessionPersistence` (agent_test.go:152) | `acp_session_persistence` — ignored (`todo!()` body): needs `NewAgent`/`NewSession` RPC + session lifecycle + team-loading seam; runtime (`LocalRuntime`), stores (`SqliteSessionStore`) and provider fakes (`ruagent_runtime::testutil`) are already ported |
+| `TestACPSessionPersistence` (agent_test.go:152) | `acp_session_persistence` — 1:1: temp SQLite store, mock provider streaming one assistant delta + finish/usage, minimal team with root agent, `NewAgent(nil, &RuntimeConfig{}, sessStore)`, `NewSession{Cwd}`, user message, drain `RunStream`, assert summaries/loaded session title ("ACP Session"), working dir, and user+assistant messages persisted |
 
-Deviations: Go's `a.sessions` mutex becomes a caller-serialized seam (the
-pending `Agent` wraps it, like the other state machines); the nil
-`*config.RuntimeConfig` check collapses into the empty-string working dir
-(same branch); `os.Getwd`'s `string` becomes a lossy `PathBuf`. The 7 edge
-tests are additive (dedupe/snapshot/roots/working-dir fallback semantics,
-session-not-found message). No new dependencies.
+Deviations: Go's `a.sessions` map sits behind `a.mu` — the chunk-2 seam
+functions still take the map by reference (the `Agent` now owns it under a
+std `Mutex`; the shared-RPC surface migrates when the handlers land). Go's
+`s.sess *session.Session` is shared between agent and runtime — Rust holds
+one `SharedSession` (`Arc<std::sync::RwLock<Session>>`) on the acp `Session`
+and hands the same handle to `run_stream`, so message appends and runtime
+persistence mutate one session, as in Go. `AddSession` snapshots the
+session before the store await (Go snapshots under the session RLock inside
+the synchronous store call). The nil `*config.RuntimeConfig` check collapses
+into the empty-string working dir (same branch); `os.Getwd`'s `string`
+becomes a lossy `PathBuf`. The 7 edge tests are additive
+(dedupe/snapshot/roots/working-dir fallback semantics, session-not-found
+message). New dependencies: `ruagent-configload`, `ruagent-teamloader`,
+`ruagent-model`, `anyhow`.
 
 pkg/acp totals so far: **163 tests** (`tool_name` 3 + `message_ids` 7 +
 `pathcase` 2 + `filesystem` 10 + `content` 7 + `mcp` 9 + `resume` 11 +
 `outcome` 15 + `commands` 10 + `usage` 7 + `list` 8 + `steering` 21 +
-`tool_lifecycle` 15 + 9 wire + 1 ignored + `toolcall` 19 + `agent` 8 + 1
-ignored), passing under `cargo test -p ruagent-acp`
-(80 SDK + 163 `pkg/acp` = 243; 241 passing + 2 ignored); `cargo clippy
+`tool_lifecycle` 15 + 9 wire + 1 ignored + `toolcall` 19 + `agent` 9),
+passing under `cargo test -p ruagent-acp`
+(80 SDK + 163 `pkg/acp` = 243; 242 passing + 1 ignored); `cargo clippy
 -p ruagent-acp --all-targets -- -D warnings` clean.

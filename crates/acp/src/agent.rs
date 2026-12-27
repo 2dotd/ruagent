@@ -3,11 +3,10 @@
 //! `workspaceSnapshot`, `pathRoots`, `dedupePaths` and the acp-local
 //! `resolveWorkingDir` normalizer.
 //!
-//! The rest of `agent.go` — the `Agent` struct, its RPC handlers
-//! (`Initialize`/`NewSession`/`LoadSession`/`Prompt`/...), the session
-//! lifecycle, team loading and `Stop` — stays pending; the pieces below are
-//! free functions over the session-map state the pending `Agent` owns (the
-//! crate's seam convention — see docs/port/acp.md).
+//! Chunk 3 adds the Agent layer: the `Agent` struct (lines 30-64), `NewAgent`
+//! (line 310), `NewSession` RPC (lines 520-600), session lifecycle
+//! (`sessionLifecycle`, `agentOperation`, `beginSessionConstruction`,
+//! `finishOperation`), and the team-loading seam.
 //!
 //! Deviations:
 //! - Go's `a.sessions` map sits behind `a.mu`; callers of
@@ -28,11 +27,20 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
-use ruagent_runtime::session::Session as RuntimeSession;
+use ruagent_core::Context;
+use ruagent_runtime::runtime::LocalRuntime;
+use ruagent_runtime::session::store::Store;
+use ruagent_runtime::session::{Session as RuntimeSession, SharedSession};
+use ruagent_runtime::team::Team;
+use ruagent_teamloader::loader::LoadResult;
 
 use crate::filesystem::{abs_path, clean, resolve_path_in_roots, FsPathError};
 use crate::pathcase::normalize_path_for_comparison;
+
+// Re-export for convenience.
+pub use ruagent_configload::config::source::DynSource;
 
 // ---------------------------------------------------------------------------
 // Session workspace state (Go acp `Session`, agent.go:69-79)
@@ -233,9 +241,261 @@ pub fn resolve_session_path(
         &default_working_dir(run_config_working_dir),
     );
     let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
-    resolve_path_in_roots(user_path, &working_dir, &roots)
-        .map_err(ResolveSessionPathError::Path)
+    resolve_path_in_roots(user_path, &working_dir, &roots).map_err(ResolveSessionPathError::Path)
 }
+
+// ---------------------------------------------------------------------------
+// Agent layer (Go agent.go:30-64, 310-600)
+// ---------------------------------------------------------------------------
+
+/// Go `Session` (agent.go:69-100): the ACP session wrapper owning the
+/// runtime session, team, runtime, and lifecycle state.
+pub struct Session {
+    /// Go `s.id`: the ACP session ID.
+    pub id: String,
+    /// Go `s.sess`: the runtime session, shared with the runtime (the
+    /// runtime and the agent mutate the same session, as in Go).
+    pub shared_session: SharedSession,
+    /// Go `s.rt`: the runtime.
+    pub runtime: Option<LocalRuntime>,
+    /// Go `s.team`: the session's team.
+    pub team: Option<Arc<Team>>,
+    /// Go `s.workingDir`: the session's working directory.
+    pub working_dir: String,
+    /// Go `s.additionalDirs`: additional directories.
+    pub additional_dirs: Vec<String>,
+    /// Go `s.closed`: whether the session is closed.
+    pub closed: bool,
+}
+
+/// Go `sessionLifecycle` (lifecycle.go:10-19): tracks session lifecycle state.
+#[allow(dead_code)]
+struct SessionLifecycle {
+    id: String,
+    new_root: bool,
+    closing: bool,
+    active: i32,
+    done: tokio::sync::watch::Sender<()>,
+}
+
+/// Go `agentOperation` (lifecycle.go:21-26): tracks an in-flight operation.
+#[allow(dead_code)]
+struct AgentOperation {
+    lifecycle: Option<Arc<SessionLifecycle>>,
+}
+
+/// Go `Agent` (agent.go:30-64): the ACP agent managing sessions and team loading.
+#[allow(dead_code)]
+pub struct Agent {
+    /// Go `a.agentSource`: the agent source configuration.
+    agent_source: Option<DynSource>,
+    /// Go `a.runConfig`: the runtime configuration.
+    run_config: ruagent_configload::config::runtime::RuntimeConfig,
+    /// Go `a.sessionStore`: the session store.
+    session_store: Arc<dyn Store>,
+    /// Go `a.sessions`: the session map.
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// Go `a.team`: the initialization validation team.
+    team: Option<Arc<Team>>,
+    /// Go `a.loadTeam`: the team-loading seam.
+    load_team: Box<dyn Fn(Context, String) -> anyhow::Result<LoadResult> + Send + Sync>,
+    /// Go `a.stopped`: whether the agent is stopped.
+    stopped: Mutex<bool>,
+    /// Go `a.initializing`: whether initialization is in progress.
+    initializing: Mutex<bool>,
+    /// Go `a.initialized`: whether initialization has completed.
+    initialized: Mutex<bool>,
+}
+
+impl Agent {
+    /// Go `NewAgent` (agent.go:310-328): create a new ACP agent.
+    pub fn new(
+        agent_source: Option<DynSource>,
+        run_config: ruagent_configload::config::runtime::RuntimeConfig,
+        session_store: Arc<dyn Store>,
+    ) -> Self {
+        Self {
+            agent_source,
+            run_config,
+            session_store,
+            sessions: Mutex::new(HashMap::new()),
+            team: None,
+            load_team: Box::new(|_ctx, _working_dir| {
+                // Default seam: no-op, returns empty team.
+                // Tests override this.
+                Err(anyhow::anyhow!("team loading not configured"))
+            }),
+            stopped: Mutex::new(false),
+            initializing: Mutex::new(false),
+            initialized: Mutex::new(false),
+        }
+    }
+
+    /// Override the team-loading seam (for tests).
+    pub fn with_load_team<F>(mut self, f: F) -> Self
+    where
+        F: Fn(Context, String) -> anyhow::Result<LoadResult> + Send + Sync + 'static,
+    {
+        self.load_team = Box::new(f);
+        self
+    }
+
+    /// Go `(*Agent).NewSession` (agent.go:520-600): create a new ACP session.
+    pub async fn new_session(
+        &self,
+        ctx: &Context,
+        cwd: String,
+    ) -> Result<NewSessionResponse, NewSessionError> {
+        tracing::debug!(cwd = %cwd, "ACP NewSession called");
+
+        // Go: resolveWorkingDir(params.Cwd) + validateWorkingDir — staged:
+        // the normalizer is ported but NewSession still passes cwd through
+        // (the request-level validation lands with the full RPC surface).
+        //
+        // Go: sess := session.New(session.WithWorkingDir(workingDir)).
+        let shared = RuntimeSession::new().with_working_dir(&cwd).shared();
+        let session_id = shared.read().unwrap().id.clone();
+
+        // Go: beginSessionConstruction — the lifecycle/operation tracking
+        // lands with the full lifecycle port; the seam keeps the shape.
+        let lifecycle = Arc::new(SessionLifecycle {
+            id: session_id.clone(),
+            new_root: true,
+            closing: false,
+            active: 0,
+            done: tokio::sync::watch::channel(()).0,
+        });
+        let _op = AgentOperation {
+            lifecycle: Some(lifecycle),
+        };
+
+        // Go: a.newRuntime(ctx, sess.ID, workingDir, servers) — loadTeam is
+        // the seam (Go's closure calls teamloader.LoadWithConfig with the ACP
+        // toolset registry); the runtime is session-owned, per-session team.
+        let load_result = (self.load_team)(ctx.clone(), cwd.clone())
+            .map_err(|e| NewSessionError::Runtime(format!("failed to load session team: {e}")))?;
+
+        let team = load_result
+            .team
+            .ok_or_else(|| NewSessionError::Runtime("agent file produced no team".to_string()))?;
+
+        let default_agent = team.default_agent().map_err(|e| {
+            NewSessionError::Runtime(format!("failed to resolve default agent: {e}"))
+        })?;
+
+        let runtime = LocalRuntime::builder((*team).clone())
+            .with_current_agent(default_agent.name().to_string())
+            .with_session_store(self.session_store.clone())
+            .build()
+            .map_err(|e| NewSessionError::Runtime(format!("creating runtime: {e}")))?;
+
+        // Go (agent.go:571-576): copy the default agent's limits onto the
+        // session, then SetTitle("ACP Session " + sess.ID).
+        {
+            let mut s = shared.write().unwrap();
+            s.max_iterations = default_agent.max_iterations();
+            s.max_consecutive_tool_calls = default_agent.max_consecutive_tool_calls();
+            s.max_old_tool_call_tokens = default_agent.max_old_tool_call_tokens();
+            s.max_tool_result_tokens = default_agent.max_tool_result_tokens();
+            s.set_title(&format!("ACP Session {session_id}"));
+        }
+
+        // Go: a.sessionStore.AddSession(ctx, sess) (agent.go:578). The Go
+        // store snapshots under the session's RLock; the Rust store is async,
+        // so snapshot outside the await to avoid holding the guard.
+        let snapshot = shared.read().unwrap().clone();
+        self.session_store
+            .add_session(&snapshot)
+            .await
+            .map_err(|e| NewSessionError::Runtime(format!("failed to persist session: {e}")))?;
+
+        // Go: registerSessionIfAbsent (agent.go:586) — ErrAlreadyExists on a
+        // duplicate root id.
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            if sessions.values().any(|s| s.id == session_id) {
+                return Err(NewSessionError::Runtime(
+                    "session already exists".to_string(),
+                ));
+            }
+            sessions.insert(
+                session_id.clone(),
+                Arc::new(Session {
+                    id: session_id.clone(),
+                    shared_session: shared,
+                    runtime: Some(runtime),
+                    team: Some(team),
+                    working_dir: cwd,
+                    additional_dirs: Vec::new(),
+                    closed: false,
+                }),
+            );
+        }
+
+        // TODO: refreshCommands (agent.go:592) — pending.
+
+        Ok(NewSessionResponse { session_id })
+    }
+
+    /// Get a session by ID (for testing).
+    pub fn get_session(&self, id: &str) -> Option<Arc<Session>> {
+        let sessions = self.sessions.lock().unwrap();
+        sessions.get(id).cloned()
+    }
+
+    /// Go `(*Agent).Stop` (lifecycle.go:211): stop the agent.
+    pub async fn stop(&self, _ctx: &Context) -> Result<(), StopError> {
+        let mut stopped = self.stopped.lock().unwrap();
+        if *stopped {
+            return Ok(());
+        }
+        *stopped = true;
+        drop(stopped);
+
+        // TODO: wait for pending operations, close sessions.
+        // For now, just mark as stopped.
+
+        Ok(())
+    }
+}
+
+/// Go `NewSessionResponse` (acp-go-sdk types_gen.go:3280).
+#[derive(Debug, Clone)]
+pub struct NewSessionResponse {
+    pub session_id: String,
+}
+
+/// Errors from `NewSession`.
+#[derive(Debug)]
+pub enum NewSessionError {
+    Runtime(String),
+}
+
+impl fmt::Display for NewSessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Runtime(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for NewSessionError {}
+
+/// Errors from `Stop`.
+#[derive(Debug)]
+pub enum StopError {
+    Timeout,
+}
+
+impl fmt::Display for StopError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout => write!(f, "timeout waiting for operations"),
+        }
+    }
+}
+
+impl std::error::Error for StopError {}
 
 #[cfg(test)]
 #[path = "agent_tests.rs"]
