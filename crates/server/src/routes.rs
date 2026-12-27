@@ -5,9 +5,10 @@
 //! and `deleteSession` (server.go:502).
 //!
 //! Scope (docs/port/server.md): only the routes whose handlers are ported
-//! are registered. Every other entry of `registerRoutes` (agents, run,
-//! events, batch, OAuth, ping/health/ready, and the MCP-app routes that
-//! server.go:126-129 registers conditionally on `sm.mcpApps`) lands with
+//! are registered (`/api/ping` landed with the `Serve` slice — its tests
+//! drive it over a real socket). Every other entry of `registerRoutes`
+//! (agents, run, events, batch, OAuth, health/ready, and the MCP-app routes
+//! that server.go:126-129 registers conditionally on `sm.mcpApps`) lands with
 //! its handler's slice; the table below marks each line's status.
 //!
 //! Middleware not yet ported (docs/port/server.md §5): the redacted
@@ -18,6 +19,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::{anyhow, Result};
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -28,10 +30,12 @@ use axum::{
 };
 use ruagent_config::GoDuration;
 use ruagent_core::Context;
+use ruagent_support::httpsec::{loopback_host, validate_listener_auth, ListenerAddr};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::api::{SessionResponse, SessionsResponse};
+use crate::listen::Listener;
 use crate::security::csrf::CrossOriginProtection;
 use crate::security::{bearer_token, echo_http_error, same_origin};
 use crate::session_manager::SessionManager;
@@ -50,12 +54,10 @@ struct AppState {
 pub struct Server {
     /// Go `s.e` (the echo app); `Router<()>` after `with_state`.
     router: Router,
-    /// Go `s.sm`: kept for `Serve`/run wiring (later slices).
+    /// Go `s.sm`: kept for the run wiring (later slices).
     #[allow(dead_code)]
     sm: Arc<SessionManager>,
-    /// Go `s.authToken`: kept for `Serve`'s listener-auth wiring (later
-    /// slices).
-    #[allow(dead_code)]
+    /// Go `s.authToken`: read by [`Server::serve`]'s listener-auth wiring.
     auth_token: String,
     // Go `heartbeatInterval` (default 15s) feeds the SSE events handler
     // (server.go:713) — lands with that slice.
@@ -74,10 +76,12 @@ impl Server {
         //   GET  /api/sessions            → getSessions   (:109) ✅
         //   GET  /api/sessions/:id        → getSession     (:110) ✅
         //   DELETE /api/sessions/:id      → deleteSession  (:123) ✅
+        //   GET  /api/ping                → liveness       (:146) ✅ (Serve slice)
         //   (everything else: pending its handler's slice)
         let app = Router::new()
             .route("/api/sessions", get(get_sessions))
             .route("/api/sessions/{id}", get(get_session).delete(delete_session))
+            .route("/api/ping", get(ping))
             .with_state(AppState {
                 sm: Arc::clone(&sm),
             });
@@ -109,6 +113,64 @@ impl Server {
     pub fn router(&self) -> Router {
         self.router.clone()
     }
+
+    /// Go `Serve` (server.go:152-180): validate the listener, guard the
+    /// router against DNS rebinding when appropriate, and serve until the
+    /// context is cancelled.
+    ///
+    /// Deviations (docs/port/server.md §5): Go's `otelhttp` wrapper and
+    /// `ReadHeaderTimeout` have no axum equivalents here; the serving context
+    /// does not reach handlers (they take `Context::background()` — the
+    /// `wire`/`routes` convention); Go closes the listener out-of-band on ctx
+    /// cancel, the port stops accepting via axum's graceful shutdown on the
+    /// same signal and drains in-flight connections first.
+    pub async fn serve(&self, ctx: &Context, ln: Listener) -> Result<()> {
+        // Go server.go:153: httpsec.ValidateListenerAuth(ln.Addr(), token).
+        let addr = ln.listener_addr()?;
+        check_listener_auth(&addr, &self.auth_token)?;
+
+        let mut router = self.router();
+        // Go server.go:161: the LoopbackHost wrapper guards only unauthenticated
+        // TCP listeners — unix-socket clients may use synthetic hostnames.
+        if matches!(addr, ListenerAddr::Tcp(_)) && self.auth_token.is_empty() {
+            router = router.layer(loopback_host());
+        }
+
+        let shutdown = ctx.cancel.clone();
+        let result = match ln {
+            // Both arms yield the same io::Result; awaiting inside the match
+            // keeps the axum serve types (TCP vs Unix) apart.
+            Listener::Tcp(l) => {
+                axum::serve(l, router)
+                    .with_graceful_shutdown(async move { shutdown.cancelled().await })
+                    .await
+            }
+            #[cfg(unix)]
+            Listener::Unix(l) => {
+                axum::serve(l, router)
+                    .with_graceful_shutdown(async move { shutdown.cancelled().await })
+                    .await
+            }
+        };
+        // Go server.go:176: a Serve error while the context is live is logged
+        // and returned; a cancelled context (the listener closed on shutdown)
+        // is not an error.
+        match result {
+            Ok(()) => Ok(()),
+            Err(_) if ctx.is_cancelled() => Ok(()),
+            Err(e) => {
+                tracing::error!(error = %e, "Failed to start server");
+                Err(anyhow!(e))
+            }
+        }
+    }
+}
+
+/// Go `Serve`'s first act (`httpsec.ValidateListenerAuth`, server.go:153),
+/// split out so the non-local-listener rejection is testable without binding
+/// a wildcard address (serve_tests.rs; 127.0.0.1-only test rule).
+fn check_listener_auth(addr: &ListenerAddr, auth_token: &str) -> Result<()> {
+    validate_listener_auth(addr, auth_token).map_err(|e| anyhow!(e))
 }
 
 /// Go `c.QueryParam("active")` (server.go:282).
@@ -265,6 +327,15 @@ async fn delete_session(
 // {"message": …} — [`echo_http_error`] reproduces that shape (and the
 // HEAD-no-body rule); the success bodies above are plain `c.JSON`.
 
+/// Go server.go:146-148: the inline liveness handler. Landed with the
+/// `Serve` slice — its tests (serve_tests.rs) drive it over a real socket.
+async fn ping() -> Response {
+    Json(json!({ "status": "ok" })).into_response()
+}
+
 #[cfg(test)]
 #[path = "routes_tests.rs"]
 mod routes_tests;
+#[cfg(test)]
+#[path = "serve_tests.rs"]
+mod serve_tests;

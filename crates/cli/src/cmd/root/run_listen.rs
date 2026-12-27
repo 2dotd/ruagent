@@ -16,11 +16,12 @@
 //!   need an App — runtime → SessionManager — is ported in full: the manager
 //!   installs its recall handler on attach, and a follow-up injector can be
 //!   registered on the manager until App injection lands.
-//! - `server.Serve` has not landed in `ruagent-server` yet, so the router
-//!   from [`ruagent_server::routes::Server::router`] is served here with
-//!   `axum::serve` + graceful shutdown on the run context (Go closes the
-//!   listener immediately on ctx cancel; axum stops accepting on the same
-//!   signal and drains in-flight connections first).
+//! - [`ruagent_server::routes::Server::serve`] (Go `server.Serve`) owns the
+//!   listener-auth validation, the LoopbackHost wrap and the graceful
+//!   shutdown on the serving context; this module spawns it keyed off the
+//!   run context (Go: `go srv.Serve(ctx, ln)`; Go closes the listener
+//!   out-of-band on ctx cancel, the port stops accepting on the same signal
+//!   and drains in-flight connections first).
 //! - Go's `srv.Serve` runs in a goroutine keyed off the run context; the
 //!   runner's run is finite, so `run_exec` tears the coordinator down when
 //!   the run ends instead of keeping the control plane alive for an idle UI.
@@ -270,25 +271,9 @@ pub async fn start_session_coordinator(
 
     // Go: srv := server.NewWithManager(sm, ""); go srv.Serve(ctx, ln).
     let srv = Server::new_with_manager(Arc::clone(&sm), String::new());
-    let router = srv.router();
-    let shutdown_ctx = serve_ctx.clone();
+    let serve_task_ctx = serve_ctx.clone();
     tokio::spawn(async move {
-        // Both arms yield the same io::Result; awaiting inside the match
-        // keeps the axum serve types (TCP vs Unix) apart.
-        let result = match ln {
-            Listener::Tcp(l) => {
-                axum::serve(l, router)
-                    .with_graceful_shutdown(async move { shutdown_ctx.cancelled().await })
-                    .await
-            }
-            #[cfg(unix)]
-            Listener::Unix(l) => {
-                axum::serve(l, router)
-                    .with_graceful_shutdown(async move { shutdown_ctx.cancelled().await })
-                    .await
-            }
-        };
-        if let Err(e) = result {
+        if let Err(e) = srv.serve(&serve_task_ctx, ln).await {
             tracing::error!(error = %e, "Control plane server stopped");
         }
     });
@@ -328,21 +313,13 @@ pub fn detach_on_close(
 /// The bound address as Go's `ln.Addr()` renders it, plus the
 /// [`ListenerAddr`] shape [`validate_listener_auth`] consumes.
 fn listener_addrs(ln: &Listener) -> CliResult<(String, ListenerAddr)> {
-    match ln {
-        Listener::Tcp(l) => {
-            let addr = l.local_addr().map_err(CliError::Io)?;
-            Ok((addr.to_string(), ListenerAddr::Tcp(addr)))
-        }
-        #[cfg(unix)]
-        Listener::Unix(l) => {
-            let addr = l.local_addr().map_err(CliError::Io)?;
-            let path = addr
-                .as_pathname()
-                .ok_or_else(|| CliError::Runtime("unix listener has no path".into()))?
-                .to_path_buf();
-            Ok((path.display().to_string(), ListenerAddr::Unix(path)))
-        }
-    }
+    let rendered = ln
+        .addr_string()
+        .map_err(|e| CliError::Runtime(e.to_string()))?;
+    let addr = ln
+        .listener_addr()
+        .map_err(|e| CliError::Runtime(e.to_string()))?;
+    Ok((rendered, addr))
 }
 
 /// Wraps a [`LocalRuntime`] as the server's [`ServerRuntime`] seam: Go's

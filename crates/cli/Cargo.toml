@@ -28,11 +28,11 @@ ruagent-platform-ext.workspace = true
 # outside the cli agent's edit scope); path dep is equivalent until the
 # coordinator adds one (precedent: crates/serve). Used by `run --listen`
 # (cmd/root/run_listen.rs): SessionManager, the listener dispatcher and the
-# control-plane router.
+# control-plane router; by `serve api` (cmd/root/serve.rs).
 ruagent-server = { path = "../server" }
-# axum serves the control-plane router (Go `server.Serve`); the server crate
-# has not landed its Serve slice yet, so the cli drives the router itself.
-axum = "0.8"
+# setupFakeProxy/setupRecordingProxy for `serve api --fake/--record` (Go
+# cmd/root/record.go; pkg/recording).
+ruagent-fake.workspace = true
 # runregistry::Record.started_at is a time OffsetDateTime (matches
 # ruagent-support's time features).
 time = { version = "0.3", features = ["serde-human-readable"] }

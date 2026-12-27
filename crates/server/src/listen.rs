@@ -8,6 +8,7 @@ use std::io;
 
 use anyhow::{anyhow, Result};
 use ruagent_core::Context;
+use ruagent_support::httpsec::ListenerAddr;
 use tokio::net::TcpListener;
 
 #[cfg(unix)]
@@ -33,6 +34,37 @@ pub enum Listener {
     Tcp(TcpListener),
     #[cfg(unix)]
     Unix(UnixListener),
+}
+
+impl Listener {
+    /// Go `ln.Addr()` as the [`ListenerAddr`] shape httpsec's
+    /// `validate_listener_auth` consumes (Go's `net.Addr` type switch).
+    pub fn listener_addr(&self) -> Result<ListenerAddr> {
+        match self {
+            Listener::Tcp(l) => l
+                .local_addr()
+                .map(ListenerAddr::Tcp)
+                .map_err(|e| anyhow!("reading the TCP listener's address: {e}")),
+            #[cfg(unix)]
+            Listener::Unix(l) => {
+                let addr = l
+                    .local_addr()
+                    .map_err(|e| anyhow!("reading the unix listener's address: {e}"))?;
+                let path = addr
+                    .as_pathname()
+                    .ok_or_else(|| anyhow!("unix listener has no path"))?;
+                Ok(ListenerAddr::Unix(path.to_path_buf()))
+            }
+        }
+    }
+
+    /// Go `ln.Addr().String()`: TCP as `host:port`, unix as the socket path.
+    pub fn addr_string(&self) -> Result<String> {
+        Ok(match self.listener_addr()? {
+            ListenerAddr::Tcp(socket) => socket.to_string(),
+            ListenerAddr::Unix(path) => path.display().to_string(),
+        })
+    }
 }
 
 /// The connection half of an accepted [`Listener`] (Go `net.Conn`). Closing a

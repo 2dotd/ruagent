@@ -1,10 +1,11 @@
 //! Port of `cmd/root/serve.go` and its subcommands (`a2a.go`, `acp.go`,
 //! `agui.go`, `ahp.go`, `api.go`, `chat.go`, `mcp.go`): complete flag surface,
-//! the validation each RunE performs before starting a server, and the
-//! `serve a2a` wiring into `ruagent-a2a`. `serve acp` ports the CLI half of
-//! `acp.go` (agent arg + session-db expansion); its backend (`ruagent_acp::run`,
-//! pkg/acp `agent.go`/`run.go`, qw-a4) is not ported yet. The remaining
-//! servers are later-wave crates and report not implemented yet.
+//! the validation each RunE performs before starting a server, `serve api`
+//! (Go `runAPICommand`) and the `serve a2a` wiring into `ruagent-a2a`. `serve
+//! acp` ports the CLI half of `acp.go` (agent arg + session-db expansion); its
+//! backend (`ruagent_acp::run`, pkg/acp `agent.go`/`run.go`, qw-a4) is not
+//! ported yet. The remaining servers are later-wave crates and report not
+//! implemented yet.
 
 use std::io::Write;
 use std::net::IpAddr;
@@ -14,6 +15,18 @@ use std::time::Duration;
 use clap::{Args, Subcommand};
 use regex::Regex;
 use tokio_util::sync::CancellationToken;
+use ruagent_configload::config::sources::{resolve_sources, ResolveOptions};
+use ruagent_configload::config::RuntimeConfig as LoaderRuntimeConfig;
+use ruagent_core::Context;
+use ruagent_fake::recording::{setup_fake_proxy, setup_recording_proxy};
+use ruagent_runtime::session::store::{SqliteSessionStore, Store};
+use ruagent_server::listen;
+use ruagent_server::mcp_apps::with_mcp_apps;
+use ruagent_server::routes::Server;
+use ruagent_server::session_manager::{
+    new_session_manager, with_session_working_dir_root, with_stream_coalesce_window,
+};
+use ruagent_support::httpsec::validate_listener_auth;
 
 use super::flags::{
     gateway_pre_run, parse_go_duration, session_db_path, validate_session_working_dir_root,
@@ -23,10 +36,10 @@ use super::run::validate_safety_flag;
 use super::run_exec::loader_runtime_config;
 use super::Ctx;
 use crate::compat::path as pathx;
+use crate::compat::path::expand_home_dir;
 use crate::compat::references::{is_oci_reference, is_url_reference};
 use crate::error::{CliError, Result};
 use crate::userconfig;
-use ruagent_core::Context;
 use ruagent_runtime::session::SafetyPolicy;
 use ruagent_teamloader::servesafety::Resolved;
 
@@ -588,6 +601,124 @@ fn not_implemented(name: &str) -> CliError {
     )
 }
 
+/// Go `(f *apiFlags) runAPICommand` (cmd/root/api.go).
+///
+/// Deviations (docs/port/cli.md): telemetry tracking, `os.Stdin = nil`, the
+/// pprof server and the fake/record `EvaluatorOptions` transport wrappers
+/// have no ruagent counterpart yet; `--max-request-size` (Go hands it to the
+/// server's BodyLimit) lands with that slice. Go's cobra context is cancelled
+/// by main.go's signal wiring — the cli has no signal→cancel wiring yet
+/// (separate ledger row), so Serve blocks until the process is signalled.
+async fn run_api_command(ctx: &mut Ctx<'_, '_>, f: ApiCmd, rc: RuntimeConfig) -> Result<()> {
+    let mut run_config = loader_runtime_config(&rc)?;
+
+    // Go: setupFakeProxy — the proxy URL becomes the models gateway.
+    let fake = setup_fake_proxy(&f.fake, 0)
+        .await
+        .map_err(|e| CliError::Runtime(format!("starting fake proxy: {e}")))?;
+    if let Some(proxy) = &fake {
+        run_config.models_gateway = proxy.url().to_string();
+    }
+    // Go: setupRecordingProxy — the upstream is the gateway as it stands
+    // (fake already applied; --fake/--record are mutually exclusive).
+    let record = setup_recording_proxy(&f.record, &run_config.models_gateway)
+        .await
+        .map_err(|e| CliError::Runtime(format!("starting recording proxy: {e}")))?;
+    // Go appends EvaluatorOptions (empty gateway + replay/recording
+    // transport); the evaluator transport seam is not ported.
+    if let Some((_, proxy)) = &record {
+        run_config.models_gateway = proxy.url().to_string();
+    }
+
+    // Go's deferred proxy cleanups run on every exit path (errors logged),
+    // so the body is an inner call and the cleanups follow it — store first
+    // (inside the body), then record, then fake (defers unwind in reverse
+    // registration order).
+    let result = api_command_body(ctx, f, run_config).await;
+    if let Some((_, proxy)) = &record {
+        if let Err(e) = proxy.cleanup().await {
+            tracing::error!(error = %e, "Failed to cleanup recording proxy");
+        }
+    }
+    // The replay proxy has nothing to persist: dropping it stops the server
+    // (Go's cleanup closes client connections).
+    drop(fake);
+    result
+}
+
+/// The body of Go `runAPICommand` after the proxy setup: listener, session
+/// store, agent sources, server construction and `Serve`.
+async fn api_command_body(
+    ctx: &mut Ctx<'_, '_>,
+    f: ApiCmd,
+    run_config: LoaderRuntimeConfig,
+) -> Result<()> {
+    // Go: pprofAddr → profiling.StartPprofServer — the Go profiling server
+    // has no ruagent counterpart; the hidden flag is parsed but not acted on.
+
+    let gctx = Context::background();
+    // Go: newListener = Listen + AfterFunc(ln.Close); Serve's graceful
+    // shutdown stops accepting on the same signal (server ledger §5).
+    let ln = listen::listen(&gctx, &f.listen)
+        .await
+        .map_err(|e| CliError::Runtime(format!("failed to listen on {}: {e}", f.listen)))?;
+    let bound = ln
+        .addr_string()
+        .map_err(|e| CliError::Runtime(e.to_string()))?;
+    let listener_addr = ln
+        .listener_addr()
+        .map_err(|e| CliError::Runtime(e.to_string()))?;
+    if let Err(e) = validate_listener_auth(&listener_addr, &f.auth_token) {
+        return Err(CliError::Runtime(e));
+    }
+    writeln!(ctx.out(), "Listening on {bound}")?;
+    tracing::debug!(agents = %f.agents_path, addr = %bound, "Starting server");
+
+    // Go: pathx.ExpandHomeDir(f.sessionDB).
+    let session_db = expand_home_dir(&f.session_db).map_err(CliError::Usage)?;
+    let store = SqliteSessionStore::open(&session_db)
+        .map_err(|e| CliError::Runtime(format!("creating session store: {e}")))?;
+    let store: Arc<dyn Store> = Arc::new(store);
+
+    // Go: sources.ResolveSources(agentsPath, f.runConfig.EnvProvider()).
+    let sources = resolve_sources(
+        &f.agents_path,
+        Some(run_config.env_provider()),
+        &ResolveOptions::default(),
+    )
+    .map_err(|e| CliError::Runtime(format!("resolving agent sources: {e}")))?;
+
+    // Go: server.New(ctx, store, &runConfig, refresh, sources, token, opts…)
+    // — the refresh interval is --pull-interval in minutes; Go's `New` also
+    // applies BodyLimit(maxRequestSize), which lands with that slice.
+    let sm = new_session_manager(
+        &gctx,
+        sources,
+        Arc::clone(&store),
+        Duration::from_secs(f.pull_interval.max(0) as u64 * 60),
+        run_config,
+        vec![
+            with_session_working_dir_root(f.session_workingdir_root.clone()),
+            with_stream_coalesce_window(f.stream_coalesce_window),
+            with_mcp_apps(userconfig::get().mcp_apps_enabled()),
+        ],
+    )
+    .await;
+
+    let srv = Server::new_with_manager(sm, f.auth_token.clone());
+    let result = srv
+        .serve(&gctx, ln)
+        .await
+        .map_err(|e| CliError::Runtime(e.to_string()));
+
+    // Go's deferred sessionStore.Close() (errors logged): Serve blocks until
+    // the process is signalled, so this only runs on early-exit paths.
+    if let Err(e) = store.close().await {
+        tracing::error!(error = %e, "Failed to close session store");
+    }
+    result
+}
+
 impl A2aCmd {
     pub fn validate(&self) -> Result<()> {
         validate_safety_flag(&self.safety)?;
@@ -887,9 +1018,15 @@ impl ServeCmd {
                 Err(not_implemented("ahp"))
             }
             ServeSubcommand::Api(c) => {
-                pre_run(&c.runtime)?;
+                let rc = pre_run(&c.runtime)?;
                 c.validate()?;
-                Err(not_implemented("api"))
+                // Go's RunE runs inside cobra's (async-free) command loop;
+                // the async backend gets a runtime like `run` does.
+                let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(CliError::Io)?;
+                tokio_rt.block_on(run_api_command(ctx, c, rc))
             }
             ServeSubcommand::Chat(c) => {
                 pre_run(&c.runtime)?;

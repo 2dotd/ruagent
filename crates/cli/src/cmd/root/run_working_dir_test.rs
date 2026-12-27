@@ -10,6 +10,8 @@ use super::run_state::RunFlags;
 // the raw flag.
 #[test]
 fn explicit_default_working_dir() {
+    // Reads the process CWD, which the auto-discovery tests chdir away from.
+    let _lock = crate::test_support::lock();
     // no explicit flag keeps the picker
     let f = RunFlags::default();
     let sess = Session::new().with_working_dir("/repo");
