@@ -44,6 +44,9 @@ ruagent-platform.workspace = true
 async-trait.workspace = true
 # serve a2a backend (Go a2a.go).
 ruagent-a2a = { path = "../a2a" }
+# serve acp backend (Go acp.go -> pkg/acp run.go): the ACP server entry
+# ruagent_acp::run. Path dep mirrors ruagent-a2a (no workspace entry yet).
+ruagent-acp = { path = "../acp" }
 tracing.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true

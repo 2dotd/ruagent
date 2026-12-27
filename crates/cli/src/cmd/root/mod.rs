@@ -15,19 +15,19 @@ pub mod models;
 pub mod new;
 pub mod plans;
 pub mod run;
+#[cfg(test)]
+mod run_config_propagation_test;
 mod run_event_hooks;
 mod run_exec;
 pub mod run_listen;
-mod run_worktree;
 mod run_state;
-#[cfg(test)]
-mod run_config_propagation_test;
 #[cfg(test)]
 mod run_user_config_test;
 #[cfg(test)]
 mod run_user_settings_test;
 #[cfg(test)]
 mod run_working_dir_test;
+mod run_worktree;
 pub mod sandbox_cmd;
 pub mod serve;
 pub mod sessions;
@@ -78,9 +78,14 @@ impl Stdin for std::io::Stdin {
 impl Stdin for std::io::Empty {}
 
 /// Process streams, injectable for tests (Go `Execute(ctx, stdin, stdout, stderr, ...)`).
+///
+/// `stdin`/`stdout` carry a `+ Send` bound: `serve acp` bridges them onto
+/// helper threads for the async ACP backend (a `&mut dyn Trait` without it
+/// cannot cross a thread). Concrete streams (`std::io::Stdin`, `Vec<u8>`,
+/// test buffers) are all `Send`, so construction sites coerce unchanged.
 pub struct Io<'a> {
-    pub stdin: &'a mut dyn Stdin,
-    pub stdout: &'a mut dyn Write,
+    pub stdin: &'a mut (dyn Stdin + Send + 'a),
+    pub stdout: &'a mut (dyn Write + Send + 'a),
     pub stderr: &'a mut dyn Write,
 }
 

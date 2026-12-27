@@ -1,11 +1,9 @@
 //! Port of `cmd/root/serve.go` and its subcommands (`a2a.go`, `acp.go`,
 //! `agui.go`, `ahp.go`, `api.go`, `chat.go`, `mcp.go`): complete flag surface,
 //! the validation each RunE performs before starting a server, `serve api`
-//! (Go `runAPICommand`) and the `serve a2a` wiring into `ruagent-a2a`. `serve
-//! acp` ports the CLI half of `acp.go` (agent arg + session-db expansion); its
-//! backend (`ruagent_acp::run`, pkg/acp `agent.go`/`run.go`, qw-a4) is not
-//! ported yet. The remaining servers are later-wave crates and report not
-//! implemented yet.
+//! (Go `runAPICommand`), the `serve a2a` wiring into `ruagent-a2a`, and the
+//! `serve acp` wiring into `ruagent-acp` (`ruagent_acp::run`). The remaining
+//! servers are later-wave crates and report not implemented yet.
 
 use std::io::Write;
 use std::net::IpAddr;
@@ -14,7 +12,6 @@ use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use regex::Regex;
-use tokio_util::sync::CancellationToken;
 use ruagent_configload::config::sources::{resolve_sources, ResolveOptions};
 use ruagent_configload::config::RuntimeConfig as LoaderRuntimeConfig;
 use ruagent_core::Context;
@@ -27,6 +24,8 @@ use ruagent_server::session_manager::{
     new_session_manager, with_session_working_dir_root, with_stream_coalesce_window,
 };
 use ruagent_support::httpsec::validate_listener_auth;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 
 use super::flags::{
     gateway_pre_run, parse_go_duration, session_db_path, validate_session_working_dir_root,
@@ -34,7 +33,7 @@ use super::flags::{
 };
 use super::run::validate_safety_flag;
 use super::run_exec::loader_runtime_config;
-use super::Ctx;
+use super::{Ctx, Stdin};
 use crate::compat::path as pathx;
 use crate::compat::path::expand_home_dir;
 use crate::compat::references::{is_oci_reference, is_url_reference};
@@ -751,9 +750,7 @@ impl A2aCmd {
         }
         let listener = ruagent_server::listen::listen(&Context::background(), &self.listen)
             .await
-            .map_err(|e| {
-                CliError::Runtime(format!("failed to listen on {}: {e}", self.listen))
-            })?;
+            .map_err(|e| CliError::Runtime(format!("failed to listen on {}: {e}", self.listen)))?;
         let ln = match listener {
             ruagent_server::listen::Listener::Tcp(ln) => ln,
             // Unreachable behind the unix:// guard above; kept exhaustive.
@@ -832,19 +829,120 @@ fn unix_listen_unsupported() -> CliError {
 
 impl AcpCmd {
     /// Go `runACPCommand`'s CLI half: the agent argument ("" when omitted)
-    /// and the tilde-expanded session-db path, resolved before `acp.Run`.
-    /// The backend (`ruagent_acp::run`, pkg/acp `agent.go`/`run.go` — qw-a4)
-    /// is not ported yet, so the dispatch stops at this seam; when it lands,
-    /// `serve` drives it with the same tokio-runtime pattern as
-    /// `A2aCmd::serve`.
+    /// and the tilde-expanded session-db path, resolved before `acp.Run`
+    /// (acp.go:45-54).
     pub(super) fn prepare(&self) -> Result<(String, String)> {
         let agent_file = self.agent_file.clone().unwrap_or_default();
-        let session_db = pathx::expand_home_dir(
-            &session_db_path(&self.session_db).to_string_lossy(),
-        )
-        .map_err(CliError::Runtime)?;
+        let session_db =
+            pathx::expand_home_dir(&session_db_path(&self.session_db).to_string_lossy())
+                .map_err(CliError::Runtime)?;
         Ok((agent_file, session_db))
     }
+
+    /// Go `acp.Run(ctx, agentFilename, cmd.InOrStdin(), cmd.OutOrStdout(),
+    /// &f.runConfig, sessionDB)` (acp.go:56): drive `ruagent_acp::run` on a
+    /// tokio runtime.
+    ///
+    /// Go hands the sync cobra streams straight to the (sync) backend; the
+    /// Rust backend wants `AsyncRead`/`AsyncWrite`, so two scoped helper
+    /// threads bridge `Io`'s streams through duplex pipes: stdin EOF drops
+    /// the feed end (`DuplexStream`'s drop notifies the peer), which ends
+    /// the connection like Go's. SIGINT cancels the backend Context (Go's
+    /// `cmd.Context()` is signal-wired), the same pattern as
+    /// `A2aCmd::serve`. The scope joins only after both bridges finish, so
+    /// every response byte written before the connection closes is drained
+    /// to stdout before `serve` returns.
+    pub(super) fn serve(
+        &self,
+        ctx: &mut Ctx<'_, '_>,
+        rc: LoaderRuntimeConfig,
+        agent_file: String,
+        session_db: String,
+    ) -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(CliError::Io)?;
+        let core_ctx = Context::background();
+        let cancel = core_ctx.cancel.clone();
+        runtime.spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                cancel.cancel();
+            }
+        });
+
+        // Split the process streams out of the command context: the bridge
+        // threads each take one (reborrows — the fields stay owned by the
+        // caller's Io).
+        let stdin: &mut (dyn Stdin + Send + '_) = &mut *ctx.io.stdin;
+        let stdout: &mut (dyn Write + Send + '_) = &mut *ctx.io.stdout;
+        let (mut feed, backend_in) = tokio::io::duplex(ACP_PIPE_BUF);
+        let (backend_out, mut drain) = tokio::io::duplex(ACP_PIPE_BUF);
+        let mut outcome = None;
+        std::thread::scope(|scope| {
+            // stdin -> feed. Blocking reads live on the helper thread; when
+            // stdin ends (or errors, like Go's io.Copy), `feed` drops and
+            // the backend's read side sees EOF.
+            scope.spawn(move || {
+                let rt = acp_bridge_runtime();
+                let mut buf = [0u8; 8192];
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if rt.block_on(feed.write_all(&buf[..n])).is_err() {
+                                break; // backend went away
+                            }
+                        }
+                    }
+                }
+            });
+            // drain -> stdout; the final flush keeps Go's writer parity.
+            scope.spawn(move || {
+                let rt = acp_bridge_runtime();
+                let mut buf = [0u8; 8192];
+                loop {
+                    match rt.block_on(drain.read(&mut buf)) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stdout.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = stdout.flush();
+            });
+            // The backend runs on the caller thread (inside block_on) while
+            // the two bridge threads run concurrently.
+            outcome = Some(runtime.block_on(ruagent_acp::run::run(
+                core_ctx,
+                &agent_file,
+                backend_in,
+                backend_out,
+                rc,
+                &session_db,
+            )));
+        });
+        outcome
+            .expect("thread::scope ran the backend")
+            .map_err(CliError::Other)
+    }
+}
+
+/// Pipe capacity for the ACP stdio bridge (Go's connection scanner caps a
+/// line at 10 MiB; the buffer only needs to hold a request while the
+/// backend catches up, so 64 KiB of backpressure is plenty).
+const ACP_PIPE_BUF: usize = 64 * 1024;
+
+/// Tiny current-thread runtime for a bridge thread's async pipe side:
+/// `DuplexStream` has no sync facade, and the helper threads must not
+/// borrow the caller's runtime.
+fn acp_bridge_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("acp bridge runtime")
 }
 
 impl AgUiCmd {
@@ -996,13 +1094,14 @@ impl ServeCmd {
                 c.serve(ctx, &rc)
             }
             ServeSubcommand::Acp(c) => {
-                pre_run(&c.runtime)?;
+                let rc = pre_run(&c.runtime)?;
                 // Go acp.go resolves the agent arg and the tilde-expanded
-                // session-db before acp.Run. The backend seam
-                // (ruagent_acp::run, qw-a4) is not ported yet, so the
-                // resolved values are computed for parity and dropped.
-                let _ = c.prepare()?;
-                Err(not_implemented("acp"))
+                // session-db before acp.Run; the backend's counterpart of
+                // Go's &f.runConfig is the loader-shaped RuntimeConfig
+                // (same conversion the a2a/mcp backends use).
+                let loader_cfg = loader_runtime_config(&rc)?;
+                let (agent_file, session_db) = c.prepare()?;
+                c.serve(ctx, loader_cfg, agent_file, session_db)
             }
             ServeSubcommand::AgUi(c) => {
                 pre_run(&c.runtime)?;
@@ -1045,9 +1144,12 @@ impl ServeCmd {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::root::build_command;
+    use crate::cmd::root::{build_command, Changed, Io, RootFlags, Stdin};
     use crate::test_support::{lock, EnvGuard};
     use clap::FromArgMatches;
+
+    /// Fixed in-memory stdin buffer (Go `cmd.SetIn(strings.NewReader(...))`).
+    impl Stdin for std::io::Cursor<Vec<u8>> {}
 
     fn serve(args: &[&str]) -> std::result::Result<ServeSubcommand, clap::Error> {
         let m = build_command().try_get_matches_from(["ruagent", "serve"].iter().chain(args))?;
@@ -1149,8 +1251,7 @@ mod tests {
                 let addr = {
                     let mut announced = None;
                     for _ in 0..1500 {
-                        let text =
-                            String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+                        let text = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
                         if let Some((_, rest)) = text.split_once("Listening on ") {
                             let line = rest.lines().next().unwrap_or("").trim();
                             if !line.is_empty() {
@@ -1186,10 +1287,7 @@ mod tests {
                     result.is_ok(),
                     "serve_async must return Ok on cancellation: {result:?}"
                 );
-                assert!(
-                    session_db.exists(),
-                    "session.db must be created at startup"
-                );
+                assert!(session_db.exists(), "session.db must be created at startup");
             })
             .await;
     }
@@ -1217,8 +1315,8 @@ mod tests {
 
     /// Extra (Rust-only): the CLI half of Go `runACPCommand` — the agent
     /// argument defaults to "" and the session-db path is tilde-expanded
-    /// before the (unported) backend runs. Go covers this through
-    /// `TestACPWithoutAgent`, which needs that backend.
+    /// before the backend runs. Go covers this through `TestACPWithoutAgent`
+    /// (ported below as `acp_without_agent`).
     #[test]
     fn acp_prepare_expands_session_db() {
         let _lock = lock();
@@ -1236,14 +1334,122 @@ mod tests {
             home.path().join("agent/session.db").to_string_lossy()
         );
 
-        let cmd = match serve(&["acp", "myorg/agent:tag", "-s", "/abs/session.db"]).unwrap()
-        {
+        let cmd = match serve(&["acp", "myorg/agent:tag", "-s", "/abs/session.db"]).unwrap() {
             ServeSubcommand::Acp(c) => c,
             _ => unreachable!(),
         };
         let (agent_file, session_db) = cmd.prepare().unwrap();
         assert_eq!(agent_file, "myorg/agent:tag");
         assert_eq!(session_db, "/abs/session.db", "absolute paths pass through");
+    }
+
+    /// Go acp_test.go:40 `TestACPWithoutAgent` 1:1: HOME/USERPROFILE point
+    /// at empty temp dirs, stdin is empty, `--session-db <tmp>/session.db`.
+    /// The run finishes cleanly on stdin EOF and the session database
+    /// exists afterwards.
+    #[test]
+    fn acp_without_agent() {
+        let _lock = lock();
+        let home = tempfile::tempdir().unwrap();
+        let _h = EnvGuard::set("HOME", home.path().to_str().unwrap());
+        let _up = EnvGuard::set("USERPROFILE", home.path().to_str().unwrap());
+        let db_dir = tempfile::tempdir().unwrap();
+        let session_db = db_dir.path().join("session.db");
+
+        let m = build_command()
+            .try_get_matches_from([
+                "ruagent",
+                "serve",
+                "acp",
+                "--session-db",
+                session_db.to_str().unwrap(),
+            ])
+            .unwrap();
+        let s = m.subcommand_matches("serve").unwrap();
+        let command = ServeCmd::from_arg_matches(s).unwrap().command;
+
+        let mut stdin = std::io::empty(); // Go: cmd.SetIn(strings.NewReader(""))
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut io = Io {
+            stdin: &mut stdin,
+            stdout: &mut out,
+            stderr: &mut err,
+        };
+        let mut ctx = Ctx {
+            io: &mut io,
+            root: RootFlags::default(),
+            changed: Changed(Some(&m)),
+        };
+        let result = ServeCmd { command }.run(&mut ctx);
+        assert!(result.is_ok(), "Go require.NoError: {result:?}");
+        assert!(session_db.exists(), "Go assert.FileExists(t, sessionDB)");
+    }
+
+    /// Extra (Rust-only, no Go counterpart at this layer): the full
+    /// `serve acp` wiring over in-memory pipes — an `initialize` request on
+    /// stdin comes back as a JSON-RPC response on stdout, proving the Io
+    /// bridge, the SDK connection and the agent dispatch work together.
+    /// The Initialize RPC itself is staged (internal error); the canary
+    /// assertions below are replaced with protocolVersion/capabilities
+    /// result checks when that chunk lands.
+    #[test]
+    fn acp_initialize_handshake_over_pipes() {
+        let _lock = lock();
+        let home = tempfile::tempdir().unwrap();
+        let _h = EnvGuard::set("HOME", home.path().to_str().unwrap());
+        let db_dir = tempfile::tempdir().unwrap();
+        let session_db = db_dir.path().join("session.db");
+
+        let m = build_command()
+            .try_get_matches_from([
+                "ruagent",
+                "serve",
+                "acp",
+                "--session-db",
+                session_db.to_str().unwrap(),
+            ])
+            .unwrap();
+        let s = m.subcommand_matches("serve").unwrap();
+        let command = ServeCmd::from_arg_matches(s).unwrap().command;
+
+        let request = concat!(
+            r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1}}"#,
+            "\n",
+        );
+        let mut stdin = std::io::Cursor::new(request.to_string().into_bytes());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut io = Io {
+            stdin: &mut stdin,
+            stdout: &mut out,
+            stderr: &mut err,
+        };
+        let mut ctx = Ctx {
+            io: &mut io,
+            root: RootFlags::default(),
+            changed: Changed(Some(&m)),
+        };
+        let result = ServeCmd { command }.run(&mut ctx);
+        assert!(result.is_ok(), "serve acp: {result:?}");
+
+        // The scope join orders the drain before the return, so the single
+        // response line is already in `out`: check the JSON-RPC envelope.
+        let text = String::from_utf8(out).unwrap();
+        let line = text.lines().next().expect("initialize response line");
+        let resp: serde_json::Value = serde_json::from_str(line).expect("valid JSON-RPC");
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["id"], 0);
+        // Staged-Initialize canary: the dispatch reached the agent and it
+        // answered with the staged internal error.
+        assert_eq!(resp["error"]["code"], -32603);
+        assert!(
+            resp["error"]["data"]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("initialize is not ported")),
+            "staged initialize error: {resp}"
+        );
+        assert!(session_db.exists());
     }
 
     #[test]
