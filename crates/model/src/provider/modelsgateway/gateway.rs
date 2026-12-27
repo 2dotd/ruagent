@@ -401,8 +401,13 @@ pub async fn new_gateway_client(
         .map_err(|e| Error::Provider(format!("invalid gateway path: {e}")))?;
 
     let mut base_url = format!("{}://{}", gateway_url.scheme(), host_with_port(&gateway_url));
-    // url() keeps the percent-escapes, matching Go's EscapedPath().
-    base_url.push_str(gateway_url.path());
+    // url() keeps the percent-escapes, matching Go's EscapedPath(). Go's
+    // url.Parse leaves Path empty for a bare host ("http://host"); the url
+    // crate normalises it to "/", which would double the join below.
+    let path = gateway_url.path();
+    if path != "/" {
+        base_url.push_str(path);
+    }
     base_url.push_str(path_suffix);
 
     let generating_title = model_opts.is_some_and(ModelOptions::generating_title);
@@ -666,6 +671,14 @@ mod tests {
                 "https://gateway.example.com/models?tier=pro#fragment",
                 "/v1/",
                 "https://gateway.example.com/models/v1/",
+            ),
+            (
+                // Go's url.Parse yields an empty Path for a bare host; the
+                // e2e replay gateway is exactly this shape.
+                "bare host",
+                "https://gateway.example.com",
+                "/v1/",
+                "https://gateway.example.com/v1/",
             ),
             (
                 "anthropic and gemini",

@@ -755,10 +755,7 @@ pub trait AppFilters: Send + Sync {
 /// creator fails is skipped and the load continues (Go :975-980).
 ///
 /// Staged port: `pub(crate)` + `#[allow(dead_code)]` until the `Load` body
-/// calls it (see `docs/port/teamloader.md`). Deviation: Go appends
-/// `transfertask.New()` / `handoff.New()` for agents with `sub_agents` /
-/// `handoffs` (:1043-1048); the ruagent-tools modules for those are
-/// name-constants only, so the two appends are omitted for now.
+/// calls it (see `docs/port/teamloader.md`).
 #[allow(dead_code)]
 pub(crate) async fn get_tools_for_agent(
     ctx: &Context,
@@ -871,10 +868,13 @@ pub(crate) async fn get_tools_for_agent(
         }
     }
 
-    // TODO(port): Go appends `transfertask.New()` when the agent declares
-    // `sub_agents` and `handoff.New()` when it declares `handoffs`
-    // (teamloader.go:1043-1048). The ruagent-tools `transfertask`/`handoff`
-    // modules are name-constants only; re-add once those toolsets land.
+    // Go teamloader.go:1043-1048: delegation toolsets for multi-agent agents.
+    if !agent.sub_agents.is_empty() {
+        tool_sets.push(ruagent_tools::builtin::transfertask::new());
+    }
+    if !agent.handoffs.is_empty() {
+        tool_sets.push(ruagent_tools::builtin::handoff::new());
+    }
 
     // Wrap all tools in a single Code Mode toolset.
     // This allows the agent to call multiple tools in a single response.

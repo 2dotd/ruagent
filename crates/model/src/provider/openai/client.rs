@@ -23,6 +23,7 @@ use crate::httpclient::{HttpClient, HttpError, HttpResult, Middleware, Next, Ret
 use crate::modelinfo;
 use crate::provider::base;
 use crate::provider::catalog;
+use crate::provider::modelsgateway;
 use crate::provider::contracts::{Config, ModelProvider};
 use crate::provider::oaistream;
 use crate::provider::options::{self, Opt, TokenSource};
@@ -46,6 +47,10 @@ pub struct Client {
     warn_thinking_ignored: Once,
     /// Created eagerly when `transport: websocket` can be honoured.
     pub(crate) ws_pool: Option<super::ws::WsPool>,
+    /// Gateway-mode request target (Go sets the SDK BaseURL to
+    /// `connection.BaseURL` while `Config.BaseURL` keeps the resolved
+    /// endpoint); `None` outside gateway mode.
+    gateway_base_url: Option<String>,
 }
 
 impl std::fmt::Debug for Client {
@@ -283,10 +288,52 @@ impl Client {
     ) -> Result<Self> {
         let global = options::apply(&opts);
         if !global.gateway().is_empty() {
-            // Go `base.NewGatewayClient`; tracked in docs/port/model.md.
-            return Err(Error::Provider(
-                "models gateway is not supported yet for OpenAI clients".into(),
-            ));
+            // Go openai/client.go gateway branch: the Docker gateway owns the
+            // transport; the SDK base URL becomes the proxied gateway URL.
+            let gateway = global.gateway();
+            modelsgateway::gateway::verify_docker_gateway_auth(Some(&env), gateway).await?;
+            let conn = modelsgateway::gateway::new_gateway_client(
+                Some(env.clone()),
+                gateway,
+                DEFAULT_BASE_URL,
+                "/v1/",
+                &cfg,
+                Some(&global),
+                vec![],
+            )
+            .await?;
+            let mut http = conn.http_client;
+            // Keeps provider error details the SDK would otherwise drop.
+            http = http.with_middleware(Arc::new(oaistream::ErrorBodyMiddleware));
+            let ws_enabled = web_socket_enabled(&cfg, &global);
+            let ws_header_fn = ws_enabled.then(|| {
+                ws_header_fn(
+                    &cfg,
+                    (!conn.auth_token.is_empty()).then(|| conn.auth_token.clone()),
+                    global.token_source().cloned(),
+                )
+            });
+            tracing::debug!(model = %cfg.model, "OpenAI client created successfully");
+            let ws_pool = ws_header_fn
+                .map(|f| super::ws::WsPool::new(super::ws::http_to_ws_url(&conn.base_url), f));
+            return Ok(Self {
+                // Go keeps `Config.BaseURL` at the resolved endpoint even in
+                // gateway mode (`resolvedBaseURL` stays the default because
+                // the user base_url is only honoured outside the gateway
+                // branch); only the SDK request target is the gateway URL.
+                cfg: Config::new(cfg, global, env, DEFAULT_BASE_URL),
+                http,
+                // Go sets the API key only when the token is non-empty (or the
+                // alias is keyless, where the empty key disables the SDK's
+                // OPENAI_API_KEY fallback — no fallback exists here).
+                api_key: (!conn.auth_token.is_empty()).then_some(conn.auth_token),
+                // The gateway branch builds fresh SDK options: no catalog
+                // query params ride along.
+                query: Vec::new(),
+                warn_thinking_ignored: Once::new(),
+                ws_pool,
+                gateway_base_url: Some(conn.base_url),
+            });
         }
         if is_chatgpt_provider(&cfg) {
             return Err(Error::Provider(
@@ -367,6 +414,7 @@ impl Client {
             query,
             warn_thinking_ignored: Once::new(),
             ws_pool,
+            gateway_base_url: None,
         })
     }
 
@@ -382,7 +430,14 @@ impl Client {
     }
 
     pub(crate) fn endpoint_url(&self, path: &str) -> String {
-        format!("{}/{path}", self.cfg.base_url.trim_end_matches('/'))
+        // Gateway mode: requests target the gateway URL (Go sets the SDK
+        // BaseURL to `connection.BaseURL`) while `cfg.base_url` keeps the
+        // resolved endpoint used by identity checks like merge gating.
+        let base = self
+            .gateway_base_url
+            .as_deref()
+            .unwrap_or(&self.cfg.base_url);
+        format!("{}/{path}", base.trim_end_matches('/'))
     }
 
     /// Builds a POST with auth, custom headers and catalog query params.

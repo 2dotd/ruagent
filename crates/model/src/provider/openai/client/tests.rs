@@ -271,18 +271,25 @@ async fn custom_provider_without_token_key_sends_no_auth() {
 }
 
 #[tokio::test]
-async fn gateway_and_chatgpt_are_typed_errors() {
-    let err = Client::new(
+async fn gateway_builds_client_and_chatgpt_is_typed_error() {
+    // The gateway branch builds a client (Go openai/client.go gateway
+    // branch); the proxied base URL carries the "/v1/" suffix. Go keeps
+    // `Config.BaseURL` at the resolved endpoint (`resolvedBaseURL` stays the
+    // default in gateway mode); only the request target is the gateway URL.
+    let c = Client::new(
         &Context::background(),
         mc("openai", "gpt-4o", "http://x"),
         env(&[]),
         vec![options::with_gateway("https://gw.example")],
     )
     .await
-    .unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("models gateway is not supported yet"));
+    .unwrap();
+    assert_eq!(c.cfg.base_url, "https://api.openai.com/v1");
+    assert_eq!(
+        c.gateway_base_url.as_deref(),
+        Some("https://gw.example/v1/"),
+        "requests target the gateway"
+    );
     let err = Client::new(
         &Context::background(),
         ModelConfig::new("chatgpt", "gpt-5"),

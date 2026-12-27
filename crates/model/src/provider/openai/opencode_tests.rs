@@ -282,35 +282,38 @@ async fn opencode_session_header_not_sent_to_other_providers() {
     );
 }
 
-/// ADAPTED port of `TestOpenCodeSessionHeaderNotSentThroughGateway`: Go
-/// creates a gateway-backed client (Desktop token) and asserts the session
-/// header never reaches the gateway server. RU rejects the gateway at
-/// construction with a typed error (`Client::new`), so no request can be
-/// sent at all — the assertion becomes the typed rejection + an empty mock
-/// (deviation documented in docs/port/model.md).
+/// Port of `TestOpenCodeSessionHeaderNotSentThroughGateway`: a gateway-backed
+/// client (127.0.0.1 is a trusted Docker URL, so a Desktop token is required)
+/// never forwards the OpenCode session header — gateway requests carry the
+/// gateway's own session header instead.
 #[tokio::test]
 async fn opencode_session_header_not_sent_through_gateway() {
-    let srv = MockServer::start().await;
+    let srv = server().await;
     let mut cfg = ModelConfig::new("opencode-go", "deepseek-v4-flash");
     cfg.provider_opts
         .insert("api_type".into(), json!("openai_chatcompletions"));
 
-    let err = Client::new(
+    let client = Client::new(
         &Context::background(),
         cfg,
-        Arc::new(MapEnvProvider::new([("OPENCODE_API_KEY", "test-key")])),
+        Arc::new(MapEnvProvider::new([(
+            ruagent_platform::environment::DOCKER_DESKTOP_TOKEN_ENV,
+            "test-dd-token",
+        )])),
         vec![with_gateway(srv.uri())],
     )
     .await
-    .expect_err("gateway must be rejected at construction");
-    assert!(
-        err.to_string()
-            .contains("models gateway is not supported yet for OpenAI clients"),
-        "unexpected error: {err}"
-    );
+    .expect("gateway client should construct");
+
+    let ctx = context_with_session_id(&Context::background(), "conversation-a");
+    stream_once(&client, &ctx).await;
 
     let reqs = srv.received_requests().await.unwrap();
-    assert!(reqs.is_empty(), "no request may reach the gateway");
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        header_of(&reqs[0]).is_none(),
+        "gateway requests carry the gateway's own session header instead"
+    );
 }
 
 /// Port of `TestOpenCodeSessionHeaderNotSentToAliasWithOtherBaseURL`: an

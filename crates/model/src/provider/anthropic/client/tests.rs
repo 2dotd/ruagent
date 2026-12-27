@@ -258,15 +258,17 @@ async fn construction_validation_rows() {
         .unwrap_err();
         assert!(err.to_string().contains(want), "{err}");
     }
-    let err = Client::new(
+    // The gateway branch builds a client now (Go anthropic/client.go):
+    // the proxied endpoint is the gateway root.
+    let c = Client::new(
         &Context::background(),
         ModelConfig::new("anthropic", "claude-sonnet-4-6"),
         env(&[("ANTHROPIC_API_KEY", "k")]),
         vec![with_gateway("https://gw")],
     )
     .await
-    .unwrap_err();
-    assert!(err.to_string().contains("gateway is not supported yet"));
+    .unwrap();
+    assert_eq!(c.endpoint, "https://gw/");
 }
 
 #[tokio::test]
@@ -311,6 +313,8 @@ async fn streams_text_with_standard_headers() {
             "max_tokens": 8192,
             "system": [{"type": "text", "text": "be brief"}],
             "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]}],
+            // Go always sets params.Tools, so the empty slice marshals as `[]`.
+            "tools": [],
             "stream": true
         })
     );

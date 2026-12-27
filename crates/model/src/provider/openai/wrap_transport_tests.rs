@@ -88,29 +88,44 @@ async fn transport_wrapper_invoked_direct_path() {
 }
 
 #[tokio::test]
-async fn transport_wrapper_gateway_path_is_typed_error() {
-    // ADAPTED: Go builds a gateway client (Docker Desktop token) and asserts
-    // the wrapper saw the gateway request; RU rejects `with_gateway` at
-    // construction with a typed error, so no request can be sent.
+async fn transport_wrapper_invoked_gateway_path() {
+    // Go TestNewClient_TransportWrapperInvokedGatewayPath: the gateway
+    // client's transport carries the wrapper, so the wrapper sees the
+    // gateway request on the wire.
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(MINIMAL_CHAT_SSE))
+        .mount(&srv)
+        .await;
+
     let counter = Arc::new(AtomicUsize::new(0));
-    let err = Client::new(
+    let client = Client::new(
         &Context::background(),
         ModelConfig::new("openai", "gpt-4o"),
         env(&[]),
         vec![
-            with_gateway("https://gw.example"),
+            with_gateway(srv.uri()),
             with_http_transport_wrapper(Arc::new(CountingWrapper(
                 counter.clone(),
             ))),
         ],
     )
     .await
-    .unwrap_err();
+    .unwrap();
+
+    let mut stream = client
+        .create_chat_completion_stream(&Context::background(), &[Message::user("hello")], &[])
+        .await
+        .unwrap();
+    while let Some(item) = stream.next().await {
+        item.expect("stream item");
+    }
+
     assert!(
-        err.to_string().contains("models gateway is not supported yet"),
-        "{err}"
+        counter.load(Ordering::SeqCst) > 0,
+        "transport wrapper should have been called at least once"
     );
-    assert_eq!(counter.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

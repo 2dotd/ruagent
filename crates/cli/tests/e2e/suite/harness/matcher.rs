@@ -70,7 +70,69 @@ impl DefaultMatcher {
                 _ => false,
             };
         }
-        self.normalize(&body) == self.normalize(&rec.body)
+        // DEVIATION from Go: Go compares the normalised strings, which works
+        // because both sides come from the same SDK serializer (identical key
+        // order). The Rust client does not replicate the Go SDK's struct field
+        // order, and the regex normalisations below can leave a dangling comma
+        // that makes the normalised text unparseable, so when both bodies are
+        // JSON they are normalised structurally (same keys dropped, same string
+        // rewrites) and compared as JSON values; the regex-normalised string
+        // comparison stays as the fallback for non-JSON bodies.
+        let (a, b) = (self.normalize(&body), self.normalize(&rec.body));
+        match (serde_json::from_str::<Value>(&body), serde_json::from_str::<Value>(&rec.body)) {
+            (Ok(mut av), Ok(mut bv)) => {
+                normalize_value(&mut av);
+                normalize_value(&mut bv);
+                av == bv
+            }
+            _ => a == b,
+        }
+    }
+}
+
+/// Keys Go's normalisation rules strip (`max_tokens` variants, `thinkingConfig`,
+/// `reasoning`, `tool_choice`). Go's regexes also require a numeric value for
+/// the token-count keys; dropping the key regardless of value type is the
+/// documented approximation.
+const STRIPPED_KEYS: &[&str] = &[
+    "max_tokens",
+    "max_output_tokens",
+    "maxOutputTokens",
+    "thinkingConfig",
+    "reasoning",
+    "tool_choice",
+];
+
+/// Call IDs, rewritten on decoded string values (IDs never contain escapes, so
+/// Go's text-level regex behaves identically here).
+const CALL_ID: &str = r"call_[a-z0-9\-]+";
+
+/// Prompt-file paths on *decoded* strings: a literal backslash is one character
+/// (Go's text-level regex handles the JSON-escaped `\\` pairs instead), and the
+/// path still stops at a newline.
+const INSTRUCTIONS_DECODED: &str = r"Instructions from: (?:[^\r\n\\]|\\)+";
+
+fn normalize_value(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|k, _| !STRIPPED_KEYS.contains(&k.as_str()));
+            for v in map.values_mut() {
+                normalize_value(v);
+            }
+        }
+        Value::Array(items) => {
+            for v in items {
+                normalize_value(v);
+            }
+        }
+        Value::String(s) => {
+            *s = Regex::new(CALL_ID).expect("static regex").replace_all(&*s, "call_ID").into_owned();
+            *s = Regex::new(INSTRUCTIONS_DECODED)
+                .expect("static regex")
+                .replace_all(&*s, "Instructions from: FILE")
+                .into_owned();
+        }
+        _ => {}
     }
 }
 
@@ -148,9 +210,11 @@ mod tests {
     }
 
     #[test]
-    fn key_order_matters_like_go() {
-        // Go compares normalised strings, not JSON values.
-        assert!(!m(r#"{"a":1,"b":2}"#, r#"{"b":2,"a":1}"#));
+    fn key_order_does_not_matter() {
+        // DEVIATION from Go (string compare): the Rust client serialises keys
+        // in a different order than the Go SDK that recorded the cassettes, so
+        // normalised JSON values are compared instead of normalised strings.
+        assert!(m(r#"{"a":1,"b":2}"#, r#"{"b":2,"a":1}"#));
     }
 
     #[test]

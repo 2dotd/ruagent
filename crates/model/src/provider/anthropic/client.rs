@@ -25,9 +25,10 @@ use super::thinking::{
 use super::wrap::{is_context_length_error, wrap_anthropic_error, ApiError};
 use super::PROVIDER_STATE_NAME;
 use crate::config::{environment, ModelConfig, TaskBudget};
-use crate::httpclient::{HttpClient, RetryPolicy};
+use crate::httpclient::{HttpClient, HttpError, HttpResult, Middleware, Next, RetryPolicy};
 use crate::modelinfo;
 use crate::provider::contracts::{Config, ModelProvider, RebuildProviderFn};
+use crate::provider::modelsgateway;
 use crate::provider::oaistream;
 use crate::provider::options::{self, ModelOptions, Opt};
 use crate::provider::providerutil;
@@ -57,6 +58,26 @@ impl std::fmt::Debug for Client {
             .field("model", &self.cfg.model_config.model)
             .field("endpoint", &self.endpoint)
             .finish_non_exhaustive()
+    }
+}
+
+/// Go `option.WithAuthToken` in the gateway branch: the Docker gateway's
+/// bearer rides alongside `x-api-key`.
+struct GatewayBearer(String);
+
+#[async_trait]
+impl Middleware for GatewayBearer {
+    async fn handle(
+        &self,
+        ctx: &Context,
+        mut req: reqwest::Request,
+        next: Next<'_>,
+    ) -> HttpResult {
+        let value = format!("Bearer {}", self.0)
+            .parse()
+            .map_err(|e: http::header::InvalidHeaderValue| HttpError::Other(e.to_string()))?;
+        req.headers_mut().insert(http::header::AUTHORIZATION, value);
+        next.run(ctx, req).await
     }
 }
 
@@ -138,9 +159,36 @@ impl Client {
                     "anthropic: auth and Docker AI Gateway are mutually exclusive".into(),
                 ));
             }
-            return Err(Error::Provider(
-                "models gateway is not supported yet for Anthropic clients".into(),
-            ));
+            // Go anthropic/client.go gateway branch: `base.NewGatewayClient`
+            // per SDK call; the Rust http client is built once here and the
+            // gateway layer refreshes auth per request.
+            let gateway = global.gateway();
+            modelsgateway::gateway::verify_docker_gateway_auth(Some(&env), gateway).await?;
+            let conn = modelsgateway::gateway::new_gateway_client(
+                Some(env.clone()),
+                gateway,
+                "https://api.anthropic.com/",
+                "/",
+                &cfg,
+                Some(&global),
+                vec![],
+            )
+            .await?;
+            let mut http = conn.http_client;
+            // Go `option.WithAuthToken`: the gateway bearer rides alongside
+            // `x-api-key`.
+            if !conn.auth_token.is_empty() {
+                http = http.with_middleware(Arc::new(GatewayBearer(
+                    conn.auth_token.clone(),
+                )));
+            }
+            tracing::debug!(model = %cfg.model, "Anthropic client created successfully");
+            return Ok(Self {
+                cfg: Config::new(cfg, global, env, conn.base_url.clone()),
+                http,
+                api_key: conn.auth_token,
+                endpoint: conn.base_url,
+            });
         }
         if let Some(auth) = &cfg.auth {
             if auth.r#type != "workload_identity_federation" {
@@ -376,13 +424,16 @@ impl Client {
             body.insert("system".into(), Value::Array(system));
         }
         body.insert("messages".into(), Value::Array(converted));
+        // Go always sets params.Tools (the SDK marshals the empty slice as
+        // `[]`), so the wire body carries `"tools":[]` even with no tools;
+        // cassettes recorded from Go depend on that shape.
         if !all_tools.is_empty() {
             tracing::debug!(
                 tool_count = tools.len(),
                 "Adding tools to Anthropic request"
             );
-            body.insert("tools".into(), Value::Array(all_tools));
         }
+        body.insert("tools".into(), Value::Array(all_tools));
         body.insert("stream".into(), json!(true));
 
         let mut betas = vec![BETA_FINE_GRAINED_TOOL_STREAMING.to_owned()];

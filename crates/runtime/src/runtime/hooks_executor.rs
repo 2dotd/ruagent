@@ -22,15 +22,40 @@ pub struct HooksExecutors {
 
 impl HooksExecutors {
     /// Go `buildHooksExecutors`: agents without hooks get no executor.
+    /// Deviation: Go's `applyAutoInjectors` / `applyCacheDefault` layers have
+    /// no Rust counterpart yet (they feed off server-side injectors), so only
+    /// `ApplyAgentDefaults` + `GuardPromptFiles` + the shell warning are ported.
     pub fn new(team: &Team, working_dir: &str, env: Option<Vec<String>>, registry: Option<Arc<Registry>>) -> Self {
+        // Go NewLocalRuntime: an empty working dir falls back to the process
+        // cwd before the executors are built.
+        let working_dir = if working_dir.is_empty() {
+            std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+        } else {
+            working_dir.to_string()
+        };
         let by_agent = team
             .agents()
             .iter()
             .filter_map(|a| {
-                let cfg = a.hooks()?;
+                // Go: ApplyAgentDefaults layers the agent-flag builtins
+                // (add_date, add_prompt_files, add_environment_info,
+                // redact_secrets) onto the configured hooks; every agent
+                // also gets the always-on limit_large_tool_results passes.
+                let cfg = ruagent_hooks::builtins::apply_agent_defaults(
+                    a.hooks().cloned(),
+                    &ruagent_hooks::builtins::AgentDefaults {
+                        add_date: a.add_date(),
+                        add_environment_info: a.add_environment_info(),
+                        add_prompt_files: a.add_prompt_files().to_vec(),
+                        add_prompt_files_depth: i64::from(a.add_prompt_files_depth()),
+                        redact_secrets: a.redact_secrets(),
+                    },
+                )?;
+                let cfg = ruagent_hooks::builtins::guard_prompt_files(Some(&cfg))?;
+                ruagent_hooks::builtins::warn_if_safer_shell_configured(Some(&cfg));
                 Some((
                     a.name().to_string(),
-                    Executor::with_registry(Some(cfg), working_dir, env.clone(), registry.clone()),
+                    Executor::with_registry(Some(&cfg), &working_dir, env.clone(), registry.clone()),
                 ))
             })
             .collect();
@@ -91,16 +116,36 @@ impl HookDispatcher for HooksExecutors {
         }
         let mut hin = to_hooks_input(event, input);
         match exec.dispatch(ctx, &ev, &mut hin).await {
-            Ok(r) => Some(HookResult {
-                allowed: r.allowed,
-                permission_allowed: r.permission_allowed,
-                message: r.message,
-                decision: from_decision(&r.decision),
-                decision_reason: r.decision_reason,
-                modified_input: r.modified_input,
-                additional_context: r.additional_context,
-                summary: r.summary,
-            }),
+            Ok(r) => {
+                // Go observeInstructions().legacyMessages(): available,
+                // non-removed, non-marker sources with content become system
+                // messages appended to the additional context. The full
+                // instruction-context state machine (session
+                // PrepareInstructionContext) is not ported yet.
+                let instructions: Vec<String> = r
+                    .instruction_context
+                    .iter()
+                    .filter(|s| {
+                        !s.unavailable && !s.removed && !s.set_marker && !s.content.trim().is_empty()
+                    })
+                    .map(|s| s.content.clone())
+                    .collect();
+                let additional_context = match (r.additional_context.is_empty(), instructions.is_empty()) {
+                    (true, false) => instructions.join("\n"),
+                    (false, false) => format!("{}\n{}", r.additional_context, instructions.join("\n")),
+                    _ => r.additional_context,
+                };
+                Some(HookResult {
+                    allowed: r.allowed,
+                    permission_allowed: r.permission_allowed,
+                    message: r.message,
+                    decision: from_decision(&r.decision),
+                    decision_reason: r.decision_reason,
+                    modified_input: r.modified_input,
+                    additional_context,
+                    summary: r.summary,
+                })
+            }
             Err(e) => {
                 // Go logs dispatch failures and treats them as no opinion.
                 tracing::warn!(agent = agent.name(), event, error = %e, "Hook dispatch failed");

@@ -210,6 +210,8 @@ impl RunCmd {
                 Box::pin(async move {
                     let mut opts = LoadOptions::new()
                         .with_provider_registry(Some(new_default_registry()))
+                        // Go loaderdefaults.LoaderOpts(): WithConfigVersions(legacy.Register)
+                        .with_config_versions(Some(ruagent_config::legacy::register))
                         .with_model_overrides(model_overrides.clone())
                         .with_prompt_files(prompt_files.clone())
                         // Go run.go:1000 builds on loaderdefaults.Opts(),
@@ -355,7 +357,11 @@ impl RunCmd {
             Some(&observer),
         )
         .await;
-        printer.println("");
+        // Go run.go handleExecMode prints nothing after cli.Run; the newline
+        // only terminates the interactive prompt loop's last "> " line.
+        if !f.exec {
+            printer.println("");
+        }
 
         // Go run.go :601-606 — non-interactive (--exec) runs never clean up
         // the worktree: there is no safe moment to prompt, and silently
@@ -412,7 +418,22 @@ pub(super) async fn create_local_runtime_and_session(
     }
     .map_err(|e| CliError::Runtime(format!("{e:#}")))?;
 
+    // Go NewLocalRuntime → buildHooksExecutors: one hook executor per agent
+    // over the runtime working dir, with the stock builtin registry. The
+    // Rust builder takes hooks from the outside instead, so the CLI wires
+    // them here.
+    let hook_registry = Arc::new(ruagent_hooks::Registry::new());
+    ruagent_hooks::builtins::register_runtime(&hook_registry)
+        .map_err(|e| CliError::Runtime(format!("registering hook builtins: {e}")))?;
+    let hooks = Arc::new(ruagent_runtime::runtime::hooks_executor::HooksExecutors::new(
+        team,
+        &req.working_dir,
+        None,
+        Some(hook_registry),
+    ));
+
     let rt = runtime_opts(team, store.clone(), agt.name())
+        .with_hooks(hooks)
         .build()
         .map_err(|e| CliError::Runtime(format!("creating runtime: {e}")))?;
 
