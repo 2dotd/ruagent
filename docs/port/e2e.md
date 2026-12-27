@@ -19,7 +19,7 @@ either drive the real `ruagent` binary (`run_cli`) or the in-process runtime
 | (request matching, `e2e/proxy_test.go` matcher) | `e2e/suite/harness/matcher.rs` | JSON-aware normalization (see Deviations) |
 | (HTTP/SSE fixtures) | `e2e/suite/harness/http.rs` | chunked-SSE helpers + their own unit tests |
 | `exec_test.go` (17 test fns) | `e2e/suite/exec.rs` | one fn per Go test, same names (`exec_openai` ← `TestExec_OpenAI`, …) |
-| `exec_command_agent_test.go` (`TestExec_CommandTargetsAgent`) | `e2e/suite/exec_command_agent.rs` | `#[ignore]`d — see below |
+| `exec_command_agent_test.go` (`TestExec_CommandTargetsAgent`) | `e2e/suite/exec_command_agent.rs` | ported 1:1: `runner::prepare` resolves `/ask` and switches to the specialist before the turn; the cassette's single request carries the specialist system prompt |
 | `runtime_test.go` (3 test fns) | `e2e/suite/runtime.rs` | in-process runtime + `ReplayProxy`; `runtime_config` sets `models_gateway` to the proxy URL (Go `startRecordingAIProxy`'s `runConfig`) |
 | `e2e_agents.md`, `testdata/*.yaml`, `testdata/cassettes/` | `crates/cli/tests/e2e_agents.md`, `crates/cli/tests/testdata/` | copied verbatim (YAML identical) |
 | `a2a_test.go`, `api_test.go`, `chatserver_test.go`, `debug_test.go`, `debug_title_test.go`, `mcp_test.go`, `http_client_test.go`, `dependencies_test.go`, `optional_data_dependencies_test.go`, `tui/` | — | not ported yet (no Rust server/TUI e2e harness); tracked in docs/port/cli.md |
@@ -31,7 +31,7 @@ binary's package.
 
 ## Test inventory
 
-`cargo test -p ruagent-cli --test e2e`: **45 passed, 8 ignored** (the 53-test
+`cargo test -p ruagent-cli --test e2e`: **46 passed, 7 ignored** (the 53-test
 total includes the harness unit tests).
 
 Ignored, with the reason carried in each `#[ignore]` attribute:
@@ -40,7 +40,6 @@ Ignored, with the reason carried in each `#[ignore]` attribute:
 |---|---|
 | `exec_openai_tool_call`, `exec_openai_hide_tool_calls`, `exec_anthropic_tool_call`, `exec_mistral_tool_call`, `exec_tool_calls_need_acceptance` | builtin toolset registry: Go `pkg/teamloader/toolsets` `DefaultToolsetCreators` is not ported, so `filesystem`/`write_file` toolsets fail to resolve at load (docs/port/teamloader.md) |
 | `exec_gemini`, `exec_gemini_tool_call` | Gemini wire path mismatch: cassettes target `streamGenerateContent`, the ported Rust client POSTs `{base}/v1beta/interactions` (genai SDK not ported) |
-| `exec_command_targets_agent` | slash-command resolution (`PrepareSessionUserMessage`) not wired in exec mode |
 
 ## Deviations
 
