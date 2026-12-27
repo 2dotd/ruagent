@@ -352,9 +352,9 @@ pub(super) fn create_local_runtime_and_session(
 }
 
 /// Maps the CLI's runtime flags onto the loader's `config.RuntimeConfig`.
-/// `pub(super)`: shared with `serve` (a2a, and api: Go's runAPICommand maps the
-/// same flags through `config.RuntimeConfig` before building the server).
-pub(super) fn loader_runtime_config(rc: &RuntimeConfig) -> Result<LoaderRuntimeConfig> {
+/// Shared with `serve` (a2a; api, where Go's runAPICommand maps the same flags
+/// through `config.RuntimeConfig`; mcp, which adds its own MCP overrides).
+pub(crate) fn loader_runtime_config(rc: &RuntimeConfig) -> Result<LoaderRuntimeConfig> {
     let providers = match &rc.providers {
         None => None,
         Some(m) => Some(

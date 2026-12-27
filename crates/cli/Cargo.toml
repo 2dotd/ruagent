@@ -33,6 +33,10 @@ ruagent-server = { path = "../server" }
 # setupFakeProxy/setupRecordingProxy for `serve api --fake/--record` (Go
 # cmd/root/record.go; pkg/recording).
 ruagent-fake.workspace = true
+# serve mcp (cmd/root/mcp.rs): the ported MCP servers (stdio + streamable
+# HTTP) and the --attach client live in ruagent-serve; path dep mirrors
+# ruagent-server (no [workspace.dependencies] entry yet).
+ruagent-serve = { path = "../serve" }
 # runregistry::Record.started_at is a time OffsetDateTime (matches
 # ruagent-support's time features).
 time = { version = "0.3", features = ["serde-human-readable"] }

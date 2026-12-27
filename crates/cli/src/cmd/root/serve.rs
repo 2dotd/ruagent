@@ -1034,9 +1034,9 @@ impl ServeCmd {
                 Err(not_implemented("chat"))
             }
             ServeSubcommand::Mcp(mut c) => {
-                pre_run(&c.runtime)?;
+                let rc = pre_run(&c.runtime)?;
                 c.validate()?;
-                Err(not_implemented("mcp"))
+                super::mcp::run_mcp(c, rc, &super::mcp::McpWiring::default())
             }
         }
     }
@@ -1335,18 +1335,18 @@ mod tests {
         assert!(serve(&["api", "a.yaml", "--fake=a", "--record=b"]).is_err());
     }
 
+    /// Go `TestMCPHTTPSafetyAndAuthenticationFlagsRequireHTTP` (all 4 rows:
+    /// the three non-attach flags plus the `--attach` conflict row).
     #[test]
     fn mcp_http_safety_and_authentication_flags_require_http() {
-        for flags in [
-            vec!["--safety", "strict"],
-            vec!["--auth-token", "t"],
-            vec!["--insecure-no-auth"],
+        for (args, want) in [
+            (vec!["a.yaml", "--safety", "strict"], "require --http"),
+            (vec!["a.yaml", "--auth-token", "t"], "require --http"),
+            (vec!["a.yaml", "--insecure-no-auth"], "require --http"),
+            (vec!["--attach", "--safety", "strict"], "--http-only"),
         ] {
-            let mut c = mcp(&[&["a.yaml"], flags.as_slice()].concat());
-            assert_eq!(
-                c.validate().unwrap_err().to_string(),
-                "--safety, --auth-token, and --insecure-no-auth require --http"
-            );
+            let err = mcp(&args).validate().unwrap_err().to_string();
+            assert!(err.contains(want), "{want:?} not in: {err}");
         }
         assert!(mcp(&["a.yaml", "--http", "--safety", "strict"])
             .validate()

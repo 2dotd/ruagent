@@ -10,6 +10,7 @@ pub mod doctor;
 pub mod eval;
 pub mod flags;
 pub mod getting_started;
+mod mcp;
 pub mod models;
 pub mod new;
 pub mod plans;
