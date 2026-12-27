@@ -72,14 +72,6 @@ cargo run -p ruagent-cli -- toolsets
 
 The binary is called `ruagent` and is built at `target/debug/ruagent`.
 
-To work on the port against the Go reference, put both repositories side by side:
-
-```text
-research_agent/
-├── docker-agent/   # Go reference (read-only)
-└── ruagent/        # this repository
-```
-
 ---
 
 ## Running in Docker
