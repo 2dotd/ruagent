@@ -19,7 +19,6 @@
 
 mod matchers;
 
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;

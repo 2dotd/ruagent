@@ -30,7 +30,7 @@ Also owned: `crates/platform/src/httpclient/ssrf.rs` (SSRF dial guard, 9 tests).
 
 Skipped Go tests in `pkg/remote`: `TestMain`/`TestTempHomeIsolation` (Go test harness), `TestPullIntegration` (needs a live registry), `TestSessionFewerRequestsThanCraneCalls` and `TestSessionDigestResolvesPlatformIndex` (crane request-counting and platform index resolution; index resolution is not ported), `TestStoreArtifactCredentialFallbackOnLayerDownload` is covered by `credential_fallback_for_401_403_429`.
 
-Validation: `cargo test -p ruagent-platform-ext` via `scripts/cargo-gate.ps1`. clippy/fmt not run (not installed on this machine).
+Validation: `cargo test -p ruagent-platform-ext` and `cargo clippy -p ruagent-platform-ext --all-targets -- -D warnings`.
 
 ## toolinstall (completed 2026-12-25)
 

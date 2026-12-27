@@ -378,7 +378,7 @@ Inside a crate, each Go package becomes its own Rust module, usually with the sa
 | [`docs/port/INVENTORY.md`](docs/port/INVENTORY.md) | Inventory of docker-agent packages and their dependencies |
 | [`docs/port/WAVES.md`](docs/port/WAVES.md) | The order in which crates are ported |
 | `docs/port/<crate>.md` | Per-crate notes: what is ported, deviations, test ledger, pending work |
-| [`docs/port/briefs/`](docs/port/briefs/) | Working rules for the agents doing the port: git protocol, member brief |
+| [`docs/port/briefs/MEMBER.md`](docs/port/briefs/MEMBER.md) | Working rules for the agents doing the port |
 | [`AGENTS.md`](AGENTS.md) | Guidelines for AI coding agents working in this repository |
 | [`agent-schema.json`](agent-schema.json) | JSON schema of the agent YAML format |
 

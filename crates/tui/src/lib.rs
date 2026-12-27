@@ -8,11 +8,13 @@ pub mod animation;
 pub mod ansi;
 pub mod bubbles;
 pub mod chroma;
+pub mod clipboard;
 pub mod components;
 pub mod core;
 pub mod glamour;
 pub mod human_size;
 pub mod image;
+pub mod input;
 pub mod internal;
 pub mod lipgloss;
 pub mod messages;
@@ -20,8 +22,10 @@ pub mod service;
 pub mod streamcontent;
 pub mod styles;
 pub mod tea;
+// Test-only harness (Go pkg/tui/tuitest); needs the `tempfile` dev-dep.
+#[cfg(test)]
+pub mod tuitest;
 pub mod types;
-// `tuitest` (pkg/tui/tuitest) is not wired: it needs the unported `clipboard` module.
 pub mod userconfig;
 
 #[cfg(test)]
