@@ -3840,6 +3840,7 @@ dependencies = [
  "reqwest 0.12.28",
  "ruagent-config",
  "ruagent-core",
+ "ruagent-hooks",
  "ruagent-platform",
  "ruagent-support",
  "serde",
