@@ -31,6 +31,8 @@
 // oauth.rs).
 #![allow(dead_code)]
 
+pub(crate) mod server;
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Go `oauthflow.OAuthToken`, aliased into package mcp by

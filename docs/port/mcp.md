@@ -31,7 +31,8 @@ client features; server feature only for in-process test servers).
 | `oauth.go` helper surface (RFC 7235 parsing, RFC 9728 PRM fetch, RFC 8414 discovery, scope selection) | `mcp::oauth` | **done** (wave-1b-2) |
 | `oauth.go` `oauthTransport` (round_trip, silent refresh, elicitation, client-credentials resolution, redirect-URI precedence) | `mcp::oauth::OAuthTransport` | **done** core (wave-1b-3); interactive flow drivers behind the crate-private `OAuthFlowDriver` seam (wave-1b-4) |
 | `oauthflow/oauthflow.go` flows core (exchange/refresh/register/authorization-URL builders) | `mcp::oauthflow` | **done** (wave-1b-3) |
-| `oauth_login.go`, `pending_oauth.go`, `oauthflow/` server + callback drivers | `mcp::oauthflow` | deferred (wave-1b-4; `keyringstore/` done — `docs/port/keyringstore.md`) |
+| `pending_oauth.go`, `oauthflow/server.go` (loopback callback server + browser-opener seam) | `mcp::pending_oauth`, `mcp::oauthflow::server` | **done** (wave-1b-4) |
+| `oauth_login.go`, interactive flow drivers (`handleOAuthFlow`/managed/unmanaged) | — | deferred (wave-1b-4 remainder; `keyringstore/` done — `docs/port/keyringstore.md`) |
 | `events*.go`, `tasks*.go`, `skills*.go`, `apps.go`, `sse_body.go` (experimental extensions) | — | deferred (off by default in Go) |
 | `session_remote.go`, `NewSessionToolsetCommand` (session-owned connections) | `mcp::session_remote` | **partial** (slice 1: `sessionRemoteError` + `sessionRemoteHTTP` + body/wait; `NewSessionRemoteToolset`, initialize/close, legacy SSE pending) |
 | legacy `sse` transport | — | deferred: rmcp 3 has no legacy SSE client |
@@ -117,7 +118,8 @@ client features; server feature only for in-process test servers).
 | OTel spans (`server.address`, `mcp.method.name`, …) not emitted | telemetry crate not ported; `server_address()` is kept for later wiring |
 | `OAuthTransport::round_trip` is an inherent method returning `anyhow::Result`, not an `upstream::Transport` impl | platform's trait is reqwest 0.12 while rmcp pins mcp to reqwest 0.13; `HttpResult::Other(String)` would also flatten the AuthorizationRequired/OAuthDeclined sentinels |
 | Per-server OAuth HTTP client rebuilt locally (`mcp::oauth_http`) on reqwest 0.13 | same version split; reuses platform's pure SSRF guards (`is_public_ip`, dial control, allowlist, bounded redirects) — Go `httpclient.NewSafeClient(30s, false)` parity |
-| Interactive OAuth flow drivers deferred behind a crate-private `OAuthFlowDriver` trait (tests inject `NoopDriver`) | the three Go drivers need `RequestAuthorizationCode` (oauthflow/server.go) — wave-1b-4 |
+| Interactive OAuth flow drivers deferred behind a crate-private `OAuthFlowDriver` trait (tests inject `NoopDriver`) | the three Go drivers need `RequestAuthorizationCode` (oauthflow/server.go) — ported in wave-1b-4 (`oauthflow::server`); the drivers themselves land with the wave-1b-4 remainder |
+| `oauthflow/server.go`: Go `http.Server`+`ServeMux` → hyper-util auto connection per accepted conn; `Server.Shutdown`/`Close` → watch shutdown signal + timeout-bounded join handles with `abort` as the force path | hyper has no Go-style server object; the hand-rolled graceful mechanism lets the accept loop stop subscribing before the signal (late `watch` subscribers miss the change); `ReadTimeout`/`WriteTimeout` and the `traceCallback` span have no Go test coverage and are skipped |
 | `session_remote` drives per-request cancel from the session context (reqwest requests carry no context); body also finishes on `Drop` and `close()` is infallible; invalid header name/value skipped | Go intercepts at `http.RoundTripper` with ctx on `*http.Request`; Go requires explicit `Body.Close` and `Header.Set` accepts any string — slice 1 deviations documented in `session_remote.rs` |
 
 ## 5. Test ledger
@@ -158,7 +160,8 @@ Legend: ✅ ported · 🔁 adapted · ⏳ pending (scope in progress) · ⏸ def
 | oauth_test.go (51 of 73), protected_resource_metadata_test.go (5 of 7) | see per-test tables below | ✅/🔁 56 accounted (wave-1b-2: 20 · wave-1b-3: 35 · :947 in `session_client::tests`) · ⏸ 22 oauth (wave-1b-4 drivers + header transport) + 2 PRM (wave-1b-4) |
 | oauthflow/authmethod_test.go (10) | see per-test table below | ✅/🔁 all 10 accounted (wave-1b-3 follow-up) |
 | keyringstore/tokenstore_test.go (30) | `keyringstore::tests` (32: 30 ported + 2 security additions) | ✅/🔁 all accounted (qw-c3; per-test table in `docs/port/keyringstore.md`) |
-| oauth_login_test.go, pending_oauth_test.go, rest of oauthflow | — | ⏸ OAuth wave-1b-4 |
+| oauthflow/server_test.go (13), pending_oauth_test.go (6) | see per-test table below | ✅/🔁 all 19 accounted (wave-1b-4) |
+| oauth_login_test.go (22), rest of oauthflow (oauth_login.go + flow drivers) | — | ⏸ OAuth wave-1b-4 remainder |
 | events*_test.go, tasks_test.go, skills_test.go, sse_body_test.go, standalone_sse_test.go | — | ⏸ experimental extensions |
 | session_remote_test.go (10), session_stdio_test.go | see per-test table below | 🟡 slice 1: 1 Go test ported 1:1 + 2 Rust-only in `session_remote::tests`; 9 pending; session_stdio pending |
 
@@ -344,6 +347,40 @@ Rust-only addition: `oauth::tests::consume_quoted_string_handles_backslash_escap
 (backslash-escape semantics have no direct Go test; Rust's char-wise handling keeps a
 backslash-escaped multi-byte rune intact where Go's byte-wise copy would split it —
 strictly safer, documented in the module header).
+
+#### oauthflow/server.go + pending_oauth.go → 19 Rust (wave-1b-4)
+
+Callback-server tests drive the flow's own loopback HTTP server with a
+reqwest client (Go `httptest` client ↔ reqwest; no real browser — the
+`BrowserOpener` seam is injected, and the production opener is never
+reached by tests). Go's `(&net.ListenConfig{}).Listen` closure seam maps
+to the pre-bound `tokio::net::TcpListener`/listener-double the
+`request_authorization_code_with` generic takes (mirroring Go's
+`RequestAuthorizationCodeOnListenerForTesting`).
+
+| Go test | Rust test (`oauthflow::server::tests`) | Status |
+|---|---|---|
+| TestBuildRedirectURI (server_test.go:22, 5 rows) | `build_redirect_uri_rows` | ✅ |
+| TestRequestAuthorizationCodeSuccess (:81) | `request_authorization_code_success` | 🔁 reqwest stands in for the httptest client; port-release + redirect-URI substitution asserted |
+| TestRequestAuthorizationCodeOccupiedPort (:108) | `request_authorization_code_occupied_port` | ✅ |
+| TestRequestAuthorizationCodeFailuresReleasePort (:121, 4 subtests) | `request_authorization_code_failures_release_port` | 🔁 rows; Go `ErrorIs(errors.New(kind))` ↔ `FlowFailure` chain match; `context.Canceled` ↔ lifecycle `Sentinel::Canceled` |
+| TestRequestAuthorizationCodeCanceledBeforeBinding (:160) | `request_authorization_code_canceled_before_binding` | 🔁 Go asserts the listen closure is never called; Rust's canceled-ctx early return precedes the bind by construction |
+| TestCallbackHandlerResults (:171, 5 rows) | `callback_handler_results` | ✅ (`handle_callback` driven directly with the raw query, as the unit tests do; duplicate → 409 + channel empty) |
+| TestCallbackHandlerRejectsBeforeStatePublished (:209) | `callback_handler_rejects_before_state_published` | ✅ |
+| TestCallbackHandlerConcurrentDuplicates (:218) | `callback_handler_concurrent_duplicates` | 🔁 32 `std::thread`s stand in for goroutines (handler is sync) |
+| TestRequestAuthorizationCodeServeFailureCancelsPrepare (:246) | `request_authorization_code_serve_failure_cancels_prepare` | 🔁 Go closes the real listener; the `ClosableListener` double cancels a token (accept → io error, socket released when the accept task drops the listener) |
+| TestRequestAuthorizationCodeConcurrentRuns (:271) | `request_authorization_code_concurrent_runs` | ✅ 8 concurrent flows |
+| TestRequestAuthorizationCodeForcesIdleConnectionClosed (:303) | `request_authorization_code_forces_idle_connection_closed` | 🔁 incomplete HTTP request pins the conn; 20ms shutdown budget → abort; read resolves EOF/error, never timeout |
+| TestRequestAuthorizationCodeWaitsForResponseWrite (:332) | `request_authorization_code_waits_for_response_write` | 🔁 `DelayedWriteListener`/`DelayedWriteStream` doubles stand in for `delayedWriteListener`/`delayedWriteConn`; flow must not return before the response write drains |
+| TestRequestAuthorizationCodeCanceledTransferredListener (:409) | `request_authorization_code_canceled_transferred_listener` | ✅ |
+| pending_oauth_test.go (6) | `pending_oauth::tests::*` (same names) | ✅ register/deliver, unknown state, empty state, duplicate, one-shot, unregister |
+
+Rust-only: `CallbackListener` is an associated-type trait (Go's
+`net.Listener` interface is dynamic); the `Io` associated type lets the
+delayed-write double wrap the accepted stream. Go's
+`TestRequestAuthorizationCodeForcesIdleConnectionClosed` reads the idle
+conn after the flow returns; the Rust port does the same via a captured
+`TcpStream` slot.
 
 #### session_remote.go (slice 1) → session_remote_test.go (1 of 10) → 3 Rust tests
 

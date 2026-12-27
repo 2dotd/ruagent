@@ -51,6 +51,13 @@ hex = "0.4"
 # Cross-process advisory lock on the token file (Go flock / LockFileEx);
 # same features as ruagent-platform's cache lock.
 fs4 = { version = "0.13", features = ["sync"] }
+# oauthflow callback server (server.go): Go's net/http server maps onto a
+# hyper auto connection over a tokio listener; same majors/features as
+# crates/fake (zero extra compile cost — both are already in the lockfile).
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
+# Response bodies for the callback server (hyper's own major; already in the lockfile).
+bytes = "1"
 ruagent-support.workspace = true
 
 [dev-dependencies]
