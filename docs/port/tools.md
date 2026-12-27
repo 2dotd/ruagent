@@ -96,6 +96,13 @@ Shell: `TOOL_NAME_SHELL` `shell`; background jobs: `TOOL_NAME_RUN_BACKGROUND_JOB
   `ToolSet::new_from_config(&latest::Toolset, &RuntimeConfig)`.
 - `builtin::shell::types::RunShellArgs{cmd, cwd?, timeout?}` (accepts the
   `command` alias); `builtin::shell::{ToolSet, DEFAULT_TIMEOUT}` (10 min).
+- `builtin::backgroundjobs::{ToolSet, NoBackgroundJobs, without_background_jobs,
+  TOOL_NAME_*}` (Go `New` → `ToolSet::new(env, working_dir)`); args
+  `RunBackgroundJobArgs{cmd, cwd?}` (accepts the `command` alias through
+  `safety::command_arg`), `RunBackgroundJobRecallArgs{cmd, cwd?, recall?}`,
+  `ViewBackgroundJobArgs{jobId}`, `StopBackgroundJobArgs{jobId}`,
+  `WaitBackgroundJobArgs{jobId, timeout?}`; `ToolSet::create(&ctx, &latest::Toolset,
+  working_dir, &dyn Provider)` (host env + expanded toolset env, `toolset.recall`).
 
 ### Other landed helpers
 
@@ -191,6 +198,24 @@ scoped_permission_pattern, always_allow_label, shadowed_ask_patterns}`.
    re-exported; the canonical `read_agents_ignore_globs` is *more* Go-faithful
    (bytes + lossy trim, like Go `bufio.Reader.ReadString`) than the removed
    `read_to_string` copy, so the re-export is a behaviour improvement.
+10. **backgroundjobs** (Go `pkg/tools/builtin/backgroundjobs`): (a) a job keeps
+    a shared runtime handle for the recall sent after `run_background_job`
+    returned — new default method `core::tools::ToolRuntime::shared() ->
+    Option<Arc<dyn ToolRuntime>>` (`None` by default) — because the handler's
+    `&dyn ToolRuntime` cannot outlive the call the way Go's `tools.Runtime`
+    interface value does; recall is rejected with Go's "host does not support
+    recall" text when the runtime returns `None`; (b) process-group
+    termination shells out to `kill -TERM/-KILL -<pgid>` (`taskkill /T /F` on
+    Windows) like the shell port, and the Windows job-object lifecycle of
+    `internal/processgroup` (`Group.Close()`, `shutdown_windows_test.go`) is
+    not ported; (c) job output is rendered lossily (invalid UTF-8 → U+FFFD);
+    (d) an empty `env` inherits the host environment (Go: only a nil slice
+    inherits, an empty one gives the child no environment); (e) a cancelled
+    wait always reports `context canceled` (`core::Context` carries no deadline
+    error to tell apart from cancellation). `ruagent-hooks` joins
+    `ruagent-tools` as a dependency (`builtins::bound_tool_result` bounds the
+    recall text; no cycle — `ruagent-hooks` does not depend on
+    `ruagent-tools`).
 
 ## Test ledger
 
@@ -225,4 +250,5 @@ Status: ✅ ported · 🟡 adapted · ⏭ skipped (reason) · ⏳ pending wave.
 | `startable*_test.go`, `runnable*_test.go`, `start_coordinator_test.go`, `disposal*_test.go`, `stop_result_test.go` | — | ⏳ W2 |
 | `toon_test.go`, `workingdir_test.go` | — | ⏳ W2 |
 | `builtin/skills`: `skills_test.go` (43), `build_user_message_test.go` (4), `guard_test.go` (3), `read_file_test.go` (4) | `builtin::skills::tests::*` (54; qw-b1, 2026-12-27) | ✅ `mcp_skills_test.go` ⏭ BLOCKED (`ruagent-mcp` has no skill-provider API — see `docs/port/skills.md`). Deviations: nil-runtime variants pass `&NoopRuntime` (Rust handlers always get `&dyn ToolRuntime`); `errors.Is(err, os.ErrNotExist)` → "No such file or directory" message check (io errors are formatted into messages, not chained); `assert.Same` → value checks; Go windows skips → early returns, symlink/mode tests `#[cfg(unix)]` |
+| builtin `backgroundjobs_test.go` (27) | `builtin::backgroundjobs::tests::*` (27 + 1 edge case: empty `cmd`, missing `cwd` fails the spawn, `cwd` honoured, 10 MiB cap + truncation notice, `null`/non-object args) | ✅ (`shutdown_windows_test.go` (2) n/a — Windows job objects not ported, see deviation 10) |
 | builtin/** | — | ⏳ W3–W5 |

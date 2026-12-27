@@ -1559,7 +1559,7 @@ mod tests {
     use super::*;
     use crate::registry::{creator, new_toolset_registry, ToolsetCreator};
     use crate::testutil::{
-        all_tool_names, read_only_tool, shell_creator, tool, tool_names, MockToolSet,
+        all_tool_names, background_jobs_creator, read_only_tool, shell_creator, tool, tool_names, MockToolSet,
     };
     use async_trait::async_trait;
     use ruagent_config::latest::{Agents, DeferConfig, ModelConfig, Toolset};
@@ -2625,27 +2625,13 @@ agents:
 
     /// Rust-side stand-in for Go's `testToolsetRegistry()`
     /// (registry_test.go:23), limited to the two creators the readonly
-    /// integration tests need: `shell` uses the real [`shell_creator`], and
-    /// `background_jobs` uses a test-local fake mirroring the real toolset's
-    /// five tools and read-only annotations (backgroundjobs.go:611-641 —
-    /// list/view/wait are read-only; run/stop are not), because the real
-    /// backgroundjobs creator is blocked (name-constants only). The mcp /
+    /// integration tests need: `shell` uses the real [`shell_creator`] and
+    /// `background_jobs` the real [`background_jobs_creator`]. The mcp /
     /// fetch / lsp creators stay unported; Go tests needing them stay D.
     fn readonly_test_registry() -> Arc<dyn ToolsetRegistry> {
         new_toolset_registry(HashMap::from([
             ("shell".to_string(), shell_creator()),
-            (
-                "background_jobs".to_string(),
-                creator(|| async {
-                    Ok(Arc::new(MockToolSet::with_tools(vec![
-                        tool("run_background_job"),
-                        read_only_tool("list_background_jobs", true),
-                        read_only_tool("view_background_job", true),
-                        tool("stop_background_job"),
-                        read_only_tool("wait_background_job", true),
-                    ])) as Arc<dyn ToolSet>)
-                }),
-            ),
+            ("background_jobs".to_string(), background_jobs_creator()),
         ]))
     }
 

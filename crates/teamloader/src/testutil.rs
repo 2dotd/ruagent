@@ -12,6 +12,7 @@ use ruagent_core::tools::{Tool, ToolSet};
 use ruagent_core::{Error, Result};
 use ruagent_mcp::creator::{create_tool_set, CreateOpts};
 use ruagent_mcp::gateway::ServerSpecResolver;
+use ruagent_tools::builtin::backgroundjobs::BackgroundJobsToolSet;
 use ruagent_tools::builtin::shell::ShellToolSet;
 use ruagent_tools::capabilities::Instructable;
 
@@ -133,6 +134,27 @@ pub fn shell_creator() -> ToolsetCreator {
         let env = run_config.env_provider();
         Box::pin(async move {
             match ShellToolSet::create(&ctx, &toolset, &working_dir, env.as_ref()).await {
+                Ok(ts) => Ok(ts as Arc<dyn ToolSet>),
+                Err(e) => Err(Error::Other(anyhow::anyhow!(e))),
+            }
+        })
+    })
+}
+
+/// Go `testToolsetRegistry`'s `"background_jobs"` entry (registry_test.go:28):
+/// wraps `backgroundjobs.CreateToolSet` (`ruagent_tools::builtin::backgroundjobs`).
+/// Shared by the registry tests (`TestCreateBackgroundJobsTool`) and the
+/// loader's readonly tests. Creation only resolves the shell and expands the
+/// env: no process is spawned.
+pub fn background_jobs_creator() -> ToolsetCreator {
+    Arc::new(|ctx, toolset, _parent_dir, run_config, _agent_name| {
+        // The boxed future is 'static, so it owns clones of the borrowed inputs.
+        let ctx = ctx.clone();
+        let toolset = toolset.clone();
+        let working_dir = run_config.working_dir.clone();
+        let env = run_config.env_provider();
+        Box::pin(async move {
+            match BackgroundJobsToolSet::create(&ctx, &toolset, &working_dir, env.as_ref()).await {
                 Ok(ts) => Ok(ts as Arc<dyn ToolSet>),
                 Err(e) => Err(Error::Other(anyhow::anyhow!(e))),
             }

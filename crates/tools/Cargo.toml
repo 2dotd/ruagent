@@ -9,6 +9,8 @@ ruagent-core.workspace = true
 ruagent-config.workspace = true
 ruagent-support.workspace = true
 ruagent-platform.workspace = true
+# backgroundjobs: `builtins::BoundToolResult` bounds the job recall message
+ruagent-hooks.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true

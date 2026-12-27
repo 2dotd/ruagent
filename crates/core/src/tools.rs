@@ -213,6 +213,13 @@ pub trait ToolRuntime: Send + Sync {
     fn supports(&self, _capability: Capability) -> bool {
         false
     }
+    /// Go hands `tools.Runtime` to work that outlives the handler call (a
+    /// background job recalls the agent loop after `run_background_job`
+    /// returned). A borrowed handle cannot live that long, so such work asks
+    /// for a shared handle; `None` keeps the runtime request-scoped.
+    fn shared(&self) -> Option<Arc<dyn ToolRuntime>> {
+        None
+    }
 }
 
 /// Go `NopRuntime`.

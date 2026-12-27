@@ -39,13 +39,15 @@ Owner: qw-a1 (herdr `qw-a1`).
 2. **`Commands` nil.** Go `ExpandCommands(nil)` returns nil; ruagent
    `Commands` has no nil, so an empty set is returned.
 3. **Registry real-creator tests.** Go `registry_test.go` builds the registry
-   with real shell/backgroundjobs/mcp/fetch/lsp creators. shell and mcp are
-   wired for real in `registry::tests` (`testutil::shell_creator` and
+   with real shell/backgroundjobs/mcp/fetch/lsp creators. shell, background_jobs
+   and mcp are wired for real in `registry::tests`
+   (`testutil::shell_creator`, `testutil::background_jobs_creator` and
    `testutil::mcp_creator` — the `ruagent-mcp` creator API has stabilised,
-   closing the seven `TestCreateMCPTool_*` rows); backgroundjobs/fetch/lsp
-   are name-constants only in `ruagent-tools`, so the Go-named tests needing
-   them stay `blocked` below (blockers ledgered per row) and registry
-   semantics stay covered by fake creators meanwhile.
+   closing the seven `TestCreateMCPTool_*` rows, and the `ruagent-tools`
+   backgroundjobs port closed `TestCreateBackgroundJobsTool`); fetch/lsp are
+   name-constants only in `ruagent-tools`, so the Go-named tests needing them
+   stay `blocked` below (blockers ledgered per row) and registry semantics
+   stay covered by fake creators meanwhile.
 4. **`Error::Other`.** Go `fmt.Errorf("unknown toolset type: %s", …)` maps to
    `ruagent_core::Error::Other(anyhow!(…))` (displays without prefix).
 5. **`prepare_config` staged deviations** (teamloader.go:271-379):
@@ -296,8 +298,8 @@ only `ported`/`adapted` as covered. Rust tests live beside the code
 | `TestWithModelOverride_DoesNotMutateOriginal` | `…_does_not_mutate_original` | ported |
 | `TestWithModelOverride_Unwrap` | `…_unwrap` | ported |
 | `TestWithModelOverride_Instructions` | `…_instructions` | ported |
-| `registry_test.go` `testToolsetRegistry` + `TestCreateShellTool` | `registry::tests::create_tool_shell_real_creator` | adapted (Go's helper wires 5 real creators — shell/background_jobs/mcp/fetch/lsp; only shell is ported in `ruagent-tools` so far, so the test registers shell via a test-local adapter mirroring Go `shell.Creator` (`builtin/shell/creator.go:15`) until the tools agent lands the production creator API. Fake-creator tests below cover registry semantics meanwhile) |
-| `TestCreateBackgroundJobsTool` | — | blocked (re-audited 2026-12-27: needs `backgroundjobs::CreateToolSet` in `ruagent-tools` — Go `backgroundjobs.go:511` expands the toolset env then `New` builds a `backgroundJobsHandler` (shell detection via `shellpath.DetectShell`, jobs map, working dir) backing the five tool defs with read-only annotations (:611-641); the module is name-constants only and the handler/job lifecycle is a tools-crate slice, not teamloader. The loader's readonly tests keep the test-local fake meanwhile) |
+| `registry_test.go` `testToolsetRegistry` + `TestCreateShellTool` | `registry::tests::create_tool_shell_real_creator` | adapted (Go's helper wires 5 real creators — shell/background_jobs/mcp/fetch/lsp; shell, background_jobs and mcp are wired for real via `testutil::{shell_creator, background_jobs_creator, mcp_creator}`, fetch/lsp stay unported in `ruagent-tools`. Fake-creator tests below cover registry semantics meanwhile) |
+| `TestCreateBackgroundJobsTool` | `registry::tests::create_tool_background_jobs_real_creator` | ported 2026-12-27 (qw-g4): the real creator `testutil::background_jobs_creator` wraps `BackgroundJobsToolSet::create` (`ruagent-tools`, ported from Go `backgroundjobs.go:511`); beyond Go's NoError + NotNil the five Go tool names are asserted. Creation only detects the shell and expands the env — no process is spawned |
 | `TestCreateMCPTool_CommandNotFound_CreatesToolsetAnyway` | `registry::tests::create_mcp_tool_command_not_found_creates_toolset_anyway` | adapted (real `ruagent-mcp` creator via `testutil::mcp_creator` — deviation 3 updated; Go's `DOCKER_AGENT_TOOLS_DIR`/`DOCKER_AGENT_AUTO_INSTALL` toolinstall env knobs have no counterpart (ruagent wires no auto-install, `version` inert); Go's NotNil → the `Ok` + the describe assertion pins identity) |
 | `TestCreateMCPTool_BareCommandNotFound_CreatesToolsetAnyway` | `registry::tests::create_mcp_tool_bare_command_not_found_creates_toolset_anyway` | adapted (same deviations as the row above) |
 | `TestCreateMCPTool_WorkingDir_ReachesSubprocess` | `registry::tests::create_mcp_tool_working_dir_reaches_subprocess` | ported (Go's `tools.As[*mcp.Toolset]` → `graph::as_::<ruagent_mcp::Toolset>` — the concrete type rides the `provide(Self)` cap through the WithName wrapper; `ts.WorkingDir()` → `Toolset::working_dir()`. Lazy stdio client: no subprocess spawns) |
@@ -329,7 +331,7 @@ only `ported`/`adapted` as covered. Rust tests live beside the code
 | `merge_test.go` `TestGetToolsForAgent_MergesSiblingMergeableToolsets` (2 subtests) | `loader::tests::{get_tools_for_agent_single_mergeable_used_as_is, get_tools_for_agent_mergeables_merged_into_one}` | ported (Go fakes `mergeableSet`/`mergedSet`/`plainSet` + registry ported as test-local fakes with `provide_caps`; merge order, single-group-as-is and sibling identity asserted as in Go) |
 | `teamloader_test.go` `TestGetToolsForAgent_ContinuesOnCreateToolError` (:84) | `loader::tests::get_tools_for_agent_continues_on_create_tool_error` | ported (Go's zero `&toolsetRegistry{}` → empty `new_toolset_registry(HashMap::new())`) |
 | `teamloader_test.go` `TestGetToolsForAgent_MultipleLSPToolsetsAreCombined` (:1137), `TestGetToolsForAgent_SingleLSPToolsetNotWrapped` (:1186) | — | blocked (re-audited 2026-12-27: the generic `Mergeable` combine machinery is ported and covered by the merge rows above; the missing piece is the `lsp` ToolSet itself — Go `lsp.CreateToolSet` (lsp.go:351) + `MergeKey`/`Merge` (lsp_multiplexer.go:202-214, key "lsp"); `ruagent-tools`' lsp module is name-constants only (~2800 lines of Go: JSON-RPC stdio client, multiplexer, lifecycle). A tools-crate slice — see the `TestCreateLSPTool_WorkingDir_ReachesHandler` row) |
-| `readonly_integration_test.go` `TestGetToolsForAgent_ToolsetReadOnly` (:27), `TestGetToolsForAgent_AgentReadOnly` (:52), `TestGetToolsForAgent_NoReadOnlyKeepsAllTools` (:80) | `loader::tests::{get_tools_for_agent_toolset_readonly, get_tools_for_agent_agent_readonly, get_tools_for_agent_no_readonly_keeps_all_tools}` | adapted (Go's `testToolsetRegistry` wires 5 real creators; only shell is ported → real `shell_creator`, `background_jobs` is a test-local fake mirroring the real tool's five names + read-only annotations (`backgroundjobs.go:611-641`: list/view/wait read-only, run/stop not). mcp/fetch/lsp stay deferred) |
+| `readonly_integration_test.go` `TestGetToolsForAgent_ToolsetReadOnly` (:27), `TestGetToolsForAgent_AgentReadOnly` (:52), `TestGetToolsForAgent_NoReadOnlyKeepsAllTools` (:80) | `loader::tests::{get_tools_for_agent_toolset_readonly, get_tools_for_agent_agent_readonly, get_tools_for_agent_no_readonly_keeps_all_tools}` | adapted (Go's `testToolsetRegistry` wires 5 real creators; shell and background_jobs use the real creators `testutil::{shell_creator, background_jobs_creator}` (since 2026-12-27 the background_jobs test-local fake is gone — the real toolset carries the five names + read-only annotations of `backgroundjobs.go:611-641`: list/view/wait read-only, run/stop not). mcp/fetch/lsp stay deferred) |
 | `deferred_integration_test.go` `TestDeferredToolsSurviveSlowSourceStart` (:85), `TestDeferredCatalogHonoursSourceFilters` (:172) | — | deferred (re-audited 2026-12-27: `toon.wrap` has landed — `Result` signature, deviation 6 — and `Agent::tools`/`drain_warnings` + `StartableToolSet` exist; the remaining blockers are (1) the deferred `ToolSet` implementation — `ruagent-tools`' deferred module is still name-constants only, so `deferred.New()` has no counterpart — (2) Go's `agent.Tools` start-skip/catalog collection (`ensureToolSetsAreStarted`/`collectTools` + `TryIsAvailable`), which ruagent's `Agent::tools` does not have yet (turn-1 skip + `DrainWarnings`-empty assertions need it), and (3) Go's `synctest` fake-time harness has no Rust equivalent) |
 | (adapted) defer branch of `getToolsForAgent` (:995-1013) | `loader::tests::{get_tools_for_agent_defer_all_hides_source_and_adds_aggregator, get_tools_for_agent_named_defer_excludes_tools, get_tools_for_agent_defer_needs_factory}` | adapted (test-local `FakeDeferred` implementing the `DeferredToolSet` seam records `add_source` and stands in for the blocked `deferred.New()`; defer_all hides the source + aggregator appended, named defer excludes, missing factory errors — mirrors the Go wiring assertions without the real package) |
 | (extra) `withToon` (:1175) branches | `loader::tests::{get_tools_for_agent_toon_needs_wrap, get_tools_for_agent_applies_toon_wrap}` | adapted (missing-wrap error + wrap receives inner/spec; Go covers `toon.Wrap` itself in the toon package, not here) |
@@ -466,3 +468,15 @@ modules are name-constants only and their creators are tools-crate slices
 joins teamloader as a dev-dependency (cargo refreshed `Cargo.lock` — one new
 edge, no manual lock edits). 264 tests pass (+7), clippy clean
 `--all-targets -- -D warnings`. (Per-module counts: registry 8 → 15.)
+Re-audit 2026-12-27 (qw-g4 backgroundjobs slice): `TestCreateBackgroundJobsTool`
+closes against the real creator
+(`registry::tests::create_tool_background_jobs_real_creator` via
+`testutil::background_jobs_creator`, wrapping `BackgroundJobsToolSet::create`
+from the `ruagent-tools` backgroundjobs port — Go `backgroundjobs.go`,
+`context.go`, `backgroundjobs_test.go` 27/27 + 1 edge case; deviations ledgered
+in `docs/port/tools.md` #10). The loader's readonly integration tests now
+create the real `background_jobs` toolset instead of the test-local fake
+(deviation 3 and the `testToolsetRegistry` / readonly rows updated; this
+supersedes the qw-a1 note above, which still lists this row as blocked). The
+`lsp` rows stay blocked (name-constants only). 265 tests pass (+1), clippy
+clean `--all-targets -- -D warnings`. (Per-module counts: registry 15 → 16.)

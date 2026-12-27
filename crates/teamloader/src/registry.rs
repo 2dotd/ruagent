@@ -131,7 +131,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{mcp_creator, shell_creator, MockToolSet};
+    use crate::testutil::{background_jobs_creator, mcp_creator, shell_creator, MockToolSet};
     use async_trait::async_trait;
     use ruagent_core::tools::Tool;
     use ruagent_core::Error;
@@ -304,15 +304,16 @@ mod tests {
     }
 
     // ---- real creators (registry_test.go `TestCreateShellTool`,
-    //      `TestCreateMCPTool_*`) -------------------------------------------
+    //      `TestCreateBackgroundJobsTool`, `TestCreateMCPTool_*`) -----------
     // Go's `testToolsetRegistry` wires the real shell/backgroundjobs/mcp/fetch/
-    // lsp creators. shell and mcp are wired for real here (`ruagent-mcp`'s
-    // creator API has stabilised — `testutil::mcp_creator` wraps
-    // `creator::create_tool_set`); backgroundjobs/fetch/lsp are
-    // name-constants only in `ruagent-tools`, so the Go-named tests needing
-    // those creators stay blocked (ledger rows) and registry semantics stay
-    // covered by the fake-creator tests above. The shell creator lives in
-    // `testutil::shell_creator` (shared with the loader's readonly tests).
+    // lsp creators. shell, background_jobs and mcp are wired for real here
+    // (`ruagent-mcp`'s creator API has stabilised — `testutil::mcp_creator`
+    // wraps `creator::create_tool_set`; shell and background_jobs wrap
+    // `ShellToolSet::create` / `BackgroundJobsToolSet::create`, shared with the
+    // loader's readonly tests); fetch/lsp are name-constants only in
+    // `ruagent-tools`, so the Go-named tests needing those creators stay
+    // blocked (ledger rows) and registry semantics stay covered by the
+    // fake-creator tests above.
 
     #[tokio::test]
     async fn create_tool_shell_real_creator() {
@@ -334,6 +335,49 @@ mod tests {
             .await
             .expect("shell toolset creates with the real creator");
         assert_eq!(get_name(&ts), "shell");
+    }
+
+    /// Go `TestCreateBackgroundJobsTool` (registry_test.go:61): the YAML
+    /// declaration plus the runtime config create the real toolset. Beyond
+    /// Go's NoError + NotNil: the five Go tool names come out of it.
+    #[tokio::test]
+    async fn create_tool_background_jobs_real_creator() {
+        let registry = new_toolset_registry(HashMap::from([(
+            "background_jobs".into(),
+            background_jobs_creator(),
+        )]));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rc = os_env_run_config(dir.path().to_str().expect("utf8 path"));
+        let ts = registry
+            .create_tool(
+                &Context::background(),
+                &toolset("background_jobs", ""),
+                ".",
+                &rc,
+                "test-agent",
+            )
+            .await
+            .expect("background_jobs toolset creates with the real creator");
+        assert_eq!(get_name(&ts), "background_jobs");
+
+        let mut names: Vec<String> = ts
+            .tools(&Context::background())
+            .await
+            .expect("lists tools")
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "list_background_jobs",
+                "run_background_job",
+                "stop_background_job",
+                "view_background_job",
+                "wait_background_job"
+            ]
+        );
     }
 
     // ---- real MCP creators (registry_test.go `TestCreateMCPTool_*`) --------
