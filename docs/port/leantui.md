@@ -40,8 +40,7 @@ will replace them; no real network or real TTY in tests.
 | `ui/screen.go` | `ui/screen.rs` | ported (no Go test file) |
 | `commands.go` (root) | `src/commands.rs` | ported (micro-batch 6; no Go test file, 1 sanity test) |
 | `elicitation.go` (root) | `src/elicitation.rs` | ported (7/7 tests from `elicitation_test.go`) |
-| `events.go` (root) | `src/events.rs` | ported (31 tests: 5/5 `stream_test.go`, 8/8 `assistant_content_test.go`, 6/6 `tool_test.go`, 1/1 `retract_test.go`, 5/5 `title_test.go` with 2 in `update.rs`, 1/1 `serving_model_test.go`, 7/7 `status_test.go`) |
-| `update.go` (root) | `src/update.rs` | ported (34 tests from `update_test.go` + 2 `title_test.go` + 1 `settings_test.go` + 1 `side_query_test.go`; fixed `Esc` idle dismiss re-sync and `dispatch_user_message` `recall` propagation) |
+| `events.go` (root) | `src/events.rs` | ported (31 tests: 5/5 `stream_test.go`, 8/8 `assistant_content_test.go`, 6/6 `tool_test.go`, 1/1 `retract_test.go`, 3/5 `title_test.go`, 1/1 `serving_model_test.go`, 7/7 `status_test.go`) |
 | `banner.go` (root) | `src/banner.rs` | ported (4/4 tests: `render_banner` + 3 `commit_welcome` tests) |
 | `program_status.go` (root) | `src/program_status.rs` | ported (8/8 Go tests: 7 in `program_status.rs` + `read_keys_escape_timeout_and_recovery` in `leantui.rs`) |
 | `settings.go` (root) | `src/settings.rs` | ported (14/15 Go tests; `BusySendModeQueuesMessages` waits on `App` mock) |
