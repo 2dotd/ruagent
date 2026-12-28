@@ -15,6 +15,7 @@ pub mod components;
 pub mod core;
 pub mod elicitform;
 pub mod glamour;
+pub mod history;
 pub mod human_size;
 pub mod image;
 pub mod input;

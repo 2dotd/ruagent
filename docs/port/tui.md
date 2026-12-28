@@ -860,7 +860,7 @@ Ordered by what is needed to reach the first interactive chat screen (~49k Go LO
 |---|---|---|---|
 | 1 | `messages` (all 14 files ported) | done | `editor`, `chat`, `dialog`, `tui.go` (`SendMsg`, `StartShellMsg`, `OpenDialogMsg`, …) |
 | 2 | `core/input` (245; next) + `internal/{termfeatures,editorname,resizegrip}` (**ported**: 7/7 tests) | 245 | `editor`, `chat`, `sidebar`, `tui.go` |
-| 3 | `components/editor` (3,358; next) (`components/completion`: **done**; `components/contextbar`: **done** 6/6; `components/editor/completions`: **ported** 8/8 + `commands.rs`) | 3,358 | `page/chat` input box, file/slash autocomplete, attachment preview |
+| 3 | `components/editor` (**ported**: 28/28 tests; + `history.rs`) (`components/completion`: **done**; `components/contextbar`: **done** 6/6; `components/editor/completions`: **ported** 8/8 + `commands.rs`) | done | `page/chat` input box, file/slash autocomplete, attachment preview |
 | 4 | `components/{scrollbar,scrollview,message,reasoningblock,workblock,messages,transcript}` + `tool/{defaults,userprompt}` | 10,986 | `page/chat` scrollable transcript & tool/message rendering |
 | 5 | `components/{notification,statusbar,tab,tabbar,sidebar}` + `banner` | 6,435 | `page/chat` chrome, statusbar, tabs, sidebar, welcome banner |
 | 6 | `service/{tuistate,tabstate,supervisor}` | 913 | `tui.go` session/tab lifecycle & persisted UI state |

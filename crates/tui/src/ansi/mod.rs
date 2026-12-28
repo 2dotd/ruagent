@@ -242,5 +242,15 @@ pub fn reset_hyperlink(params: &[&str]) -> String {
     set_hyperlink("", params)
 }
 
+/// `ansi.Cut`: returns the substring covering display columns `[left, right)`
+/// while preserving ANSI escape sequences.
+pub fn cut(s: &str, left: usize, right: usize) -> String {
+    if left >= right {
+        return String::new();
+    }
+    let trimmed_left = truncate_left(s, left, "");
+    truncate(&trimmed_left, right - left, "")
+}
+
 #[cfg(test)]
 mod tests;
