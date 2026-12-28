@@ -317,35 +317,32 @@ fn default_on_preference(enabled: bool) -> Option<bool> {
 
 impl Model {
     pub(crate) fn open_settings(&mut self) {
-        let split_diff = self
-            .session_state
-            .as_ref()
-            .is_some_and(|s| s.split_diff_view());
-        let full_file_preview = self.screen.transcript.full_file_preview();
+        let split_diff = self.ev.session_state.split_diff_view();
+        let full_file_preview = self.ev.screen.transcript.full_file_preview();
         let settings =
             LeanSettings::from_current(self.send_mode, self.hide_banner, split_diff, full_file_preview);
         self.settings = Some(settings);
-        self.screen.settings = Some(SettingsModel {
+        self.ev.screen.settings = Some(SettingsModel {
             rows: Vec::new(),
             selected: 0,
             confirm_yolo: false,
         });
-        self.screen.autocomplete.dismiss();
+        self.ev.screen.autocomplete.dismiss();
         self.refresh_settings_rows();
     }
 
     pub(crate) fn refresh_settings_rows(&mut self) {
-        let (Some(settings), Some(panel)) = (self.settings.as_ref(), self.screen.settings.as_mut())
+        let (Some(settings), Some(panel)) =
+            (self.settings.as_ref(), self.ev.screen.settings.as_mut())
         else {
             return;
         };
         settings.refresh_rows(panel);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn handle_settings_key(&mut self, k: &Key) {
         let (Some(settings), Some(panel)) =
-            (self.settings.as_mut(), self.screen.settings.as_mut())
+            (self.settings.as_mut(), self.ev.screen.settings.as_mut())
         else {
             return;
         };
@@ -366,15 +363,13 @@ impl Model {
                         SendMode::Steer
                     };
                     if s.values[SETTING_RENDER_IMAGES] != s.original[SETTING_RENDER_IMAGES] {
-                        self.render_images = s.values[SETTING_RENDER_IMAGES] && self.image_support;
+                        self.ev.render_images = s.values[SETTING_RENDER_IMAGES] && self.image_support;
                     }
                     self.hide_banner = !s.values[SETTING_SHOW_BANNER];
                     let split_diff = s.values[SETTING_SPLIT_DIFF];
                     let full_preview = s.values[SETTING_FULL_FILE_PREVIEW];
-                    if let Some(state) = self.session_state.as_ref() {
-                        state.set_split_diff_view(split_diff);
-                    }
-                    self.screen.transcript.set_full_file_preview(full_preview);
+                    self.ev.session_state.set_split_diff_view(split_diff);
+                    self.ev.screen.transcript.set_full_file_preview(full_preview);
                     self.add_notice("", "Settings updated.", st_muted());
                 }
                 self.close_settings();
@@ -382,10 +377,9 @@ impl Model {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn close_settings(&mut self) {
         self.settings = None;
-        self.screen.settings = None;
+        self.ev.screen.settings = None;
     }
 }
 
@@ -702,9 +696,9 @@ mod tests {
             m.handle_settings_key(&key(KeyType::Right));
         }
         m.handle_settings_key(&key(KeyType::Enter));
-        assert!(!m.render_images);
+        assert!(!m.ev.render_images);
         assert!(m.hide_banner);
-        assert!(!m.session_state.as_ref().unwrap().split_diff_view());
+        assert!(!m.ev.session_state.split_diff_view());
         let s = userconfig::get();
         assert!(!s.get_render_images());
         assert!(!s.get_show_banner());
@@ -731,7 +725,7 @@ mod tests {
             m.handle_settings_key(&key(KeyType::Right));
             m.handle_settings_key(&key(KeyType::Enter));
             assert_eq!(
-                m.render_images, supported,
+                m.ev.render_images, supported,
                 "only confirmed startup support can enable graphics"
             );
             assert!(userconfig::get().get_render_images());
@@ -766,5 +760,178 @@ mod tests {
         m.close_settings();
         m.handle_key(&ctx, key(KeyType::CtrlO));
         assert!(!m.screen.transcript.full_file_preview());
+    }
+
+    // TestCompletionSound
+    #[test]
+    fn completion_sound() {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let _g = setup_settings_test();
+        userconfig::Config {
+            settings: Some(userconfig::Settings {
+                sound: true,
+                sound_threshold: 10,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .save()
+        .unwrap();
+
+        let ctx = ruagent_core::context::Context::background();
+        for (name, duration, reason, want) in [
+            ("completed", Duration::from_secs(11), "normal", true),
+            ("too short", Duration::from_secs(1), "normal", false),
+            ("cancelled", Duration::from_secs(11), "cancelled", false),
+            ("failed", Duration::from_secs(11), "error", false),
+        ] {
+            let mut m = Model::bare(80);
+            let played: Arc<Mutex<Vec<ruagent_support::sound::Event>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let played_cb = Arc::clone(&played);
+            m.play_sound = Some(Box::new(move |_ctx, ev| {
+                played_cb.lock().unwrap().push(ev);
+            }));
+
+            m.handle_event(
+                &ctx,
+                crate::events::LeanEvent {
+                    generation: 0,
+                    inner: crate::events::LeanEventInner::Runtime(Box::new(
+                        ruagent_runtime::runtime::event::Event::StreamStarted {
+                            session_id: "root".into(),
+                            ctx: ruagent_runtime::runtime::event::AgentContext {
+                                agent_name: "root".into(),
+                                timestamp: Default::default(),
+                            },
+                        },
+                    )),
+                    valid: None,
+                },
+            );
+            m.ev.stream_start_time = Some(Instant::now() - duration);
+            m.handle_event(
+                &ctx,
+                crate::events::LeanEvent {
+                    generation: 0,
+                    inner: crate::events::LeanEventInner::Runtime(Box::new(
+                        ruagent_runtime::runtime::event::Event::StreamStarted {
+                            session_id: "child".into(),
+                            ctx: ruagent_runtime::runtime::event::AgentContext {
+                                agent_name: "child".into(),
+                                timestamp: Default::default(),
+                            },
+                        },
+                    )),
+                    valid: None,
+                },
+            );
+            m.handle_event(
+                &ctx,
+                crate::events::LeanEvent {
+                    generation: 0,
+                    inner: crate::events::LeanEventInner::Runtime(Box::new(
+                        ruagent_runtime::runtime::event::Event::StreamStopped {
+                            session_id: "child".into(),
+                            reason: "normal".into(),
+                            ctx: ruagent_runtime::runtime::event::AgentContext {
+                                agent_name: "child".into(),
+                                timestamp: Default::default(),
+                            },
+                            stream_id: String::new(),
+                            finish_reason: None,
+                        },
+                    )),
+                    valid: None,
+                },
+            );
+            assert!(played.lock().unwrap().is_empty(), "{name}");
+            assert!(m.ev.busy, "{name}");
+
+            m.handle_event(
+                &ctx,
+                crate::events::LeanEvent {
+                    generation: 0,
+                    inner: crate::events::LeanEventInner::Runtime(Box::new(
+                        ruagent_runtime::runtime::event::Event::StreamStopped {
+                            session_id: "root".into(),
+                            reason: reason.into(),
+                            ctx: ruagent_runtime::runtime::event::AgentContext {
+                                agent_name: "root".into(),
+                                timestamp: Default::default(),
+                            },
+                            stream_id: String::new(),
+                            finish_reason: None,
+                        },
+                    )),
+                    valid: None,
+                },
+            );
+            assert_eq!(played.lock().unwrap().len() == 1, want, "{name}");
+        }
+    }
+
+    // TestFailureSound
+    #[test]
+    fn failure_sound() {
+        use std::sync::{Arc, Mutex};
+
+        let _g = setup_settings_test();
+        userconfig::Config {
+            settings: Some(userconfig::Settings {
+                sound: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .save()
+        .unwrap();
+
+        let ctx = ruagent_core::context::Context::background();
+        let mut m = Model::bare(80);
+        let played: Arc<Mutex<Vec<ruagent_support::sound::Event>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let played_cb = Arc::clone(&played);
+        m.play_sound = Some(Box::new(move |_ctx, ev| {
+            played_cb.lock().unwrap().push(ev);
+        }));
+
+        m.handle_event(
+            &ctx,
+            crate::events::LeanEvent {
+                generation: 0,
+                inner: crate::events::LeanEventInner::Runtime(Box::new(
+                    ruagent_runtime::runtime::event::Event::Error {
+                        session_id: String::new(),
+                        error: "failed".into(),
+                        code: String::new(),
+                    },
+                )),
+                valid: None,
+            },
+        );
+        assert_eq!(
+            *played.lock().unwrap(),
+            vec![ruagent_support::sound::Event::Failure]
+        );
+
+        userconfig::Config::default().save().unwrap();
+        m.handle_event(
+            &ctx,
+            crate::events::LeanEvent {
+                generation: 0,
+                inner: crate::events::LeanEventInner::Runtime(Box::new(
+                    ruagent_runtime::runtime::event::Event::Error {
+                        session_id: String::new(),
+                        error: "failed".into(),
+                        code: String::new(),
+                    },
+                )),
+                valid: None,
+            },
+        );
+        assert_eq!(played.lock().unwrap().len(), 1);
     }
 }

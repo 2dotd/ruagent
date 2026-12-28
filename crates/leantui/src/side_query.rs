@@ -62,11 +62,8 @@ mod tests {
     use std::sync::Arc;
 
     fn transcript_text(m: &mut Model) -> String {
-        let state = m
-            .session_state
-            .clone()
-            .map(|s| s as Arc<dyn ruagent_tui::service::SessionStateReader>);
-        m.screen
+        let state = Some(m.ev.session_state.clone() as Arc<dyn ruagent_tui::service::SessionStateReader>);
+        m.ev.screen
             .transcript
             .lines(80, std::time::Duration::ZERO, false, state, &[])
             .join("\n")

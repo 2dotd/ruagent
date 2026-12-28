@@ -42,13 +42,13 @@ will replace them; no real network or real TTY in tests.
 | `elicitation.go` (root) | `src/elicitation.rs` | ported (7/7 tests from `elicitation_test.go`) |
 | `events.go` (root) | `src/events.rs` | ported (31 tests: 5/5 `stream_test.go`, 8/8 `assistant_content_test.go`, 6/6 `tool_test.go`, 1/1 `retract_test.go`, 3/5 `title_test.go`, 1/1 `serving_model_test.go`, 7/7 `status_test.go`) |
 | `banner.go` (root) | `src/banner.rs` | ported (4/4 tests: `render_banner` + 3 `commit_welcome` tests) |
-| `program_status.go` (root) | `src/program_status.rs` | ported (1 sanity test; controller loop tests wait on `events.rs`) |
-| `settings.go` (root) | `src/settings.rs` | ported (12/15 Go tests; `BusySendModeQueuesMessages` + `CompletionSound` + `FailureSound` wait on `events.rs` / `App`) |
+| `program_status.go` (root) | `src/program_status.rs` | ported (8/8 Go tests: 7 in `program_status.rs` + `read_keys_escape_timeout_and_recovery` in `leantui.rs`) |
+| `settings.go` (root) | `src/settings.rs` | ported (14/15 Go tests; `BusySendModeQueuesMessages` waits on `App` mock) |
 | `side_query.go` (root) | `src/side_query.rs` | ported (4/5 tests; `BtwUnavailableRuntimeReportsError` waits on `App` mock) |
 | `usage.go` (root) | `src/usage.rs` | ported (no Go test file; 2 unit tests) |
 | `view.go` (root) | `src/view.rs` | ported (`Model::build_lines`) |
-| `update.go` (root) | `src/update.rs` | ported (`handle_key`, `handle_slash`, `submit`, `load_session_transcript`, `handle_sessions_command`, `handle_model_command`, `handle_confirm_key`, `reset_conversation`, etc.; `handle_key` elicitation branch awaits `elicitation.rs`; 5 `App` methods marked `TODO(app)`) |
-| `leantui.go` (root) | `src/leantui.rs` | staged (`Config`, `Model`, `format_window_title`, `render`, `resize`, `commit_welcome`; `run` loop awaits `events.rs` + `elicitation.rs`) |
+| `update.go` (root) | `src/update.rs` | ported (`handle_key`, `handle_slash`, `submit`, `load_session_transcript`, `handle_sessions_command`, `handle_model_command`, `handle_confirm_key`, `reset_conversation`, etc.; 5 `App` methods marked `TODO(app)`) |
+| `leantui.go` (root) | `src/leantui.rs` | ported (`Config`, `Model`, `run`, `read_keys`, `format_window_title`, `render`, `resize`, `commit_welcome`; tests: `readkeys_test` 3/3, `resize_test` 1/1, `animation_test` 1/1; `resize_unix_test` skipped S — real PTY) |
 | `doc.go` (root + ui) | crate/module docs | covered by `lib.rs` docs |
 
 Shims (`src/shims/`, all `pub(crate)`, each naming its Go replacement):
@@ -316,10 +316,12 @@ All `pkg/leantui/ui/*.go` files are ported.
 
 ## Validation status
 
-- `cargo test -p ruagent-leantui`: 133 passed / 0 failed (unit) + 1 passed
+- `cargo test -p ruagent-leantui`: 186 passed / 0 failed (unit) + 1 passed
   (integration `tests/boundary.rs`); `cargo clippy -p ruagent-leantui --all-targets -- -D warnings` clean.
-  Root controller slice 2 (`view.rs`, `update.rs`, `Model` in `leantui.rs`,
-  `banner` 4/4, `settings` 12/15, `side_query` 4/5) complete.
+  Full `leantui::run` loop + `read_keys` + `readkeys_test` (3/3), `resize_test` (1/1),
+  `program_status_test` (8/8), `animation_test` (1/1), `settings_test` (14/15) complete;
+  `resize_unix_test` (1) skipped (no-real-TTY rule). `cargo test -p ruagent-cli --lib run_exec`
+  (18 passed) & clippy clean.
 - Pushed by coordinator: `f674431` (batch 1: manifest, lib.rs, shims,
   `ui/{keys,renderer,style,text,rowalign}` + Cargo.lock), `ac99d3a`
   (batch 2: `ui/render.rs` + scrollback tests + this ledger), `54b3e63`

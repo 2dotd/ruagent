@@ -62,8 +62,8 @@ impl Model {
             }
             return;
         }
-        if self.screen.elicitation.is_some() {
-            // TODO(agy-ui): wire `self.handle_elicitation_key(ctx, k)` once `elicitation.rs` lands.
+        if self.ev.screen.elicitation.is_some() {
+            self.handle_elicitation_key_via_queue(ctx, &k);
             return;
         }
         if self.screen.settings.is_some() {
@@ -92,17 +92,19 @@ impl Model {
             KeyType::Tab => self.handle_tab(),
             KeyType::ShiftTab => self.handle_cycle_thinking_level(ctx),
             KeyType::Up => {
-                if self.screen.autocomplete.active {
-                    self.screen.autocomplete.move_up();
-                } else if !self.screen.editor.up(self.width) {
-                    self.screen.editor.history_prev();
+                let w = self.width;
+                if self.ev.screen.autocomplete.active {
+                    self.ev.screen.autocomplete.move_up();
+                } else if !self.ev.screen.editor.up(w) {
+                    self.ev.screen.editor.history_prev();
                 }
             }
             KeyType::Down => {
-                if self.screen.autocomplete.active {
-                    self.screen.autocomplete.move_down();
-                } else if !self.screen.editor.down(self.width) {
-                    self.screen.editor.history_next();
+                let w = self.width;
+                if self.ev.screen.autocomplete.active {
+                    self.ev.screen.autocomplete.move_down();
+                } else if !self.ev.screen.editor.down(w) {
+                    self.ev.screen.editor.history_next();
                 }
             }
             KeyType::Left => self.screen.editor.move_left(),
@@ -133,7 +135,7 @@ impl Model {
     }
 
     pub(crate) fn cancel_pending_messages(&mut self) -> bool {
-        let Some(app) = self.app.as_ref() else {
+        let Some(app) = self.app.clone() else {
             return false;
         };
         if self.pending_users.is_empty() {
@@ -170,9 +172,9 @@ impl Model {
             if let Some(cancel) = self.run_cancel.as_ref() {
                 cancel.cancel.cancel();
             }
-            self.queue.clear();
-            self.pending_users.clear();
-            self.ignored_users.clear();
+            self.ev.queue.clear();
+            self.ev.pending_users.clear();
+            self.ev.ignored_user_echoes.clear();
             self.screen.confirm = None;
             self.cancel_marker_pending = true;
             let sid = self.content_session("");
@@ -284,7 +286,7 @@ impl Model {
     }
 
     fn thinking_level_changeable(&mut self) -> bool {
-        let Some(app) = self.app.as_ref() else {
+        let Some(app) = self.app.clone() else {
             return false;
         };
         if !app.supports_model_switching() {
@@ -617,7 +619,7 @@ impl Model {
         self.reset_conversation();
         self.screen.transcript = crate::ui::transcript::Transcript::new();
         self.start_markdown();
-        self.session_state = Some(state);
+        self.ev.session_state = state;
         self.apply_session_title(&title_str);
         {
             let guard = shared.read().expect("session lock poisoned");
@@ -699,10 +701,10 @@ impl Model {
                             is_error: result.is_error,
                             ..Default::default()
                         };
-                        let state = self
-                            .session_state
-                            .clone()
-                            .map(|s| s as Arc<dyn ruagent_tui::service::SessionStateReader>);
+                        let state = Some(
+                            self.ev.session_state.clone()
+                                as Arc<dyn ruagent_tui::service::SessionStateReader>,
+                        );
                         self.screen.transcript.finish_tool(
                             &tool_call.id,
                             ToolResult {
@@ -1036,38 +1038,45 @@ impl Model {
 
     pub(crate) fn resolve_confirm(&mut self, _req: ResumeRequest) {
         // TODO(app): wire `app.resume(req)` once `ruagent_app::App` exposes it.
-        self.screen.confirm = None;
-        if let Some(ev) = self.confirmation_event.take() {
-            self.status_session.resolve(&ev);
+        self.ev.screen.confirm = None;
+        if let Some(ev) = self.ev.confirmation_event.take() {
+            let se = ruagent_support::programstatus::SessionEvent::ToolCallConfirmation {
+                tool_call_id: ev.tool_call.id,
+            };
+            self.ev.status_session.resolve(&se);
         }
     }
 
     pub(crate) fn reset_conversation(&mut self) {
-        self.status_session = StatusSession::new();
-        self.confirmation_event = None;
+        self.ev.status_session = StatusSession::new();
+        self.ev.confirmation_event = None;
         if let Some(cancel) = self.run_cancel.take() {
             cancel.cancel.cancel();
         }
-        self.screen.transcript.clear_active();
-        self.queue.clear();
-        self.pending_users.clear();
-        self.ignored_users.clear();
-        self.busy = false;
-        self.stream_depth = 0;
-        self.session_streams.reset();
-        self.stream_start_time = None;
-        self.cancel_marker_pending = false;
-        self.screen.confirm = None;
-        self.elicitations.clear();
-        self.screen.elicitation = None;
-        self.usage.reset();
-        self.status.context_length = 0;
-        self.status.context_limit = 0;
-        self.status.compaction_threshold = 0.0;
-        self.status.compacting = false;
-        self.status.tokens = 0;
-        self.status.cost = 0.0;
-        self.status.cost_known = false;
+        self.ev.screen.transcript.clear_active();
+        self.ev.queue.clear();
+        self.ev.pending_users.clear();
+        self.ev.ignored_user_echoes.clear();
+        self.ev.busy = false;
+        self.ev.stream_depth = 0;
+        self.ev.session_streams.reset();
+        self.ev.stream_start_time = None;
+        self.ev.cancel_marker_pending = false;
+        self.ev.screen.confirm = None;
+        let mut screen = std::mem::replace(
+            &mut self.ev.screen,
+            crate::ui::screen::Screen::new("", "", "", None),
+        );
+        self.ev.elicitations.clear(&mut screen);
+        self.ev.screen = screen;
+        self.ev.usage.reset();
+        self.ev.status.context_length = 0;
+        self.ev.status.context_limit = 0;
+        self.ev.status.compaction_threshold = 0.0;
+        self.ev.status.compacting = false;
+        self.ev.status.tokens = 0;
+        self.ev.status.cost = 0.0;
+        self.ev.status.cost_known = false;
     }
 
     pub(crate) fn clear_screen(&mut self) {
@@ -1118,15 +1127,20 @@ impl Model {
     }
 
     pub(crate) fn ignore_user_echo(&mut self, content: &str) {
-        self.ignored_users.push(content.to_string());
+        self.ev.ignored_user_echoes.push(content.to_string());
     }
 
     #[allow(dead_code)]
     pub(crate) fn consume_ignored_user_echo(&mut self, content: &str) -> bool {
-        let Some(idx) = self.ignored_users.iter().position(|msg| msg == content) else {
+        let Some(idx) = self
+            .ev
+            .ignored_user_echoes
+            .iter()
+            .position(|msg| msg == content)
+        else {
             return false;
         };
-        self.ignored_users.remove(idx);
+        self.ev.ignored_user_echoes.remove(idx);
         true
     }
 
