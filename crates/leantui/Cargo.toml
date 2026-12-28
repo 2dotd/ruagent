@@ -29,6 +29,8 @@ crossterm = "0.28"
 unicode-width = "0.1"
 # OSC 52 clipboard encoding (shims/ansi.rs).
 base64 = "0.22"
+# QueuedMessage IDs in update.rs.
+uuid = { version = "1", features = ["v4"] }
 # Syntax highlighting for ui/writefile.rs.
 syntect = { version = "5.2", default-features = false, features = ["default-syntaxes", "parsing", "regex-fancy"] }
 

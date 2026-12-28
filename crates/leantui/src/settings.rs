@@ -6,8 +6,10 @@
 
 use ruagent_platform::userconfig;
 
+use crate::leantui::Model;
 use crate::ui::keys::{Key, KeyType};
 use crate::ui::settings::{SettingRow, SettingsModel};
+use crate::ui::style::{st_error, st_muted};
 
 /// `pkg/tui/messages/input.go`: `SendMode` for messages submitted while the agent is busy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -313,6 +315,80 @@ fn default_on_preference(enabled: bool) -> Option<bool> {
     }
 }
 
+impl Model {
+    pub(crate) fn open_settings(&mut self) {
+        let split_diff = self
+            .session_state
+            .as_ref()
+            .is_some_and(|s| s.split_diff_view());
+        let full_file_preview = self.screen.transcript.full_file_preview();
+        let settings =
+            LeanSettings::from_current(self.send_mode, self.hide_banner, split_diff, full_file_preview);
+        self.settings = Some(settings);
+        self.screen.settings = Some(SettingsModel {
+            rows: Vec::new(),
+            selected: 0,
+            confirm_yolo: false,
+        });
+        self.screen.autocomplete.dismiss();
+        self.refresh_settings_rows();
+    }
+
+    pub(crate) fn refresh_settings_rows(&mut self) {
+        let (Some(settings), Some(panel)) = (self.settings.as_ref(), self.screen.settings.as_mut())
+        else {
+            return;
+        };
+        settings.refresh_rows(panel);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn handle_settings_key(&mut self, k: &Key) {
+        let (Some(settings), Some(panel)) =
+            (self.settings.as_mut(), self.screen.settings.as_mut())
+        else {
+            return;
+        };
+        match handle_settings_key(settings, panel, k) {
+            SettingsKeyOutcome::Continue => {}
+            SettingsKeyOutcome::Cancel => {
+                self.close_settings();
+            }
+            SettingsKeyOutcome::SaveError(err) => {
+                self.add_notice("✗ ", &format!("Failed to save settings: {err}"), st_error());
+            }
+            SettingsKeyOutcome::Saved { changed } => {
+                if changed {
+                    let s = self.settings.as_ref().unwrap();
+                    self.send_mode = if s.values[SETTING_SEND_MODE] {
+                        SendMode::Queue
+                    } else {
+                        SendMode::Steer
+                    };
+                    if s.values[SETTING_RENDER_IMAGES] != s.original[SETTING_RENDER_IMAGES] {
+                        self.render_images = s.values[SETTING_RENDER_IMAGES] && self.image_support;
+                    }
+                    self.hide_banner = !s.values[SETTING_SHOW_BANNER];
+                    let split_diff = s.values[SETTING_SPLIT_DIFF];
+                    let full_preview = s.values[SETTING_FULL_FILE_PREVIEW];
+                    if let Some(state) = self.session_state.as_ref() {
+                        state.set_split_diff_view(split_diff);
+                    }
+                    self.screen.transcript.set_full_file_preview(full_preview);
+                    self.add_notice("", "Settings updated.", st_muted());
+                }
+                self.close_settings();
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn close_settings(&mut self) {
+        self.settings = None;
+        self.screen.settings = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,5 +651,120 @@ mod tests {
 
         let (s, _) = open_panel(SendMode::Steer, false, true, userconfig::get().lean_full_file_preview);
         assert!(s.values[SETTING_FULL_FILE_PREVIEW]);
+    }
+
+    // TestSettingsCommand
+    #[test]
+    fn settings_command() {
+        let _g = setup_settings_test();
+        let mut m = Model::bare(80);
+        assert!(m.handle_slash(
+            &ruagent_core::context::Context::background(),
+            "/settings",
+            crate::update::BusySubmitMode::Steer,
+        ));
+        assert!(m.screen.settings.is_some());
+        let (lines, _, _) = m.build_lines();
+        let view = lines.join("\n");
+        assert!(view.contains("Settings"));
+        assert!(view.contains("Cache-stable dynamic prompts"));
+        for excluded in [
+            "Appearance",
+            "Theme",
+            "Sidebar",
+            "Restore tabs",
+            "Interrupt confirmation",
+        ] {
+            assert!(!view.contains(excluded), "unexpected {excluded}");
+        }
+        m.handle_key(
+            &ruagent_core::context::Context::background(),
+            key(KeyType::Right),
+        );
+        m.handle_key(
+            &ruagent_core::context::Context::background(),
+            key(KeyType::Esc),
+        );
+        assert!(m.screen.settings.is_none());
+        assert_eq!(m.send_mode, SendMode::Steer);
+        assert!(!std::path::Path::new(&userconfig::path()).exists());
+    }
+
+    // TestSettingsRenderingPreferences
+    #[test]
+    fn settings_rendering_preferences() {
+        let _g = setup_settings_test();
+        let mut m = Model::bare(80);
+        m.render_images = true;
+        m.open_settings();
+        for row in [SETTING_RENDER_IMAGES, SETTING_SHOW_BANNER, SETTING_SPLIT_DIFF] {
+            m.screen.settings.as_mut().unwrap().selected = row;
+            m.handle_settings_key(&key(KeyType::Right));
+        }
+        m.handle_settings_key(&key(KeyType::Enter));
+        assert!(!m.render_images);
+        assert!(m.hide_banner);
+        assert!(!m.session_state.as_ref().unwrap().split_diff_view());
+        let s = userconfig::get();
+        assert!(!s.get_render_images());
+        assert!(!s.get_show_banner());
+        assert!(!s.get_split_diff_view());
+    }
+
+    // TestSettingsImageToggleNeverReadsLiveInput
+    #[test]
+    fn settings_image_toggle_never_reads_live_input() {
+        let _g = setup_settings_test();
+        for supported in [false, true] {
+            let mut m = Model::bare(80);
+            m.image_support = supported;
+            userconfig::update(|cfg| {
+                cfg.settings = Some(userconfig::Settings {
+                    render_images: Some(false),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .unwrap();
+            m.open_settings();
+            m.screen.settings.as_mut().unwrap().selected = SETTING_RENDER_IMAGES;
+            m.handle_settings_key(&key(KeyType::Right));
+            m.handle_settings_key(&key(KeyType::Enter));
+            assert_eq!(
+                m.render_images, supported,
+                "only confirmed startup support can enable graphics"
+            );
+            assert!(userconfig::get().get_render_images());
+            m.open_settings();
+            assert!(
+                m.settings.as_ref().unwrap().values[SETTING_RENDER_IMAGES],
+                "the panel must show the persisted preference"
+            );
+        }
+    }
+
+    // TestCtrlOTogglesFilePreview
+    #[test]
+    fn ctrl_o_toggles_file_preview() {
+        let _g = setup_settings_test();
+        let mut m = Model::bare(80);
+        m.screen.editor.set_text("keep my input");
+        assert!(!m.screen.transcript.full_file_preview());
+        let ctx = ruagent_core::context::Context::background();
+        m.handle_key(&ctx, key(KeyType::CtrlO));
+        assert!(m.screen.transcript.full_file_preview());
+        assert_eq!(m.screen.editor.text(), "keep my input");
+        assert!(
+            !userconfig::get().lean_full_file_preview,
+            "shortcut only changes the current session"
+        );
+        m.open_settings();
+        assert_eq!(
+            m.screen.settings.as_ref().unwrap().rows[SETTING_FULL_FILE_PREVIEW].value,
+            "Full"
+        );
+        m.close_settings();
+        m.handle_key(&ctx, key(KeyType::CtrlO));
+        assert!(!m.screen.transcript.full_file_preview());
     }
 }

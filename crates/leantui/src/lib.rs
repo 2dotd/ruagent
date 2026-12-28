@@ -10,7 +10,9 @@ pub mod program_status;
 pub mod settings;
 pub mod side_query;
 pub mod ui;
+pub mod update;
 pub mod usage;
+pub mod view;
 
 pub use leantui::{run, Config};
 

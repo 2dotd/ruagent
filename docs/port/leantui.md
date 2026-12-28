@@ -40,14 +40,16 @@ will replace them; no real network or real TTY in tests.
 | `ui/screen.go` | `ui/screen.rs` | ported (no Go test file) |
 | `commands.go` (root) | `src/commands.rs` | ported (micro-batch 6; no Go test file, 1 sanity test) |
 | `elicitation.go` (root) | `src/elicitation.rs` | ported (7/7 tests from `elicitation_test.go`) |
-| `banner.go` (root) | `src/banner.rs` | ported (1/4 tests; `commit_welcome` + 3 tests wait on `ui::Screen`/`ui::Transcript`) |
-| `program_status.go` (root) | `src/program_status.rs` | ported (1 sanity test; controller loop tests wait on `Model`) |
-| `settings.go` (root) | `src/settings.rs` | ported (8/15 Go tests; remaining 7 wait on `Model`/`ui::Screen`) |
-| `side_query.go` (root) | `src/side_query.rs` | staged (`SideQueryDone` type; `handle_side_question` waits on `Model`/`ui::Transcript`) |
+| `banner.go` (root) | `src/banner.rs` | ported (4/4 tests: `render_banner` + 3 `commit_welcome` tests) |
+| `program_status.go` (root) | `src/program_status.rs` | ported (1 sanity test; controller loop tests wait on `events.rs`) |
+| `settings.go` (root) | `src/settings.rs` | ported (12/15 Go tests; `BusySendModeQueuesMessages` + `CompletionSound` + `FailureSound` wait on `events.rs` / `App`) |
+| `side_query.go` (root) | `src/side_query.rs` | ported (4/5 tests; `BtwUnavailableRuntimeReportsError` waits on `App` mock) |
 | `usage.go` (root) | `src/usage.rs` | ported (no Go test file; 2 unit tests) |
-| `leantui.go` (root) | `src/leantui.rs` | staged (`Config`, `format_window_title`, `run` stub; event loop waits on `ui::Screen` + `update`/`events`) |
+| `view.go` (root) | `src/view.rs` | ported (`Model::build_lines`) |
+| `update.go` (root) | `src/update.rs` | ported (`handle_key`, `handle_slash`, `submit`, `load_session_transcript`, `handle_sessions_command`, `handle_model_command`, `handle_confirm_key`, `reset_conversation`, etc.; `handle_key` elicitation branch awaits `elicitation.rs`; 5 `App` methods marked `TODO(app)`) |
+| `leantui.go` (root) | `src/leantui.rs` | staged (`Config`, `Model`, `format_window_title`, `render`, `resize`, `commit_welcome`; `run` loop awaits `events.rs` + `elicitation.rs`) |
 | `doc.go` (root + ui) | crate/module docs | covered by `lib.rs` docs |
-| `update.go`, `events.go`, `elicitation.go`, `view.go` | — | pending — blocked on `agy-ui` (`ui::{Screen,Transcript,Autocomplete,ElicitationModel,ConfirmModel,ToolView,PendingUserMessage}`) |
+| `events.go` | — | in progress by `agy-ui` |
 
 Shims (`src/shims/`, all `pub(crate)`, each naming its Go replacement):
 
@@ -314,9 +316,10 @@ All `pkg/leantui/ui/*.go` files are ported.
 
 ## Validation status
 
-- `cargo test -p ruagent-leantui`: 82 passed / 0 failed (unit) + 1 passed
+- `cargo test -p ruagent-leantui`: 133 passed / 0 failed (unit) + 1 passed
   (integration `tests/boundary.rs`); `cargo clippy -p ruagent-leantui --all-targets -- -D warnings` clean.
-  Root controller slice 1 (`banner`, `leantui`, `program_status`, `settings`, `side_query`, `usage`) + CLI wiring (`crates/cli` `run_lean_tui`) complete.
+  Root controller slice 2 (`view.rs`, `update.rs`, `Model` in `leantui.rs`,
+  `banner` 4/4, `settings` 12/15, `side_query` 4/5) complete.
 - Pushed by coordinator: `f674431` (batch 1: manifest, lib.rs, shims,
   `ui/{keys,renderer,style,text,rowalign}` + Cargo.lock), `ac99d3a`
   (batch 2: `ui/render.rs` + scrollback tests + this ledger), `54b3e63`

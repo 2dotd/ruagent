@@ -69,11 +69,87 @@ pub fn render_banner(custom: Option<&[String]>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::leantui::Model;
+    use ruagent_tui::ansi::strip as strip_ansi;
 
     // TestDefaultBannerMatchesFullTUIStaticBanner
     #[test]
     fn default_banner_matches_full_tui_static_banner() {
         assert_eq!(render_default_banner(), render_banner(None));
         assert_eq!(render_default_banner(), render_banner(Some(&[])));
+    }
+
+    // TestCommitWelcomePadsBanner
+    #[test]
+    fn commit_welcome_pads_banner() {
+        let mut m = Model::bare(80);
+        m.commit_welcome();
+
+        assert_eq!(m.screen.transcript.block_count(), 1);
+        let lines = m.screen.transcript.block_lines(0, 80);
+        assert!(lines.len() >= BANNER_TOP_PADDING + BANNER_LINES.len());
+
+        for line in &lines[..BANNER_TOP_PADDING] {
+            assert!(strip_ansi(line).is_empty());
+        }
+
+        let left_pad = " ".repeat(BANNER_LEFT_PADDING);
+        let first_banner_line = strip_ansi(&lines[BANNER_TOP_PADDING]);
+        assert!(first_banner_line.starts_with(&left_pad));
+        assert_eq!(
+            first_banner_line.trim_end_matches(' '),
+            format!("{left_pad}{}", BANNER_LINES[0])
+        );
+
+        let help_line = strip_ansi(lines.last().unwrap());
+        assert!(help_line.starts_with(&left_pad));
+    }
+
+    // TestCommitWelcomeSkipsHiddenBanner
+    #[test]
+    fn commit_welcome_skips_hidden_banner() {
+        let mut m = Model::bare(80);
+        m.hide_banner = true;
+        m.commit_welcome();
+
+        assert_eq!(m.screen.transcript.block_count(), 1);
+        let lines = m.screen.transcript.block_lines(0, 80);
+        for line in &lines {
+            assert!(!strip_ansi(line).contains(BANNER_LINES[0]));
+        }
+
+        let help_line = strip_ansi(lines.last().unwrap());
+        assert!(
+            help_line.starts_with(&" ".repeat(BANNER_LEFT_PADDING)),
+            "the help hint survives a hidden banner"
+        );
+    }
+
+    // TestCommitWelcomeUsesConfiguredBanner
+    #[test]
+    fn commit_welcome_uses_configured_banner() {
+        let custom = vec![
+            "custom banner line one".to_string(),
+            "custom banner line two".to_string(),
+        ];
+        let mut m = Model::bare(80);
+        m.banner = Some(custom.clone());
+        m.commit_welcome();
+
+        assert_eq!(m.screen.transcript.block_count(), 1);
+        let lines = m.screen.transcript.block_lines(0, 80);
+        assert!(lines.len() >= BANNER_TOP_PADDING + custom.len());
+
+        let left_pad = " ".repeat(BANNER_LEFT_PADDING);
+        for (i, want) in custom.iter().enumerate() {
+            assert_eq!(
+                strip_ansi(&lines[BANNER_TOP_PADDING + i]),
+                format!("{left_pad}{want}")
+            );
+        }
+        assert_ne!(
+            strip_ansi(&lines[BANNER_TOP_PADDING]),
+            format!("{left_pad}{}", BANNER_LINES[0])
+        );
     }
 }

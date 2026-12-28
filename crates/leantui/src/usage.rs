@@ -2,8 +2,31 @@
 
 use ruagent_runtime::runtime::event::Usage;
 
+use crate::leantui::Model;
 use crate::ui::status::StatusModel;
 use crate::ui::usage::{UsageSnapshot, UsageTracker};
+
+impl Model {
+    #[allow(dead_code)]
+    pub(crate) fn track_stream_started(&mut self, session_id: &str) {
+        track_stream_started(&mut self.usage, &mut self.status, session_id);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn track_stream_stopped(&mut self) {
+        track_stream_stopped(&mut self.usage, &mut self.status);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_token_usage(&mut self, session_id: &str, usage: Option<&Usage>) {
+        set_token_usage(&mut self.usage, &mut self.status, session_id, usage);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn apply_usage_snapshot(&mut self) {
+        apply_usage_snapshot(&self.usage, &mut self.status);
+    }
+}
 
 /// Records a newly-started stream and refreshes the footer (`trackStreamStarted`).
 pub fn track_stream_started(tracker: &mut UsageTracker, status: &mut StatusModel, session_id: &str) {

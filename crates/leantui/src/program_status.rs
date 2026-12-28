@@ -4,6 +4,23 @@ use std::io::Write;
 
 use ruagent_support::programstatus::{Reporter, Session};
 
+use crate::leantui::Model;
+
+impl Model {
+    #[allow(dead_code)]
+    pub(crate) fn publish_program_status(&mut self) {
+        publish_program_status(
+            self.program_status.as_mut(),
+            self.program_status_writer
+                .as_deref_mut()
+                .map(|w| w as &mut dyn Write),
+            self.program_status_probe,
+            self.program_status_unsupported,
+            &self.status_session,
+        );
+    }
+}
+
 /// Publishes the current program status via OSC 7501 when supported (`publishProgramStatus`).
 ///
 /// Takes the output writer directly until `ui::terminal::Terminal` exposes a
