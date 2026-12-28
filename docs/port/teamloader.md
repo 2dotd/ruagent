@@ -518,3 +518,34 @@ ExtraFields-style top-level keys like the Go SDK does). The five ignored
 tool-call e2e tests un-ignored (docs/port/e2e.md). teamloader 291 tests,
 tools 818, runtime 541, model 472, cli 421+50 e2e all pass; clippy clean
 `--all-targets -- -D warnings`.
+ Re-audit 2026-12-28 (qw-f3 builtin-toolset-registry slice 2): the registry
+ grows from four to nine types — `environment`, `random`, `plan`,
+ `user_prompt` and `memory` join `shell`/`filesystem`/`think`/`todo`. New
+ `ruagent-tools` ports (Go `pkg/tools/builtin/<name>` 1:1, tests included):
+ `environment` (env-var read/list/set/unset + `environment_tests.rs` × 4),
+ `random` (choice/integer/string/uuid + `random_tests.rs` × 4),
+ `userprompt` (elicitation tool; the handler is injected by the UI layer —
+ Go: the TUI, unported — so an unwired set answers the availability error;
+ `user_prompt_tests.rs` × 7), and `memory` (`memory.go` + `create.go`: five
+ tools over `ruagent_memory`'s SQLite `MemoryDatabase`, owned-database
+ closer attached via `StartableToolSet`, `memory_test.go` × 12 +
+ `create_test.go` × 2). `plan` registers through the existing plan module's
+ `workspace_tool_set` (Go `plan.Creator`, builtin/plan/creator.go:17 —
+ workspace-scoped paths over the shared singleton; creator tests × 2).
+ Memory fidelity notes: `get_memories` keeps Go's nil `Parameters` as
+ `Value::Null` (wire-time `schema_to_map` normalizes to `type: "object"`,
+ matching `SchemaToMap`); IDs are `SystemTime` Unix-nanos strings and
+ `created_at` is `chrono::Local` RFC 3339 with local offset (Go
+ `time.RFC3339`); the default database path sanitizes Windows-reserved
+ characters (`sanitize_path_segment`) and explicit paths resolve through
+ `toolsetpath::resolve` against the parent dir; the two create tests
+ serialize the process-wide `paths::set_data_dir` override with a lock
+ (Go relies on sequential tests + `t.Cleanup`). Still blocked inside the
+ slice-2 catalog: `datetime` (chrono-tz not in `Cargo.lock` + Go
+ reference-layout formatter), `session_context` (Go runtime owns the
+ handlers, `pkg/runtime/sessioncontext_handlers.go`; no Rust dispatch yet),
+ `open_url` (needs unported `pkg/browser` + JS expander), `git` (no git2 in
+ the lock), `background_jobs` (needs the runtime background-jobs manager).
+ `mcp` stays out of the production registry (coordinator call). tools 572
+ tests (+31), teamloader 293, clippy clean `--all-targets -- -D warnings`.
+

@@ -612,6 +612,12 @@ impl WorkspaceToolSet {
     pub fn new(shared: Arc<PlanToolSet>, working_dir: PathBuf) -> Self {
         Self { shared, working_dir }
     }
+
+    /// Go tests assert `workspace.workingDir`; exposed for the ported
+    /// creator tests (`workspace_test.go` reads the field in-package).
+    pub fn working_dir(&self) -> &std::path::Path {
+        &self.working_dir
+    }
 }
 
 #[async_trait]

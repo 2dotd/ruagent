@@ -2,12 +2,13 @@
 //! creators and the registry built from them.
 //!
 //! Staged deviation: Go's [`default_toolset_creators`] maps ~30 toolset
-//! types; `ruagent-tools` carries real implementations for only `shell` and
-//! `filesystem` of the Go-builtin set today, plus `think` and `todo` (ported
-//! alongside this registry — the rest of the catalog is name-constants only,
-//! see `docs/port/teamloader.md`), so this registry registers exactly those
-//! four. An agent YAML declaring any other type still gets the loader's
-//! skip-with-warning, as before this port.
+//! types; `ruagent-tools` carries real implementations for `shell`,
+//! `filesystem`, `think`, `todo` (ported alongside this registry) plus
+//! `environment`, `random`, `plan`, `user_prompt` and `memory` (slice 2) —
+//! the rest of the catalog is name-constants only or blocked on unported
+//! infrastructure (see `docs/port/teamloader.md`), so this registry registers
+//! exactly those nine. An agent YAML declaring any other type still gets the
+//! loader's skip-with-warning, as before this port.
 //!
 //! `mcp` is deliberately absent even though `ruagent-mcp` has a real
 //! creator: it is a dev-dependency of this crate (its tests wire the creator
@@ -19,10 +20,15 @@ use std::sync::Arc;
 
 use ruagent_core::tools::ToolSet;
 use ruagent_core::Error;
+use ruagent_tools::builtin::environment::EnvironmentToolSet;
 use ruagent_tools::builtin::filesystem::FilesystemToolSet;
+use ruagent_tools::builtin::memory;
+use ruagent_tools::builtin::plan;
+use ruagent_tools::builtin::random::RandomToolSet;
 use ruagent_tools::builtin::shell::ShellToolSet;
 use ruagent_tools::builtin::think::ThinkToolSet;
 use ruagent_tools::builtin::todo::TodoToolSet;
+use ruagent_tools::builtin::userprompt::UserPromptToolSet;
 
 use crate::registry::{
     creator, creator_from_toolset, new_toolset_registry, ToolsetCreator, ToolsetRegistry,
@@ -65,13 +71,68 @@ pub fn filesystem_creator() -> ToolsetCreator {
     })
 }
 
+/// Go `teamloader.Creator(environment.CreateToolSet)`: the constructor reads
+/// nothing from the declaration or runtime config.
+pub fn environment_creator() -> ToolsetCreator {
+    creator(|| async { EnvironmentToolSet::create().map(|ts| ts as Arc<dyn ToolSet>) })
+}
+
+/// Go `teamloader.Creator(random.CreateToolSet)`.
+pub fn random_creator() -> ToolsetCreator {
+    creator(|| async { RandomToolSet::create().map(|ts| ts as Arc<dyn ToolSet>) })
+}
+
+/// Go `plan.Creator` (builtin/plan/creator.go:17): binds file imports and
+/// exports to the runtime config's working directory while sharing plans and
+/// change notifications with every other agent in the process.
+pub fn plan_creator() -> ToolsetCreator {
+    Arc::new(|_ctx, _toolset, _parent_dir, run_config, _agent_name| {
+        let working_dir = run_config.working_dir.clone();
+        Box::pin(async move {
+            plan::workspace_tool_set(&working_dir)
+                .map_err(|e| Error::Other(anyhow::anyhow!("resolving plan working directory: {e}")))
+        })
+    })
+}
+
+/// Go `memory.Creator` (builtin/memory/creator.go): resolves the database
+/// path from the YAML declaration (or a per-config default under the data
+/// directory) and opens the SQLite-backed memory toolset. The YAML `path`
+/// and the runtime working dir feed `toolsetpath::resolve`.
+pub fn memory_creator() -> ToolsetCreator {
+    Arc::new(|_ctx, toolset, parent_dir, run_config, agent_name| {
+        // The boxed future is 'static, so it owns clones of the borrowed
+        // inputs instead of referencing them.
+        let toolset = toolset.clone();
+        let parent_dir = parent_dir.to_string();
+        let working_dir = run_config.working_dir.clone();
+        let agent_name = agent_name.to_string();
+        Box::pin(async move {
+            memory::create_tool_set(&toolset, &parent_dir, &working_dir, &agent_name)
+                .map(|ts| ts as Arc<dyn ToolSet>)
+                .map_err(|e| Error::Other(anyhow::anyhow!(e)))
+        })
+    })
+}
+
 /// Go `DefaultToolsetCreators`: maps every built-in toolset type to its
 /// creator. Callers may copy and trim it before building a registry. See the
 /// module docs for the staged subset.
 pub fn default_toolset_creators() -> HashMap<String, ToolsetCreator> {
     HashMap::from([
+        ("environment".to_string(), environment_creator()),
         ("filesystem".to_string(), filesystem_creator()),
+        ("memory".to_string(), memory_creator()),
+        ("plan".to_string(), plan_creator()),
+        ("random".to_string(), random_creator()),
         ("shell".to_string(), shell_creator()),
+        // Go `teamloader.Creator(userprompt.CreateToolSet)`: the elicitation
+        // handler is injected by the UI layer (Go: the TUI, unported), so an
+        // unwired set answers with the availability error until then.
+        (
+            "user_prompt".to_string(),
+            creator(|| async { UserPromptToolSet::create().map(|ts| ts as Arc<dyn ToolSet>) }),
+        ),
         // Go `teamloader.Creator(think.CreateToolSet)`.
         (
             "think".to_string(),
@@ -123,10 +184,15 @@ mod tests {
     #[tokio::test]
     async fn default_registry_resolves_registered_types() {
         let registry = new_default_toolset_registry();
+        assert!(registry.has("environment"));
         assert!(registry.has("filesystem"));
+        assert!(registry.has("memory"));
+        assert!(registry.has("plan"));
+        assert!(registry.has("random"));
         assert!(registry.has("shell"));
         assert!(registry.has("think"));
         assert!(registry.has("todo"));
+        assert!(registry.has("user_prompt"));
         assert!(!registry.has("mcp"));
         let dir = tempfile::tempdir().expect("tempdir");
         let ts = registry
@@ -140,6 +206,105 @@ mod tests {
             .await
             .expect("filesystem toolset creates with the default registry");
         assert_eq!(ruagent_tools::named::get_name(&ts), "filesystem");
+    }
+
+    /// Go `toolsets/random_test.go` `TestRandomToolsetFromConfig`: an agent
+    /// YAML (inline or reusable toolset) resolves `random` through the
+    /// default registry and the tool works end to end.
+    #[tokio::test]
+    async fn random_toolset_from_config() {
+        use ruagent_configload::config::{
+            load as load_manifest, new_bytes_source, LoadOptions as ManifestLoadOptions,
+        };
+        use ruagent_core::tools::{FunctionCall, NoopRuntime, ToolCall};
+
+        let yaml_cases = [
+            (
+                "inline",
+                r#"
+agents:
+  root:
+    model: openai/gpt-5-mini
+    toolsets:
+      - type: random
+"#,
+            ),
+            (
+                "reusable",
+                r#"
+toolsets:
+  dice:
+    type: random
+agents:
+  root:
+    model: openai/gpt-5-mini
+    use_toolsets: [dice]
+"#,
+            ),
+        ];
+
+        for (name, yaml) in yaml_cases {
+            let source = new_bytes_source("random.yaml", yaml.as_bytes().to_vec());
+            let cfg = load_manifest(&Context::background(), &*source, ManifestLoadOptions::new())
+                .await
+                .expect("config loads");
+            assert_eq!(cfg.agents.0.len(), 1, "{name}");
+            assert_eq!(cfg.agents.0[0].toolsets.len(), 1, "{name}");
+
+            let registry = new_default_toolset_registry();
+            assert!(registry.has("random"), "{name}");
+            let ts = registry
+                .create_tool(
+                    &Context::background(),
+                    &cfg.agents.0[0].toolsets[0],
+                    "",
+                    &RuntimeConfig::default(),
+                    "root",
+                )
+                .await
+                .expect("random toolset creates");
+            assert_eq!(ruagent_tools::named::get_name(&ts), "random", "{name}");
+            let all_tools = ts.tools(&Context::background()).await.unwrap();
+            assert_eq!(all_tools.len(), 1, "{name}");
+            assert_eq!(all_tools[0].name, "random_int", "{name}");
+
+            let call = ToolCall {
+                function: FunctionCall {
+                    name: "random_int".into(),
+                    arguments: r#"{"min":4,"max":4}"#.into(),
+                },
+                ..Default::default()
+            };
+            let result = all_tools[0]
+                .handler
+                .as_ref()
+                .unwrap()
+                .call(&Context::background(), &call, &NoopRuntime)
+                .await
+                .unwrap();
+            assert!(!result.is_error, "{name}");
+            assert_eq!(result.output, "4", "{name}");
+        }
+    }
+
+    /// Go `plan` creator via the registry: the workspace binds to the runtime
+    /// config's working directory (the creator-level identity tests live in
+    /// `ruagent-tools` `plan_tests.rs`).
+    #[tokio::test]
+    async fn plan_creator_binds_working_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ts = plan_creator()(
+            &Context::background(),
+            &toolset("plan"),
+            ".",
+            &run_config(&dir.path().to_string_lossy()),
+            "test-agent",
+        )
+        .await
+        .expect("creates");
+        let ws = ruagent_tools::graph::as_::<plan::WorkspaceToolSet>(&ts)
+            .expect("concrete WorkspaceToolSet");
+        assert_eq!(ws.working_dir(), dir.path());
     }
 
     /// Go `filesystem.NewFromConfig`: the toolset roots at the runtime

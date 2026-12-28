@@ -11,6 +11,7 @@ ruagent-support.workspace = true
 ruagent-platform.workspace = true
 # backgroundjobs: `builtins::BoundToolResult` bounds the job recall message
 ruagent-hooks.workspace = true
+ruagent-memory.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
@@ -36,6 +37,9 @@ flate2 = "1"
 tar = "0.4"
 url = "2.5"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# memory toolset: RFC3339 timestamps (Go time.Now().Format(time.RFC3339)).
+# Version + features match the other crates already in Cargo.lock (offline-safe).
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

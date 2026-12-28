@@ -325,3 +325,72 @@ fn shared_tool_set_is_a_singleton_over_shared_storage() {
     assert!(Arc::ptr_eq(&shared_tool_set(), &shared_tool_set()));
     assert!(Arc::ptr_eq(shared_tool_set().storage(), &shared_storage()));
 }
+
+// ---- creator.go (`workspace_test.go` creator rows) ----
+
+/// Go `TestPlanCreatorSharesStorageAndNotifier`.
+#[tokio::test]
+async fn plan_creator_shares_storage_and_notifier() {
+    let shared = shared_tool_set();
+
+    let mut workspaces = Vec::new();
+    for _ in 0..2 {
+        let dir = tempfile::tempdir().unwrap();
+        let ts = workspace_tool_set(&dir.path().to_string_lossy()).unwrap();
+        let ws = crate::graph::as_::<WorkspaceToolSet>(&ts).unwrap();
+        // Go assert.Same(t, shared, workspace.shared): the creator wraps the
+        // process-wide shared set, never a fresh one.
+        assert!(Arc::ptr_eq(&ws.shared, &shared));
+        assert!(Arc::ptr_eq(ws.shared.storage(), &shared_storage()));
+        // Go `tools.FindAll[ChangeNotifier]` deduplicates across workspaces:
+        // the notifier discoverable through the workspace IS the shared one.
+        let notifier = crate::graph::as_::<dyn ChangeNotifier>(&ts)
+            .expect("workspace exposes the shared notifier");
+        let shared_ts: Arc<dyn ToolSet> = shared.clone();
+        let shared_notifier = crate::graph::as_::<dyn ChangeNotifier>(&shared_ts)
+            .expect("shared has notifier");
+        assert!(
+            Arc::ptr_eq(
+                &(notifier as Arc<dyn ChangeNotifier>),
+                &(shared_notifier as Arc<dyn ChangeNotifier>)
+            ),
+            "runtime subscriptions must deduplicate across workspaces"
+        );
+        // Go: GetInstructions(shared) == GetInstructions(ts).
+        let ws_instructions = crate::graph::as_::<dyn Instructable>(&ts).unwrap().instructions();
+        let shared_instructions =
+            crate::graph::as_::<dyn Instructable>(&shared_ts).unwrap().instructions();
+        assert_eq!(ws_instructions, shared_instructions);
+        // Go mutates rc.WorkingDir after creation and re-asserts; the Rust
+        // creator clones the working dir into the returned set, so capture is
+        // structural — nothing mutable to re-check.
+        workspaces.push(ts);
+    }
+    assert!(!Arc::ptr_eq(&workspaces[0], &workspaces[1]));
+}
+
+/// Go `TestPlanCreatorCapturesRelativeAndDefaultWorkingDirectory`.
+///
+/// Deviation: Go pins the process cwd with `t.Chdir`; Rust tests run in
+/// parallel and cannot chdir, so the default/relative rows resolve against
+/// the test process cwd instead.
+#[test]
+fn plan_creator_captures_working_directory() {
+    let cwd = std::env::current_dir().unwrap();
+
+    // Go "empty working directory" (and "nil config"): the absolute cwd.
+    let ts = workspace_tool_set("").unwrap();
+    let ws = crate::graph::as_::<WorkspaceToolSet>(&ts).unwrap();
+    assert_eq!(ws.working_dir(), cwd);
+
+    // Go "relative working directory": joined against the cwd.
+    let ts = workspace_tool_set("workspace").unwrap();
+    let ws = crate::graph::as_::<WorkspaceToolSet>(&ts).unwrap();
+    assert_eq!(ws.working_dir(), cwd.join("workspace"));
+
+    // Absolute paths stay absolute.
+    let dir = tempfile::tempdir().unwrap();
+    let ts = workspace_tool_set(&dir.path().to_string_lossy()).unwrap();
+    let ws = crate::graph::as_::<WorkspaceToolSet>(&ts).unwrap();
+    assert_eq!(ws.working_dir(), dir.path());
+}
