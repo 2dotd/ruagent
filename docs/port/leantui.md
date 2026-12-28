@@ -296,38 +296,24 @@ gate step (2026-12-25): Go `func Test` count per file vs matching Rust tests.
 
 ## Pending (deferred, with exact blockers)
 
-Imports verified against the Go sources on 2026-12-26. "ruagent-tui" paths
-are workspace crates; everything else names an unported Go package.
-
 ### `ui/`
 
 All `pkg/leantui/ui/*.go` files are ported.
 
-### Root `pkg/leantui` (controller wave)
+### Root `pkg/leantui`
 
-| Go file | Exact blockers | Notes |
-|---|---|---|
-| `leantui.go`, `update.go` (44 tests), `events.go`, `view.go`, `side_query.go`, `usage.go`, `elicitation.go` | `m *model` controller state machine + `pkg/runtime` / `ruagent-app` (Option A condition 2) | all are methods on `*model` or drive the event loop |
-| `program_status.go` (+ 8 tests) | owned by `qw-g3` (`crates/support::programstatus`) | do NOT duplicate here |
-| `settings.go` (root wrapper, 262 lines + 15 tests) | `pkg/tui/messages`, `pkg/userconfig` + controller | the pure `ui/settings.rs` model is done |
-| `banner.go` (+ 4 tests) | `pkg/tui/banner` (not ported; no `ruagent-tui` equivalent) | the custom-lines fallback only needs `ui.StAccent` |
-| Root test files `animation_test`, `assistant_content_test`, `readkeys_test`, `resize_test`, `resize_unix_test`, `retract_test`, `serving_model_test`, `status_test` (7), `stream_test`, `title_test`, `tool_test`, `transform_test`, `image_test`, `elicitation_test`, `side_query_test`, `main_test` | follow their module above (controller wave; `resize_unix` is PTY-bound → same no-real-TTY rule) | — |
-| `commands.go` (root) | done — micro-batch 6 (`src/commands.rs`) | pure function; 1 sanity test added |
-| `doc.go` (root) | done — covered by `lib.rs` crate docs | — |
+All root `pkg/leantui/*.go` modules are ported (`banner.rs`, `commands.rs`,
+`elicitation.rs`, `events.rs`, `leantui.rs`, `program_status.rs`,
+`settings.rs`, `side_query.rs`, `update.rs`, `usage.rs`, `view.rs`).
+
+Remaining items / minor gaps:
+- `ui/terminal_unix_test.go` (`TestTerminalSizeReadsCurrentDimensions`): skipped per no-real-TTY rule.
+- `update.rs` `TODO(app)` seams: `skill_command_fork`, `lookup_command`, `resolve_skill_command`, and `compact_session` await `ruagent_app::App` exposing those methods.
+- `events.rs` `ToolCallResponse` inline image extraction awaits `ruagent_tui::image::from_tool_result` (currently returns empty `Vec`).
+- `leantui.rs` `run` event loop: wired in `main` (`agy-ctl`); `resize_unix_test.go` (1 PTY test) skipped per no-real-TTY rule.
 
 ## Validation status
 
-- `cargo test -p ruagent-leantui`: 186 passed / 0 failed (unit) + 1 passed
-  (integration `tests/boundary.rs`); `cargo clippy -p ruagent-leantui --all-targets -- -D warnings` clean.
-  Full `leantui::run` loop + `read_keys` + `readkeys_test` (3/3), `resize_test` (1/1),
-  `program_status_test` (8/8), `animation_test` (1/1), `settings_test` (14/15) complete;
-  `resize_unix_test` (1) skipped (no-real-TTY rule). `cargo test -p ruagent-cli --lib run_exec`
-  (18 passed) & clippy clean.
-- Pushed by coordinator: `f674431` (batch 1: manifest, lib.rs, shims,
-  `ui/{keys,renderer,style,text,rowalign}` + Cargo.lock), `ac99d3a`
-  (batch 2: `ui/render.rs` + scrollback tests + this ledger), `54b3e63`
-  (batch 3: `ui/editor.rs`), `c3eaed8` (batch 4: `ui/commands.rs`).
-- Batch 5 (`ui/{usage,settings,status,terminal}.rs` + `tests/boundary.rs`
-  + this ledger update): test + clippy gates green (68+1 passed, clippy
-  exit 0); micro-batch 6 (`src/commands.rs` + lib.rs) ready to push with it
-  or separately.
+- `cargo test -p ruagent-leantui`: **225 passed** (unit) + **1 passed** (`tests/boundary.rs`), 0 failed; `cargo clippy -p ruagent-leantui --all-targets -- -D warnings` clean.
+- Covers `ui/*` (69 + 20 + 11 + 9 + 1 boundary = 110 tests), `commands` (1), `banner` (4), `program_status` (8), `settings` (14 + 1 in `update`), `side_query` (4 + 1 in `update`), `usage` (2), `elicitation` (7), `events` (31), `leantui` (8), `update` (34 + 4 from `title`/`settings`/`side_query`).
+- `cargo test -p ruagent-cli --lib run_exec` (18 passed) & clippy clean at controller landing.
