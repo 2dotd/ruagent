@@ -11,6 +11,7 @@ pub mod chroma;
 pub mod clipboard;
 pub mod components;
 pub mod core;
+pub mod elicitform;
 pub mod glamour;
 pub mod human_size;
 pub mod image;

@@ -7,7 +7,7 @@ use ruagent_core::elicitation::ElicitationAction;
 use ruagent_tui::lipgloss::Style;
 use serde_json::Value;
 
-use crate::shims::elicitform::{
+use ruagent_tui::elicitform::{
     collect, default_answer, free_form, parse_schema, Answer, Field, FieldType,
 };
 
@@ -284,7 +284,7 @@ impl ElicitationModel {
     }
 
     fn toggle(&mut self) {
-        let field_type = self.fields[self.focus].field_type;
+        let field_type = self.fields[self.focus].field_type.clone();
         match field_type {
             FieldType::Boolean => {
                 self.answers[self.focus].bool_val = !self.answers[self.focus].bool_val;

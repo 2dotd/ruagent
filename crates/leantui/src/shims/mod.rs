@@ -9,6 +9,5 @@
 
 pub(crate) mod ansi;
 pub(crate) mod completion;
-pub(crate) mod elicitform;
 pub(crate) mod history;
 pub(crate) mod markdowntransform;

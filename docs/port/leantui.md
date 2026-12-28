@@ -59,7 +59,7 @@ Shims (`src/shims/`, all `pub(crate)`, each naming its Go replacement):
 | `shims/ansi.rs` | `github.com/charmbracelet/x/ansi` v0.12.0 (`wrap.go`, `cursor.go`, `screen.go`, `kitty.go`, `clipboard.go`, `title.go`) | full `x/ansi` port in `ruagent-tui` |
 | `shims/history.rs` | `pkg/history` (`history.go`) | `pkg/history` port |
 | `shims/completion.rs` | `pkg/tui/components/completion` (`completion.go`) | `completion` port in `ruagent-tui` |
-| `shims/elicitform.rs` | `pkg/tui/elicitform` (`field.go`, `schema.go`, `validation.go`) | `elicitform` port in `ruagent-tui` |
+| — (`shims/elicitform.rs` removed) | `pkg/tui/elicitform` (`field.go`, `schema.go`, `validation.go`) | replaced by `ruagent-tui::elicitform` |
 | `shims/markdowntransform.rs` | `pkg/markdowntransform` (`markdowntransform.go`, `display.go`) | `pkg/markdowntransform` port |
 | — (`shims/path.rs` removed) | `pkg/path` (`display.go`) | replaced by `ruagent-support::path` |
 | — (`shims/toolcommon.rs` removed) | `pkg/tui/components/toolcommon` (`tokencount.go`) | replaced by `ruagent-tui::components::toolcommon` |
