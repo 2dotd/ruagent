@@ -7,7 +7,7 @@
 //! - Functional `Opt`s become [`AgentBuilder`] `with_*` methods with the
 //!   same names and defaults.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
@@ -16,6 +16,7 @@ use rand::Rng;
 use ruagent_core::provider::Provider;
 use ruagent_core::tools::{Tool, ToolSet};
 use ruagent_core::{Context, Result};
+use ruagent_platform::evaluator::Evaluator;
 
 use crate::compaction::Threshold;
 use ruagent_config::latest::{
@@ -85,6 +86,11 @@ pub struct Agent {
     num_history_items: i32,
     tools: Vec<Tool>,
     hooks: Option<HooksConfig>,
+    /// Go `evaluators map[string]evaluator.Evaluator` (agent.go): `None` =
+    /// unbound — team-level evaluators may apply; `Some(map)` = a bound
+    /// (possibly empty) scope that disables team fallback (see
+    /// [`Agent::has_evaluator_scope`]).
+    evaluators: Option<HashMap<String, Arc<dyn Evaluator>>>,
     pending_warnings: std::sync::Mutex<Vec<String>>,
     title_model: Option<Arc<dyn Provider>>,
     compaction_model: Option<Arc<dyn Provider>>,
@@ -274,6 +280,17 @@ impl Agent {
     }
     pub fn hooks(&self) -> Option<&HooksConfig> {
         self.hooks.as_ref()
+    }
+    /// Go `Agent.Evaluator` (agent.go:460): the agent-scoped client for
+    /// `name`, when the scope binds one.
+    pub fn evaluator(&self, name: &str) -> Option<Arc<dyn Evaluator>> {
+        self.evaluators.as_ref()?.get(name).cloned()
+    }
+    /// Go `Agent.HasEvaluatorScope` (agent.go:467): distinguishes a bound
+    /// (possibly empty) source scope from a programmatic agent that may use
+    /// team-level evaluators.
+    pub fn has_evaluator_scope(&self) -> bool {
+        self.evaluators.is_some()
     }
     pub fn tool_sets(&self) -> &[Arc<dyn ToolSet>] {
         &self.toolsets
@@ -485,6 +502,7 @@ impl AgentBuilder {
                 num_history_items: 0,
                 tools: Vec::new(),
                 hooks: None,
+                evaluators: None,
                 pending_warnings: std::sync::Mutex::new(Vec::new()),
                 title_model: None,
                 compaction_model: None,
@@ -664,6 +682,14 @@ impl AgentBuilder {
     }
     pub fn with_hooks(mut self, h: HooksConfig) -> Self {
         self.a.hooks = Some(h);
+        self
+    }
+    /// Go `WithEvaluators` (opts.go:337): snapshots the agent's
+    /// source-scoped evaluator bindings. A nil or empty map binds an empty
+    /// scope, disabling team-level fallback — pass an empty map, not
+    /// omission, for that.
+    pub fn with_evaluators(mut self, evaluators: HashMap<String, Arc<dyn Evaluator>>) -> Self {
+        self.a.evaluators = Some(evaluators);
         self
     }
     pub fn with_load_time_warnings(self, warnings: impl IntoIterator<Item = String>) -> Self {

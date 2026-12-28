@@ -199,17 +199,18 @@ fn get_messages_extras_are_turn_scoped() {
     let a = Agent::new("root", "instructions");
     let mut s = Session::new();
     add(&mut s, cm(MessageRole::User, "hi"));
-    let extras = vec![
-        ChatMessage::system("env"),
-        ChatMessage::system("date"),
-    ];
+    let extras = vec![ChatMessage::system("env"), ChatMessage::system("date")];
     let messages = s.get_messages_with_extras(&a, &extras);
     let scoped: Vec<&str> = messages
         .iter()
         .filter(|m| m.turn_scoped)
         .map(|m| m.content.as_str())
         .collect();
-    assert_eq!(scoped, vec!["env", "date"], "only the extras are turn-scoped");
+    assert_eq!(
+        scoped,
+        vec!["env", "date"],
+        "only the extras are turn-scoped"
+    );
     assert!(!messages[0].turn_scoped, "agent instructions stay stable");
     for extra in &extras {
         assert!(!extra.turn_scoped, "the caller's messages are not mutated");
@@ -1024,7 +1025,9 @@ fn add_message_max_tool_result_tokens_syncs_multi_content_text() {
         got.multi_content[0].text, got.content,
         "text part must stay in sync with Content"
     );
-    assert!(got.multi_content[0].text.contains(TOOL_RESULT_TRUNCATION_MARKER));
+    assert!(got.multi_content[0]
+        .text
+        .contains(TOOL_RESULT_TRUNCATION_MARKER));
     assert_eq!(
         got.multi_content[1].kind,
         Some(MessagePartType::ImageUrl),
@@ -1066,18 +1069,32 @@ fn add_message_max_tool_result_tokens_caps_inline_text_document() {
     m.multi_content = vec![
         text_part(content),
         document_part("big.md", "text/markdown", doc_text, Vec::new()),
-        document_part("blob.pdf", "application/pdf", String::new(), b"PDFDATA".to_vec()),
+        document_part(
+            "blob.pdf",
+            "application/pdf",
+            String::new(),
+            b"PDFDATA".to_vec(),
+        ),
     ];
     add(&mut s, m);
 
     let got = stored_tool_message(&s, "tc");
-    assert_eq!(got.content, content, "content within budget must stay intact");
+    assert_eq!(
+        got.content, content,
+        "content within budget must stay intact"
+    );
     assert_eq!(got.multi_content.len(), 3);
 
     let doc = got.multi_content[1].document.as_ref().unwrap();
     assert_eq!(doc.name, "big.md", "document metadata must be preserved");
-    assert_eq!(doc.mime_type, "text/markdown", "document metadata must be preserved");
-    assert!(doc.source.inline_text.contains(TOOL_RESULT_TRUNCATION_MARKER));
+    assert_eq!(
+        doc.mime_type, "text/markdown",
+        "document metadata must be preserved"
+    );
+    assert!(doc
+        .source
+        .inline_text
+        .contains(TOOL_RESULT_TRUNCATION_MARKER));
     // String guarantees valid UTF-8 (Go: utf8.ValidString).
     assert_eq!(
         doc.size as usize,
@@ -1128,7 +1145,10 @@ fn add_message_max_tool_result_tokens_does_not_mutate_caller_document() {
     let got = stored_tool_message(&s, "tc");
     assert_eq!(got.multi_content.len(), 2);
     let stored = got.multi_content[1].document.as_ref().unwrap();
-    assert!(stored.source.inline_text.contains(TOOL_RESULT_TRUNCATION_MARKER));
+    assert!(stored
+        .source
+        .inline_text
+        .contains(TOOL_RESULT_TRUNCATION_MARKER));
     assert!(stored.source.inline_text.len() < doc_text.len());
     assert_eq!(
         stored.size as usize,
@@ -1167,7 +1187,10 @@ fn add_message_max_tool_result_tokens_bounds_aggregate_across_documents() {
         tool_result_text_tokens(&got) <= 100,
         "aggregate must never exceed the per-result cap"
     );
-    assert_eq!(got.content, content, "content within budget must stay intact");
+    assert_eq!(
+        got.content, content,
+        "content within budget must stay intact"
+    );
 
     assert_eq!(got.multi_content.len(), 8, "text + 6 documents + image");
     assert_eq!(
@@ -1176,8 +1199,15 @@ fn add_message_max_tool_result_tokens_bounds_aggregate_across_documents() {
     );
     for i in 1..=6 {
         let doc = got.multi_content[i].document.as_ref().unwrap();
-        assert_eq!(doc.name, format!("doc-{}.txt", i - 1), "document metadata must be preserved");
-        assert_eq!(doc.mime_type, "text/plain", "document metadata must be preserved");
+        assert_eq!(
+            doc.name,
+            format!("doc-{}.txt", i - 1),
+            "document metadata must be preserved"
+        );
+        assert_eq!(
+            doc.mime_type, "text/plain",
+            "document metadata must be preserved"
+        );
         assert!(doc.source.inline_text.len() < big.len());
     }
     assert!(

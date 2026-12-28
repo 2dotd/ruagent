@@ -1,0 +1,1185 @@
+//! Port of docker-agent `pkg/runtime/evaluator_usage.go`: paid evaluations
+//! are accounted to the tool batch (or routing dispatch) that triggered
+//! them, independently of the assessment's decision.
+//!
+//! Deviations:
+//! - Budget admission/spend (`currentBudget().exceededFor`,
+//!   `recordBudgetSpend`) is not ported — the seams on [`LocalRuntime`]
+//!   never breach and no-op (docs/port/runtime.md).
+//! - Go's usage observer is a synchronous callback; the Rust
+//!   [`UsageObserver`](ruagent_platform::evaluator::UsageObserver) records
+//!   are queued by the closure and drained by `evaluate` (the store writes
+//!   are async there). Ordering, fail-closed semantics and the
+//!   accounted-active elapsed computation are preserved.
+//! - Go's client may return `(result, err)` together; the Rust
+//!   `anyhow::Result` contract cannot, so the unobserved-fallback record
+//!   only fires for `Ok` results.
+//! - The accounting rides the context under a typed key
+//!   ([`EvaluatorAccountingKey::attach`]); the tool-dispatch and routing
+//!   lanes attach theirs when they port.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use ruagent_core::chat::Usage as ChatUsage;
+use ruagent_core::Context;
+use ruagent_hooks::evaluator_handler::{
+    new_evaluator_factory, DefaultAgent, EvaluatorLookup, EvaluatorOptions,
+};
+use ruagent_hooks::{Registry, HOOK_TYPE_EVALUATOR};
+use ruagent_platform::evaluator::{
+    with_usage_observer, Evaluator, EvaluatorResult, TerminalError, UsageObserver, UsageRecord,
+};
+use serde_json::Value;
+use uuid::Uuid;
+
+use super::event::{Event, EventSink};
+use super::local::LocalRuntime;
+use crate::agent::Agent;
+use crate::session::{Evaluation, SharedSession};
+use crate::team::Team;
+
+/// Go `evaluatorAccounting` belongs to a tool batch, never to a shared
+/// provider client. Cloned into the request context by the dispatch lane
+/// that triggers the guards.
+pub(crate) struct EvaluatorAccounting {
+    pub(crate) r: LocalRuntime,
+    pub(crate) sess: SharedSession,
+    pub(crate) a: Arc<Agent>,
+    pub(crate) events: EventSink,
+    /// Go `used` (tool_dispatch.go:88 reads it to decide whether the batch
+    /// charged anything). Atomic: Go guards it with the same mutex that
+    /// serializes `record`, but a bool store/load needs no critical section.
+    used: AtomicBool,
+    /// Go `mu`: keeps cumulative cost snapshots ordered when guards run
+    /// concurrently. `tokio` (not `std`) so the guard is `Send` across the
+    /// persist awaits inside [`EvaluatorAccounting::record`].
+    mu: tokio::sync::Mutex<()>,
+}
+
+impl EvaluatorAccounting {
+    /// Seam: the dispatch lanes construct accounting per tool batch; this
+    /// module's tests use it today.
+    #[allow(dead_code)]
+    pub(crate) fn new(
+        r: LocalRuntime,
+        sess: SharedSession,
+        a: Arc<Agent>,
+        events: EventSink,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            r,
+            sess,
+            a,
+            events,
+            used: AtomicBool::new(false),
+            mu: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// Go `accounting.used = true` (evaluator_usage.go:41). Atomic: Go
+    /// guards it with the same mutex that serializes `record`, but a bool
+    /// store/load needs no critical section.
+    ///
+    /// Seam: consumed by the tool_dispatch lane when it ports
+    /// (tool_dispatch.go:88); used by this module's tests today.
+    #[allow(dead_code)]
+    pub(crate) fn mark_used(&self) {
+        self.used.store(true, Ordering::SeqCst);
+    }
+
+    /// Go `accounting.used` (tool_dispatch.go:88). Seam for the
+    /// tool_dispatch lane; unused in the lib target until it lands.
+    #[allow(dead_code)]
+    pub(crate) fn used(&self) -> bool {
+        self.used.load(Ordering::SeqCst)
+    }
+
+    /// Go `(*evaluatorAccounting).record` (evaluator_usage.go:77): validates
+    /// the report, appends the immutable [`Evaluation`], persists, emits
+    /// `evaluation_usage` + token-usage events and reports telemetry.
+    /// Returns false when the report was invalid (the caller then fails
+    /// closed with a terminal error).
+    async fn record(
+        &self,
+        ctx: &Context,
+        name: &str,
+        mut record: UsageRecord,
+        elapsed: Duration,
+    ) -> bool {
+        // Keep cumulative cost snapshots ordered when guards run concurrently.
+        let _guard = self.mu.lock().await;
+
+        let mut valid = true;
+        if let Some(usage) = record.usage {
+            if usage.input_tokens < 0
+                || usage.output_tokens < 0
+                || usage.input_tokens > i64::MAX - usage.output_tokens
+            {
+                record.usage = None;
+                record.cost = None;
+                valid = false;
+            }
+        }
+        if let Some(cost) = record.cost {
+            let total = self.sess.read().unwrap().total_cost();
+            if cost < 0.0 || cost.is_nan() || cost.is_infinite() || (total + cost).is_infinite() {
+                record.cost = None;
+                valid = false;
+            }
+        }
+
+        let sid = self.sess.read().unwrap().id.clone();
+        let evaluation = Evaluation {
+            id: Uuid::new_v4().to_string(),
+            evaluator: name.to_string(),
+            agent_name: self.a.name().to_string(),
+            model: record.model.clone(),
+            usage: record.usage.map(|u| ChatUsage {
+                input_tokens: u.input_tokens,
+                output_tokens: u.output_tokens,
+                ..Default::default()
+            }),
+            cost: record.cost,
+            // Go: `ac.r.now().Format(time.RFC3339Nano)`.
+            created_at: (self.r.inner.now)().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        };
+        self.sess.write().unwrap().add_evaluation(&evaluation);
+        self.r.store_evaluation(&self.sess, &evaluation).await;
+        self.events.emit(Event::evaluation_usage(
+            &sid,
+            self.a.name(),
+            evaluation.clone(),
+        ));
+        if let Some(usage) = &evaluation.usage {
+            let cost = evaluation.cost.unwrap_or(0.0);
+            self.r.inner.telemetry.record_token_usage(
+                ctx,
+                &record.model,
+                usage.input_tokens,
+                usage.output_tokens,
+                cost,
+            );
+        }
+        self.r.record_budget_spend(
+            &self.sess,
+            &self.a,
+            evaluation.usage.as_ref(),
+            evaluation.cost,
+            elapsed,
+            &self.events,
+            evaluation.cost.is_none(),
+        );
+        if evaluation.cost.is_none() {
+            self.events.emit(Event::warning(
+                &format!(
+                    "Evaluator {name:?} spend is unknown; session cost is incomplete. \
+                     Configure evaluator cost rates when pricing is missing; requests \
+                     without reported usage cannot be priced."
+                ),
+                self.a.name(),
+            ));
+        }
+        let context_limit = match self.r.effective_model_id(&self.a) {
+            Some(id) => self.r.context_limit(ctx, &id).await,
+            None => 0,
+        };
+        let mut usage = {
+            let s = self.sess.read().unwrap();
+            LocalRuntime::session_usage(
+                &s,
+                context_limit,
+                self.a
+                    .compaction_trigger()
+                    .effective_fraction(context_limit),
+            )
+        };
+        usage.snapshot_only = true;
+        self.r.store_usage(&self.sess).await;
+        self.events
+            .emit(Event::token_usage(&sid, self.a.name(), usage));
+        valid
+    }
+}
+
+/// Go `evaluatorAccountingKey{}`: the typed context key carrying the
+/// accounting into the evaluator client.
+#[derive(Clone, Default)]
+pub(crate) struct EvaluatorAccountingKey;
+
+impl EvaluatorAccountingKey {
+    /// Go `context.WithValue(ctx, evaluatorAccountingKey{}, accounting)`.
+    /// Seam for the tool_dispatch / routing lanes; used by this module's
+    /// tests today.
+    #[allow(dead_code)]
+    pub(crate) fn attach(ctx: &Context, accounting: Arc<EvaluatorAccounting>) -> Context {
+        ctx.with_value(accounting)
+    }
+
+    fn get(ctx: &Context) -> Option<Arc<EvaluatorAccounting>> {
+        ctx.value::<Arc<EvaluatorAccounting>>().cloned()
+    }
+}
+
+/// Go `accountedEvaluator`: wraps a bound client so each evaluation is
+/// charged to the batch accounting when one rides on the context; without
+/// accounting it is a pass-through.
+pub(crate) struct AccountedEvaluator {
+    client: Arc<dyn Evaluator>,
+    name: String,
+}
+
+/// Queued observer reports plus the fail-closed state the Go closure keeps
+/// in its captured variables.
+#[derive(Default)]
+struct ObserveState {
+    /// Go `observed`: at least one report arrived through the observer.
+    observed: bool,
+    /// Go `accountedActive`: cumulative elapsed of already-accounted
+    /// reports, keeping per-request elapsed ordered.
+    accounted_active: Duration,
+    /// `(record, active-at-observe)` pairs, drained by `evaluate`.
+    records: Vec<(UsageRecord, Duration)>,
+}
+
+#[async_trait]
+impl Evaluator for AccountedEvaluator {
+    async fn evaluate(&self, ctx: &Context, state: Value) -> anyhow::Result<EvaluatorResult> {
+        let Some(accounting) = EvaluatorAccountingKey::get(ctx) else {
+            return self.client.evaluate(ctx, state).await;
+        };
+        accounting.mark_used();
+        if ctx.is_cancelled() {
+            return Err(anyhow::anyhow!("context canceled"));
+        }
+        if let Some(breach) = accounting.r.budget_exceeded_for(accounting.a.name()) {
+            return Err(TerminalError(anyhow::anyhow!(breach)).into());
+        }
+
+        let started = Instant::now();
+        let observe_state = Arc::new(Mutex::new(ObserveState::default()));
+        let observe: UsageObserver = {
+            let observe_state = observe_state.clone();
+            Arc::new(move |record: UsageRecord| {
+                let mut g = observe_state.lock().unwrap();
+                g.observed = true;
+                // active = max(now - started, accountedActive), Go:
+                // `observe` under `observerMu`. The drain below replays the
+                // cumulative ordering; `record` itself is async, so the
+                // report is queued instead of recorded inline.
+                g.records.push((record, started.elapsed()));
+            })
+        };
+
+        let outcome = self
+            .client
+            .evaluate(&with_usage_observer(ctx, Some(observe)), state)
+            .await;
+
+        // Drain outside the state guard: `record` awaits, and a std
+        // MutexGuard held across an await would make the future !Send.
+        let (records, mut accounted_active) = {
+            let mut g = observe_state.lock().unwrap();
+            if !g.observed {
+                // Custom evaluators may only implement the original Result
+                // API. Deviation: only for `Ok` — the Rust result contract
+                // cannot carry a result alongside an error the way Go can.
+                if let Ok(result) = &outcome {
+                    let mut record = UsageRecord {
+                        model: result.model.clone(),
+                        usage: None,
+                        cost: result.cost,
+                    };
+                    if result.usage.input_tokens != 0
+                        || result.usage.output_tokens != 0
+                        || result.cost.is_some()
+                    {
+                        record.usage = Some(result.usage);
+                    }
+                    g.records.push((record, started.elapsed()));
+                }
+            }
+            (std::mem::take(&mut g.records), g.accounted_active)
+        };
+        let mut invalid = false;
+        for (record, active) in records {
+            let active = active.max(accounted_active);
+            let elapsed = active - accounted_active;
+            accounted_active = active;
+            if !accounting.record(ctx, &self.name, record, elapsed).await {
+                invalid = true;
+            }
+        }
+
+        if invalid {
+            return Err(
+                TerminalError(anyhow::anyhow!("evaluator reported invalid accounting")).into(),
+            );
+        }
+        if let Some(breach) = accounting.r.budget_exceeded_for(accounting.a.name()) {
+            return Err(TerminalError(anyhow::anyhow!(breach)).into());
+        }
+        outcome
+    }
+}
+
+/// Go `RegisterModelHook`-adjacent registration in `NewLocalRuntime`
+/// (runtime.go:853): the `evaluator` hook factory resolving
+/// `(agent, name)` against the agent scope first (bound agents only) and
+/// the team scope otherwise, wrapping hits in the accounted evaluator.
+pub fn register_evaluator_hook(registry: &Registry, team: &Team) {
+    let lookup: EvaluatorLookup = {
+        let team = team.clone();
+        Arc::new(move |agent_name: &str, name: &str| {
+            let Ok(a) = team.agent(agent_name) else {
+                return None;
+            };
+            let client = if a.has_evaluator_scope() {
+                a.evaluator(name)
+            } else {
+                team.evaluator(name)
+            };
+            let client = client?;
+            Some(Arc::new(AccountedEvaluator {
+                client,
+                name: name.to_string(),
+            }) as Arc<dyn Evaluator>)
+        })
+    };
+    // Go `routingDefaultAgent` (routing.go:407): the agent's configured
+    // fallback route, "" when the agent is unknown.
+    let default_agent: DefaultAgent = {
+        let team = team.clone();
+        Arc::new(move |agent_name: &str| {
+            team.agent(agent_name)
+                .map(|a| a.routing().default_agent)
+                .unwrap_or_default()
+        })
+    };
+    registry.register(
+        HOOK_TYPE_EVALUATOR,
+        new_evaluator_factory(
+            Some(lookup),
+            EvaluatorOptions::default().with_routing_defaults(default_agent),
+        ),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use ruagent_config::latest::{
+        EvaluatorPolicy, HookDefinition, HookDefinitions, HookMatcherConfig, HookMatcherConfigs,
+        HooksConfig,
+    };
+    use ruagent_core::Context;
+    use ruagent_hooks::Registry;
+    use ruagent_platform::evaluator::{
+        is_terminal, observe_usage, Evaluator, EvaluatorResult, Usage as EvalUsage, UsageRecord,
+    };
+    use serde_json::{json, Value};
+
+    use super::super::event::{Event, EventSink};
+    use super::super::hooks::{self, Decision, HookDispatcher};
+    use super::super::hooks_executor::HooksExecutors;
+    use super::super::local::{LocalRuntime, Telemetry};
+    use super::*;
+    use crate::agent::Agent;
+    use crate::session::store::{SqliteSessionStore, Store};
+    use crate::session::Session;
+    use crate::team::Team;
+    use crate::testutil::FakeProvider;
+
+    fn bool_result(probability: Option<f64>) -> EvaluatorResult {
+        EvaluatorResult {
+            r#type: "boolean".into(),
+            probability,
+            ..Default::default()
+        }
+    }
+
+    fn evaluation_items(sess: &SharedSession) -> Vec<Evaluation> {
+        sess.read()
+            .unwrap()
+            .messages
+            .iter()
+            .filter_map(|i| i.evaluation.clone())
+            .collect()
+    }
+
+    fn tool_guard_hooks(policy: EvaluatorPolicy, on_error: &str) -> HooksConfig {
+        HooksConfig {
+            tool_guard: HookMatcherConfigs(vec![HookMatcherConfig {
+                matcher: String::new(),
+                hooks: HookDefinitions(vec![HookDefinition {
+                    r#type: "evaluator".into(),
+                    evaluator: "safety".into(),
+                    on_error: on_error.into(),
+                    evaluator_policy: Some(policy),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }
+    }
+
+    /// Go `runtimeEvaluatorFunc`: counts calls, answers with a fixed
+    /// boolean probability.
+    struct CountingEvaluator {
+        prob: f64,
+        calls: Arc<AtomicI64>,
+    }
+
+    #[async_trait]
+    impl Evaluator for CountingEvaluator {
+        async fn evaluate(&self, _ctx: &Context, _state: Value) -> anyhow::Result<EvaluatorResult> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(bool_result(Some(self.prob)))
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingTelemetry {
+        token_usages: Mutex<Vec<(i64, i64)>>,
+    }
+
+    impl Telemetry for RecordingTelemetry {
+        fn record_token_usage(
+            &self,
+            _ctx: &Context,
+            _model: &str,
+            input: i64,
+            output: i64,
+            _cost: f64,
+        ) {
+            self.token_usages.lock().unwrap().push((input, output));
+        }
+    }
+
+    /// Go `TestEvaluatorHookTeamFallbackOnlyForUnboundAgents`: only agents
+    /// without a bound evaluator scope fall back to the team scope.
+    #[tokio::test]
+    async fn test_evaluator_hook_team_fallback_only_for_unbound_agents() {
+        for scope in ["unbound", "nil", "empty", "other evaluator", "scoped"] {
+            let team_calls = Arc::new(AtomicI64::new(0));
+            let scoped_calls = Arc::new(AtomicI64::new(0));
+            let team_client: Arc<dyn Evaluator> = Arc::new(CountingEvaluator {
+                prob: 1.0,
+                calls: team_calls.clone(),
+            });
+            let scoped_client: Arc<dyn Evaluator> = Arc::new(CountingEvaluator {
+                prob: 0.0,
+                calls: scoped_calls.clone(),
+            });
+            let mut builder = Agent::builder("root", "test")
+                .with_model(FakeProvider::new("test/model"))
+                .with_hooks(tool_guard_hooks(
+                    EvaluatorPolicy {
+                        decisions: BTreeMap::from([
+                            ("true".to_string(), "allow".to_string()),
+                            ("false".to_string(), "deny".to_string()),
+                        ]),
+                        min_probability: 0.9,
+                        fallback: "ask".into(),
+                    },
+                    "ignore",
+                ));
+            // Go mutates the source map after binding in the "scoped" case;
+            // Rust's `with_evaluators` takes ownership, so the snapshot is
+            // intrinsic and the mutation is unrepresentable.
+            match scope {
+                // Go `WithEvaluators(nil)` binds an empty scope.
+                "nil" | "empty" => {
+                    builder = builder.with_evaluators(HashMap::new());
+                }
+                "other evaluator" => {
+                    builder = builder.with_evaluators(HashMap::from([(
+                        "other".to_string(),
+                        scoped_client.clone() as Arc<dyn Evaluator>,
+                    )]));
+                }
+                "scoped" => {
+                    builder = builder.with_evaluators(HashMap::from([(
+                        "safety".to_string(),
+                        scoped_client.clone() as Arc<dyn Evaluator>,
+                    )]));
+                }
+                _ => {}
+            }
+            let root = builder.build();
+            assert_eq!(scope != "unbound", root.has_evaluator_scope());
+            let team = Team::new(vec![root.clone()])
+                .with_evaluators(Some(HashMap::from([("safety".to_string(), team_client)])));
+            let registry = Arc::new(Registry::new());
+            register_evaluator_hook(&registry, &team);
+            let executors: Arc<dyn HookDispatcher> =
+                Arc::new(HooksExecutors::new(&team, "", None, Some(registry)));
+            let rt = LocalRuntime::builder(team)
+                .with_hooks(executors)
+                .with_session_compaction(false)
+                .build()
+                .unwrap();
+
+            let res = rt
+                .dispatch_hook(
+                    &Context::background(),
+                    &root,
+                    hooks::EVENT_TOOL_GUARD,
+                    hooks::Input {
+                        tool_name: "the_tool".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            match scope {
+                "unbound" => {
+                    assert!(res.allowed);
+                    assert_eq!(res.decision, Decision::Allow);
+                    assert_eq!(team_calls.load(Ordering::SeqCst), 1);
+                    assert_eq!(scoped_calls.load(Ordering::SeqCst), 0);
+                }
+                "scoped" => {
+                    assert!(!res.allowed);
+                    assert_eq!(res.decision, Decision::Deny);
+                    assert_eq!(team_calls.load(Ordering::SeqCst), 0);
+                    assert_eq!(scoped_calls.load(Ordering::SeqCst), 1);
+                }
+                _ => {
+                    assert!(!res.allowed);
+                    assert_eq!(res.exit_code, -1);
+                    assert!(
+                        res.message
+                            .contains("unknown evaluator \"safety\" for agent \"root\""),
+                        "{}",
+                        res.message
+                    );
+                    assert_eq!(team_calls.load(Ordering::SeqCst), 0);
+                    assert_eq!(scoped_calls.load(Ordering::SeqCst), 0);
+                }
+            }
+        }
+    }
+
+    /// Go `TestEvaluatorAccountingPersistsAfterCancellation`: the store
+    /// write is bounded and not cancelled with the run, so a stopped run
+    /// keeps what it did.
+    #[tokio::test]
+    async fn test_evaluator_accounting_persists_after_cancellation() {
+        let store: Arc<dyn Store> = Arc::new(SqliteSessionStore::in_memory().unwrap());
+        let mut sess = Session::new();
+        sess.set_usage(12, 3);
+        let sess = sess.shared();
+        let snap = sess.read().unwrap().clone();
+        store.add_session(&snap).await.unwrap();
+        let rt = LocalRuntime::builder(Team::new(vec![Agent::builder("root", "")
+            .with_model(FakeProvider::new("test/model"))
+            .build()]))
+        .with_session_store(store.clone())
+        .build()
+        .unwrap();
+
+        let ctx = Context::background();
+        ctx.cancel.cancel();
+        let e = Evaluation {
+            id: "request".into(),
+            model: "jev".into(),
+            cost: Some(0.1),
+            ..Default::default()
+        };
+        sess.write().unwrap().add_evaluation(&e);
+        rt.store_evaluation(&sess, &e).await;
+        rt.store_usage(&sess).await;
+
+        let sid = sess.read().unwrap().id.clone();
+        let got = store.get_session(&sid).await.unwrap();
+        let items: Vec<&Evaluation> = got
+            .messages
+            .iter()
+            .filter_map(|i| i.evaluation.as_ref())
+            .collect();
+        assert_eq!(items.len(), 1);
+        assert!((got.total_cost() - 0.1).abs() < 1e-12);
+        let summaries = store.get_session_summaries().await.unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert!((summaries[0].cost - 0.1).abs() < 1e-12);
+    }
+
+    /// Two `f64::MAX` reports: the first is charged, the second would push
+    /// the total past `f64::MAX` and is dropped; the evaluation fails
+    /// closed with a terminal error.
+    #[tokio::test]
+    async fn test_evaluator_rejects_overflowing_cost_total() {
+        struct OverflowingClient;
+
+        #[async_trait]
+        impl Evaluator for OverflowingClient {
+            async fn evaluate(
+                &self,
+                ctx: &Context,
+                _state: Value,
+            ) -> anyhow::Result<EvaluatorResult> {
+                for _ in 0..2 {
+                    observe_usage(
+                        ctx,
+                        &UsageRecord {
+                            model: "custom".into(),
+                            usage: Some(EvalUsage {
+                                input_tokens: 1,
+                                output_tokens: 0,
+                            }),
+                            cost: Some(f64::MAX),
+                        },
+                    );
+                }
+                Ok(bool_result(Some(1.0)))
+            }
+        }
+
+        let root = Agent::builder("root", "")
+            .with_model(FakeProvider::new("test/model"))
+            .build();
+        let rt = LocalRuntime::builder(Team::new(vec![root.clone()]))
+            .build()
+            .unwrap();
+        let sess = Session::new().shared();
+        let (sink, mut rx) = EventSink::channel();
+        let accounting = EvaluatorAccounting::new(rt, sess.clone(), root.clone(), sink);
+        let ctx = EvaluatorAccountingKey::attach(&Context::background(), accounting);
+        let wrapper = AccountedEvaluator {
+            client: Arc::new(OverflowingClient),
+            name: "overflow".into(),
+        };
+
+        let err = wrapper.evaluate(&ctx, json!("state")).await.unwrap_err();
+        assert!(err.to_string().contains("invalid accounting"), "{err}");
+        assert!(is_terminal(&err));
+
+        let records = evaluation_items(&sess);
+        assert_eq!(records.len(), 2);
+        assert!(records[0].cost.is_some());
+        assert!(records[1].cost.is_none());
+        assert_eq!(sess.read().unwrap().total_cost(), f64::MAX);
+        // Accounting events must be JSON/SSE-safe.
+        while let Ok(ev) = rx.try_recv() {
+            serde_json::to_string(&ev).unwrap();
+        }
+    }
+
+    /// 20 concurrent observers on one request: every report is accounted,
+    /// none is lost to the race.
+    #[tokio::test]
+    async fn test_evaluator_concurrent_request_observers() {
+        struct FanoutClient;
+
+        #[async_trait]
+        impl Evaluator for FanoutClient {
+            async fn evaluate(
+                &self,
+                ctx: &Context,
+                _state: Value,
+            ) -> anyhow::Result<EvaluatorResult> {
+                let mut set = tokio::task::JoinSet::new();
+                for _ in 0..20 {
+                    let ctx = ctx.clone();
+                    set.spawn(async move {
+                        observe_usage(
+                            &ctx,
+                            &UsageRecord {
+                                model: "custom".into(),
+                                usage: Some(EvalUsage {
+                                    input_tokens: 1,
+                                    output_tokens: 0,
+                                }),
+                                cost: Some(0.01),
+                            },
+                        );
+                    });
+                }
+                while let Some(joined) = set.join_next().await {
+                    joined.unwrap();
+                }
+                Ok(bool_result(Some(1.0)))
+            }
+        }
+
+        let root = Agent::builder("root", "")
+            .with_model(FakeProvider::new("test/model"))
+            .build();
+        let rt = LocalRuntime::builder(Team::new(vec![root.clone()]))
+            .build()
+            .unwrap();
+        let sess = Session::new().shared();
+        let (sink, _rx) = EventSink::channel();
+        let accounting = EvaluatorAccounting::new(rt, sess.clone(), root.clone(), sink);
+        let ctx = EvaluatorAccountingKey::attach(&Context::background(), accounting);
+        let wrapper = AccountedEvaluator {
+            client: Arc::new(FanoutClient),
+            name: "parallel".into(),
+        };
+
+        let result = wrapper.evaluate(&ctx, json!("state")).await.unwrap();
+        assert_eq!(result.probability, Some(1.0));
+        assert_eq!(evaluation_items(&sess).len(), 20);
+        let total = sess.read().unwrap().total_cost();
+        assert!((total - 0.2).abs() < 1e-12, "{total}");
+    }
+
+    /// 10 sessions × 5 concurrent calls: per-session records and costs are
+    /// isolated, and each session's TokenUsage costs are non-decreasing.
+    #[tokio::test]
+    async fn test_evaluator_usage_concurrent_sessions() {
+        struct TokenClient;
+
+        #[async_trait]
+        impl Evaluator for TokenClient {
+            async fn evaluate(
+                &self,
+                ctx: &Context,
+                state: Value,
+            ) -> anyhow::Result<EvaluatorResult> {
+                let tokens = state.as_i64().unwrap();
+                observe_usage(
+                    ctx,
+                    &UsageRecord {
+                        model: "jev".into(),
+                        usage: Some(EvalUsage {
+                            input_tokens: tokens,
+                            output_tokens: 0,
+                        }),
+                        cost: Some(tokens as f64 / 1e6),
+                    },
+                );
+                Ok(bool_result(Some(1.0)))
+            }
+        }
+
+        let root = Agent::builder("root", "")
+            .with_model(FakeProvider::new("test/model"))
+            .build();
+        let rt = LocalRuntime::builder(Team::new(vec![root.clone()]))
+            .build()
+            .unwrap();
+        let wrapper = Arc::new(AccountedEvaluator {
+            client: Arc::new(TokenClient),
+            name: "safety".into(),
+        });
+
+        let mut sessions = tokio::task::JoinSet::new();
+        for i in 0..10i64 {
+            let (rt, root, wrapper) = (rt.clone(), root.clone(), wrapper.clone());
+            sessions.spawn(async move {
+                let sess = Session::new().shared();
+                let (sink, mut rx) = EventSink::channel();
+                let accounting = EvaluatorAccounting::new(rt, sess.clone(), root, sink);
+                let ctx = EvaluatorAccountingKey::attach(&Context::background(), accounting);
+                let mut calls = tokio::task::JoinSet::new();
+                for _ in 0..5 {
+                    let ctx = ctx.clone();
+                    let wrapper = wrapper.clone();
+                    calls.spawn(async move {
+                        wrapper.evaluate(&ctx, json!(i + 1)).await.unwrap();
+                    });
+                }
+                while let Some(joined) = calls.join_next().await {
+                    joined.unwrap();
+                }
+                assert_eq!(evaluation_items(&sess).len(), 5);
+                let total = sess.read().unwrap().total_cost();
+                assert!(
+                    (total - 5.0 * (i + 1) as f64 / 1e6).abs() < 1e-12,
+                    "{total}"
+                );
+                let mut last = 0.0;
+                while let Ok(ev) = rx.try_recv() {
+                    if let Event::TokenUsage { usage, .. } = ev {
+                        assert!(usage.cost >= last);
+                        last = usage.cost;
+                    }
+                }
+            });
+        }
+        while let Some(joined) = sessions.join_next().await {
+            joined.unwrap();
+        }
+    }
+
+    /// Go `TestEvaluatorUsageAccounting`, adapted: the HTTP typesafe
+    /// provider is replaced by a fake evaluator reporting the same usage
+    /// records (provider pricing/transport is covered by
+    /// `crates/model/src/evaluator/provider/tests/`). The budget-snapshot
+    /// loop is dropped — budgets are not ported.
+    #[tokio::test]
+    async fn test_evaluator_usage_accounting() {
+        struct ObservingClient {
+            usage: Option<(i64, i64)>,
+            cost: Option<f64>,
+            invalid_answer: bool,
+        }
+
+        #[async_trait]
+        impl Evaluator for ObservingClient {
+            async fn evaluate(
+                &self,
+                ctx: &Context,
+                _state: Value,
+            ) -> anyhow::Result<EvaluatorResult> {
+                observe_usage(
+                    ctx,
+                    &UsageRecord {
+                        model: "resolved".into(),
+                        usage: self.usage.map(|(i, o)| EvalUsage {
+                            input_tokens: i,
+                            output_tokens: o,
+                        }),
+                        cost: self.cost,
+                    },
+                );
+                if self.invalid_answer {
+                    // No probability: the guard rejects the answer but the
+                    // usage is still accounted.
+                    Ok(bool_result(None))
+                } else {
+                    Ok(EvaluatorResult {
+                        model: "resolved".into(),
+                        ..bool_result(Some(1.0))
+                    })
+                }
+            }
+        }
+
+        struct Row {
+            name: &'static str,
+            decision: &'static str,
+            usage: Option<(i64, i64)>,
+            cost: Option<f64>,
+            invalid_answer: bool,
+            want_cost: Option<f64>,
+            want_tokens: i64,
+            want_error: bool,
+        }
+        let priced = || Some((12, 3));
+        let rows = [
+            Row {
+                name: "allow",
+                decision: "allow",
+                usage: priced(),
+                cost: Some(18e-6),
+                invalid_answer: false,
+                want_cost: Some(18e-6),
+                want_tokens: 15,
+                want_error: false,
+            },
+            Row {
+                name: "ask",
+                decision: "ask",
+                usage: priced(),
+                cost: Some(18e-6),
+                invalid_answer: false,
+                want_cost: Some(18e-6),
+                want_tokens: 15,
+                want_error: false,
+            },
+            Row {
+                name: "deny",
+                decision: "deny",
+                usage: priced(),
+                cost: Some(18e-6),
+                invalid_answer: false,
+                want_cost: Some(18e-6),
+                want_tokens: 15,
+                want_error: false,
+            },
+            Row {
+                name: "invalid answer retains usage",
+                decision: "allow",
+                usage: priced(),
+                cost: Some(18e-6),
+                invalid_answer: true,
+                want_cost: Some(18e-6),
+                want_tokens: 15,
+                want_error: true,
+            },
+            Row {
+                name: "unknown price",
+                decision: "allow",
+                usage: priced(),
+                cost: None,
+                invalid_answer: false,
+                want_cost: None,
+                want_tokens: 15,
+                want_error: false,
+            },
+            Row {
+                name: "free",
+                decision: "allow",
+                usage: priced(),
+                cost: Some(0.0),
+                invalid_answer: false,
+                want_cost: Some(0.0),
+                want_tokens: 15,
+                want_error: false,
+            },
+            Row {
+                name: "missing usage",
+                decision: "allow",
+                usage: None,
+                cost: None,
+                invalid_answer: false,
+                want_cost: None,
+                want_tokens: 0,
+                want_error: false,
+            },
+            Row {
+                name: "explicit zero",
+                decision: "allow",
+                usage: Some((0, 0)),
+                cost: Some(0.0),
+                invalid_answer: false,
+                want_cost: Some(0.0),
+                want_tokens: 0,
+                want_error: false,
+            },
+        ];
+        for row in rows {
+            let client: Arc<dyn Evaluator> = Arc::new(ObservingClient {
+                usage: row.usage,
+                cost: row.cost,
+                invalid_answer: row.invalid_answer,
+            });
+            let root = Agent::builder("root", "test")
+                .with_model(FakeProvider::new("test/model"))
+                .with_hooks(tool_guard_hooks(
+                    EvaluatorPolicy {
+                        decisions: BTreeMap::from([("true".to_string(), row.decision.to_string())]),
+                        min_probability: 0.9,
+                        fallback: "deny".into(),
+                    },
+                    "",
+                ))
+                .build();
+            let team = Team::new(vec![root.clone()])
+                .with_evaluators(Some(HashMap::from([("safety".to_string(), client)])));
+            let registry = Arc::new(Registry::new());
+            register_evaluator_hook(&registry, &team);
+            let executors: Arc<dyn HookDispatcher> =
+                Arc::new(HooksExecutors::new(&team, "", None, Some(registry)));
+            let telemetry = Arc::new(RecordingTelemetry::default());
+            let rt = LocalRuntime::builder(team)
+                .with_hooks(executors)
+                .with_telemetry(telemetry.clone())
+                .with_session_compaction(false)
+                .build()
+                .unwrap();
+
+            let mut sess = Session::new();
+            sess.set_usage(50, 5);
+            let sess = sess.shared();
+            let (sink, mut rx) = EventSink::channel();
+            let accounting = EvaluatorAccounting::new(rt.clone(), sess.clone(), root.clone(), sink);
+            let ctx = EvaluatorAccountingKey::attach(&Context::background(), accounting);
+
+            // Hoisted: a read guard built inside the `Input` argument would
+            // live until the end of the statement — across the `.await` —
+            // and deadlock `record`'s session write.
+            let session_id = sess.read().unwrap().id.clone();
+            let res = rt
+                .dispatch_hook(
+                    &ctx,
+                    &root,
+                    hooks::EVENT_TOOL_GUARD,
+                    hooks::Input {
+                        session_id,
+                        tool_name: "shell".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.want_error, res.exit_code != 0, "{}", res.message);
+
+            let records = evaluation_items(&sess);
+            assert_eq!(records.len(), 1, "{}", row.name);
+            let record = &records[0];
+            assert_eq!(record.agent_name, "root");
+            assert_eq!(record.evaluator, "safety");
+            assert_eq!(record.model, "resolved");
+            assert!(!record.id.is_empty());
+            match (record.cost, row.want_cost) {
+                (Some(got), Some(want)) => assert!((got - want).abs() < 1e-12, "{got} != {want}"),
+                (None, None) => {}
+                (got, want) => panic!("cost mismatch: {got:?} != {want:?}"),
+            }
+            let (input, output) = sess.read().unwrap().usage();
+            assert_eq!((input, output), (50, 5));
+            let total = sess.read().unwrap().total_cost();
+            assert!(
+                (total - row.want_cost.unwrap_or(0.0)).abs() < 1e-12,
+                "{total}"
+            );
+
+            let mut usage: Option<super::super::event::Usage> = None;
+            let mut evaluation_events = 0;
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    Event::TokenUsage { usage: u, .. } => usage = Some(u),
+                    Event::EvaluationUsage { .. } => evaluation_events += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(evaluation_events, 1, "{}", row.name);
+            let usage = usage.unwrap_or_else(|| panic!("missing token usage, {}", row.name));
+            assert_eq!(usage.context_length, 55);
+            assert!((usage.cost - row.want_cost.unwrap_or(0.0)).abs() < 1e-12);
+            assert!(usage.last_message.is_none());
+            assert!(usage.snapshot_only);
+            if record.usage.is_some() {
+                let recorded = telemetry.token_usages.lock().unwrap().clone();
+                assert_eq!(recorded.len(), 1, "{}", row.name);
+                assert_eq!(recorded[0].0 + recorded[0].1, row.want_tokens);
+            }
+        }
+    }
+
+    /// Go `TestEvaluatorSharedSessionCostOverflow` minus the budget-snapshot
+    /// assertions (budgets not ported): clamped cost arithmetic across
+    /// embedded sub-sessions, JSON safety and the SQLite round trip.
+    #[tokio::test]
+    async fn test_shared_session_cost_overflow_clamps() {
+        struct HugeClient;
+
+        #[async_trait]
+        impl Evaluator for HugeClient {
+            async fn evaluate(
+                &self,
+                ctx: &Context,
+                _state: Value,
+            ) -> anyhow::Result<EvaluatorResult> {
+                observe_usage(
+                    ctx,
+                    &UsageRecord {
+                        model: "custom".into(),
+                        usage: Some(EvalUsage {
+                            input_tokens: 1,
+                            output_tokens: 0,
+                        }),
+                        cost: Some(f64::MAX),
+                    },
+                );
+                Ok(bool_result(Some(1.0)))
+            }
+        }
+
+        let root = Agent::builder("root", "")
+            .with_model(FakeProvider::new("test/model"))
+            .build();
+        let rt = LocalRuntime::builder(Team::new(vec![root.clone()]))
+            .build()
+            .unwrap();
+        let wrapper = Arc::new(AccountedEvaluator {
+            client: Arc::new(HugeClient),
+            name: "huge".into(),
+        });
+        let parent = Session::new().shared();
+
+        let mut children = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            let (rt, root, wrapper) = (rt.clone(), root.clone(), wrapper.clone());
+            children.spawn(async move {
+                let child = Session::new();
+                let child = child.shared();
+                let (sink, _rx) = EventSink::channel();
+                let accounting = EvaluatorAccounting::new(rt, child.clone(), root, sink);
+                let ctx = EvaluatorAccountingKey::attach(&Context::background(), accounting);
+                wrapper.evaluate(&ctx, json!("state")).await.unwrap();
+                let out = child.read().unwrap().clone();
+                out
+            });
+        }
+        // Join first: the parent write guard must not span an await
+        // (clippy::await_holding_lock — and the guard-across-await trap
+        // this module already hit once in the usage-accounting test).
+        let mut child_sessions = Vec::new();
+        while let Some(joined) = children.join_next().await {
+            child_sessions.push(joined.unwrap());
+        }
+        let parent_snap = {
+            let mut parent = parent.write().unwrap();
+            for child in child_sessions {
+                parent.add_sub_session(child);
+            }
+            parent.add_evaluation(&Evaluation {
+                id: "parent".into(),
+                cost: Some(f64::MAX),
+                ..Default::default()
+            });
+            assert_eq!(parent.total_cost(), f64::MAX);
+            assert_eq!(parent.own_cost(), f64::MAX);
+            assert_eq!(parent.embedded_sub_session_cost(), f64::MAX);
+            serde_json::to_string(&LocalRuntime::session_usage(&parent, 1000, 0.0)).unwrap();
+            serde_json::to_string(&*parent).unwrap();
+            parent.clone()
+        };
+        let parent_id = parent_snap.id.clone();
+
+        let store = SqliteSessionStore::in_memory().unwrap();
+        store.add_session(&parent_snap).await.unwrap();
+        let loaded = store.get_session(&parent_id).await.unwrap();
+        assert_eq!(loaded.total_cost(), f64::MAX);
+        serde_json::to_string(&loaded).unwrap();
+    }
+
+    // Deferred Go tests (ledger — docs/port/runtime.md). Names mirror
+    // evaluator_hook_test.go / evaluator_usage_test.go one-to-one.
+
+    /// Go `TestEvaluatorHookApprovalIntegration`: needs the tool-guard lane
+    /// in the toolexec dispatcher (slice qw-g1) plus the approval pipeline.
+    #[test]
+    #[ignore = "needs the tool-guard lane (qw-g1) + approval pipeline"]
+    fn deferred_evaluator_hook_approval_integration() {}
+
+    /// Go `TestEvaluatorHookImportedAgentScope`: needs teamloader
+    /// construction of scoped evaluators (slice B).
+    #[test]
+    #[ignore = "needs teamloader construction (slice B)"]
+    fn deferred_evaluator_hook_imported_agent_scope() {}
+
+    /// Go `TestEvaluatorBudgetAdmissionAndBlocking`: budgets not ported —
+    /// the `budget_exceeded_for` seam never breaches.
+    #[test]
+    #[ignore = "budgets not ported"]
+    fn deferred_evaluator_budget_admission_and_blocking() {}
+
+    /// Go `TestEvaluatorBudgetStopsRun`: needs budgets plus the run loop's
+    /// BudgetExceededEvent fan-out.
+    #[test]
+    #[ignore = "budgets not ported"]
+    fn deferred_evaluator_budget_stops_run() {}
+
+    /// Go `TestEvaluatorInvalidAccountingFailsClosed`: the invalid-report
+    /// path is covered by `test_evaluator_rejects_overflowing_cost_total`;
+    /// the full table needs processToolCalls (qw-g1) and budget snapshots.
+    #[test]
+    #[ignore = "needs processToolCalls (qw-g1) + budget snapshots"]
+    fn deferred_evaluator_invalid_accounting_fails_closed() {}
+
+    /// Go `TestEvaluatorAccountsEveryRequest`: needs processToolCalls
+    /// (qw-g1), budget snapshots and clock-driven elapsed assertions.
+    #[test]
+    #[ignore = "needs processToolCalls (qw-g1) + budgets"]
+    fn deferred_evaluator_accounts_every_request() {}
+
+    /// Go `TestEvaluatorHTTPUsageOverflowBlocksTool`: needs the HTTP
+    /// typesafe provider (wiremock is not a runtime dev-dep; provider
+    /// transport is covered by crates/model) and processToolCalls (qw-g1).
+    #[test]
+    #[ignore = "needs wiremock + processToolCalls (qw-g1)"]
+    fn deferred_evaluator_http_usage_overflow_blocks_tool() {}
+}

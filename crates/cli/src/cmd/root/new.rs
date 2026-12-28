@@ -21,16 +21,16 @@ use std::sync::Arc;
 use clap::Args;
 use ruagent_core::Context;
 use ruagent_runtime::session::store::InMemorySessionStore;
-use ruagent_runtime::session::{Session, capture_local_working_dir};
+use ruagent_runtime::session::{capture_local_working_dir, Session};
 use ruagent_runtime::team::Team;
 use ruagent_teamloader::creator;
 
-use super::Ctx;
-use super::flags::{RuntimeConfig, RuntimeConfigFlags, gateway_pre_run};
+use super::flags::{gateway_pre_run, RuntimeConfig, RuntimeConfigFlags};
 use super::run::runtime_opts;
-use super::run_exec::{APP_NAME, loader_runtime_config};
+use super::run_exec::{loader_runtime_config, APP_NAME};
+use super::Ctx;
 use crate::error::{CliError, Result};
-use crate::runner::{self, Input, RunError, printer::Printer};
+use crate::runner::{self, printer::Printer, Input, RunError};
 use crate::userconfig;
 
 #[derive(Args, Debug, Clone)]

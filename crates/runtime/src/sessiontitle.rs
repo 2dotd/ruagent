@@ -108,25 +108,54 @@ impl Generator {
         self.models.len() + self.completers.len()
     }
 
-    pub async fn generate(&self, ctx: &Context, session_id: &str, user_messages: &[String]) -> Result<String> {
-        self.generate_n(ctx, session_id, user_messages, self.candidate_count()).await
-    }
-
-    /// Go `GenerateAuto`: caps candidates at [`MAX_AUTO_CANDIDATES`].
-    pub async fn generate_auto(&self, ctx: &Context, session_id: &str, user_messages: &[String]) -> Result<String> {
-        self.generate_n(ctx, session_id, user_messages, self.candidate_count().min(MAX_AUTO_CANDIDATES))
+    pub async fn generate(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        user_messages: &[String],
+    ) -> Result<String> {
+        self.generate_n(ctx, session_id, user_messages, self.candidate_count())
             .await
     }
 
-    async fn generate_n(&self, ctx: &Context, session_id: &str, msgs: &[String], n: usize) -> Result<String> {
+    /// Go `GenerateAuto`: caps candidates at [`MAX_AUTO_CANDIDATES`].
+    pub async fn generate_auto(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        user_messages: &[String],
+    ) -> Result<String> {
+        self.generate_n(
+            ctx,
+            session_id,
+            user_messages,
+            self.candidate_count().min(MAX_AUTO_CANDIDATES),
+        )
+        .await
+    }
+
+    async fn generate_n(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        msgs: &[String],
+        n: usize,
+    ) -> Result<String> {
         let bounded = bound_initial_user_messages(msgs);
         if n == 0 || bounded.is_empty() {
             return Ok(String::new());
         }
-        self.run_candidates(ctx, session_id, n, build_prompt(&bounded)).await
+        self.run_candidates(ctx, session_id, n, build_prompt(&bounded))
+            .await
     }
 
-    async fn run_candidates(&self, ctx: &Context, session_id: &str, n: usize, prompt: Vec<Message>) -> Result<String> {
+    async fn run_candidates(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        n: usize,
+        prompt: Vec<Message>,
+    ) -> Result<String> {
         let ctx = ctx.child();
         let timer = {
             let c = ctx.clone();
@@ -163,7 +192,12 @@ impl Generator {
         })
     }
 
-    async fn attempt(&self, ctx: &Context, idx: usize, prompt: &[Message]) -> Result<(String, String)> {
+    async fn attempt(
+        &self,
+        ctx: &Context,
+        idx: usize,
+        prompt: &[Message],
+    ) -> Result<(String, String)> {
         if let Some(m) = self.models.get(idx) {
             let id = m.id().to_string();
             let wrap = |e: Error| Error::Other(anyhow::anyhow!("model {id:?}: {e}"));
@@ -180,7 +214,9 @@ impl Generator {
             }
             let t = sanitize_title(&raw);
             if t.is_empty() {
-                return Err(Error::Other(anyhow::anyhow!("empty title output from model {id:?}")));
+                return Err(Error::Other(anyhow::anyhow!(
+                    "empty title output from model {id:?}"
+                )));
             }
             return Ok((t, id));
         }
@@ -192,13 +228,21 @@ impl Generator {
             .map_err(|e| Error::Other(anyhow::anyhow!("completer {name:?}: {e}")))?;
         let t = sanitize_title(&raw);
         if t.is_empty() {
-            return Err(Error::Other(anyhow::anyhow!("empty title output from completer {name:?}")));
+            return Err(Error::Other(anyhow::anyhow!(
+                "empty title output from completer {name:?}"
+            )));
         }
         Ok((t, name))
     }
 
     /// Go `Refine`: `(title, changed)`.
-    pub async fn refine(&self, ctx: &Context, session_id: &str, current: &str, messages: &[Message]) -> Result<(String, bool)> {
+    pub async fn refine(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        current: &str,
+        messages: &[Message],
+    ) -> Result<(String, bool)> {
         let current = current.trim();
         if !self.supports_refinement() || current.is_empty() {
             return Ok((String::new(), false));
@@ -222,9 +266,18 @@ impl Generator {
         if original.is_empty() && recent.is_empty() {
             return Ok((current.into(), false));
         }
-        let prompt = build_refine_prompt(&truncate_runes(current, MAX_REFINE_TITLE_RUNES), &original, &recent);
+        let prompt = build_refine_prompt(
+            &truncate_runes(current, MAX_REFINE_TITLE_RUNES),
+            &original,
+            &recent,
+        );
         let cand = self
-            .run_candidates(ctx, session_id, self.models.len().min(MAX_AUTO_CANDIDATES), prompt)
+            .run_candidates(
+                ctx,
+                session_id,
+                self.models.len().min(MAX_AUTO_CANDIDATES),
+                prompt,
+            )
             .await?;
         Ok(parse_refine_response(current, &cand))
     }
@@ -249,12 +302,18 @@ fn build_refine_prompt(current: &str, original: &str, recent: &[Message]) -> Vec
     if !recent.is_empty() {
         b.push_str("Recent conversation:\n");
         for m in recent {
-            let label = if m.role == MessageRole::Assistant { "Assistant" } else { "User" };
+            let label = if m.role == MessageRole::Assistant {
+                "Assistant"
+            } else {
+                "User"
+            };
             b.push_str(&format!("{label}: {}\n", m.content));
         }
         b.push('\n');
     }
-    b.push_str(&format!("If the current title is still accurate, respond with exactly: {REFINE_KEEP_TOKEN}\n"));
+    b.push_str(&format!(
+        "If the current title is still accurate, respond with exactly: {REFINE_KEEP_TOKEN}\n"
+    ));
     b.push_str("Otherwise, return ONLY a new short, descriptive title (maximum 50 characters) on a single line.");
     vec![Message::system(REFINE_SYSTEM_PROMPT), Message::user(b)]
 }
@@ -282,7 +341,9 @@ pub fn bound_initial_user_messages(msgs: &[String]) -> Vec<String> {
         }
         sel.push(t.into());
     }
-    sel.iter().map(|t| truncate_runes(t, MAX_INITIAL_MESSAGE_RUNES)).collect()
+    sel.iter()
+        .map(|t| truncate_runes(t, MAX_INITIAL_MESSAGE_RUNES))
+        .collect()
 }
 
 fn bound_refine_messages(mut msgs: Vec<Message>) -> Vec<Message> {
@@ -338,7 +399,11 @@ mod tests {
     use crate::testutil::{FakeProvider, Script, StreamBuilder};
 
     fn title(t: &str) -> Script {
-        Script::Stream(StreamBuilder::new().add_content(t).add_stop_with_usage(1, 1))
+        Script::Stream(
+            StreamBuilder::new()
+                .add_content(t)
+                .add_stop_with_usage(1, 1),
+        )
     }
 
     #[test]
@@ -356,11 +421,16 @@ mod tests {
     async fn image_output_candidate_falls_through_on_failure() {
         let img = FakeProvider::with_scripts(
             "google/image-primary",
-            vec![Script::fail_with(|| Error::Provider("image-output title attempt failed".into()))],
+            vec![Script::fail_with(|| {
+                Error::Provider("image-output title attempt failed".into())
+            })],
         );
         let safe = FakeProvider::with_scripts("safe/fallback", vec![title("Safe Title")]);
         let g = Generator::new(vec![img.clone(), safe.clone()]).unwrap();
-        let t = g.generate(&Context::background(), "sess-1", &["hello".into()]).await.unwrap();
+        let t = g
+            .generate(&Context::background(), "sess-1", &["hello".into()])
+            .await
+            .unwrap();
         assert_eq!(t, "Safe Title");
         assert_eq!((img.call_count(), safe.call_count()), (1, 1));
     }
@@ -372,11 +442,16 @@ mod tests {
     async fn all_image_output_candidates_remain_eligible() {
         let img1 = FakeProvider::with_scripts(
             "google/image-one",
-            vec![Script::fail_with(|| Error::Provider("image-output title attempt failed".into()))],
+            vec![Script::fail_with(|| {
+                Error::Provider("image-output title attempt failed".into())
+            })],
         );
         let img2 = FakeProvider::with_scripts("google/image-two", vec![title("Image Model Title")]);
         let g = Generator::new(vec![img1.clone(), img2.clone()]).unwrap();
-        let t = g.generate(&Context::background(), "sess-1", &["hello".into()]).await.unwrap();
+        let t = g
+            .generate(&Context::background(), "sess-1", &["hello".into()])
+            .await
+            .unwrap();
         assert_eq!(t, "Image Model Title");
         assert_eq!((img1.call_count(), img2.call_count()), (1, 1));
     }
@@ -387,10 +462,15 @@ mod tests {
     // order and an untried candidate is never called when an earlier one wins.
     #[tokio::test]
     async fn keeps_undeclared_and_explicit_false_candidates() {
-        let undeclared = FakeProvider::with_scripts("safe/undeclared", vec![title("Ordinary Title")]);
-        let declared_false = FakeProvider::with_scripts("safe/declared-false", vec![title("Fallback Title")]);
+        let undeclared =
+            FakeProvider::with_scripts("safe/undeclared", vec![title("Ordinary Title")]);
+        let declared_false =
+            FakeProvider::with_scripts("safe/declared-false", vec![title("Fallback Title")]);
         let g = Generator::new(vec![undeclared.clone(), declared_false.clone()]).unwrap();
-        let t = g.generate(&Context::background(), "sess-1", &["hello".into()]).await.unwrap();
+        let t = g
+            .generate(&Context::background(), "sess-1", &["hello".into()])
+            .await
+            .unwrap();
         assert_eq!(t, "Ordinary Title");
         assert_eq!(undeclared.call_count(), 1);
         assert_eq!(declared_false.call_count(), 0);
@@ -403,7 +483,10 @@ mod tests {
         for (content, want) in [
             ("safe answer", "safe answer"),
             (r#"<tool_call>{"arguments":"PRIVATE"#, ""),
-            (r#"safe prefix<tool_call>{"arguments":"PRIVATE"#, "safe prefix"),
+            (
+                r#"safe prefix<tool_call>{"arguments":"PRIVATE"#,
+                "safe prefix",
+            ),
             ("safe<tool_call>hidden</tool_call>also hidden", "safe"),
         ] {
             let msg = Message::assistant(content);
@@ -424,7 +507,10 @@ mod tests {
             let p = FakeProvider::with_scripts("primary/boom", vec![first]);
             let f = FakeProvider::with_scripts("fallback/ok", vec![title("My Title")]);
             let g = Generator::new(vec![p.clone(), f.clone()]).unwrap();
-            let t = g.generate(&Context::background(), "s", &["hi".into()]).await.unwrap();
+            let t = g
+                .generate(&Context::background(), "s", &["hi".into()])
+                .await
+                .unwrap();
             assert_eq!(t, "My Title");
             assert_eq!((p.call_count(), f.call_count()), (1, 1));
         }
@@ -432,15 +518,40 @@ mod tests {
 
     #[tokio::test]
     async fn all_fail_reports_each_model() {
-        let p = FakeProvider::with_scripts("primary/boom", vec![Script::fail_with(|| Error::Provider("exit status 1".into()))]);
-        let f = FakeProvider::with_scripts("fallback/nope", vec![Script::fail_with(|| Error::Provider("connection refused".into()))]);
+        let p = FakeProvider::with_scripts(
+            "primary/boom",
+            vec![Script::fail_with(|| {
+                Error::Provider("exit status 1".into())
+            })],
+        );
+        let f = FakeProvider::with_scripts(
+            "fallback/nope",
+            vec![Script::fail_with(|| {
+                Error::Provider("connection refused".into())
+            })],
+        );
         let g = Generator::new(vec![p, f]).unwrap();
-        let e = g.generate(&Context::background(), "s", &["hi".into()]).await.unwrap_err().to_string();
-        for want in ["all 2 title model(s) failed", "model \"primary/boom\"", "exit status 1", "model \"fallback/nope\"", "connection refused"] {
+        let e = g
+            .generate(&Context::background(), "s", &["hi".into()])
+            .await
+            .unwrap_err()
+            .to_string();
+        for want in [
+            "all 2 title model(s) failed",
+            "model \"primary/boom\"",
+            "exit status 1",
+            "model \"fallback/nope\"",
+            "connection refused",
+        ] {
             assert!(e.contains(want), "{e}");
         }
         let g = Generator::new(vec![FakeProvider::new("p/m")]).unwrap();
-        assert_eq!(g.generate(&Context::background(), "s", &["  ".into()]).await.unwrap(), "");
+        assert_eq!(
+            g.generate(&Context::background(), "s", &["  ".into()])
+                .await
+                .unwrap(),
+            ""
+        );
     }
 
     #[tokio::test]
@@ -450,9 +561,20 @@ mod tests {
         let p2 = FakeProvider::with_scripts("a/2", vec![fail()]);
         let p3 = FakeProvider::with_scripts("a/3", vec![title("Third")]);
         let g = Generator::new(vec![p1.clone(), p2.clone(), p3.clone()]).unwrap();
-        assert!(g.generate_auto(&Context::background(), "s", &["q".into()]).await.is_err());
-        assert_eq!((p1.call_count(), p2.call_count(), p3.call_count()), (1, 1, 0));
-        assert_eq!(g.generate(&Context::background(), "s", &["q".into()]).await.unwrap(), "Third");
+        assert!(g
+            .generate_auto(&Context::background(), "s", &["q".into()])
+            .await
+            .is_err());
+        assert_eq!(
+            (p1.call_count(), p2.call_count(), p3.call_count()),
+            (1, 1, 0)
+        );
+        assert_eq!(
+            g.generate(&Context::background(), "s", &["q".into()])
+                .await
+                .unwrap(),
+            "Third"
+        );
     }
 
     struct Cli {
@@ -484,7 +606,11 @@ mod tests {
         let g = Generator::from_completers(vec![c.clone()]).unwrap();
         assert!(!g.supports_refinement());
         let t = g
-            .generate(&Context::background(), "s", &["the login form rejects valid passwords".into()])
+            .generate(
+                &Context::background(),
+                "s",
+                &["the login form rejects valid passwords".into()],
+            )
             .await
             .unwrap();
         assert_eq!(t, "Fix the login bug");
@@ -492,20 +618,47 @@ mod tests {
         assert_eq!(sys, SYSTEM_PROMPT);
         assert!(prompt.contains("1. the login form rejects valid passwords"));
 
-        let bad = Arc::new(Cli { name: "first", answer: Err("exit status 1".into()), seen: Default::default() });
-        let empty = Arc::new(Cli { name: "second", answer: Ok(" ".into()), seen: Default::default() });
+        let bad = Arc::new(Cli {
+            name: "first",
+            answer: Err("exit status 1".into()),
+            seen: Default::default(),
+        });
+        let empty = Arc::new(Cli {
+            name: "second",
+            answer: Ok(" ".into()),
+            seen: Default::default(),
+        });
         let g = Generator::from_completers(vec![bad.clone(), empty]).unwrap();
-        let e = g.generate(&Context::background(), "s", &["q".into()]).await.unwrap_err().to_string();
+        let e = g
+            .generate(&Context::background(), "s", &["q".into()])
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("all 2 title model(s) failed"), "{e}");
-        assert!(e.contains("completer \"first\": provider: exit status 1"), "{e}");
-        assert!(e.contains("empty title output from completer \"second\""), "{e}");
+        assert!(
+            e.contains("completer \"first\": provider: exit status 1"),
+            "{e}"
+        );
+        assert!(
+            e.contains("empty title output from completer \"second\""),
+            "{e}"
+        );
 
         // Go TestGenerator_Generate_CompleterFallsBackAndReportsEachFailure,
         // final phase: a failing completer falls through to a working one and
         // the call counts pin the attempt order.
-        let working = Arc::new(Cli { name: "third", answer: Ok("Greeting".into()), seen: Default::default() });
+        let working = Arc::new(Cli {
+            name: "third",
+            answer: Ok("Greeting".into()),
+            seen: Default::default(),
+        });
         let g = Generator::from_completers(vec![bad.clone(), working.clone()]).unwrap();
-        assert_eq!(g.generate(&Context::background(), "s", &["hello".into()]).await.unwrap(), "Greeting");
+        assert_eq!(
+            g.generate(&Context::background(), "s", &["hello".into()])
+                .await
+                .unwrap(),
+            "Greeting"
+        );
         assert_eq!(bad.seen.lock().unwrap().len(), 2);
         assert_eq!(working.seen.lock().unwrap().len(), 1);
     }
@@ -523,22 +676,35 @@ mod tests {
         ];
         let p = FakeProvider::with_scripts("p/m", vec![title("keep.")]);
         let g = Generator::new(vec![p.clone()]).unwrap();
-        let (t, changed) = g.refine(&Context::background(), "s", " Parser ", &msgs).await.unwrap();
+        let (t, changed) = g
+            .refine(&Context::background(), "s", " Parser ", &msgs)
+            .await
+            .unwrap();
         assert_eq!((t.as_str(), changed), ("Parser", false));
         // Clone: the MutexGuard must not live across the later .await points.
         let prompt = p.calls.lock().unwrap()[0][1].content.clone();
         assert!(prompt.starts_with("Current title: Parser\n\nOriginal request:\nbuild a parser"));
         assert!(prompt.contains("Assistant: sure"));
         assert!(prompt.contains("User: actually switch to fixing SQLite locks"));
-        assert!(!prompt.contains("MUST_NOT_APPEAR"), "tool messages stay out of the refine prompt");
+        assert!(
+            !prompt.contains("MUST_NOT_APPEAR"),
+            "tool messages stay out of the refine prompt"
+        );
 
         let p = FakeProvider::with_scripts("p/m", vec![title("Lexer work")]);
         let g = Generator::new(vec![p]).unwrap();
         assert_eq!(
-            g.refine(&Context::background(), "s", "Parser", &msgs).await.unwrap(),
+            g.refine(&Context::background(), "s", "Parser", &msgs)
+                .await
+                .unwrap(),
             ("Lexer work".into(), true)
         );
-        assert_eq!(g.refine(&Context::background(), "s", "", &msgs).await.unwrap(), (String::new(), false));
+        assert_eq!(
+            g.refine(&Context::background(), "s", "", &msgs)
+                .await
+                .unwrap(),
+            (String::new(), false)
+        );
     }
 
     #[test]
@@ -548,7 +714,10 @@ mod tests {
         assert_eq!(truncate_runes("héllo", 0), "");
         assert_eq!(truncate_runes("日本語テキスト", 3), "日本…");
         let msgs: Vec<String> = (1..=6).map(|i| format!("m{i}")).collect();
-        assert_eq!(bound_initial_user_messages(&msgs), vec!["m1", "m4", "m5", "m6"]);
+        assert_eq!(
+            bound_initial_user_messages(&msgs),
+            vec!["m1", "m4", "m5", "m6"]
+        );
         assert_eq!(sanitize_title("\n  Title\r here \nnext"), "Title here");
         assert_eq!(sanitize_title(""), "");
         assert_eq!(parse_refine_response("A", "`KEEP`"), ("A".into(), false));
@@ -563,6 +732,9 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(build_initial_messages(&[m, Message::assistant("x")]), vec!["part"]);
+        assert_eq!(
+            build_initial_messages(&[m, Message::assistant("x")]),
+            vec!["part"]
+        );
     }
 }

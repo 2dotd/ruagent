@@ -41,11 +41,16 @@ pub fn build_model_chain(
         is_fallback: false,
         index: None,
     }];
-    chain.extend(fallbacks.iter().enumerate().map(|(i, p)| ModelWithFallback {
-        provider: p.clone(),
-        is_fallback: true,
-        index: Some(i),
-    }));
+    chain.extend(
+        fallbacks
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ModelWithFallback {
+                provider: p.clone(),
+                is_fallback: true,
+                index: Some(i),
+            }),
+    );
     chain
 }
 
@@ -118,7 +123,11 @@ impl FallbackExecutor {
     pub fn chain_start_index(&self, a: &Agent, fallback_count: usize) -> usize {
         match self.cooldowns.get(a.name()) {
             Some(s) if s.fallback_index < fallback_count => {
-                tracing::debug!(agent = a.name(), start_from_fallback_index = s.fallback_index, "Skipping primary due to cooldown");
+                tracing::debug!(
+                    agent = a.name(),
+                    start_from_fallback_index = s.fallback_index,
+                    "Skipping primary due to cooldown"
+                );
                 s.fallback_index + 1
             }
             _ => 0,
@@ -126,7 +135,12 @@ impl FallbackExecutor {
     }
 
     /// Go `recordSuccess`.
-    pub fn record_success(&self, a: &Agent, m: &ModelWithFallback, primary_failed_non_retryable: bool) {
+    pub fn record_success(
+        &self,
+        a: &Agent,
+        m: &ModelWithFallback,
+        primary_failed_non_retryable: bool,
+    ) {
         match (m.is_fallback, m.index) {
             (true, Some(i)) if primary_failed_non_retryable => {
                 self.cooldowns.set(a.name(), i, get_effective_cooldown(a))

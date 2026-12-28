@@ -25,11 +25,19 @@ impl HooksExecutors {
     /// Deviation: Go's `applyAutoInjectors` / `applyCacheDefault` layers have
     /// no Rust counterpart yet (they feed off server-side injectors), so only
     /// `ApplyAgentDefaults` + `GuardPromptFiles` + the shell warning are ported.
-    pub fn new(team: &Team, working_dir: &str, env: Option<Vec<String>>, registry: Option<Arc<Registry>>) -> Self {
+    pub fn new(
+        team: &Team,
+        working_dir: &str,
+        env: Option<Vec<String>>,
+        registry: Option<Arc<Registry>>,
+    ) -> Self {
         // Go NewLocalRuntime: an empty working dir falls back to the process
         // cwd before the executors are built.
         let working_dir = if working_dir.is_empty() {
-            std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
         } else {
             working_dir.to_string()
         };
@@ -55,7 +63,12 @@ impl HooksExecutors {
                 ruagent_hooks::builtins::warn_if_safer_shell_configured(Some(&cfg));
                 Some((
                     a.name().to_string(),
-                    Executor::with_registry(Some(&cfg), &working_dir, env.clone(), registry.clone()),
+                    Executor::with_registry(
+                        Some(&cfg),
+                        &working_dir,
+                        env.clone(),
+                        registry.clone(),
+                    ),
                 ))
             })
             .collect();
@@ -108,7 +121,13 @@ fn from_decision(d: &HDecision) -> Decision {
 
 #[async_trait]
 impl HookDispatcher for HooksExecutors {
-    async fn dispatch(&self, ctx: &Context, agent: &Agent, event: &str, input: Input) -> Option<HookResult> {
+    async fn dispatch(
+        &self,
+        ctx: &Context,
+        agent: &Agent,
+        event: &str,
+        input: Input,
+    ) -> Option<HookResult> {
         let exec = self.by_agent.get(agent.name())?;
         let ev = EventType::new(event);
         if !exec.has(&ev) {
@@ -126,15 +145,21 @@ impl HookDispatcher for HooksExecutors {
                     .instruction_context
                     .iter()
                     .filter(|s| {
-                        !s.unavailable && !s.removed && !s.set_marker && !s.content.trim().is_empty()
+                        !s.unavailable
+                            && !s.removed
+                            && !s.set_marker
+                            && !s.content.trim().is_empty()
                     })
                     .map(|s| s.content.clone())
                     .collect();
-                let additional_context = match (r.additional_context.is_empty(), instructions.is_empty()) {
-                    (true, false) => instructions.join("\n"),
-                    (false, false) => format!("{}\n{}", r.additional_context, instructions.join("\n")),
-                    _ => r.additional_context,
-                };
+                let additional_context =
+                    match (r.additional_context.is_empty(), instructions.is_empty()) {
+                        (true, false) => instructions.join("\n"),
+                        (false, false) => {
+                            format!("{}\n{}", r.additional_context, instructions.join("\n"))
+                        }
+                        _ => r.additional_context,
+                    };
                 Some(HookResult {
                     allowed: r.allowed,
                     permission_allowed: r.permission_allowed,
@@ -144,6 +169,7 @@ impl HookDispatcher for HooksExecutors {
                     modified_input: r.modified_input,
                     additional_context,
                     summary: r.summary,
+                    exit_code: r.exit_code,
                 })
             }
             Err(e) => {
@@ -173,9 +199,21 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!((h.session_id.as_str(), h.tool_name.as_str(), h.iteration), ("s", "shell", 3));
-        assert_eq!((h.notification_level.as_str(), h.notification_message.as_str()), ("error", "boom"));
-        assert_eq!((h.approval_decision.as_str(), h.approval_source.as_str()), ("allow", "yolo"));
+        assert_eq!(
+            (h.session_id.as_str(), h.tool_name.as_str(), h.iteration),
+            ("s", "shell", 3)
+        );
+        assert_eq!(
+            (
+                h.notification_level.as_str(),
+                h.notification_message.as_str()
+            ),
+            ("error", "boom")
+        );
+        assert_eq!(
+            (h.approval_decision.as_str(), h.approval_source.as_str()),
+            ("allow", "yolo")
+        );
         assert!(h.tool_response.is_none());
         let h = to_hooks_input(hooks::EVENT_POST_TOOL_USE, Input::default());
         assert_eq!(h.tool_response, Some(Value::String(String::new())));
@@ -194,7 +232,12 @@ mod tests {
         let team = Team::new(vec![Agent::new("root", "")]);
         let h = HooksExecutors::new(&team, ".", None, None);
         assert!(h
-            .dispatch(&Context::background(), &team.agents()[0], hooks::EVENT_STOP, Input::default())
+            .dispatch(
+                &Context::background(),
+                &team.agents()[0],
+                hooks::EVENT_STOP,
+                Input::default()
+            )
             .await
             .is_none());
     }

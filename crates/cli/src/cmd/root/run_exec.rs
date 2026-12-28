@@ -455,6 +455,10 @@ pub(super) async fn create_local_runtime_and_session(
     let hook_registry = Arc::new(ruagent_hooks::Registry::new());
     ruagent_hooks::builtins::register_runtime(&hook_registry)
         .map_err(|e| CliError::Runtime(format!("registering hook builtins: {e}")))?;
+    // Go NewLocalRuntime registers the evaluator hook factory on the
+    // runtime registry (runtime.go:853); the CLI builds the registry here,
+    // so the registration moves with it.
+    ruagent_runtime::runtime::evaluator_usage::register_evaluator_hook(&hook_registry, team);
     let hooks = Arc::new(
         ruagent_runtime::runtime::hooks_executor::HooksExecutors::new(
             team,

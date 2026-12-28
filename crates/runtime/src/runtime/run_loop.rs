@@ -82,7 +82,12 @@ struct ModelAnswer {
 }
 
 /// Go `emptyTurnWarning`.
-pub fn empty_turn_warning(res: &StreamResult, prev_tools: bool, model: &str, reason: FinishReason) -> String {
+pub fn empty_turn_warning(
+    res: &StreamResult,
+    prev_tools: bool,
+    model: &str,
+    reason: FinishReason,
+) -> String {
     let r = reason.as_str();
     if !res.reasoning_content.trim().is_empty() {
         format!("Model {model} produced only reasoning and no reply (stop reason: {r}). Thinking-mode models can emit reasoning tokens without a final answer; the reasoning is not used as the response. Send a follow-up to continue if the task is unfinished.")
@@ -99,7 +104,10 @@ pub fn filter_excluded_tools(tools: Vec<Tool>, excluded: &[String]) -> Vec<Tool>
         return tools;
     }
     let set: HashSet<&str> = excluded.iter().map(String::as_str).collect();
-    tools.into_iter().filter(|t| !set.contains(t.name.as_str())).collect()
+    tools
+        .into_iter()
+        .filter(|t| !set.contains(t.name.as_str()))
+        .collect()
 }
 
 /// Go `awaitsClient`.
@@ -126,7 +134,9 @@ fn awaits_client(sess: &SharedSession, calls: &[ToolCall], tools: &[Tool], since
 
 fn context_messages(r: &Option<hooks::HookResult>) -> Vec<ChatMessage> {
     match r {
-        Some(r) if !r.additional_context.is_empty() => vec![ChatMessage::system(&r.additional_context)],
+        Some(r) if !r.additional_context.is_empty() => {
+            vec![ChatMessage::system(&r.additional_context)]
+        }
         _ => Vec::new(),
     }
 }
@@ -142,7 +152,13 @@ impl Emitter for SinkEmitter {
     fn emit(&self, e: Event) {
         self.events.emit(e);
     }
-    async fn add_message(&self, _ctx: &Context, sess: &SharedSession, msg: session::Message, agent: &str) {
+    async fn add_message(
+        &self,
+        _ctx: &Context,
+        sess: &SharedSession,
+        msg: session::Message,
+        agent: &str,
+    ) {
         self.rt.add_message(sess, msg, agent, &self.events).await;
     }
 }
@@ -165,7 +181,12 @@ impl Drop for RootStreamGuard {
 impl LocalRuntime {
     /// Go `runStream`; `idle_retry` enables the one-shot idle retry used by
     /// direct transfer_task children.
-    pub(crate) fn run_stream_with(&self, ctx: &Context, sess: SharedSession, idle_retry: Option<bool>) -> mpsc::UnboundedReceiver<Event> {
+    pub(crate) fn run_stream_with(
+        &self,
+        ctx: &Context,
+        sess: SharedSession,
+        idle_retry: Option<bool>,
+    ) -> mpsc::UnboundedReceiver<Event> {
         let (sink, rx) = EventSink::channel();
         let rt = self.clone();
         let ctx = ctx.clone();
@@ -189,22 +210,44 @@ impl LocalRuntime {
         rx
     }
 
-    async fn get_tools(&self, ctx: &Context, sess: &SharedSession, a: &Agent, events: &EventSink) -> ruagent_core::Result<Vec<Tool>> {
+    async fn get_tools(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        a: &Agent,
+        events: &EventSink,
+    ) -> ruagent_core::Result<Vec<Tool>> {
         if !a.tool_sets().is_empty() {
-            events.emit(Event::McpInitStarted { ctx: super::event::AgentContext::new(a.name()) });
+            events.emit(Event::McpInitStarted {
+                ctx: super::event::AgentContext::new(a.name()),
+            });
         }
         let r = a.tools(ctx).await;
         if !a.tool_sets().is_empty() {
-            events.emit(Event::McpInitFinished { ctx: super::event::AgentContext::new(a.name()) });
+            events.emit(Event::McpInitFinished {
+                ctx: super::event::AgentContext::new(a.name()),
+            });
         }
         let excluded = sess.read().unwrap().excluded_tools.clone();
         Ok(filter_excluded_tools(r?, &excluded))
     }
 
     /// Go `emitHookDrivenShutdown`.
-    async fn emit_hook_driven_shutdown(&self, ctx: &Context, a: &Agent, sess: &SharedSession, msg: &str, events: &EventSink) {
-        let msg = if msg.is_empty() { "Agent terminated by a hook." } else { msg };
-        self.emit_error(sess, ERROR_CODE_HOOK_BLOCKED, msg, events).await;
+    async fn emit_hook_driven_shutdown(
+        &self,
+        ctx: &Context,
+        a: &Agent,
+        sess: &SharedSession,
+        msg: &str,
+        events: &EventSink,
+    ) {
+        let msg = if msg.is_empty() {
+            "Agent terminated by a hook."
+        } else {
+            msg
+        };
+        self.emit_error(sess, ERROR_CODE_HOOK_BLOCKED, msg, events)
+            .await;
         self.notify_error(ctx, a, sess, msg).await;
     }
 
@@ -229,7 +272,14 @@ impl LocalRuntime {
     }
 
     /// Go `drainSteeredQueue`: returns the pre-drain own-message count.
-    async fn drain_steered(&self, ctx: &Context, sess: &SharedSession, a: &Agent, ls: &mut LoopState, events: &EventSink) -> Option<(usize, bool)> {
+    async fn drain_steered(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        a: &Agent,
+        ls: &mut LoopState,
+        events: &EventSink,
+    ) -> Option<(usize, bool)> {
         let steered = self.inner.steer_queue.drain(ctx);
         if steered.is_empty() {
             return None;
@@ -243,22 +293,33 @@ impl LocalRuntime {
                 // Some chat templates glue adjacent user messages together.
                 match sm.multi_content.last_mut() {
                     None => sm.content.push('\n'),
-                    Some(p) if p.kind.is_none() || p.kind == Some(ruagent_core::chat::MessagePartType::Text) => p.text.push('\n'),
+                    Some(p)
+                        if p.kind.is_none()
+                            || p.kind == Some(ruagent_core::chat::MessagePartType::Text) =>
+                    {
+                        p.text.push('\n')
+                    }
                     Some(_) => {}
                 }
             }
             self.add_user_message(sess, sm, events).await;
         }
         let r = self
-            .dispatch_hook(ctx, a, "user_steering_messages_submit", hooks::Input {
-                session_id: Self::sid(sess),
-                prompt: texts.join("\n"),
-                ..Default::default()
-            })
+            .dispatch_hook(
+                ctx,
+                a,
+                "user_steering_messages_submit",
+                hooks::Input {
+                    session_id: Self::sid(sess),
+                    prompt: texts.join("\n"),
+                    ..Default::default()
+                },
+            )
             .await;
         if let Some(r) = &r {
             if !r.allowed {
-                self.emit_hook_driven_shutdown(ctx, a, sess, &r.message, events).await;
+                self.emit_hook_driven_shutdown(ctx, a, sess, &r.message, events)
+                    .await;
                 return Some((before, true));
             }
         }
@@ -267,7 +328,13 @@ impl LocalRuntime {
     }
 
     /// Go `runStreamLoop`.
-    pub(crate) async fn run_stream_loop(&self, ctx: &Context, sess: &SharedSession, idle_retry: Option<IdleStreamRetryAllowance>, events: &EventSink) {
+    pub(crate) async fn run_stream_loop(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        idle_retry: Option<IdleStreamRetryAllowance>,
+        events: &EventSink,
+    ) {
         let stream_id = uuid::Uuid::new_v4().to_string();
         let mut ls = LoopState {
             iteration: 0,
@@ -287,7 +354,14 @@ impl LocalRuntime {
     }
 
     /// Go `finalizeEventChannel`.
-    async fn finalize(&self, ctx: &Context, sess: &SharedSession, stream_id: &str, ls: &LoopState, events: &EventSink) {
+    async fn finalize(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        stream_id: &str,
+        ls: &LoopState,
+        events: &EventSink,
+    ) {
         let a = self.resolve_session_agent(sess);
         let mut reason = ls.exit_reason.clone();
         if ctx.is_cancelled() && reason.is_empty() {
@@ -303,23 +377,39 @@ impl LocalRuntime {
         }
         events.emit(e);
         let detached = ctx.without_cancel();
-        self.dispatch_hook(&detached, &a, hooks::EVENT_SESSION_END, hooks::Input {
-            session_id: sid.clone(),
-            reason: reason.clone(),
-            ..Default::default()
-        })
+        self.dispatch_hook(
+            &detached,
+            &a,
+            hooks::EVENT_SESSION_END,
+            hooks::Input {
+                session_id: sid.clone(),
+                reason: reason.clone(),
+                ..Default::default()
+            },
+        )
         .await;
         if !sub && !non_interactive {
-            self.dispatch_hook(ctx, &a, hooks::EVENT_ON_USER_INPUT, hooks::Input {
-                session_id: sid,
-                reason: "stream stopped".into(),
-                ..Default::default()
-            })
+            self.dispatch_hook(
+                ctx,
+                &a,
+                hooks::EVENT_ON_USER_INPUT,
+                hooks::Input {
+                    session_id: sid,
+                    reason: "stream stopped".into(),
+                    ..Default::default()
+                },
+            )
             .await;
         }
     }
 
-    async fn run_stream_body(&self, ctx: &Context, sess: &SharedSession, ls: &mut LoopState, events: &EventSink) {
+    async fn run_stream_body(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        ls: &mut LoopState,
+        events: &EventSink,
+    ) {
         let sid = Self::sid(sess);
         self.store_session_metadata(sess).await;
         let mut a = self.resolve_session_agent(sess);
@@ -340,7 +430,12 @@ impl LocalRuntime {
         };
         if let Some((pos, m)) = &prompt {
             self.store_message(sess, m).await;
-            let mut e = Event::user_message(&m.message.content, &sid, m.message.multi_content.clone(), *pos as i64);
+            let mut e = Event::user_message(
+                &m.message.content,
+                &sid,
+                m.message.multi_content.clone(),
+                *pos as i64,
+            );
             if let Event::UserMessage { message_id, .. } = &mut e {
                 *message_id = m.message.message_id.clone();
             }
@@ -348,11 +443,16 @@ impl LocalRuntime {
         }
 
         let start = self
-            .dispatch_hook(ctx, &a, hooks::EVENT_SESSION_START, hooks::Input {
-                session_id: sid.clone(),
-                source: "startup".into(),
-                ..Default::default()
-            })
+            .dispatch_hook(
+                ctx,
+                &a,
+                hooks::EVENT_SESSION_START,
+                hooks::Input {
+                    session_id: sid.clone(),
+                    source: "startup".into(),
+                    ..Default::default()
+                },
+            )
             .await;
         ls.session_start_msgs = context_messages(&start);
 
@@ -361,7 +461,13 @@ impl LocalRuntime {
         let tools = match self.get_tools(ctx, sess, &a, events).await {
             Ok(t) => t,
             Err(e) => {
-                self.emit_error(sess, ERROR_CODE_TOOL_FAILED, &format!("failed to get tools: {e}"), events).await;
+                self.emit_error(
+                    sess,
+                    ERROR_CODE_TOOL_FAILED,
+                    &format!("failed to get tools: {e}"),
+                    events,
+                )
+                .await;
                 return;
             }
         };
@@ -369,16 +475,22 @@ impl LocalRuntime {
 
         if let Some((_, m)) = &prompt {
             let r = self
-                .dispatch_hook(ctx, &a, hooks::EVENT_USER_PROMPT_SUBMIT, hooks::Input {
-                    session_id: sid.clone(),
-                    prompt: m.message.content.clone(),
-                    ..Default::default()
-                })
+                .dispatch_hook(
+                    ctx,
+                    &a,
+                    hooks::EVENT_USER_PROMPT_SUBMIT,
+                    hooks::Input {
+                        session_id: sid.clone(),
+                        prompt: m.message.content.clone(),
+                        ..Default::default()
+                    },
+                )
                 .await;
             if let Some(r) = &r {
                 if !r.allowed {
                     tracing::warn!(agent = a.name(), session_id = %sid, reason = %r.message, "user_prompt_submit hook signalled run termination");
-                    self.emit_hook_driven_shutdown(ctx, &a, sess, &r.message, events).await;
+                    self.emit_hook_driven_shutdown(ctx, &a, sess, &r.message, events)
+                        .await;
                     return;
                 }
             }
@@ -395,7 +507,10 @@ impl LocalRuntime {
 
         loop {
             if self.is_paused() {
-                events.emit(Event::Paused { ctx: super::event::AgentContext::new(a.name()), session_id: sid.clone() });
+                events.emit(Event::Paused {
+                    ctx: super::event::AgentContext::new(a.name()),
+                    session_id: sid.clone(),
+                });
                 if !self.wait_if_paused(ctx).await {
                     return;
                 }
@@ -410,15 +525,28 @@ impl LocalRuntime {
             let tools = match self.get_tools(ctx, sess, &a, events).await {
                 Ok(t) => t,
                 Err(e) => {
-                    self.emit_error(sess, ERROR_CODE_TOOL_FAILED, &format!("failed to get tools: {e}"), events).await;
+                    self.emit_error(
+                        sess,
+                        ERROR_CODE_TOOL_FAILED,
+                        &format!("failed to get tools: {e}"),
+                        events,
+                    )
+                    .await;
                     return;
                 }
             };
             events.emit(Event::toolset_info(tools.len(), false, a.name()));
 
-            let (new_max, d) = self.enforce_max_iterations(ctx, sess, &a, ls.iteration, ls.max_iterations, events).await;
+            let (new_max, d) = self
+                .enforce_max_iterations(ctx, sess, &a, ls.iteration, ls.max_iterations, events)
+                .await;
             if d == IterationDecision::Stop {
-                ls.exit_reason = if ctx.is_cancelled() { TURN_END_REASON_CANCELED } else { STREAM_STOP_REASON_MAX_ITERATIONS }.into();
+                ls.exit_reason = if ctx.is_cancelled() {
+                    TURN_END_REASON_CANCELED
+                } else {
+                    STREAM_STOP_REASON_MAX_ITERATIONS
+                }
+                .into();
                 return;
             }
             ls.max_iterations = new_max;
@@ -429,30 +557,58 @@ impl LocalRuntime {
             }
 
             let Some(model) = a.model() else {
-                self.emit_error(sess, ERROR_CODE_MODEL_ERROR, &format!("agent {} has no valid model", a.name()), events).await;
+                self.emit_error(
+                    sess,
+                    ERROR_CODE_MODEL_ERROR,
+                    &format!("agent {} has no valid model", a.name()),
+                    events,
+                )
+                .await;
                 return;
             };
             let model_id = model.id();
-            let mut info = Event::agent_info(a.name(), &model_id.to_string(), a.description(), a.welcome_message(), 0);
+            let mut info = Event::agent_info(
+                a.name(),
+                &model_id.to_string(),
+                a.description(),
+                a.welcome_message(),
+                0,
+            );
             let m = self.model_definition(ctx, &model_id).await;
             let context_limit = m.as_ref().map_or(0, |m| m.context_limit);
-            if let Event::AgentInfo { session_id, context_limit: cl, .. } = &mut info {
+            if let Event::AgentInfo {
+                session_id,
+                context_limit: cl,
+                ..
+            } = &mut info
+            {
                 *session_id = sid.clone();
                 *cl = context_limit;
             }
             events.emit(info);
 
-            self.check_compaction(ctx, sess, &a, context_limit, 0, events).await;
+            self.check_compaction(ctx, sess, &a, context_limit, 0, events)
+                .await;
             if let Some((before, stop)) = self.drain_steered(ctx, sess, &a, ls, events).await {
                 if stop {
                     return;
                 }
                 let added = added_context_tokens(&sess.read().unwrap(), before);
-                self.check_compaction(ctx, sess, &a, context_limit, added, events).await;
+                self.check_compaction(ctx, sess, &a, context_limit, added, events)
+                    .await;
             }
             ls.iteration += 1;
 
-            let t = Turn { sess, a: a.clone(), model, model_id, m, context_limit, tools, events };
+            let t = Turn {
+                sess,
+                a: a.clone(),
+                model,
+                model_id,
+                m,
+                context_limit,
+                tools,
+                events,
+            };
             let (ctrl, reason) = self.run_turn(ctx, &t, ls).await;
             ls.exit_reason = reason.into();
             if ctrl == TurnControl::Exit {
@@ -463,22 +619,37 @@ impl LocalRuntime {
 
     /// Go `runTurn`: model step, tools step, after-answer step; turn_end
     /// fires on every exit path.
-    async fn run_turn(&self, ctx: &Context, t: &Turn<'_>, ls: &mut LoopState) -> (TurnControl, &'static str) {
+    async fn run_turn(
+        &self,
+        ctx: &Context,
+        t: &Turn<'_>,
+        ls: &mut LoopState,
+    ) -> (TurnControl, &'static str) {
         ls.finish_reason = None;
         let (ctrl, mut reason) = self.run_turn_body(ctx, t, ls).await;
         if ctx.is_cancelled() && reason == TURN_END_REASON_NORMAL {
             reason = TURN_END_REASON_CANCELED;
         }
-        self.dispatch_hook(&ctx.without_cancel(), &t.a, hooks::EVENT_TURN_END, hooks::Input {
-            session_id: Self::sid(t.sess),
-            reason: reason.into(),
-            ..Default::default()
-        })
+        self.dispatch_hook(
+            &ctx.without_cancel(),
+            &t.a,
+            hooks::EVENT_TURN_END,
+            hooks::Input {
+                session_id: Self::sid(t.sess),
+                reason: reason.into(),
+                ..Default::default()
+            },
+        )
         .await;
         (ctrl, reason)
     }
 
-    async fn run_turn_body(&self, ctx: &Context, t: &Turn<'_>, ls: &mut LoopState) -> (TurnControl, &'static str) {
+    async fn run_turn_body(
+        &self,
+        ctx: &Context,
+        t: &Turn<'_>,
+        ls: &mut LoopState,
+    ) -> (TurnControl, &'static str) {
         let answer = match self.call_model(ctx, t, ls).await {
             Ok(a) => a,
             Err(r) => return r,
@@ -491,16 +662,30 @@ impl LocalRuntime {
             return self.after_answer(ctx, t, ls, &answer, before_tools).await;
         }
         let added = added_context_tokens(&t.sess.read().unwrap(), before_tools);
-        self.check_compaction(ctx, t.sess, &t.a, t.context_limit, added, t.events).await;
+        self.check_compaction(ctx, t.sess, &t.a, t.context_limit, added, t.events)
+            .await;
         (TurnControl::Continue, TURN_END_REASON_CONTINUE)
     }
 
     /// Go `callModel`.
-    async fn call_model(&self, ctx: &Context, t: &Turn<'_>, ls: &mut LoopState) -> Result<ModelAnswer, (TurnControl, &'static str)> {
+    async fn call_model(
+        &self,
+        ctx: &Context,
+        t: &Turn<'_>,
+        ls: &mut LoopState,
+    ) -> Result<ModelAnswer, (TurnControl, &'static str)> {
         let (sess, a, events) = (t.sess, &t.a, t.events);
         let sid = Self::sid(sess);
         let turn_start = self
-            .dispatch_hook(ctx, a, hooks::EVENT_TURN_START, hooks::Input { session_id: sid.clone(), ..Default::default() })
+            .dispatch_hook(
+                ctx,
+                a,
+                hooks::EVENT_TURN_START,
+                hooks::Input {
+                    session_id: sid.clone(),
+                    ..Default::default()
+                },
+            )
             .await;
         let mut extras = ls.session_start_msgs.clone();
         extras.extend(ls.user_prompt_msgs.iter().cloned());
@@ -508,28 +693,45 @@ impl LocalRuntime {
         let messages = sess.read().unwrap().get_messages_with_extras(a, &extras);
 
         let before = self
-            .dispatch_hook(ctx, a, hooks::EVENT_BEFORE_LLM_CALL, hooks::Input {
-                session_id: sid.clone(),
-                model_id: t.model_id.to_string(),
-                iteration: ls.iteration,
-                ..Default::default()
-            })
+            .dispatch_hook(
+                ctx,
+                a,
+                hooks::EVENT_BEFORE_LLM_CALL,
+                hooks::Input {
+                    session_id: sid.clone(),
+                    model_id: t.model_id.to_string(),
+                    iteration: ls.iteration,
+                    ..Default::default()
+                },
+            )
             .await;
         if let Some(r) = before.filter(|r| !r.allowed) {
             tracing::warn!(agent = a.name(), session_id = %sid, reason = %r.message, "before_llm_call hook signalled run termination");
-            self.emit_hook_driven_shutdown(ctx, a, sess, &r.message, events).await;
+            self.emit_hook_driven_shutdown(ctx, a, sess, &r.message, events)
+                .await;
             return Err((TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED));
         }
 
         let res = self
             .inner
             .fallback
-            .execute(ctx, a, t.model.clone(), &messages, &t.tools, sess, events, ls.idle_retry.as_mut())
+            .execute(
+                ctx,
+                a,
+                t.model.clone(),
+                &messages,
+                &t.tools,
+                sess,
+                events,
+                ls.idle_retry.as_mut(),
+            )
             .await;
         let (res, used) = match res {
             Ok(r) => r,
             Err(e) => {
-                let outcome = self.handle_stream_error(ctx, sess, a, &e, &mut ls.overflow_compactions, events).await;
+                let outcome = self
+                    .handle_stream_error(ctx, sess, a, &e, &mut ls.overflow_compactions, events)
+                    .await;
                 return Err(match outcome {
                     StreamErrorOutcome::Retry => (TurnControl::Continue, TURN_END_REASON_ERROR),
                     StreamErrorOutcome::Fatal => (TurnControl::Exit, TURN_END_REASON_ERROR),
@@ -547,35 +749,58 @@ impl LocalRuntime {
         ls.overflow_compactions = 0;
         let cost = compute_message_cost(res.usage.as_ref(), m.as_ref());
 
-        self.dispatch_hook(ctx, a, hooks::EVENT_AFTER_LLM_CALL, hooks::Input {
-            session_id: sid.clone(),
-            model_id: model_id.to_string(),
-            stop_response: res.content.clone(),
-            ..Default::default()
-        })
+        self.dispatch_hook(
+            ctx,
+            a,
+            hooks::EVENT_AFTER_LLM_CALL,
+            hooks::Input {
+                session_id: sid.clone(),
+                model_id: model_id.to_string(),
+                stop_response: res.content.clone(),
+                ..Default::default()
+            },
+        )
         .await;
 
         let empty_turn = res.content.trim().is_empty() && res.calls.is_empty();
         if res.finish_reason == Some(FinishReason::Refusal) {
             tracing::warn!(agent = a.name(), model = %model_id, "Model refused to respond");
-            events.emit(Event::warning(&format!("Model {model_id} refused to respond (stop reason: refusal)."), a.name()));
+            events.emit(Event::warning(
+                &format!("Model {model_id} refused to respond (stop reason: refusal)."),
+                a.name(),
+            ));
         } else if empty_turn {
             let reason = res.finish_reason.clone().unwrap_or(FinishReason::Null);
             events.emit(Event::warning(
-                &empty_turn_warning(&res, ls.prev_turn_made_tool_calls, &model_id.to_string(), reason),
+                &empty_turn_warning(
+                    &res,
+                    ls.prev_turn_made_tool_calls,
+                    &model_id.to_string(),
+                    reason,
+                ),
                 a.name(),
             ));
         }
 
-        let msg_usage = self.record_assistant_message(sess, a, &res, &t.tools, &model_id.to_string(), cost, events).await;
+        let msg_usage = self
+            .record_assistant_message(sess, a, &res, &t.tools, &model_id.to_string(), cost, events)
+            .await;
         let mut usage = {
             let s = sess.read().unwrap();
-            Self::session_usage(&s, t.context_limit, a.compaction_trigger().effective_fraction(t.context_limit))
+            Self::session_usage(
+                &s,
+                t.context_limit,
+                a.compaction_trigger().effective_fraction(t.context_limit),
+            )
         };
         usage.last_message = msg_usage;
         usage.unpriced = cost.is_none() && res.usage.is_some();
         let mut ue = Event::token_usage(&sid, a.name(), usage);
-        if let Event::TokenUsage { assistant_message_empty, .. } = &mut ue {
+        if let Event::TokenUsage {
+            assistant_message_empty,
+            ..
+        } = &mut ue
+        {
             *assistant_message_empty = empty_turn;
         }
         self.store_usage(sess).await;
@@ -605,7 +830,10 @@ impl LocalRuntime {
         let mut content = res.content.clone();
         if content.trim().is_empty() && res.calls.is_empty() {
             if res.usage.is_none() {
-                tracing::debug!(agent = a.name(), "Skipping empty assistant message without usage");
+                tracing::debug!(
+                    agent = a.name(),
+                    "Skipping empty assistant message without usage"
+                );
                 return None;
             }
             content.clear();
@@ -640,10 +868,21 @@ impl LocalRuntime {
         };
         // Sealed after name sanitization so the hash reflects what is persisted.
         ruagent_core::chat::attach_provider_state(&mut msg, res.provider_state.clone());
-        if cost.is_none() && res.usage.as_ref().is_some_and(|u| u.input_tokens > 0 || u.output_tokens > 0) {
+        if cost.is_none()
+            && res
+                .usage
+                .as_ref()
+                .is_some_and(|u| u.input_tokens > 0 || u.output_tokens > 0)
+        {
             tracing::warn!(agent = a.name(), model = model_id, "Model is missing from the pricing catalogue; recording $0 cost despite token usage");
         }
-        self.add_message(sess, session::Message::agent(a.name(), msg), a.name(), events).await;
+        self.add_message(
+            sess,
+            session::Message::agent(a.name(), msg),
+            a.name(),
+            events,
+        )
+        .await;
         res.usage.clone().map(|u| MessageUsage {
             usage: u,
             cost: cost.unwrap_or(0.0),
@@ -653,19 +892,38 @@ impl LocalRuntime {
     }
 
     /// Go `processToolCalls` + `toolDispatcher`.
-    async fn process_tool_calls(&self, ctx: &Context, sess: &SharedSession, caller: &Arc<Agent>, calls: &[ToolCall], tools: &[Tool], events: &EventSink) -> (bool, String) {
+    async fn process_tool_calls(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        caller: &Arc<Agent>,
+        calls: &[ToolCall],
+        tools: &[Tool],
+        events: &EventSink,
+    ) -> (bool, String) {
         let mut handlers: HashMap<String, Arc<dyn RuntimeToolHandler>> = HashMap::new();
         handlers.insert(
             TOOL_NAME_TRANSFER_TASK.into(),
-            Arc::new(TransferTaskHandler { rt: self.clone(), caller: caller.clone(), events: events.clone() }),
+            Arc::new(TransferTaskHandler {
+                rt: self.clone(),
+                caller: caller.clone(),
+                events: events.clone(),
+            }),
         );
         handlers.insert(
             TOOL_NAME_HANDOFF.into(),
-            Arc::new(HandoffHandler { rt: self.clone(), caller: caller.clone(), events: events.clone() }),
+            Arc::new(HandoffHandler {
+                rt: self.clone(),
+                caller: caller.clone(),
+                events: events.clone(),
+            }),
         );
         let d = Dispatcher {
             agent: caller.clone(),
-            emitter: Arc::new(SinkEmitter { rt: self.clone(), events: events.clone() }),
+            emitter: Arc::new(SinkEmitter {
+                rt: self.clone(),
+                events: events.clone(),
+            }),
             hooks: self.inner.hooks.clone(),
             permissions: self.inner.permissions.clone(),
             approval: self.inner.approval.clone(),
@@ -676,34 +934,56 @@ impl LocalRuntime {
     }
 
     /// Go `runTools`. `Some` ends the turn.
-    async fn run_tools(&self, ctx: &Context, t: &Turn<'_>, ls: &mut LoopState, answer: &ModelAnswer, before: usize) -> Option<(TurnControl, &'static str)> {
+    async fn run_tools(
+        &self,
+        ctx: &Context,
+        t: &Turn<'_>,
+        ls: &mut LoopState,
+        answer: &ModelAnswer,
+        before: usize,
+    ) -> Option<(TurnControl, &'static str)> {
         let (sess, a, events) = (t.sess, &t.a, t.events);
         let (stop_run, stop_msg) = if answer.calls.is_empty() {
             (false, String::new())
         } else {
-            self.process_tool_calls(ctx, sess, a, &answer.calls, &t.tools, events).await
+            self.process_tool_calls(ctx, sess, a, &answer.calls, &t.tools, events)
+                .await
         };
 
         // Calls whose tool permits repetition never count as a loop.
         let exempt: Vec<String> = answer
             .calls
             .iter()
-            .filter(|c| t.tools.iter().any(|x| x.name == c.function.name && x.allow_repeated_calls))
+            .filter(|c| {
+                t.tools
+                    .iter()
+                    .any(|x| x.name == c.function.name && x.allow_repeated_calls)
+            })
             .map(|c| c.id.clone())
             .collect();
         if ls.loop_detector.record(&answer.calls, &exempt) {
-            let tool = answer.calls.first().map_or("unknown", |c| c.function.name.as_str());
+            let tool = answer
+                .calls
+                .first()
+                .map_or("unknown", |c| c.function.name.as_str());
             let n = ls.loop_detector.consecutive();
-            tracing::warn!(agent = a.name(), tool, consecutive = n, "Repetitive tool call loop detected");
+            tracing::warn!(
+                agent = a.name(),
+                tool,
+                consecutive = n,
+                "Repetitive tool call loop detected"
+            );
             let msg = format!("Agent terminated: detected {n} consecutive identical calls to {tool}. This indicates a degenerate loop where the model is not making progress.");
-            self.emit_error(sess, ERROR_CODE_LOOP_DETECTED, &msg, events).await;
+            self.emit_error(sess, ERROR_CODE_LOOP_DETECTED, &msg, events)
+                .await;
             self.notify_error(ctx, a, sess, &msg).await;
             ls.loop_detector.reset();
             return Some((TurnControl::Exit, TURN_END_REASON_LOOP_DETECTED));
         }
         if stop_run {
             tracing::warn!(agent = a.name(), reason = %stop_msg, "post_tool_use hook signalled run termination");
-            self.emit_hook_driven_shutdown(ctx, a, sess, &stop_msg, events).await;
+            self.emit_hook_driven_shutdown(ctx, a, sess, &stop_msg, events)
+                .await;
             return Some((TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED));
         }
         if awaits_client(sess, &answer.calls, &t.tools, before) {
@@ -715,21 +995,34 @@ impl LocalRuntime {
                 return Some((TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED));
             }
             let added = added_context_tokens(&sess.read().unwrap(), before.min(before_steer));
-            self.check_compaction(ctx, sess, a, t.context_limit, added, events).await;
+            self.check_compaction(ctx, sess, a, t.context_limit, added, events)
+                .await;
             return Some((TurnControl::Continue, TURN_END_REASON_STEERED));
         }
         None
     }
 
     /// Go `afterAnswer`.
-    async fn after_answer(&self, ctx: &Context, t: &Turn<'_>, ls: &mut LoopState, answer: &ModelAnswer, before: usize) -> (TurnControl, &'static str) {
+    async fn after_answer(
+        &self,
+        ctx: &Context,
+        t: &Turn<'_>,
+        ls: &mut LoopState,
+        answer: &ModelAnswer,
+        before: usize,
+    ) -> (TurnControl, &'static str) {
         let (sess, a, events) = (t.sess, &t.a, t.events);
         tracing::debug!(agent = a.name(), "Conversation stopped");
-        self.dispatch_hook(ctx, a, hooks::EVENT_STOP, hooks::Input {
-            session_id: Self::sid(sess),
-            stop_response: answer.content.clone(),
-            ..Default::default()
-        })
+        self.dispatch_hook(
+            ctx,
+            a,
+            hooks::EVENT_STOP,
+            hooks::Input {
+                session_id: Self::sid(sess),
+                stop_response: answer.content.clone(),
+                ..Default::default()
+            },
+        )
         .await;
 
         // Re-check the steer queue: closes the race with the mid-loop drain.
@@ -738,7 +1031,8 @@ impl LocalRuntime {
                 return (TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED);
             }
             let added = added_context_tokens(&sess.read().unwrap(), before);
-            self.check_compaction(ctx, sess, a, t.context_limit, added, events).await;
+            self.check_compaction(ctx, sess, a, t.context_limit, added, events)
+                .await;
             return (TurnControl::Continue, TURN_END_REASON_STEERED);
         }
 
@@ -746,19 +1040,26 @@ impl LocalRuntime {
             let text = fu.content.clone();
             self.add_user_message(sess, fu, events).await;
             let r = self
-                .dispatch_hook(ctx, a, hooks::EVENT_USER_FOLLOWUP_SUBMIT, hooks::Input {
-                    session_id: Self::sid(sess),
-                    prompt: text,
-                    ..Default::default()
-                })
+                .dispatch_hook(
+                    ctx,
+                    a,
+                    hooks::EVENT_USER_FOLLOWUP_SUBMIT,
+                    hooks::Input {
+                        session_id: Self::sid(sess),
+                        prompt: text,
+                        ..Default::default()
+                    },
+                )
                 .await;
             if let Some(r) = r.as_ref().filter(|r| !r.allowed) {
-                self.emit_hook_driven_shutdown(ctx, a, sess, &r.message, events).await;
+                self.emit_hook_driven_shutdown(ctx, a, sess, &r.message, events)
+                    .await;
                 return (TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED);
             }
             ls.user_prompt_msgs = context_messages(&r);
             let added = added_context_tokens(&sess.read().unwrap(), before);
-            self.check_compaction(ctx, sess, a, t.context_limit, added, events).await;
+            self.check_compaction(ctx, sess, a, t.context_limit, added, events)
+                .await;
             return (TurnControl::Continue, TURN_END_REASON_CONTINUE);
         }
 

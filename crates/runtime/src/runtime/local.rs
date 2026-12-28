@@ -80,6 +80,47 @@ pub fn compute_message_cost(usage: Option<&ChatUsage>, m: Option<&ModelDefinitio
     )
 }
 
+/// Go `runtime.Telemetry` (telemetry.go:22), narrowed to the one method the
+/// evaluator accounting uses. Deviation: the lifecycle methods (session
+/// start/end, error, tool call) are deferred with the rest of the runtime
+/// telemetry wiring; add them when their call sites port.
+pub trait Telemetry: Send + Sync {
+    /// Go `RecordTokenUsage`: per-call tokens and cost, not cumulative
+    /// session totals.
+    fn record_token_usage(
+        &self,
+        ctx: &Context,
+        model: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+        cost: f64,
+    );
+}
+
+/// Go `defaultTelemetry`: forwards to the package-level helpers in
+/// `ruagent_platform::telemetry`, which no-op when no client rides on the
+/// context — "telemetry is best-effort" in production code.
+pub struct DefaultTelemetry;
+
+impl Telemetry for DefaultTelemetry {
+    fn record_token_usage(
+        &self,
+        ctx: &Context,
+        model: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+        cost: f64,
+    ) {
+        ruagent_platform::telemetry::context::record_token_usage(
+            ctx,
+            model,
+            input_tokens,
+            output_tokens,
+            cost,
+        );
+    }
+}
+
 pub(crate) struct Inner {
     pub(crate) team: Team,
     pub(crate) current_agent: RwLock<String>,
@@ -104,6 +145,9 @@ pub(crate) struct Inner {
     pub(crate) active_root_streams: AtomicI32,
     /// Go `recallHandler`, guarded by Go's `recallMu`.
     pub(crate) recall_handler: RwLock<Option<RecallHandler>>,
+    /// Go `r.telemetry` (runtime.go): injected via `WithTelemetry`; the
+    /// default forwards to the platform context helpers.
+    pub(crate) telemetry: Arc<dyn Telemetry>,
     pub(crate) now: Clock,
 }
 
@@ -130,6 +174,7 @@ pub struct LocalRuntimeBuilder {
     approval: Option<Arc<dyn Approval>>,
     permissions: Vec<NamedChecker>,
     permissions_info: Option<PermissionsInfo>,
+    telemetry: Option<Arc<dyn Telemetry>>,
 }
 
 impl LocalRuntimeBuilder {
@@ -186,9 +231,19 @@ impl LocalRuntimeBuilder {
         self
     }
     /// Team-tier permission checkers (agent YAML + user config).
-    pub fn with_permissions(mut self, checkers: Vec<NamedChecker>, info: Option<PermissionsInfo>) -> Self {
+    pub fn with_permissions(
+        mut self,
+        checkers: Vec<NamedChecker>,
+        info: Option<PermissionsInfo>,
+    ) -> Self {
         self.permissions = checkers;
         self.permissions_info = info;
+        self
+    }
+    /// Go `WithTelemetry` (runtime.go): tests inject a recording
+    /// implementation; production keeps [`DefaultTelemetry`].
+    pub fn with_telemetry(mut self, t: Arc<dyn Telemetry>) -> Self {
+        self.telemetry = Some(t);
         self
     }
 
@@ -201,7 +256,10 @@ impl LocalRuntimeBuilder {
         };
         let a = self.team.agent(&name)?;
         if a.model().is_none() {
-            return Err(Error::Config(format!("agent {} has no valid model", a.name())));
+            return Err(Error::Config(format!(
+                "agent {} has no valid model",
+                a.name()
+            )));
         }
         let now = self.now.unwrap_or_else(|| Arc::new(Utc::now));
         let mut fallback = FallbackExecutor::new(now.clone());
@@ -219,9 +277,9 @@ impl LocalRuntimeBuilder {
                 session_compaction: self.session_compaction,
                 max_overflow_compactions: self.max_overflow_compactions,
                 fallback,
-                steer_queue: self
-                    .steer_queue
-                    .unwrap_or_else(|| Arc::new(InMemoryMessageQueue::new(DEFAULT_STEER_QUEUE_CAPACITY))),
+                steer_queue: self.steer_queue.unwrap_or_else(|| {
+                    Arc::new(InMemoryMessageQueue::new(DEFAULT_STEER_QUEUE_CAPACITY))
+                }),
                 follow_up_queue: self.follow_up_queue.unwrap_or_else(|| {
                     Arc::new(InMemoryMessageQueue::new(DEFAULT_FOLLOW_UP_QUEUE_CAPACITY))
                 }),
@@ -234,6 +292,7 @@ impl LocalRuntimeBuilder {
                 active_compactions: Mutex::new(HashSet::new()),
                 active_root_streams: AtomicI32::new(0),
                 recall_handler: RwLock::new(None),
+                telemetry: self.telemetry.unwrap_or_else(|| Arc::new(DefaultTelemetry)),
                 now,
             }),
         })
@@ -259,6 +318,7 @@ impl LocalRuntime {
             approval: None,
             permissions: Vec::new(),
             permissions_info: None,
+            telemetry: None,
         }
     }
 
@@ -320,11 +380,66 @@ impl LocalRuntime {
         }
         let (id, i, o, c) = {
             let s = sess.read().unwrap();
-            (s.id.clone(), s.input_tokens, s.output_tokens, s.total_cost())
+            (
+                s.id.clone(),
+                s.input_tokens,
+                s.output_tokens,
+                s.total_cost(),
+            )
         };
-        if let Err(e) = self.inner.session_store.update_session_tokens(&id, i, o, c).await {
+        if let Err(e) = self
+            .inner
+            .session_store
+            .update_session_tokens(&id, i, o, c)
+            .await
+        {
             tracing::warn!(session_id = %id, error = %e, "Failed to persist usage");
         }
+    }
+
+    /// Go `persist(..., "evaluator usage", store.AddEvaluation)`
+    /// (evaluator_usage.go:114): bounded, never fatal, skipped for
+    /// sub-sessions like the other store writes.
+    pub(crate) async fn store_evaluation(
+        &self,
+        sess: &SharedSession,
+        evaluation: &session::Evaluation,
+    ) {
+        if !Self::is_persisted(sess) {
+            return;
+        }
+        let id = sess.read().unwrap().id.clone();
+        if let Err(e) = self
+            .inner
+            .session_store
+            .add_evaluation(&id, evaluation)
+            .await
+        {
+            tracing::warn!(session_id = %id, error = %e, "Failed to persist evaluator usage");
+        }
+    }
+
+    /// Go `currentBudget().exceededFor` (evaluator_usage.go:47): budgets are
+    /// not ported (deviation — docs/port/runtime.md), so nothing ever
+    /// breaches. Wire the real check when the budget package lands.
+    pub(crate) fn budget_exceeded_for(&self, _agent: &str) -> Option<String> {
+        None
+    }
+
+    /// Go `recordBudgetSpend` (evaluator_usage.go:135): no-op until budgets
+    /// are ported. Kept as an explicit seam so the accounting call site
+    /// mirrors Go line-for-line.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_budget_spend(
+        &self,
+        _sess: &SharedSession,
+        _agent: &Agent,
+        _usage: Option<&ChatUsage>,
+        _cost: Option<f64>,
+        _elapsed: std::time::Duration,
+        _events: &EventSink,
+        _unknown_cost: bool,
+    ) {
     }
 
     pub(crate) async fn store_session_metadata(&self, sess: &SharedSession) {
@@ -355,7 +470,13 @@ impl LocalRuntime {
     }
 
     /// Go `emitError`.
-    pub(crate) async fn emit_error(&self, sess: &SharedSession, code: &str, msg: &str, events: &EventSink) {
+    pub(crate) async fn emit_error(
+        &self,
+        sess: &SharedSession,
+        code: &str,
+        msg: &str,
+        events: &EventSink,
+    ) {
         let sid = sess.read().unwrap().id.clone();
         if Self::is_persisted(sess) {
             let e = session::Error {
@@ -372,7 +493,11 @@ impl LocalRuntime {
     }
 
     /// Go `getModel` via the models store.
-    pub(crate) async fn model_definition(&self, ctx: &Context, id: &ModelId) -> Option<ModelDefinition> {
+    pub(crate) async fn model_definition(
+        &self,
+        ctx: &Context,
+        id: &ModelId,
+    ) -> Option<ModelDefinition> {
         let store = self.inner.model_store.as_ref()?;
         match store.get_model(ctx, id).await {
             Ok(m) => Some(m),
@@ -506,7 +631,10 @@ impl LocalRuntime {
         agent_name: &str,
         models: Vec<Arc<dyn ruagent_core::provider::Provider>>,
     ) -> Result<()> {
-        self.inner.team.agent(agent_name)?.set_model_override(models);
+        self.inner
+            .team
+            .agent(agent_name)?
+            .set_model_override(models);
         Ok(())
     }
 }
@@ -583,8 +711,11 @@ impl Runtime for LocalRuntime {
         let snap = sess.read().unwrap().clone();
         let (i, o) = snap.usage();
         if i > 0 || o > 0 {
-            let mut usage =
-                Self::session_usage(&snap, limit, a.compaction_trigger().effective_fraction(limit));
+            let mut usage = Self::session_usage(
+                &snap,
+                limit,
+                a.compaction_trigger().effective_fraction(limit),
+            );
             if let Some(m) = snap
                 .messages
                 .iter()
@@ -627,7 +758,9 @@ impl Runtime for LocalRuntime {
     }
 
     fn reset_startup_info(&self) {
-        self.inner.startup_info_emitted.store(false, Ordering::SeqCst);
+        self.inner
+            .startup_info_emitted
+            .store(false, Ordering::SeqCst);
     }
 
     fn run_stream(&self, ctx: &Context, sess: SharedSession) -> mpsc::UnboundedReceiver<Event> {
@@ -670,14 +803,22 @@ impl Runtime for LocalRuntime {
     ) -> Result<()> {
         // Go: errors when no elicitation is pending; the elicitation bridge
         // (MCP) is not ported, so none ever is.
-        Err(Error::Other(anyhow::anyhow!("no elicitation request in progress")))
+        Err(Error::Other(anyhow::anyhow!(
+            "no elicitation request in progress"
+        )))
     }
 
     fn session_store(&self) -> Arc<dyn Store> {
         self.inner.session_store.clone()
     }
 
-    async fn summarize(&self, ctx: &Context, sess: &SharedSession, additional_prompt: &str, events: &EventSink) {
+    async fn summarize(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        additional_prompt: &str,
+        events: &EventSink,
+    ) {
         if let Err(e) = self
             .compact_with_reason(
                 ctx,
@@ -692,13 +833,21 @@ impl Runtime for LocalRuntime {
         }
     }
 
-    async fn update_session_title(&self, _ctx: &Context, sess: &SharedSession, title: &str) -> Result<()> {
+    async fn update_session_title(
+        &self,
+        _ctx: &Context,
+        sess: &SharedSession,
+        title: &str,
+    ) -> Result<()> {
         let id = {
             let mut s = sess.write().unwrap();
             s.title = title.into();
             s.id.clone()
         };
-        self.inner.session_store.update_session_title(&id, title).await
+        self.inner
+            .session_store
+            .update_session_title(&id, title)
+            .await
     }
 
     fn permissions_info(&self) -> Option<PermissionsInfo> {

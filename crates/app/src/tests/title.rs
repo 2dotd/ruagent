@@ -417,6 +417,13 @@ impl Store for FailingAutoStore {
     async fn add_summary(&self, _session_id: &str, _item: &Item) -> Result<()> {
         Err(store_failed())
     }
+    async fn add_evaluation(
+        &self,
+        _session_id: &str,
+        _e: &ruagent_runtime::session::Evaluation,
+    ) -> Result<()> {
+        Err(store_failed())
+    }
     async fn persist_compaction(
         &self,
         _s: &Session,

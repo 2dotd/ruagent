@@ -378,8 +378,8 @@ pub enum Event {
         #[serde(flatten)]
         ctx: AgentContext,
         session_id: String,
-        /// Go `*session.Evaluation` (opaque until evaluators are ported).
-        evaluation: Option<serde_json::Value>,
+        /// Go `EvaluationUsageEvent.Evaluation` (always set, no omitempty).
+        evaluation: session::Evaluation,
     },
     HookStarted {
         #[serde(flatten)]
@@ -753,6 +753,18 @@ impl Event {
             assistant_message_empty: false,
         }
     }
+    /// Go `EvaluationUsageEvent` (evaluator_usage.go:118).
+    pub fn evaluation_usage(
+        session_id: &str,
+        agent: &str,
+        evaluation: session::Evaluation,
+    ) -> Self {
+        Event::EvaluationUsage {
+            ctx: AgentContext::new(agent),
+            session_id: session_id.into(),
+            evaluation,
+        }
+    }
     pub fn session_compaction(session_id: &str, status: &str, outcome: &str, agent: &str) -> Self {
         Event::SessionCompaction {
             ctx: AgentContext::new(agent),
@@ -968,7 +980,10 @@ mod tests {
                 serde_json::json!({"input_tokens":0,"output_tokens":0,"context_length":0,"context_limit":0,"cost":0.0})
             }
             "sub_session" => serde_json::to_value(crate::session::Session::new()).unwrap(),
-            "tool" | "result" | "evaluation" | "decision" => serde_json::Value::Null,
+            // Non-optional struct payloads need a real zero value; the
+            // Option-typed ones below deserialize from null.
+            "evaluation" => serde_json::to_value(crate::session::Evaluation::default()).unwrap(),
+            "tool" | "result" | "decision" => serde_json::Value::Null,
             _ => serde_json::json!(""),
         }
     }

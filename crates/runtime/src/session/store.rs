@@ -18,8 +18,10 @@ use ruagent_core::chat::MessageRole;
 use ruagent_core::{Error as CoreError, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-use super::title::{merge_title_state, normalize_title_source, TitleChange, TitleSource, TitleState};
-use super::{Error as SessionError, Item, Message, Session, Termination};
+use super::title::{
+    merge_title_state, normalize_title_source, TitleChange, TitleSource, TitleState,
+};
+use super::{Error as SessionError, Evaluation, Item, Message, Session, Termination};
 
 /// Go `session.Summary`.
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +125,9 @@ pub trait Store: Send + Sync {
     ) -> Result<()>;
     async fn add_error(&self, session_id: &str, e: &SessionError) -> Result<()>;
     async fn add_termination(&self, session_id: &str, t: &Termination) -> Result<()>;
+    /// Go `Store.AddEvaluation` (store.go:142): appends evaluator usage once
+    /// per evaluation ID.
+    async fn add_evaluation(&self, session_id: &str, e: &Evaluation) -> Result<()>;
     async fn update_session_tokens(
         &self,
         session_id: &str,
@@ -399,6 +404,12 @@ impl Store for InMemorySessionStore {
     async fn add_termination(&self, session_id: &str, t: &Termination) -> Result<()> {
         self.with(session_id, |s| s.add_termination(t.clone()))
     }
+    async fn add_evaluation(&self, session_id: &str, e: &Evaluation) -> Result<()> {
+        if session_id.is_empty() {
+            return Err(err_empty_id());
+        }
+        self.with(session_id, |s| s.add_evaluation(e))
+    }
     async fn update_session_tokens(
         &self,
         session_id: &str,
@@ -551,7 +562,9 @@ fn exists(conn: &Connection, id: &str) -> Result<bool> {
 /// have them via `SCHEMA`, and existing ones are extended in place.
 fn migrate_title_and_model_state(conn: &Connection) -> Result<()> {
     let columns: Vec<String> = {
-        let mut stmt = conn.prepare("PRAGMA table_info(sessions)").map_err(sql_err)?;
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(sessions)")
+            .map_err(sql_err)?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(1))
             .map_err(sql_err)?
@@ -582,8 +595,11 @@ fn migrate_title_and_model_state(conn: &Connection) -> Result<()> {
         .map_err(sql_err)?
         .is_some();
     if !recorded {
-        conn.execute("UPDATE sessions SET title_source = 'manual' WHERE TRIM(title) != ''", [])
-            .map_err(sql_err)?;
+        conn.execute(
+            "UPDATE sessions SET title_source = 'manual' WHERE TRIM(title) != ''",
+            [],
+        )
+        .map_err(sql_err)?;
         conn.execute(
             "INSERT OR IGNORE INTO migrations (id, name, description, applied_at) VALUES (2, 'title_state_and_model_state', 'title provenance + per-agent model state', ?1)",
             params![Utc::now().to_rfc3339()],
@@ -720,6 +736,17 @@ fn insert_item_at(conn: &Connection, session_id: &str, position: i64, item: &Ite
                 "termination",
                 None,
                 Some(serde_json::to_string(t)?),
+                false,
+                None,
+                None,
+            )
+        } else if let Some(e) = &item.evaluation {
+            // Go store.go:1842 stores the bare evaluation payload in
+            // message_json, not the enclosing item.
+            (
+                "evaluation",
+                None,
+                Some(serde_json::to_string(e)?),
                 false,
                 None,
                 None,
@@ -1009,6 +1036,7 @@ fn load_items(conn: &Connection, id: &str) -> Result<Vec<Item>> {
             },
             "error" => Item::error(serde_json::from_str(&json)?),
             "termination" => Item::termination(serde_json::from_str(&json)?),
+            "evaluation" => Item::evaluation(serde_json::from_str(&json)?),
             _ => serde_json::from_str(&json)?,
         };
         items.push(item);
@@ -1304,6 +1332,25 @@ impl Store for SqliteSessionStore {
     async fn add_termination(&self, session_id: &str, t: &Termination) -> Result<()> {
         self.run(|c| insert_item(c, session_id, &Item::termination(t.clone())).map(|_| ()))
     }
+    async fn add_evaluation(&self, session_id: &str, e: &Evaluation) -> Result<()> {
+        if session_id.is_empty() {
+            return Err(err_empty_id());
+        }
+        let json = serde_json::to_string(e)
+            .map_err(|e| CoreError::Other(anyhow::anyhow!("marshaling evaluation: {e}")))?;
+        // Go store.go:1842: deduplicate in the same statement so concurrent
+        // deliveries cannot race.
+        self.run(|c| {
+            c.execute(
+                "INSERT INTO session_items (session_id, position, item_type, message_json)
+                 SELECT ?1, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?1), 'evaluation', ?2
+                 WHERE NOT EXISTS (SELECT 1 FROM session_items WHERE session_id = ?1 AND item_type = 'evaluation' AND json_extract(message_json, '$.id') = ?3)",
+                params![session_id, json, e.id],
+            )
+            .map_err(sql_err)?;
+            Ok(())
+        })
+    }
     async fn update_session_tokens(
         &self,
         session_id: &str,
@@ -1416,7 +1463,11 @@ mod tests {
     #[test]
     fn sqlite_open_creates_missing_parent_dir() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fresh-home").join(".cagent").join("session.db");
+        let path = dir
+            .path()
+            .join("fresh-home")
+            .join(".cagent")
+            .join("session.db");
         SqliteSessionStore::open(&path).expect("open must create the parent dir");
         assert!(path.exists());
     }
@@ -1904,7 +1955,10 @@ mod tests {
         );
 
         for late in [initial, claim2.clone(), st2.clone()] {
-            let (current, ok) = sibling.save_auto_title(Some(st), late, "Too late").await.unwrap();
+            let (current, ok) = sibling
+                .save_auto_title(Some(st), late, "Too late")
+                .await
+                .unwrap();
             assert!(!ok);
             assert_eq!(st2, current);
         }
@@ -1943,11 +1997,17 @@ mod tests {
 
         // Conditional manual /title regeneration rejects if the version moved
         // concurrently.
-        let (rej, applied) = sess.save_manual_title(Some(st), "Regenerated", 1).await.unwrap();
+        let (rej, applied) = sess
+            .save_manual_title(Some(st), "Regenerated", 1)
+            .await
+            .unwrap();
         assert!(!applied);
         assert_eq!(rej.title, "Manual Title");
 
-        let (ren, applied) = sess.save_manual_title(Some(st), "Regenerated", 2).await.unwrap();
+        let (ren, applied) = sess
+            .save_manual_title(Some(st), "Regenerated", 2)
+            .await
+            .unwrap();
         assert!(applied);
         assert_eq!(ren.title, "Regenerated");
         assert_eq!(ren.version, 3);
@@ -2029,7 +2089,10 @@ CREATE TABLE IF NOT EXISTS sessions (
 "#;
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(LEGACY_SCHEMA).unwrap();
-        for (id, title) in [("legacy-named", "Existing Legacy Title"), ("legacy-empty", "   ")] {
+        for (id, title) in [
+            ("legacy-named", "Existing Legacy Title"),
+            ("legacy-empty", "   "),
+        ] {
             conn.execute(
                 "INSERT INTO sessions (id, origin, title, created_at, tools_approved, hide_tool_results,
                                           working_dir, max_iterations, starred, input_tokens, output_tokens,
@@ -2073,8 +2136,11 @@ CREATE TABLE IF NOT EXISTS sessions (
         {
             // A later write deliberately leaves the source unset.
             let conn = Connection::open(&path).unwrap();
-            conn.execute("UPDATE sessions SET title_source = '' WHERE id = 'legacy-named'", [])
-                .unwrap();
+            conn.execute(
+                "UPDATE sessions SET title_source = '' WHERE id = 'legacy-named'",
+                [],
+            )
+            .unwrap();
         }
         let store = SqliteSessionStore::open(&path).unwrap();
         assert_eq!(raw_title_source(&path, "legacy-named"), "");
@@ -2105,11 +2171,19 @@ CREATE TABLE IF NOT EXISTS sessions (
             st.add_session(&run_session).await.unwrap();
             st.add_session(&a2a_session).await.unwrap();
 
-            let got = st.get_session_by_origin(&a2a_session.id, "a2a").await.unwrap();
+            let got = st
+                .get_session_by_origin(&a2a_session.id, "a2a")
+                .await
+                .unwrap();
             assert_eq!(got.origin, "a2a", "{name}");
             // Go compares chat.Message values; the wrapper row id differs by
             // design after a SQLite roundtrip.
-            let inner = |s: &Session| s.get_all_messages().into_iter().map(|m| m.message).collect::<Vec<_>>();
+            let inner = |s: &Session| {
+                s.get_all_messages()
+                    .into_iter()
+                    .map(|m| m.message)
+                    .collect::<Vec<_>>()
+            };
             assert_eq!(inner(&got), inner(&a2a_session), "{name}");
 
             // Known id, wrong origin: not found (Go collapses both cases).
@@ -2142,14 +2216,19 @@ CREATE TABLE IF NOT EXISTS sessions (
 
             let retrieved = st.get_session("model-override-session").await.unwrap();
             assert_eq!(retrieved.agent_model_overrides.len(), 2, "{name}");
-            assert_eq!(retrieved.agent_model_overrides["root"], "openai/gpt-4o", "{name}");
             assert_eq!(
-                retrieved.agent_model_overrides["researcher"],
-                "anthropic/claude-sonnet-4-0",
+                retrieved.agent_model_overrides["root"], "openai/gpt-4o",
+                "{name}"
+            );
+            assert_eq!(
+                retrieved.agent_model_overrides["researcher"], "anthropic/claude-sonnet-4-0",
                 "{name}"
             );
             // Custom-model history persists alongside the overrides.
-            assert_eq!(retrieved.custom_models_used, session.custom_models_used, "{name}");
+            assert_eq!(
+                retrieved.custom_models_used, session.custom_models_used,
+                "{name}"
+            );
         }
     }
 
@@ -2165,9 +2244,15 @@ CREATE TABLE IF NOT EXISTS sessions (
             session.set_agent_model_override("root", "google/gemini-2.5-flash");
             st.update_session(&session).await.unwrap();
 
-            let retrieved = st.get_session("update-model-override-session").await.unwrap();
+            let retrieved = st
+                .get_session("update-model-override-session")
+                .await
+                .unwrap();
             assert_eq!(retrieved.agent_model_overrides.len(), 1, "{name}");
-            assert_eq!(retrieved.agent_model_overrides["root"], "google/gemini-2.5-flash", "{name}");
+            assert_eq!(
+                retrieved.agent_model_overrides["root"], "google/gemini-2.5-flash",
+                "{name}"
+            );
         }
     }
 
@@ -2299,8 +2384,14 @@ CREATE TABLE IF NOT EXISTS sessions (
             SqliteSessionStore::from_connection(Connection::open_in_memory().unwrap()).unwrap();
         let s = Session::new().with_id("rt-1").with_title("round trip");
         store.add_session(&s).await.unwrap();
-        store.add_message(&s.id, &Message::user("hello")).await.unwrap();
-        store.add_message(&s.id, &Message::user("world")).await.unwrap();
+        store
+            .add_message(&s.id, &Message::user("hello"))
+            .await
+            .unwrap();
+        store
+            .add_message(&s.id, &Message::user("world"))
+            .await
+            .unwrap();
         let got = store.get_session(&s.id).await.unwrap();
         assert_eq!(got.messages.len(), 2);
         assert_eq!(
@@ -2336,7 +2427,11 @@ CREATE TABLE IF NOT EXISTS sessions (
             let reloaded = st.get_session(&s.id).await.unwrap();
             assert_eq!(reloaded.input_tokens, 7, "{name}");
             assert_eq!(reloaded.output_tokens, 0, "{name}");
-            assert!(approx(reloaded.total_cost(), 2.0), "{name}: {}", reloaded.total_cost());
+            assert!(
+                approx(reloaded.total_cost(), 2.0),
+                "{name}: {}",
+                reloaded.total_cost()
+            );
             assert_eq!(reloaded.messages.len(), 2, "{name}");
             assert!(approx(reloaded.messages[1].cost, 0.75), "{name}");
         }
@@ -2359,7 +2454,11 @@ CREATE TABLE IF NOT EXISTS sessions (
             let reloaded = st.get_session(&s.id).await.unwrap();
             assert_eq!(reloaded.input_tokens, 5, "{name}");
             assert_eq!(reloaded.output_tokens, 0, "{name}");
-            assert!(approx(reloaded.total_cost(), 0.25), "{name}: {}", reloaded.total_cost());
+            assert!(
+                approx(reloaded.total_cost(), 0.25),
+                "{name}: {}",
+                reloaded.total_cost()
+            );
             assert_eq!(reloaded.messages.len(), 1, "{name}");
             assert_eq!(reloaded.messages[0].summary, "summary", "{name}");
         }
@@ -2379,9 +2478,13 @@ CREATE TABLE IF NOT EXISTS sessions (
             })],
             ..Session::new()
         };
-        assert!(
-            sess.messages[0].message.as_ref().unwrap().message.message_id.is_empty()
-        );
+        assert!(sess.messages[0]
+            .message
+            .as_ref()
+            .unwrap()
+            .message
+            .message_id
+            .is_empty());
         st.add_session(&sess).await.unwrap();
         let got = st.get_session(&sess.id).await.unwrap();
         let message_id = &got.messages[0].message.as_ref().unwrap().message.message_id;
@@ -2431,7 +2534,10 @@ CREATE TABLE IF NOT EXISTS sessions (
         assert_eq!(reloaded.output_tokens, 20);
         assert!(approx(reloaded.cost, 1.25));
         assert!(reloaded.messages.is_empty());
-        assert!(s.messages.is_empty(), "live state must not mutate before commit");
+        assert!(
+            s.messages.is_empty(),
+            "live state must not mutate before commit"
+        );
     }
 
     // Go TestSQLitePersistCompactionSnapshotsConcurrentMetadata
@@ -2449,7 +2555,9 @@ CREATE TABLE IF NOT EXISTS sessions (
             for i in 0..200 {
                 churning.set_title("title");
                 churning.tools_approved = i % 2 == 0;
-                churning.attributes.insert("iteration".into(), "value".into());
+                churning
+                    .attributes
+                    .insert("iteration".into(), "value".into());
             }
         });
         let summary = Item::summary("summary", 0);
@@ -2528,7 +2636,10 @@ CREATE TABLE IF NOT EXISTS sessions (
             child.add_sub_session(grandchild);
 
             let err = st.add_sub_session(&parent_id, &child).await.unwrap_err();
-            assert!(err.to_string().contains("persist blocked"), "{stage}: {err}");
+            assert!(
+                err.to_string().contains("persist blocked"),
+                "{stage}: {err}"
+            );
             let after = st.get_session("child").await.unwrap();
             assert_eq!(
                 after, before,
@@ -2610,7 +2721,9 @@ CREATE TABLE IF NOT EXISTS sessions (
             output_tokens: 20,
             ..Default::default()
         });
-        st.persist_compaction(&child, 40, 0, &summary).await.unwrap();
+        st.persist_compaction(&child, 40, 0, &summary)
+            .await
+            .unwrap();
         child.messages.push(summary.clone());
 
         child.add_message(Message {
@@ -2896,10 +3009,7 @@ CREATE TABLE IF NOT EXISTS sessions (
         }
     }
 
-    fn raw_persisted_fields(
-        path: &Path,
-        id: &str,
-    ) -> (String, String, String, Option<String>) {
+    fn raw_persisted_fields(path: &Path, id: &str) -> (String, String, String, Option<String>) {
         let conn = Connection::open(path).unwrap();
         conn.query_row(
             "SELECT attributes, agent_model_overrides, custom_models_used, parent_id

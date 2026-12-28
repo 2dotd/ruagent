@@ -31,4 +31,3 @@ pub use gen_notifications::*;
 pub use gen_state::*;
 pub use jsonrpc::*;
 pub use version::*;
-

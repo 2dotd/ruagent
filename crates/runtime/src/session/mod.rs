@@ -176,7 +176,27 @@ fn is_zero_f(n: &f64) -> bool {
     *n == 0.0
 }
 
-/// Go `session.Item` (evaluation / auxiliary-usage / routing variants deferred).
+/// Go `session.Evaluation` (evaluation.go:10): records one evaluator
+/// request without adding to the chat context.
+///
+/// Deviation: Go's transient `EvaluationUsageHistory` side-channel
+/// (`AddEvaluationUsageRecord` and friends) is not ported — it only feeds
+/// server-side surfaces; the persisted item below carries the same record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Evaluation {
+    pub id: String,
+    pub evaluator: String,
+    pub agent_name: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+    pub created_at: String,
+}
+
+/// Go `session.Item` (auxiliary-usage / routing variants deferred).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Item {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,6 +207,8 @@ pub struct Item {
     pub error: Option<Error>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination: Option<Termination>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluation: Option<Evaluation>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
     #[serde(default, skip_serializing_if = "is_zero_i")]
@@ -224,6 +246,12 @@ impl Item {
     pub fn termination(t: Termination) -> Self {
         Self {
             termination: Some(t),
+            ..Default::default()
+        }
+    }
+    pub fn evaluation(e: Evaluation) -> Self {
+        Self {
+            evaluation: Some(e),
             ..Default::default()
         }
     }
@@ -573,6 +601,22 @@ impl Session {
         self.messages.push(Item::termination(t));
     }
 
+    /// Go `Session.AddEvaluation` (evaluation.go:46): appends an immutable
+    /// record once, even when the runtime and an in-memory store share this
+    /// session. The scalar cost follows the item tree, like Go's
+    /// `s.Cost = s.totalCostLocked()`.
+    pub fn add_evaluation(&mut self, e: &Evaluation) {
+        if self
+            .messages
+            .iter()
+            .any(|i| i.evaluation.as_ref().is_some_and(|ev| ev.id == e.id))
+        {
+            return;
+        }
+        self.messages.push(Item::evaluation(e.clone()));
+        self.cost = self.total_cost();
+    }
+
     pub fn termination(&self) -> Option<&Termination> {
         self.messages
             .iter()
@@ -866,32 +910,46 @@ impl Session {
         None
     }
 
-    /// Cost of message items in this session only.
+    /// Cost of message and evaluation items in this session only. Go
+    /// `OwnCost` (session.go:2175) clamps at `math.MaxFloat64`.
     pub fn own_cost(&self) -> f64 {
-        self.messages
-            .iter()
-            .map(|i| i.cost + i.message.as_ref().map_or(0.0, |m| m.message.cost))
-            .sum()
+        clamp_cost(
+            self.messages
+                .iter()
+                .map(|i| {
+                    i.cost
+                        + i.message.as_ref().map_or(0.0, |m| m.message.cost)
+                        + i.evaluation.as_ref().and_then(|e| e.cost).unwrap_or(0.0)
+                })
+                .sum::<f64>(),
+        )
     }
 
     /// Recursive cost of sub-sessions that were embedded (not live-attached).
+    /// Go `EmbeddedSubSessionCost` (session.go:2198) clamps the sum.
     pub fn embedded_sub_session_cost(&self) -> f64 {
-        self.messages
-            .iter()
-            .filter(|i| !i.live_attached)
-            .filter_map(|i| i.sub_session.as_ref())
-            .map(|s| s.total_cost())
-            .sum()
-    }
-
-    pub fn total_cost(&self) -> f64 {
-        self.own_cost()
-            + self
-                .messages
+        clamp_cost(
+            self.messages
                 .iter()
+                .filter(|i| !i.live_attached)
                 .filter_map(|i| i.sub_session.as_ref())
                 .map(|s| s.total_cost())
-                .sum::<f64>()
+                .sum::<f64>(),
+        )
+    }
+
+    /// Go `TotalCost` (session.go:2145), including evaluation items and
+    /// clamped at `f64::MAX` like Go's `totalCostLocked`.
+    pub fn total_cost(&self) -> f64 {
+        clamp_cost(
+            self.own_cost()
+                + self
+                    .messages
+                    .iter()
+                    .filter_map(|i| i.sub_session.as_ref())
+                    .map(|s| s.total_cost())
+                    .sum::<f64>(),
+        )
     }
 
     // --- prompt assembly --------------------------------------------------
@@ -1326,3 +1384,13 @@ fn middle_out_cut(content: &str, keep: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests;
+
+/// Go `min(math.MaxFloat64, cost)`: caps +Inf but, unlike `f64::min`, keeps
+/// NaN so callers can still reject an invalid history.
+fn clamp_cost(cost: f64) -> f64 {
+    if cost.is_nan() {
+        cost
+    } else {
+        cost.min(f64::MAX)
+    }
+}

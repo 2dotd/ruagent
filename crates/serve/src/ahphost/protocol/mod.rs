@@ -26,8 +26,7 @@ mod tests;
 
 pub use conn::{PeerKey, Transport, TransportError};
 pub use hub::{
-    Channel, ClientDispatchError, EffectQueue, Follower, Hub, HubError, ReduceOutcome, Releaser,
-    Tx,
+    Channel, ClientDispatchError, EffectQueue, Follower, Hub, HubError, ReduceOutcome, Releaser, Tx,
 };
 pub use jsonrpc::{
     decode_params, error_frame, errorf, invalid_params, notification_frame, result_frame,

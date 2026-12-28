@@ -1,6 +1,5 @@
-//! Port of docker-agent `pkg/team/team.go` (evaluators deferred —
-//! `pkg/evaluator` not ported; `Dispose`/`ForWorkingDir`/`StopToolSets`
-//! live in `team/workspace.rs`).
+//! Port of docker-agent `pkg/team/team.go` (`Dispose`/`ForWorkingDir`/
+//! `StopToolSets` live in `team/workspace.rs`).
 
 mod workspace;
 
@@ -9,6 +8,7 @@ use std::sync::Arc;
 
 use ruagent_config::latest::{AgentConfig, SafetyMode};
 use ruagent_core::{Context, Error, Result};
+use ruagent_platform::evaluator::Evaluator;
 use ruagent_tools::errors::join;
 use ruagent_tools::permissions::Checker;
 
@@ -25,7 +25,7 @@ pub struct AgentInfo {
     pub model: String,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct Team {
     agents: Vec<Arc<Agent>>,
     /// Go `linkedAgents` (team.go:23): agents reachable from members but not
@@ -34,6 +34,9 @@ pub struct Team {
     linked_agents: Vec<Arc<Agent>>,
     /// Go `permissions *permissions.Checker` (team.go:21): nil when unset.
     permissions: Option<Checker>,
+    /// Go `evaluators map[string]evaluator.Evaluator` (team.go:25): nil map
+    /// means "not retained"; an empty Rust map answers `None` identically.
+    evaluators: HashMap<String, Arc<dyn Evaluator>>,
     /// Go `agentConfigs map[string]latest.AgentConfig` (team.go:34): nil map
     /// means "not retained"; an empty Rust map answers `None` identically.
     agent_configs: HashMap<String, AgentConfig>,
@@ -42,12 +45,33 @@ pub struct Team {
     runtime_safety: SafetyMode,
 }
 
+/// Manual: `Arc<dyn Evaluator>` is not `Debug`. Evaluators show as sorted
+/// names only — the trait objects carry no useful debug surface.
+impl std::fmt::Debug for Team {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut names: Vec<&str> = self.evaluators.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        f.debug_struct("Team")
+            .field(
+                "agents",
+                &self.agents.iter().map(|a| a.name()).collect::<Vec<_>>(),
+            )
+            .field("linked_agents", &self.linked_agents.len())
+            .field("permissions", &self.permissions)
+            .field("evaluators", &names)
+            .field("agent_configs", &self.agent_configs.len())
+            .field("runtime_safety", &self.runtime_safety)
+            .finish()
+    }
+}
+
 impl Team {
     pub fn new(agents: Vec<Arc<Agent>>) -> Self {
         Self {
             agents,
             linked_agents: Vec::new(),
             permissions: None,
+            evaluators: HashMap::new(),
             agent_configs: HashMap::new(),
             runtime_safety: SafetyMode::default(),
         }
@@ -185,6 +209,21 @@ impl Team {
         self
     }
 
+    /// Go `WithEvaluators` (team.go:205): clones the map defensively; a nil
+    /// (absent) map stays absent, matching Go's nil-map semantics.
+    pub fn with_evaluators(
+        mut self,
+        evaluators: Option<HashMap<String, Arc<dyn Evaluator>>>,
+    ) -> Self {
+        self.evaluators = evaluators.unwrap_or_default();
+        self
+    }
+
+    /// Go `Team.Evaluator` (team.go:211): the team-scoped client for `name`.
+    pub fn evaluator(&self, name: &str) -> Option<Arc<dyn Evaluator>> {
+        self.evaluators.get(name).cloned()
+    }
+
     /// Go `RuntimeSafety` (team.go:194): empty when the config declares
     /// none. A default only — user choices and per-agent safety win.
     pub fn runtime_safety(&self) -> &SafetyMode {
@@ -216,13 +255,11 @@ mod tests {
             err.contains("agent not found: zzz (available agents: a, b)"),
             "{err}"
         );
-        assert!(
-            Team::default()
-                .agent("x")
-                .unwrap_err()
-                .to_string()
-                .contains("no agents loaded")
-        );
+        assert!(Team::default()
+            .agent("x")
+            .unwrap_err()
+            .to_string()
+            .contains("no agents loaded"));
     }
 
     #[test]

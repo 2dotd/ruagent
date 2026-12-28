@@ -5,8 +5,7 @@ pub mod loop_detector;
 pub mod permissions;
 
 pub use dispatcher::{
-    Approval, ApprovalRequest, CallOutcome, Dispatcher, Emitter, ResumeChannel,
-    RuntimeToolHandler,
+    Approval, ApprovalRequest, CallOutcome, Dispatcher, Emitter, ResumeChannel, RuntimeToolHandler,
 };
 pub use loop_detector::{LoopDetector, LoopState};
 pub use permissions::{

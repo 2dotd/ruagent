@@ -14,6 +14,7 @@ use crate::agent::Agent;
 
 pub const EVENT_PRE_TOOL_USE: &str = "pre_tool_use";
 pub const EVENT_POST_TOOL_USE: &str = "post_tool_use";
+pub const EVENT_TOOL_GUARD: &str = "tool_guard";
 pub const EVENT_PERMISSION_REQUEST: &str = "permission_request";
 pub const EVENT_SESSION_START: &str = "session_start";
 pub const EVENT_USER_PROMPT_SUBMIT: &str = "user_prompt_submit";
@@ -78,6 +79,9 @@ pub struct HookResult {
     pub modified_input: Option<Map<String, Value>>,
     pub additional_context: String,
     pub summary: String,
+    /// Go `Result.ExitCode`: worst exit code (0 success, 2 blocking, -1 exec
+    /// failure). Only meaningful with `allowed == false`.
+    pub exit_code: i32,
 }
 
 impl Default for HookResult {
@@ -91,6 +95,7 @@ impl Default for HookResult {
             modified_input: None,
             additional_context: String::new(),
             summary: String::new(),
+            exit_code: 0,
         }
     }
 }

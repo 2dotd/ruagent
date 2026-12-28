@@ -204,7 +204,11 @@ mod tests {
             ("Safer", false), // case-sensitive on purpose
         ];
         for (input, want) in cases {
-            assert_eq!(SafetyPolicy::is_valid(input), want, "SafetyPolicy({input:?}).is_valid()");
+            assert_eq!(
+                SafetyPolicy::is_valid(input),
+                want,
+                "SafetyPolicy({input:?}).is_valid()"
+            );
         }
     }
 
@@ -225,7 +229,11 @@ mod tests {
             ("bogus", SafetyPolicy::Strict),
         ];
         for (input, want) in cases {
-            assert_eq!(SafetyPolicy::parse(input), want, "SafetyPolicy({input:?}).normalize()");
+            assert_eq!(
+                SafetyPolicy::parse(input),
+                want,
+                "SafetyPolicy({input:?}).normalize()"
+            );
         }
     }
 
@@ -236,24 +244,114 @@ mod tests {
     #[test]
     fn min_safety_policy() {
         let cases: [(&str, &str, &str, SafetyPolicy); 20] = [
-            ("strict and strict", "strict", "strict", SafetyPolicy::Strict),
-            ("strict and balanced", "strict", "balanced", SafetyPolicy::Strict),
-            ("strict and restricted", "strict", "restricted", SafetyPolicy::Strict),
-            ("strict and autonomous", "strict", "autonomous", SafetyPolicy::Strict),
-            ("balanced and strict", "balanced", "strict", SafetyPolicy::Strict),
-            ("balanced and balanced", "balanced", "balanced", SafetyPolicy::Balanced),
-            ("balanced and restricted", "balanced", "restricted", SafetyPolicy::Balanced),
-            ("balanced and autonomous", "balanced", "autonomous", SafetyPolicy::Balanced),
-            ("restricted and strict", "restricted", "strict", SafetyPolicy::Strict),
-            ("restricted and balanced", "restricted", "balanced", SafetyPolicy::Balanced),
-            ("restricted and restricted", "restricted", "restricted", SafetyPolicy::Restricted),
-            ("restricted and autonomous", "restricted", "autonomous", SafetyPolicy::Restricted),
-            ("autonomous and strict", "autonomous", "strict", SafetyPolicy::Strict),
-            ("autonomous and balanced", "autonomous", "balanced", SafetyPolicy::Balanced),
-            ("autonomous and restricted", "autonomous", "restricted", SafetyPolicy::Restricted),
-            ("autonomous and autonomous", "autonomous", "autonomous", SafetyPolicy::Autonomous),
-            ("legacy alias", "unsafe", "restricted", SafetyPolicy::Restricted),
-            ("unknown policy", "unknown", "autonomous", SafetyPolicy::Strict),
+            (
+                "strict and strict",
+                "strict",
+                "strict",
+                SafetyPolicy::Strict,
+            ),
+            (
+                "strict and balanced",
+                "strict",
+                "balanced",
+                SafetyPolicy::Strict,
+            ),
+            (
+                "strict and restricted",
+                "strict",
+                "restricted",
+                SafetyPolicy::Strict,
+            ),
+            (
+                "strict and autonomous",
+                "strict",
+                "autonomous",
+                SafetyPolicy::Strict,
+            ),
+            (
+                "balanced and strict",
+                "balanced",
+                "strict",
+                SafetyPolicy::Strict,
+            ),
+            (
+                "balanced and balanced",
+                "balanced",
+                "balanced",
+                SafetyPolicy::Balanced,
+            ),
+            (
+                "balanced and restricted",
+                "balanced",
+                "restricted",
+                SafetyPolicy::Balanced,
+            ),
+            (
+                "balanced and autonomous",
+                "balanced",
+                "autonomous",
+                SafetyPolicy::Balanced,
+            ),
+            (
+                "restricted and strict",
+                "restricted",
+                "strict",
+                SafetyPolicy::Strict,
+            ),
+            (
+                "restricted and balanced",
+                "restricted",
+                "balanced",
+                SafetyPolicy::Balanced,
+            ),
+            (
+                "restricted and restricted",
+                "restricted",
+                "restricted",
+                SafetyPolicy::Restricted,
+            ),
+            (
+                "restricted and autonomous",
+                "restricted",
+                "autonomous",
+                SafetyPolicy::Restricted,
+            ),
+            (
+                "autonomous and strict",
+                "autonomous",
+                "strict",
+                SafetyPolicy::Strict,
+            ),
+            (
+                "autonomous and balanced",
+                "autonomous",
+                "balanced",
+                SafetyPolicy::Balanced,
+            ),
+            (
+                "autonomous and restricted",
+                "autonomous",
+                "restricted",
+                SafetyPolicy::Restricted,
+            ),
+            (
+                "autonomous and autonomous",
+                "autonomous",
+                "autonomous",
+                SafetyPolicy::Autonomous,
+            ),
+            (
+                "legacy alias",
+                "unsafe",
+                "restricted",
+                SafetyPolicy::Restricted,
+            ),
+            (
+                "unknown policy",
+                "unknown",
+                "autonomous",
+                SafetyPolicy::Strict,
+            ),
             ("unset left", "", "restricted", SafetyPolicy::Legacy),
             ("unset right", "restricted", "", SafetyPolicy::Legacy),
         ];
@@ -281,7 +379,10 @@ mod tests {
 
         let s = Session::new().with_safety_policy(SafetyPolicy::Restricted);
         assert_eq!(s.safety_policy, SafetyPolicy::Restricted);
-        assert!(!s.tools_approved, "restricted must not grant blanket approval");
+        assert!(
+            !s.tools_approved,
+            "restricted must not grant blanket approval"
+        );
 
         // Legacy alias normalizes at the boundary.
         let s = Session::new().with_safety_policy(SafetyPolicy::parse("unsafe"));
@@ -338,15 +439,24 @@ mod tests {
 
         s.set_safety_policy(SafetyPolicy::Balanced);
         assert_eq!(s.safety_policy, SafetyPolicy::Balanced);
-        assert!(!s.tools_approved, "balanced must not backfill ToolsApproved");
+        assert!(
+            !s.tools_approved,
+            "balanced must not backfill ToolsApproved"
+        );
 
         s.set_safety_policy(SafetyPolicy::Autonomous);
         assert_eq!(s.safety_policy, SafetyPolicy::Autonomous);
-        assert!(s.tools_approved, "autonomous must backfill ToolsApproved for legacy readers");
+        assert!(
+            s.tools_approved,
+            "autonomous must backfill ToolsApproved for legacy readers"
+        );
 
         s.set_safety_policy(SafetyPolicy::Strict);
         assert_eq!(s.safety_policy, SafetyPolicy::Strict);
-        assert!(!s.tools_approved, "downgrading from autonomous must revoke the blanket approval");
+        assert!(
+            !s.tools_approved,
+            "downgrading from autonomous must revoke the blanket approval"
+        );
         assert!(!s.is_tools_approved());
     }
 
@@ -406,7 +516,11 @@ mod tests {
         s.toggle_yolo();
         assert_eq!(s.get_safety_policy(), SafetyPolicy::Balanced);
         assert!(!s.is_tools_approved());
-        assert_eq!(s.prior_safety_policy, SafetyPolicy::Legacy, "toggle memory must be consumed");
+        assert_eq!(
+            s.prior_safety_policy,
+            SafetyPolicy::Legacy,
+            "toggle memory must be consumed"
+        );
     }
 
     // Go TestToggleYolo_RestoresRestricted.

@@ -99,7 +99,10 @@ pub fn parse_version(version: &str) -> Result<semver::Version> {
 /// or when this process is already the re-executed child of a prior update
 /// (loop guard).
 pub fn is_enabled() -> bool {
-    if !std::env::var(ENV_RE_EXEC_MARKER).unwrap_or_default().is_empty() {
+    if !std::env::var(ENV_RE_EXEC_MARKER)
+        .unwrap_or_default()
+        .is_empty()
+    {
         return false;
     }
     is_truthy(&std::env::var(ENV_AUTO_UPDATE).unwrap_or_default())
@@ -180,7 +183,10 @@ use exec_windows::swap_binary;
 /// Go `atomicWriteFromFile` (selfupdate.go:641): copies src into dst
 /// atomically (used by the Windows path and by the cross-filesystem rename
 /// fallback). ruagent-support's atomicfile mirrors Go's pkg/atomicfile.
-pub(super) fn atomic_write_from_file(dst: &std::path::Path, src: &std::path::Path) -> std::io::Result<()> {
+pub(super) fn atomic_write_from_file(
+    dst: &std::path::Path,
+    src: &std::path::Path,
+) -> std::io::Result<()> {
     let f = std::fs::File::open(src)?;
     // The replacement binary must be executable (Go passes 0o755).
     ruagent_support::atomicfile::write(dst, f, 0o755)
@@ -310,9 +316,7 @@ impl Updater {
             .enable_all()
             .build()
         else {
-            eprintln!(
-                "ruagent: self-update runtime unavailable; continuing with current version"
-            );
+            eprintln!("ruagent: self-update runtime unavailable; continuing with current version");
             return;
         };
         runtime.block_on(self.run_update(stdin, stderr));
@@ -377,8 +381,8 @@ impl Updater {
             return Err(e).context("verifying downloaded binary");
         }
 
-        let (restore, backup) = (self.install)(Path::new(&exe_path), &new_path)
-            .context("replacing executable")?;
+        let (restore, backup) =
+            (self.install)(Path::new(&exe_path), &new_path).context("replacing executable")?;
 
         writeln!(stderr, "ruagent: updated to {}, restarting...", release.tag)?;
 
@@ -462,7 +466,11 @@ impl Updater {
             if asset.browser_download_url.is_empty() {
                 bail!("release asset {asset_name} has no download URL");
             }
-            self.validate_download_url(&asset.browser_download_url, &release.tag_name, &asset.name)?;
+            self.validate_download_url(
+                &asset.browser_download_url,
+                &release.tag_name,
+                &asset.name,
+            )?;
             // Validate the digest up front: a missing or malformed digest can
             // never verify, so fail closed now instead of after transferring
             // up to maxBinarySize bytes.
@@ -491,10 +499,13 @@ impl Updater {
     /// content rests on the SHA-256 digest from the same metadata API.
     fn validate_download_url(&self, raw_url: &str, tag: &str, asset: &str) -> Result<()> {
         let parsed = reqwest::Url::parse(raw_url).context("parsing asset download URL")?;
-        let base = reqwest::Url::parse(&self.download_base_url)
-            .context("parsing download base URL")?;
+        let base =
+            reqwest::Url::parse(&self.download_base_url).context("parsing download base URL")?;
         if parsed.scheme() != base.scheme() {
-            bail!("asset download URL {raw_url:?} scheme is not {:?}", base.scheme());
+            bail!(
+                "asset download URL {raw_url:?} scheme is not {:?}",
+                base.scheme()
+            );
         }
         // Go: parsed.User != nil. The url crate does not distinguish "no
         // userinfo" from "empty userinfo" (https://@host/...); the tested
@@ -509,9 +520,7 @@ impl Updater {
             bail!("asset download URL host {host:?} is not the trusted host {base_host:?}");
         }
         if parsed.port_or_known_default() != base.port_or_known_default() {
-            bail!(
-                "asset download URL {raw_url:?} port does not match the trusted base URL"
-            );
+            bail!("asset download URL {raw_url:?} port does not match the trusted base URL");
         }
         if parsed.query().is_some() || parsed.fragment().is_some() {
             bail!("asset download URL {raw_url:?} must not contain a query or fragment");
@@ -540,9 +549,7 @@ impl Updater {
         for (i, segment) in segments.iter().enumerate() {
             match path_unescape(segment) {
                 Some(got) if got == want[i] => {}
-                _ => bail!(
-                    "asset download URL {raw_url:?} is not the expected release asset path"
-                ),
+                _ => bail!("asset download URL {raw_url:?} is not the expected release asset path"),
             }
         }
         Ok(())
@@ -614,9 +621,9 @@ impl Updater {
         let sync_err = tmp.sync_all().err();
         drop(tmp);
 
-        if let Some(e) = copy_err.or_else(|| {
-            sync_err.map(|e| anyhow::anyhow!("closing downloaded binary: {e}"))
-        }) {
+        if let Some(e) =
+            copy_err.or_else(|| sync_err.map(|e| anyhow::anyhow!("closing downloaded binary: {e}")))
+        {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
@@ -756,12 +763,12 @@ struct AssetMetadata {
 fn production_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(DOWNLOAD_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            match redirect_action(attempt.url(), attempt.previous().len()) {
+        .redirect(reqwest::redirect::Policy::custom(
+            |attempt| match redirect_action(attempt.url(), attempt.previous().len()) {
                 Ok(()) => attempt.follow(),
                 Err(e) => attempt.error(e),
-            }
-        }))
+            },
+        ))
         .build()
         .expect("reqwest client builds with rustls")
 }
@@ -831,14 +838,20 @@ fn path_unescape(s: &str) -> Option<String> {
 /// pid+timestamp+attempt with O_EXCL (create_new) and retries — tempfile is
 /// a dev-dependency only (documented deviation).
 fn create_temp(dir: Option<&Path>, prefix: &str) -> std::io::Result<(std::fs::File, PathBuf)> {
-    let base = dir.map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
+    let base = dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     for attempt in 0..1000u32 {
         let path = base.join(format!("{prefix}{}-{stamp}-{attempt}", std::process::id()));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
             Ok(file) => return Ok((file, path)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -942,7 +955,12 @@ fn is_owned_backup_path(p: &str) -> bool {
 /// terminal, e.g. CI or piped input) it auto-confirms so automation keeps
 /// working. On an interactive session it prompts and treats anything other
 /// than an explicit "yes" as a decline.
-fn confirm_update(stdin: &mut dyn Stdin, stderr: &mut dyn Write, current: &str, latest: &str) -> bool {
+fn confirm_update(
+    stdin: &mut dyn Stdin,
+    stderr: &mut dyn Write,
+    current: &str,
+    latest: &str,
+) -> bool {
     if !stdin.is_terminal() {
         return true;
     }
@@ -1329,9 +1347,7 @@ mod tests {
         env: Vec<String>,
     }
 
-    fn re_exec_capture(
-        capt: Arc<Mutex<CaptureData>>,
-    ) -> ReExecFn {
+    fn re_exec_capture(capt: Arc<Mutex<CaptureData>>) -> ReExecFn {
         Box::new(move |path: &str, args: &[String], env: &[String]| {
             let mut data = capt.lock().unwrap();
             data.called = true;
@@ -1384,12 +1400,7 @@ mod tests {
         server
             .received_requests()
             .await
-            .map(|requests| {
-                requests
-                    .iter()
-                    .filter(|r| r.url.path() == path)
-                    .count() as i64
-            })
+            .map(|requests| requests.iter().filter(|r| r.url.path() == path).count() as i64)
             .unwrap_or(0)
     }
 
@@ -1471,7 +1482,8 @@ mod tests {
         Updater::verify_checksum(&release(&hex_sum.to_uppercase()), &hex_sum)
             .expect("digest comparison must be case-insensitive");
 
-        Updater::verify_checksum(&release(""), &hex_sum).expect_err("empty digest must fail closed");
+        Updater::verify_checksum(&release(""), &hex_sum)
+            .expect_err("empty digest must fail closed");
 
         let err = Updater::verify_checksum(&release(&hex_sum), &"0".repeat(64)).unwrap_err();
         assert!(format!("{err:#}").contains("checksum mismatch"), "{err:#}");
@@ -1510,9 +1522,12 @@ mod tests {
         let _g = crate::test_lock::lock().await;
         let payload = b"#!/bin/sh\necho new binary\n".to_vec();
         let sum = Sha256::digest(&payload);
-        let server =
-            new_fake_release("v2.0.0", &payload, &format!("sha256:{}", hex::encode(sum).to_uppercase()))
-                .await;
+        let server = new_fake_release(
+            "v2.0.0",
+            &payload,
+            &format!("sha256:{}", hex::encode(sum).to_uppercase()),
+        )
+        .await;
 
         let (_dir, exe_str) = fake_exe(b"old binary");
         let exe_path = std::path::Path::new(&exe_str);
@@ -1537,7 +1552,8 @@ mod tests {
     async fn try_update_passes_re_exec_env_only_to_re_exec() {
         let _g = crate::test_lock::lock().await;
         let payload =
-            b"#!/bin/sh\nif [ -n \"${OSC7577_TOKEN:-}\" ]; then exit 9; fi\necho verified\n".to_vec();
+            b"#!/bin/sh\nif [ -n \"${OSC7577_TOKEN:-}\" ]; then exit 9; fi\necho verified\n"
+                .to_vec();
         let server = new_fake_release("v2.0.0", &payload, &sha256_digest(&payload)).await;
 
         let (_dir, exe_str) = fake_exe(b"old binary");
@@ -1548,7 +1564,11 @@ mod tests {
         let mut stderr = Vec::new();
         let mut stdin = std::io::empty();
         u.try_update(&mut stdin, &mut stderr).await.unwrap();
-        assert!(capt.lock().unwrap().env.contains(&"OSC7577_TOKEN=reexec-handoff-token-value".to_string()));
+        assert!(capt
+            .lock()
+            .unwrap()
+            .env
+            .contains(&"OSC7577_TOKEN=reexec-handoff-token-value".to_string()));
     }
 
     /// Go `TestTryUpdateDeclinedDoesNotUpdate`.
@@ -1583,7 +1603,10 @@ mod tests {
         let mut stderr = Vec::new();
         let mut stdin = std::io::empty();
         assert!(confirm_update(&mut stdin, &mut stderr, "v1.0.0", "v2.0.0"));
-        assert!(stderr.is_empty(), "must not prompt in a non-interactive session");
+        assert!(
+            stderr.is_empty(),
+            "must not prompt in a non-interactive session"
+        );
     }
 
     /// Go `TestTryUpdateAlreadyLatest`.
@@ -1640,8 +1663,7 @@ mod tests {
         let exe_path = std::path::Path::new(&exe_str);
 
         // Server advertises a well-formed digest that does not match the payload.
-        let server =
-            new_fake_release("v2.0.0", &payload, &sha256_digest(b"something else")).await;
+        let server = new_fake_release("v2.0.0", &payload, &sha256_digest(b"something else")).await;
 
         let (u, capt) = new_test_updater(&server, "v1.0.0", &exe_str);
 
@@ -2111,7 +2133,9 @@ mod tests {
     /// Go `TestIsOwnedBackupPath` (5 rows).
     #[test]
     fn is_owned_backup_path_rows() {
-        assert!(is_owned_backup_path(&format!("/tmp/{BACKUP_FILE_PREFIX}abc")));
+        assert!(is_owned_backup_path(&format!(
+            "/tmp/{BACKUP_FILE_PREFIX}abc"
+        )));
         assert!(is_owned_backup_path(&format!("{BACKUP_FILE_PREFIX}abc")));
         assert!(!is_owned_backup_path("/tmp/important.txt"));
         assert!(!is_owned_backup_path("/etc/passwd"));

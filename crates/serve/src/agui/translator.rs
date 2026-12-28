@@ -2020,6 +2020,7 @@ mod tests {
     fn usage_on_terminal_events() {
         use ruagent_core::chat::Usage as ChatUsage;
         use ruagent_runtime::runtime::event::{AgentContext, MessageUsage, Usage as SnapshotUsage};
+        use ruagent_runtime::session::Evaluation;
         use serde_json::json;
 
         // Go's conformance helper: the snapshot figures (999) must never be
@@ -2110,14 +2111,23 @@ mod tests {
             RtEvent::EvaluationUsage {
                 ctx: AgentContext::new("root"),
                 session_id: "session".into(),
-                evaluation: Some(
-                    json!({"model": "gpt-5-mini", "usage": {"input_tokens": 30, "output_tokens": 2}}),
-                ),
+                evaluation: Evaluation {
+                    model: "gpt-5-mini".into(),
+                    usage: Some(ChatUsage {
+                        input_tokens: 30,
+                        output_tokens: 2,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
             },
             RtEvent::EvaluationUsage {
                 ctx: AgentContext::new("root"),
                 session_id: "session".into(),
-                evaluation: Some(json!({"model": "gpt-5-nano"})),
+                evaluation: Evaluation {
+                    model: "gpt-5-nano".into(),
+                    ..Default::default()
+                },
             },
         ];
         let want = json!([

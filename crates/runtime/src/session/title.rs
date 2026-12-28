@@ -169,7 +169,11 @@ impl TitleOrder {
             if version < self.version {
                 return false;
             }
-            if version == self.version && self.source == source && !self.title.is_empty() && self.title != title {
+            if version == self.version
+                && self.source == source
+                && !self.title.is_empty()
+                && self.title != title
+            {
                 return false;
             }
             self.version = version;
@@ -182,7 +186,10 @@ impl TitleOrder {
         if self.version > 0 {
             return false;
         }
-        if source == TitleSource::Manual && self.source == TitleSource::Manual && !self.title.is_empty() && self.title != title
+        if source == TitleSource::Manual
+            && self.source == TitleSource::Manual
+            && !self.title.is_empty()
+            && self.title != title
         {
             return false;
         }
@@ -197,7 +204,9 @@ impl TitleOrder {
     /// manual title edit.
     pub fn record_manual(&mut self, title: &str, version: i64) {
         if version > 0 {
-            if version < self.version || (version == self.version && self.source == TitleSource::Manual) {
+            if version < self.version
+                || (version == self.version && self.source == TitleSource::Manual)
+            {
                 return;
             }
             self.version = version;
@@ -265,7 +274,9 @@ impl Session {
         let (state, applied) = match store {
             None => self.change_title(change),
             Some(store) => {
-                let (state, applied) = store.update_title_state(&self.id, &self.origin, change).await?;
+                let (state, applied) = store
+                    .update_title_state(&self.id, &self.origin, change)
+                    .await?;
                 // A newer commit may already have reached this handle.
                 let merged = merge_title_state(&self.title_state(), &state);
                 self.set_title_state(merged);
@@ -284,15 +295,18 @@ impl Session {
         expected_version: i64,
     ) -> Result<(TitleState, bool)> {
         let title = title.to_string();
-        self.update_title(store, Box::new(move |st: &mut TitleState| {
-            if expected_version >= 0 && st.version != expected_version {
-                return false;
-            }
-            st.title = title;
-            st.source = TitleSource::Manual;
-            st.version += 1;
-            true
-        }))
+        self.update_title(
+            store,
+            Box::new(move |st: &mut TitleState| {
+                if expected_version >= 0 && st.version != expected_version {
+                    return false;
+                }
+                st.title = title;
+                st.source = TitleSource::Manual;
+                st.version += 1;
+                true
+            }),
+        )
         .await
     }
 
@@ -321,13 +335,16 @@ impl Session {
         store: Option<&dyn Store>,
         start: TitleState,
     ) -> Result<(TitleState, bool)> {
-        self.update_title(store, Box::new(move |st: &mut TitleState| {
-            if *st != start || st.auto_title_turn(true) == 0 {
-                return false;
-            }
-            st.auto_attempts += 1;
-            true
-        }))
+        self.update_title(
+            store,
+            Box::new(move |st: &mut TitleState| {
+                if *st != start || st.auto_title_turn(true) == 0 {
+                    return false;
+                }
+                st.auto_attempts += 1;
+                true
+            }),
+        )
         .await
     }
 
@@ -340,18 +357,25 @@ impl Session {
         title: &str,
     ) -> Result<(TitleState, bool)> {
         let title = title.trim().to_string();
-        self.update_title(store, Box::new(move |st: &mut TitleState| {
-            if *st != claim || st.refined || st.source == TitleSource::Manual || st.auto_attempts == 0 {
-                return false;
-            }
-            st.refined = st.source == TitleSource::Auto;
-            if !title.is_empty() && title != st.title {
-                st.title = title;
-                st.source = TitleSource::Auto;
-                st.version += 1;
-            }
-            true
-        }))
+        self.update_title(
+            store,
+            Box::new(move |st: &mut TitleState| {
+                if *st != claim
+                    || st.refined
+                    || st.source == TitleSource::Manual
+                    || st.auto_attempts == 0
+                {
+                    return false;
+                }
+                st.refined = st.source == TitleSource::Auto;
+                if !title.is_empty() && title != st.title {
+                    st.title = title;
+                    st.source = TitleSource::Auto;
+                    st.version += 1;
+                }
+                true
+            }),
+        )
         .await
     }
 
@@ -381,7 +405,8 @@ impl Session {
     pub fn apply_remote_manual_title(&mut self, title: &str, server_version: i64) -> TitleState {
         if server_version > 0 {
             if server_version < self.title_version
-                || (server_version == self.title_version && self.title_source == TitleSource::Manual)
+                || (server_version == self.title_version
+                    && self.title_source == TitleSource::Manual)
             {
                 return self.title_state();
             }
@@ -404,7 +429,9 @@ impl Session {
         let mut messages = Vec::new();
         let mut user_turns = 0;
         for item in conversation_items(&self.messages) {
-            let Some(m) = item.message.as_ref() else { continue };
+            let Some(m) = item.message.as_ref() else {
+                continue;
+            };
             // Go: `item.Message.Implicit || item.Message.Message.Recall`.
             if m.implicit || m.message.recall {
                 continue;
@@ -432,9 +459,9 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::store::SqliteSessionStore;
     use super::super::Message;
+    use super::*;
     use ruagent_core::chat::MessagePartType;
     use ruagent_core::tools::ToolCall;
 
@@ -473,7 +500,10 @@ mod tests {
     fn title_order_record_manual() {
         let mut o = TitleOrder::default();
         o.record_manual("Manual A", 3);
-        assert_eq!((o.title.as_str(), o.version, o.source), ("Manual A", 3, TitleSource::Manual));
+        assert_eq!(
+            (o.title.as_str(), o.version, o.source),
+            ("Manual A", 3, TitleSource::Manual)
+        );
         // Stale version is ignored; equal version with manual source is ignored.
         o.record_manual("Stale", 2);
         assert_eq!(o.title, "Manual A");
@@ -483,7 +513,10 @@ mod tests {
         let mut o2 = TitleOrder::default();
         o2.accept("auto1", 1, TitleSource::Auto);
         o2.record_manual("Picked", 0);
-        assert_eq!((o2.title.as_str(), o2.source), ("Picked", TitleSource::Manual));
+        assert_eq!(
+            (o2.title.as_str(), o2.source),
+            ("Picked", TitleSource::Manual)
+        );
     }
 
     // Go TestTitleState_EligibilityAndConversationExtraction (eligibility part).
@@ -616,7 +649,10 @@ mod tests {
             ..Default::default()
         };
         let merged = merge_title_state(&a, &b);
-        assert_eq!((merged.title.as_str(), merged.version, merged.auto_attempts), ("v3", 3, 2));
+        assert_eq!(
+            (merged.title.as_str(), merged.version, merged.auto_attempts),
+            ("v3", 3, 2)
+        );
         assert!(merged.refined, "refinement is sticky");
 
         // Equal version, stored manual, empty incoming title: keep stored.
@@ -635,16 +671,31 @@ mod tests {
         assert_eq!(merge_title_state(&stored, &incoming).title, "Manual");
 
         // normalizeTitleSource.
-        assert_eq!(normalize_title_source("name", TitleSource::Unset), TitleSource::Manual);
-        assert_eq!(normalize_title_source("  ", TitleSource::Unset), TitleSource::Unset);
-        assert_eq!(normalize_title_source("", TitleSource::Auto), TitleSource::Auto);
-        assert_eq!(normalize_title_source("", TitleSource::Manual), TitleSource::Manual);
+        assert_eq!(
+            normalize_title_source("name", TitleSource::Unset),
+            TitleSource::Manual
+        );
+        assert_eq!(
+            normalize_title_source("  ", TitleSource::Unset),
+            TitleSource::Unset
+        );
+        assert_eq!(
+            normalize_title_source("", TitleSource::Auto),
+            TitleSource::Auto
+        );
+        assert_eq!(
+            normalize_title_source("", TitleSource::Manual),
+            TitleSource::Manual
+        );
     }
 
     // Go TitleSource serde round-trip (wire compatibility with the store).
     #[test]
     fn title_source_serde() {
-        assert_eq!(serde_json::to_string(&TitleSource::Auto).unwrap(), "\"auto\"");
+        assert_eq!(
+            serde_json::to_string(&TitleSource::Auto).unwrap(),
+            "\"auto\""
+        );
         assert_eq!(serde_json::to_string(&TitleSource::Unset).unwrap(), "\"\"");
         let s: TitleSource = serde_json::from_str("\"manual\"").unwrap();
         assert_eq!(s, TitleSource::Manual);
@@ -670,7 +721,10 @@ mod tests {
         // Unversioned legacy server bump.
         let mut fresh = Session::new();
         let st = fresh.apply_remote_manual_title("Named", 7);
-        assert_eq!((st.title.as_str(), st.version, st.source), ("Named", 7, TitleSource::Manual));
+        assert_eq!(
+            (st.title.as_str(), st.version, st.source),
+            ("Named", 7, TitleSource::Manual)
+        );
     }
 
     // Go SetDerivedTitle ownership.

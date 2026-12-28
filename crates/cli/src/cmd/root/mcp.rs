@@ -29,7 +29,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ruagent_configload::config::source::DynSource;
 use ruagent_core::Context;
-use ruagent_serve::mcp::attach::{live_attach_sessions, resolve_attach_session, start_attach_stdio};
+use ruagent_serve::mcp::attach::{
+    live_attach_sessions, resolve_attach_session, start_attach_stdio,
+};
 use ruagent_serve::mcp::server::{start_http_server, start_mcp_server, HTTPOptions};
 use ruagent_serve::mcp::serveteam::{LoadedTeam, TeamLoader};
 use ruagent_support::runregistry::{Error as RegistryError, Record};
@@ -39,7 +41,7 @@ use ruagent_teamloader::servesafety::Resolved;
 
 use super::flags::RuntimeConfig;
 use super::run_exec::loader_runtime_config;
-use super::serve::{ATTACH_LATEST, McpCmd};
+use super::serve::{McpCmd, ATTACH_LATEST};
 use crate::error::{CliError, Result};
 
 /// Go `config.RuntimeConfig` (the loader's), distinct from the CLI flag slice.
@@ -428,7 +430,11 @@ async fn resolve_explicit_attach_session(
     if let Some(sess) = partial.first() {
         return Ok((sess.addr.clone(), sess.session_id.clone()));
     }
-    Err(no_live_attach_session_error(target, &sessions, &unreachable))
+    Err(no_live_attach_session_error(
+        target,
+        &sessions,
+        &unreachable,
+    ))
 }
 
 /// Go `attachProbe`: the live-session probe of one discovered run.
@@ -451,26 +457,28 @@ async fn probe_attach_sessions(ctx: &Context, records: &[Record]) -> Vec<AttachP
         let addr = rec.addr.clone();
         set.spawn(async move {
             let probe_ctx = ctx.child();
-            let probe =
-                match tokio::time::timeout(ATTACH_DISCOVERY_TIMEOUT, live_attach_sessions(&probe_ctx, &addr))
-                    .await
-                {
-                    Ok(Ok(ids)) => AttachProbe { ids, err: None },
-                    Ok(Err(e)) => AttachProbe {
+            let probe = match tokio::time::timeout(
+                ATTACH_DISCOVERY_TIMEOUT,
+                live_attach_sessions(&probe_ctx, &addr),
+            )
+            .await
+            {
+                Ok(Ok(ids)) => AttachProbe { ids, err: None },
+                Ok(Err(e)) => AttachProbe {
+                    ids: Vec::new(),
+                    err: Some(e.to_string()),
+                },
+                Err(_) => {
+                    probe_ctx.cancel.cancel();
+                    AttachProbe {
                         ids: Vec::new(),
-                        err: Some(e.to_string()),
-                    },
-                    Err(_) => {
-                        probe_ctx.cancel.cancel();
-                        AttachProbe {
-                            ids: Vec::new(),
-                            err: Some(format!(
-                                "discovery timed out after {}s",
-                                ATTACH_DISCOVERY_TIMEOUT.as_secs()
-                            )),
-                        }
+                        err: Some(format!(
+                            "discovery timed out after {}s",
+                            ATTACH_DISCOVERY_TIMEOUT.as_secs()
+                        )),
                     }
-                };
+                }
+            };
             (i, probe)
         });
     }

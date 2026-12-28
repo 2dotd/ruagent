@@ -5,8 +5,6 @@
 //!   `Arc` address.
 //! - Go's `ForceHandoff()` may return nil (skipped); Rust models it as
 //!   `Option<Arc<Agent>>`.
-//! - Go's `WithEvaluators(t.evaluators)` carry-over is skipped: `pkg/evaluator`
-//!   is not ported and `Team` has no evaluators field.
 //! - Graph rebind goes through [`Agent::relink_workspace_graph`] (in-place
 //!   `RwLock` rebind) instead of Go's post-build pointer-mutation opts.
 
@@ -87,7 +85,11 @@ impl Team {
                 )));
             }
 
-            let mut team = Team::new(members).with_runtime_safety(self.runtime_safety.clone());
+            let mut team = Team::new(members)
+                .with_runtime_safety(self.runtime_safety.clone())
+                // Go workspace.go:74: `WithEvaluators(t.evaluators)` carries
+                // the team scope into the workspace copy.
+                .with_evaluators(Some(self.evaluators.clone()));
             if let Some(checker) = &self.permissions {
                 team = team.with_permissions(checker.clone());
             }
@@ -123,9 +125,10 @@ impl Team {
                     Ok(Err(e)) => causes.push(e),
                     Err(_elapsed) => causes.push(ruagent_tools::errors::deadline_exceeded()),
                 }
-                Err(Error::Other(anyhow::anyhow!(
-                    ruagent_tools::errors::join(causes).expect("causes is non-empty")
-                )))
+                Err(Error::Other(anyhow::anyhow!(ruagent_tools::errors::join(
+                    causes
+                )
+                .expect("causes is non-empty"))))
             }
         }
     }
@@ -167,8 +170,8 @@ impl Team {
 #[cfg(test)]
 mod tests {
     use std::any::{Any, TypeId};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     use async_trait::async_trait;
 

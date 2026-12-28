@@ -84,7 +84,11 @@ pub trait Approval: Send + Sync {
         req.decision
     }
     /// `Some` answers a call the user would be asked about.
-    async fn answer(&self, _ctx: &Context, _req: ApprovalRequest<'_>) -> Option<PermissionDecision> {
+    async fn answer(
+        &self,
+        _ctx: &Context,
+        _req: ApprovalRequest<'_>,
+    ) -> Option<PermissionDecision> {
         None
     }
 }
@@ -582,7 +586,9 @@ impl Call<'_> {
             drop(rx);
             return self.canceled(ctx).await;
         }
-        if decision.reason == PermissionReason::Checker || decision.reason == PermissionReason::Approver {
+        if decision.reason == PermissionReason::Checker
+            || decision.reason == PermissionReason::Approver
+        {
             match decision.outcome {
                 PermissionOutcome::Deny => {
                     drop(rx);
@@ -641,7 +647,12 @@ impl Call<'_> {
     }
 
     /// Go `handleResume` + `resumeVerdict`.
-    async fn handle_resume(&mut self, ctx: &Context, req: ResumeRequest, exec: &Exec) -> CallOutcome {
+    async fn handle_resume(
+        &mut self,
+        ctx: &Context,
+        req: ResumeRequest,
+        exec: &Exec,
+    ) -> CallOutcome {
         let (approved, source) = resume_verdict(self.sess, &req, &self.tc.function.name);
         if approved {
             self.notify_approval(ctx, "allow", source).await;
@@ -758,7 +769,10 @@ impl Call<'_> {
             tool_error: res.is_error,
             ..self.hooks_input()
         };
-        match self.dispatch_hook(ctx, hooks::EVENT_POST_TOOL_USE, input).await {
+        match self
+            .dispatch_hook(ctx, hooks::EVENT_POST_TOOL_USE, input)
+            .await
+        {
             Some(r) if !r.allowed => (true, r.message),
             _ => (false, String::new()),
         }

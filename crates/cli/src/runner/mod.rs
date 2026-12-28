@@ -108,10 +108,32 @@ pub async fn run<R: Runtime + SessionCommandLookup + ?Sized>(
                 r#"no message provided and stdin is not a terminal: pass a message (ruagent run <agent> "<message>"), pipe one on stdin, or run from an interactive terminal"#.into()
             }));
         }
-        one_loop(&ctx, out, cfg, rt, &sess, &buf, reader, &mut last, event_hooks).await?;
+        one_loop(
+            &ctx,
+            out,
+            cfg,
+            rt,
+            &sess,
+            &buf,
+            reader,
+            &mut last,
+            event_hooks,
+        )
+        .await?;
     } else if !user_messages.is_empty() {
         for msg in user_messages {
-            one_loop(&ctx, out, cfg, rt, &sess, msg, reader, &mut last, event_hooks).await?;
+            one_loop(
+                &ctx,
+                out,
+                cfg,
+                rt,
+                &sess,
+                msg,
+                reader,
+                &mut last,
+                event_hooks,
+            )
+            .await?;
         }
     } else {
         // Go: --last has no interactive loop to attach to.
@@ -132,7 +154,18 @@ pub async fn run<R: Runtime + SessionCommandLookup + ?Sized>(
             let Some(line) = printer::read_line(reader) else {
                 break;
             };
-            one_loop(&ctx, out, cfg, rt, &sess, &line, reader, &mut last, event_hooks).await?;
+            one_loop(
+                &ctx,
+                out,
+                cfg,
+                rt,
+                &sess,
+                &line,
+                reader,
+                &mut last,
+                event_hooks,
+            )
+            .await?;
         }
     }
 
@@ -141,7 +174,9 @@ pub async fn run<R: Runtime + SessionCommandLookup + ?Sized>(
         if ctx.is_cancelled() {
             return Err(RunError::Runtime("context canceled".into()));
         }
-        return last.print(out.writer(), cfg.output_json).map_err(RunError::Runtime);
+        return last
+            .print(out.writer(), cfg.output_json)
+            .map_err(RunError::Runtime);
     }
     Ok(())
 }
@@ -210,7 +245,9 @@ async fn one_loop<R: Runtime + SessionCommandLookup + ?Sized>(
             }
             match &event {
                 // JSON mode has no user at stdin: reject unconditionally.
-                Event::ToolCallConfirmation { .. } => rt.resume(&run_ctx, ResumeRequest::reject("")),
+                Event::ToolCallConfirmation { .. } => {
+                    rt.resume(&run_ctx, ResumeRequest::reject(""))
+                }
                 Event::ElicitationRequest { elicitation_id, .. } => {
                     let _ = rt.resume_elicitation(
                         &run_ctx,
@@ -239,7 +276,8 @@ async fn one_loop<R: Runtime + SessionCommandLookup + ?Sized>(
             if cfg.last {
                 continue;
             }
-            let line = serde_json::to_string(&event).map_err(|e| RunError::Runtime(e.to_string()))?;
+            let line =
+                serde_json::to_string(&event).map_err(|e| RunError::Runtime(e.to_string()))?;
             out.println(&line);
         }
         if cfg.last {
@@ -290,11 +328,15 @@ async fn one_loop<R: Runtime + SessionCommandLookup + ?Sized>(
                 match result {
                     Confirmation::Approve => rt.resume(&run_ctx, ResumeRequest::approve()),
                     Confirmation::ApproveBalanced => {
-                        sess.write().unwrap().set_safety_policy(SafetyPolicy::Balanced);
+                        sess.write()
+                            .unwrap()
+                            .set_safety_policy(SafetyPolicy::Balanced);
                         rt.resume(&run_ctx, ResumeRequest::approve_balanced());
                     }
                     Confirmation::ApproveSession => {
-                        sess.write().unwrap().set_safety_policy(SafetyPolicy::Autonomous);
+                        sess.write()
+                            .unwrap()
+                            .set_safety_policy(SafetyPolicy::Autonomous);
                         rt.resume(&run_ctx, ResumeRequest::approve_autonomous());
                     }
                     Confirmation::Reject => {
@@ -316,7 +358,12 @@ async fn one_loop<R: Runtime + SessionCommandLookup + ?Sized>(
                     printing_reasoning = false;
                 }
             }
-            Event::ToolCallResponse { tool_call_id, tool_definition, response, .. } => {
+            Event::ToolCallResponse {
+                tool_call_id,
+                tool_definition,
+                response,
+                ..
+            } => {
                 if cfg.hide_tool_calls {
                     continue;
                 }
@@ -354,7 +401,11 @@ async fn one_loop<R: Runtime + SessionCommandLookup + ?Sized>(
                     }
                 }
             }
-            Event::ElicitationRequest { elicitation_id, message, .. } => {
+            Event::ElicitationRequest {
+                elicitation_id,
+                message,
+                ..
+            } => {
                 // No form support outside the TUI (Go also declines unless the
                 // request is an OAuth authorization, which is not ported yet).
                 tracing::warn!(%message, "Declining elicitation without form support in CLI mode");

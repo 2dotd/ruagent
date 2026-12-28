@@ -13,16 +13,15 @@
 //!   `len(Attempts) == 0` path — the model's own usage — for every response.
 //!   When the runtime grows the field, the attempts loop ports with it.
 //! - Go reads the evaluator's usage from a typed `*session.Evaluation`; the
-//!   Rust `Event::EvaluationUsage` carries it as an opaque JSON value until
-//!   evaluators are ported, so [`RunUsage::add_evaluation`] reads the
-//!   evaluation's `model` and `usage` fields from that value.
+//!   Rust `Event::EvaluationUsage` now carries the typed
+//!   `session::Evaluation` too (evaluator slice A, qw-b1), so
+//!   [`RunUsage::add_evaluation`] reads the same fields Go reads.
 
 use std::collections::HashMap;
 
 use ruagent_core::chat::Usage as ChatUsage;
 use ruagent_platform::modelsdev;
 use ruagent_runtime::runtime::event::Event;
-use serde_json::Value;
 
 use super::events::TokenUsage;
 
@@ -90,23 +89,14 @@ impl RunUsage {
 
     /// Counts the model call of a hook evaluator, when it reported its usage.
     pub fn add_evaluation(&mut self, e: &Event) {
-        let Event::EvaluationUsage {
-            evaluation: Some(v),
-            ..
-        } = e
-        else {
+        let Event::EvaluationUsage { evaluation, .. } = e else {
             return;
         };
-        // The evaluation is an opaque JSON value until evaluators are ported
-        // (Go reads the typed *session.Evaluation).
-        let model = v.get("model").and_then(Value::as_str).unwrap_or_default();
-        let Some(u) = v.get("usage") else {
+        // Go reads the typed *session.Evaluation.
+        let Some(u) = &evaluation.usage else {
             return;
         };
-        let Ok(usage) = serde_json::from_value::<ChatUsage>(u.clone()) else {
-            return;
-        };
-        self.count(model, &usage);
+        self.count(&evaluation.model, u);
     }
 
     fn count(&mut self, model: &str, m: &ChatUsage) {
@@ -197,7 +187,8 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
     use ruagent_runtime::runtime::event::{AgentContext, MessageUsage, Usage as SnapshotUsage};
-    use serde_json::json;
+    use ruagent_runtime::session::Evaluation;
+    use serde_json::{json, Value};
 
     // Go's conformance helper usageMessage: a response on a session whose
     // snapshot figures (999/999) must never be counted.
@@ -218,15 +209,15 @@ mod tests {
         )
     }
 
-    fn evaluation(model: &str, usage: Option<Value>) -> Event {
-        let mut v = json!({"model": model});
-        if let Some(u) = usage {
-            v["usage"] = u;
-        }
+    fn evaluation(model: &str, usage: Option<ChatUsage>) -> Event {
         Event::EvaluationUsage {
             ctx: AgentContext::new("root"),
             session_id: "session".into(),
-            evaluation: Some(v),
+            evaluation: Evaluation {
+                model: model.to_string(),
+                usage,
+                ..Default::default()
+            },
         }
     }
 
@@ -320,7 +311,11 @@ mod tests {
         // then one that reported no usage.
         u.add_evaluation(&evaluation(
             "gpt-5-mini",
-            Some(json!({"input_tokens": 30, "output_tokens": 2})),
+            Some(ChatUsage {
+                input_tokens: 30,
+                output_tokens: 2,
+                ..Default::default()
+            }),
         ));
         u.add_evaluation(&evaluation("gpt-5-nano", None));
 
@@ -467,13 +462,16 @@ mod tests {
             }),
         ));
         u.add_compaction(&summary("openai/gpt-5", None));
-        u.add_evaluation(&evaluation("eval-model", Some(json!({"input_tokens": 5}))));
-        u.add_evaluation(&evaluation("eval-model", Some(json!(null))));
-        u.add_evaluation(&Event::EvaluationUsage {
-            ctx: AgentContext::new("root"),
-            session_id: "session".into(),
-            evaluation: None,
-        });
+        u.add_evaluation(&evaluation(
+            "eval-model",
+            Some(ChatUsage {
+                input_tokens: 5,
+                ..Default::default()
+            }),
+        ));
+        // An evaluation that reported no usage is ignored; the payload is
+        // non-optional, so Go's nil-evaluation case is unrepresentable.
+        u.add_evaluation(&evaluation("eval-model", None));
         // A non-usage event is ignored by every add.
         u.add(&Event::warning("hi", "root"));
 

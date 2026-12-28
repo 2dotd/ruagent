@@ -276,8 +276,8 @@ pub fn fork_session(parent: &Session, branch_at_position: usize) -> Result<Sessi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{Item, Message};
     use crate::session::title::{TitleSource, TitleState};
+    use crate::session::{Item, Message};
     use ruagent_core::chat::{Message as ChatMessage, MessagePartType, MessageRole};
 
     fn user_msg(content: &str) -> Message {
@@ -301,7 +301,10 @@ mod tests {
             ("My Session (branched)", "My Session (branch 2)"),
             ("My Session (branch 2)", "My Session (branch 3)"),
             ("My Session (branch 99)", "My Session (branch 100)"),
-            ("branch analysis session", "branch analysis session (branched)"),
+            (
+                "branch analysis session",
+                "branch analysis session (branched)",
+            ),
             ("My Session (branch", "My Session (branch (branched)"),
             ("My Session (branch 1)", "My Session (branch 1) (branched)"),
             ("(branched)", " (branch 2)"),
@@ -357,11 +360,19 @@ mod tests {
                 &["My Session (fork 1)", "My Session (fork 5)"],
                 "My Session (fork 6)",
             ),
-            ("Q1 Analysis", &["Q1 (fork 2) Analysis"], "Q1 Analysis (fork 1)"),
+            (
+                "Q1 Analysis",
+                &["Q1 (fork 2) Analysis"],
+                "Q1 Analysis (fork 1)",
+            ),
         ];
         for (parent, siblings, expected) in cases {
             let sibs: Vec<String> = siblings.iter().map(|s| s.to_string()).collect();
-            assert_eq!(next_fork_title(parent, &sibs), *expected, "parent: {parent:?}");
+            assert_eq!(
+                next_fork_title(parent, &sibs),
+                *expected,
+                "parent: {parent:?}"
+            );
         }
     }
 
@@ -388,7 +399,10 @@ mod tests {
         };
         let cloned = clone_session_item(&item);
         assert_eq!(cloned.summary, "test summary");
-        assert_eq!(cloned.first_kept_entry, 3, "the kept-tail boundary must survive branching");
+        assert_eq!(
+            cloned.first_kept_entry, 3,
+            "the kept-tail boundary must survive branching"
+        );
         assert!((cloned.cost - 0.01).abs() < 1e-9);
         assert_eq!(cloned.model, "gpt-4o-mini");
         let usage = cloned.usage.expect("usage copied");
@@ -427,7 +441,9 @@ mod tests {
         assert_eq!(parent.messages[1].error.as_ref().unwrap().message, "boom");
 
         // valid branch copies messages up to position
-        let mut parent = Session::new().with_id("parent-id").with_title("Parent Title");
+        let mut parent = Session::new()
+            .with_id("parent-id")
+            .with_title("Parent Title");
         parent.add_message(user_msg("msg1"));
         parent.add_message(user_msg("msg2"));
         parent.add_message(user_msg("msg3"));
@@ -435,22 +451,47 @@ mod tests {
         assert_ne!(parent.id, branched.id);
         assert_eq!(branched.title, "Parent Title (branched)");
         assert_eq!(branched.messages.len(), 2);
-        assert_eq!(branched.messages[0].message.as_ref().unwrap().message.content, "msg1");
-        assert_eq!(branched.messages[1].message.as_ref().unwrap().message.content, "msg2");
+        assert_eq!(
+            branched.messages[0]
+                .message
+                .as_ref()
+                .unwrap()
+                .message
+                .content,
+            "msg1"
+        );
+        assert_eq!(
+            branched.messages[1]
+                .message
+                .as_ref()
+                .unwrap()
+                .message
+                .content,
+            "msg2"
+        );
 
         // preserves the safety policy
         let mut parent = Session::new().with_safety_policy(crate::session::SafetyPolicy::Balanced);
         parent.add_message(user_msg("hi"));
         let branched = branch_session(&parent, 1).unwrap();
-        assert_eq!(branched.safety_policy, crate::session::SafetyPolicy::Balanced);
-        assert_eq!(branched.get_safety_policy(), crate::session::SafetyPolicy::Balanced);
+        assert_eq!(
+            branched.safety_policy,
+            crate::session::SafetyPolicy::Balanced
+        );
+        assert_eq!(
+            branched.get_safety_policy(),
+            crate::session::SafetyPolicy::Balanced
+        );
 
         // preserves the yolo-toggle memory
         let mut parent = Session::new().with_safety_policy(crate::session::SafetyPolicy::Balanced);
         parent.toggle_yolo(); // autonomous, remembering balanced
         parent.add_message(user_msg("hi"));
         let mut branched = branch_session(&parent, 1).unwrap();
-        assert_eq!(branched.get_safety_policy(), crate::session::SafetyPolicy::Autonomous);
+        assert_eq!(
+            branched.get_safety_policy(),
+            crate::session::SafetyPolicy::Autonomous
+        );
         branched.toggle_yolo();
         assert_eq!(
             branched.get_safety_policy(),
@@ -499,7 +540,12 @@ mod tests {
             .unwrap()
             .path = "/tmp/branched.txt".into();
         assert_eq!(
-            parent.messages[0].message.as_ref().unwrap().message.multi_content[1]
+            parent.messages[0]
+                .message
+                .as_ref()
+                .unwrap()
+                .message
+                .multi_content[1]
                 .file
                 .as_ref()
                 .unwrap()
@@ -515,7 +561,9 @@ mod tests {
         let parent = Session::new().with_user_message("test");
         assert!(fork_session(&parent, 2).is_err());
 
-        let mut parent = Session::new().with_id("parent-id").with_title("Parent Title");
+        let mut parent = Session::new()
+            .with_id("parent-id")
+            .with_title("Parent Title");
         parent.add_message(user_msg("msg1"));
         parent.add_message(user_msg("msg2"));
         parent.add_message(user_msg("msg3"));
@@ -523,8 +571,14 @@ mod tests {
         assert_ne!(parent.id, forked.id);
         assert_eq!(forked.title, "Parent Title (fork 1)");
         assert_eq!(forked.messages.len(), 2);
-        assert_eq!(forked.messages[0].message.as_ref().unwrap().message.content, "msg1");
-        assert_eq!(forked.messages[1].message.as_ref().unwrap().message.content, "msg2");
+        assert_eq!(
+            forked.messages[0].message.as_ref().unwrap().message.content,
+            "msg1"
+        );
+        assert_eq!(
+            forked.messages[1].message.as_ref().unwrap().message.content,
+            "msg2"
+        );
 
         // fork of a fork increments the counter
         let mut parent = Session::new().with_title("Parent Title (fork 2)");
@@ -540,7 +594,9 @@ mod tests {
         assert_eq!(forked.title, "Parent Title (fork 1)");
 
         // copies safety-rail limits onto the fork (regression)
-        let mut parent = Session::new().with_title("Parent Title").with_max_iterations(42);
+        let mut parent = Session::new()
+            .with_title("Parent Title")
+            .with_max_iterations(42);
         parent.add_message(user_msg("hi"));
         parent.max_consecutive_tool_calls = 17;
         parent.max_old_tool_call_tokens = 9000;
@@ -568,7 +624,11 @@ mod tests {
             },
         ));
         parent.add_live_sub_session(child);
-        assert_eq!(parent.embedded_sub_session_cost(), 0.0, "the live-attached child is excluded on the parent");
+        assert_eq!(
+            parent.embedded_sub_session_cost(),
+            0.0,
+            "the live-attached child is excluded on the parent"
+        );
 
         for mint in [
             (|p: &Session| branch_session(p, 2)) as fn(&Session) -> Result<Session>,

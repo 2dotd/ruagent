@@ -357,10 +357,12 @@ content negotiation are unused and not ported. The SDK's `writer_test.go`
    `ruagent_runtime::runtime::event::MessageUsage`; `RunUsage::add` always
    takes the no-attempts path. `TestUsage_ServerFallbackHops` stays blocked
    until the runtime grows the field.
-5. **usage: evaluator seam.** Go reads the typed `*session.Evaluation`; the
-   Rust `Event::EvaluationUsage` carries an opaque JSON value, so
-   `add_evaluation` reads `model`/`usage` from it until evaluators are
-   ported typed.
+5. **usage: evaluator seam — closed 2026-12-28 (qw-b1 slice A).** Go reads
+   the typed `*session.Evaluation`; the Rust `Event::EvaluationUsage` now
+   carries the typed `session::Evaluation` too, so `add_evaluation` reads
+   the same `model`/`usage` fields Go reads. The nil-evaluation case is
+   unrepresentable (the payload is non-optional, Go no-omitempty); the
+   usage-less evaluation stays ignored.
 6. **context: no redaction registration.** Go calls
    `attachment.RegisterRedaction` for the provider request logs;
    `pkg/attachment` is not ported, so `RunContext::new` registers nothing.
