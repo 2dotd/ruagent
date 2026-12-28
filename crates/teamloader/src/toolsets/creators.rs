@@ -24,6 +24,7 @@ use async_trait::async_trait;
 use ruagent_core::context::Context;
 use ruagent_core::tools::ToolSet;
 use ruagent_core::Error;
+use ruagent_tools::builtin::api::{ApiExpander, ApiToolSet};
 use ruagent_tools::builtin::calculator::CalculatorToolSet;
 use ruagent_tools::builtin::environment::EnvironmentToolSet;
 use ruagent_tools::builtin::fetch::{FetchToolSet, HeaderExpander as FetchHeaderExpander};
@@ -232,6 +233,65 @@ pub fn fetch_creator() -> ToolsetCreator {
     })
 }
 
+/// Go `api.CreateToolSet` builds a `js.NewJsExpander(envProvider)` from
+/// the runtime config inside the constructor and injects
+/// `upstream.ResolveHeaders`; neither the JavaScript engine nor the
+/// upstream header plumbing is ported, so the api creator adapts the
+/// engine-less [`EnvExpander`] to the toolset's [`ApiExpander`] — the same
+/// deviation the fetch creator documents.
+struct ApiExpanderAdapter(EnvExpander);
+
+#[async_trait]
+impl ApiExpander for ApiExpanderAdapter {
+    /// Go `js.Expander.Expand`.
+    async fn expand(
+        &self,
+        ctx: &Context,
+        text: &str,
+        values: &std::collections::HashMap<String, String>,
+    ) -> String {
+        self.0.expand(ctx, text, values).await
+    }
+
+    /// Go `js.Expander.ExpandMap` binds env (and tools) to a VM and expands
+    /// every value; [`Expander`] has no map form, so the adapter expands
+    /// value-by-value with no bound names — the same resolution result for
+    /// `${env.NAME}` references.
+    async fn expand_map(
+        &self,
+        ctx: &Context,
+        values: &std::collections::HashMap<String, String>,
+    ) -> std::collections::HashMap<String, String> {
+        let mut out = std::collections::HashMap::with_capacity(values.len());
+        for (k, v) in values {
+            out.insert(
+                k.clone(),
+                self.0
+                    .expand(ctx, v, &std::collections::HashMap::new())
+                    .await,
+            );
+        }
+        out
+    }
+}
+
+/// Go `api.Creator` (toolsets.go:49): the declaration's `api_config` plus
+/// the runtime config's env provider build the set.
+pub fn api_creator() -> ToolsetCreator {
+    Arc::new(|_ctx, toolset, _parent_dir, run_config, _agent_name| {
+        // The boxed future is 'static, so it owns clones of the borrowed
+        // inputs instead of referencing them.
+        let toolset = toolset.clone();
+        let env = run_config.env_provider();
+        Box::pin(async move {
+            let expander = Arc::new(ApiExpanderAdapter(EnvExpander::new(env)));
+            ApiToolSet::create_tool_set(&toolset, expander)
+                .map(|ts| ts as Arc<dyn ToolSet>)
+                .map_err(|e| Error::Other(anyhow::anyhow!(e)))
+        })
+    })
+}
+
 /// Go `tasks.Creator` (builtin/tasks/creator.go:16): resolves the store
 /// path from the YAML declaration (default `tasks.json`) through
 /// `toolsetpath::resolve` and creates the storage directory, mirroring
@@ -256,6 +316,7 @@ pub fn tasks_creator() -> ToolsetCreator {
 /// module docs for the staged subset.
 pub fn default_toolset_creators() -> HashMap<String, ToolsetCreator> {
     HashMap::from([
+        ("api".to_string(), api_creator()),
         ("calculator".to_string(), calculator_creator()),
         ("environment".to_string(), environment_creator()),
         // Go `teamloader.Creator(fetch.CreateToolSet)`.
@@ -575,6 +636,115 @@ mod tests {
         assert!(
             format!("{err}").contains("requires at least one model"),
             "{err}"
+        );
+    }
+
+    /// Port of Go `client/creator_test.go` `TestCreatorWithoutJavaScript`:
+    /// the registered `api` creator resolves endpoint and header templates
+    /// at request time through the real `EnvExpander`, so a token refreshed
+    /// after creation is honoured. (Go drives `client.Creator(teamloader.
+    /// NewEnvExpander)` directly; the port goes through the default
+    /// registry, which is the same wiring `api.Creator` provides.)
+    #[tokio::test]
+    async fn api_creator_resolves_env_at_request_time() {
+        use ruagent_core::tools::{FunctionCall, NoopRuntime, ToolCall};
+        use ruagent_platform::environment::{DynProvider, Provider};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        /// Mutable env stand-in for Go's `envValues` map.
+        struct MutableEnv(std::sync::Mutex<std::collections::HashMap<String, String>>);
+
+        #[async_trait]
+        impl Provider for MutableEnv {
+            async fn get(&self, _ctx: &Context, name: &str) -> Option<String> {
+                self.0.lock().unwrap().get(name).cloned()
+            }
+        }
+
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"ok":true}"#))
+            .mount(&srv)
+            .await;
+
+        let env = Arc::new(MutableEnv(std::sync::Mutex::new(
+            [("TOKEN".to_string(), "initial".to_string())]
+                .into_iter()
+                .collect(),
+        )));
+        let mut rc = run_config(".");
+        let provider: DynProvider = env.clone();
+        rc.env_provider_for_tests = Some(provider);
+
+        let registry = new_default_toolset_registry();
+        assert!(registry.has("api"));
+        let ts = registry
+            .create_tool(
+                &Context::background(),
+                &Toolset {
+                    r#type: "api".into(),
+                    allow_private_ips: Some(true),
+                    timeout: 1,
+                    api_config: ruagent_config::latest::APIToolConfig {
+                        name: "lookup".into(),
+                        method: "GET".into(),
+                        endpoint: format!("{}/lookup?q=${{query}}", srv.uri()),
+                        headers: [("Authorization".into(), "Bearer ${env.TOKEN}".into())]
+                            .into_iter()
+                            .collect(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ".",
+                &rc,
+                "test-agent",
+            )
+            .await
+            .expect("api toolset creates with the default registry");
+
+        // Refresh the TOKEN after tool creation.
+        env.0
+            .lock()
+            .unwrap()
+            .insert("TOKEN".into(), "refreshed".into());
+
+        let definitions = ts.tools(&Context::background()).await.unwrap();
+        assert_eq!(definitions.len(), 1);
+        let result = definitions[0]
+            .handler
+            .as_ref()
+            .expect("handler")
+            .call(
+                &Context::background(),
+                &ToolCall {
+                    id: "1".into(),
+                    function: FunctionCall {
+                        name: "lookup".into(),
+                        arguments: r#"{"query":"hello"}"#.into(),
+                    },
+                    ..Default::default()
+                },
+                &NoopRuntime,
+            )
+            .await
+            .expect("call");
+        assert!(!result.is_error, "{}", result.output);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&result.output).unwrap(),
+            serde_json::json!({"ok":true})
+        );
+
+        let reqs = srv.received_requests().await.expect("recording enabled");
+        let req = reqs.last().expect("recorded");
+        assert_eq!(req.url.path(), "/lookup");
+        assert_eq!(req.url.query(), Some("q=hello"));
+        assert_eq!(
+            req.headers
+                .get("Authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer refreshed")
         );
     }
 
