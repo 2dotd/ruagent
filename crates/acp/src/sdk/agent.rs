@@ -57,8 +57,7 @@ pub trait Agent: Send + Sync {
         params: LogoutRequest,
     ) -> Result<LogoutResponse, RequestError>;
     /// Go `Agent.Cancel` — `session/cancel` (notification).
-    async fn cancel(&self, ctx: Context, params: CancelNotification)
-    -> Result<(), RequestError>;
+    async fn cancel(&self, ctx: Context, params: CancelNotification) -> Result<(), RequestError>;
     /// Go `Agent.CloseSession` — `session/close`.
     async fn close_session(
         &self,
@@ -127,7 +126,9 @@ pub trait Agent: Send + Sync {
         params: UnstableDidChangeDocumentNotification,
     ) -> Result<(), RequestError> {
         let _ = (ctx, params);
-        Err(RequestError::method_not_found(AGENT_METHOD_DOCUMENT_DID_CHANGE))
+        Err(RequestError::method_not_found(
+            AGENT_METHOD_DOCUMENT_DID_CHANGE,
+        ))
     }
     /// Go `AgentExperimental.UnstableDidCloseDocument` —
     /// `document/didClose` (notification).
@@ -137,7 +138,9 @@ pub trait Agent: Send + Sync {
         params: UnstableDidCloseDocumentNotification,
     ) -> Result<(), RequestError> {
         let _ = (ctx, params);
-        Err(RequestError::method_not_found(AGENT_METHOD_DOCUMENT_DID_CLOSE))
+        Err(RequestError::method_not_found(
+            AGENT_METHOD_DOCUMENT_DID_CLOSE,
+        ))
     }
     /// Go `AgentExperimental.UnstableDidFocusDocument` —
     /// `document/didFocus` (notification).
@@ -147,7 +150,9 @@ pub trait Agent: Send + Sync {
         params: UnstableDidFocusDocumentNotification,
     ) -> Result<(), RequestError> {
         let _ = (ctx, params);
-        Err(RequestError::method_not_found(AGENT_METHOD_DOCUMENT_DID_FOCUS))
+        Err(RequestError::method_not_found(
+            AGENT_METHOD_DOCUMENT_DID_FOCUS,
+        ))
     }
     /// Go `AgentExperimental.UnstableDidOpenDocument` —
     /// `document/didOpen` (notification).
@@ -157,7 +162,9 @@ pub trait Agent: Send + Sync {
         params: UnstableDidOpenDocumentNotification,
     ) -> Result<(), RequestError> {
         let _ = (ctx, params);
-        Err(RequestError::method_not_found(AGENT_METHOD_DOCUMENT_DID_OPEN))
+        Err(RequestError::method_not_found(
+            AGENT_METHOD_DOCUMENT_DID_OPEN,
+        ))
     }
     /// Go `AgentExperimental.UnstableDidSaveDocument` —
     /// `document/didSave` (notification).
@@ -167,7 +174,9 @@ pub trait Agent: Send + Sync {
         params: UnstableDidSaveDocumentNotification,
     ) -> Result<(), RequestError> {
         let _ = (ctx, params);
-        Err(RequestError::method_not_found(AGENT_METHOD_DOCUMENT_DID_SAVE))
+        Err(RequestError::method_not_found(
+            AGENT_METHOD_DOCUMENT_DID_SAVE,
+        ))
     }
     /// Go `AgentExperimental.UnstableAcceptNes` — `nes/accept` (notification).
     async fn unstable_accept_nes(
@@ -221,7 +230,9 @@ pub trait Agent: Send + Sync {
         params: UnstableDisableProviderRequest,
     ) -> Result<UnstableDisableProviderResponse, RequestError> {
         let _ = (ctx, params);
-        Err(RequestError::method_not_found(AGENT_METHOD_PROVIDERS_DISABLE))
+        Err(RequestError::method_not_found(
+            AGENT_METHOD_PROVIDERS_DISABLE,
+        ))
     }
     /// Go `AgentExperimental.UnstableListProviders` — `providers/list`.
     async fn unstable_list_providers(

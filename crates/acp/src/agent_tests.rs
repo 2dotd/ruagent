@@ -11,7 +11,6 @@ use std::sync::Arc;
 use ruagent_core::chat::MessageRole;
 use ruagent_core::Context;
 use ruagent_runtime::agent::Agent as RuntimeAgent;
-use ruagent_runtime::runtime::Runtime;
 use ruagent_runtime::session::store::SqliteSessionStore;
 use ruagent_runtime::session::{Message, Session as RuntimeSession};
 use ruagent_runtime::team::Team;
@@ -340,4 +339,236 @@ fn resolve_session_path_falls_back_to_default_working_dir() {
 
 fn owned(s: &str) -> String {
     s.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Initialize / Authenticate ports (agent.go:338, authentication.go)
+// ---------------------------------------------------------------------------
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ruagent_configload::Error as ConfigError;
+use ruagent_platform::environment::RequiredEnvError;
+use ruagent_runtime::session::store::InMemorySessionStore;
+
+use crate::sdk::types_gen::{AuthenticateRequest, InitializeRequest, LogoutRequest};
+
+/// Go `session.NewInMemorySessionStore()`.
+fn mem_store() -> Arc<InMemorySessionStore> {
+    Arc::new(InMemorySessionStore::new())
+}
+
+/// A minimal fixture team for the load_team seam (Go's fixture teams:
+/// `team.New(team.WithAgents(root))` with a mock provider).
+fn fixture_team() -> Arc<Team> {
+    let prov = FakeProvider::with_stream("test/mock-model", StreamBuilder::new());
+    let root = RuntimeAgent::builder("root", "You are a test agent")
+        .with_model(prov)
+        .build();
+    Arc::new(Team::new(vec![root]))
+}
+
+/// Go `teamloader.LoadResult` wrapping the fixture team.
+fn fixture_load_result(team: Arc<Team>) -> LoadResult {
+    LoadResult {
+        team: Some(team),
+        models: Default::default(),
+        providers: Default::default(),
+        provider_registry: ruagent_model::provider::factory::Registry::new(Default::default()),
+        agent_default_models: Default::default(),
+        budget: None,
+        budgets: Default::default(),
+        agent_budgets: Default::default(),
+        encrypted_config: String::new(),
+    }
+}
+
+/// Go `initializedAuthAgent` (authentication_test.go:35-43): an initialized
+/// agent — the fixture team loads, so Initialize succeeds and the agent is
+/// ready for the auth-method checks.
+fn initialized_agent() -> Agent {
+    Agent::new(None, Default::default(), mem_store()).with_load_team(|_ctx, _working_dir| {
+        let team = fixture_team();
+        async move { Ok(fixture_load_result(team)) }
+    })
+}
+
+/// Go load_test.go:564 `TestInitializeAdvertisesLoadSession`: an agent whose
+/// team load succeeds advertises the `loadSession` capability.
+#[tokio::test]
+async fn initialize_advertises_load_session() {
+    let agent = initialized_agent();
+    let response = agent
+        .initialize(
+            Context::background(),
+            InitializeRequest {
+                protocol_version: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("Initialize succeeds");
+    assert!(response.agent_capabilities.load_session);
+}
+
+/// Go authentication_test.go:128
+/// `TestACPAuthenticationRejectsInvalidMethodsAndErrors`: an initialized
+/// agent rejects every unadvertised method id with -32602; Initialize
+/// tolerates only recoverable (auth-required) load failures; a
+/// never-initialized agent rejects Authenticate and Logout.
+#[tokio::test]
+async fn authentication_rejects_invalid_methods_and_errors() {
+    let agent = initialized_agent();
+    agent
+        .initialize(Context::background(), InitializeRequest::default())
+        .await
+        .expect("Initialize succeeds");
+    for id in ["", "unknown", "terminal", "env_var"] {
+        let err = agent
+            .authenticate(
+                Context::background(),
+                AuthenticateRequest {
+                    meta: None,
+                    method_id: id.to_string(),
+                },
+            )
+            .await
+            .expect_err("unadvertised method rejected");
+        assert_eq!(err.code, -32602, "method {id:?}");
+    }
+
+    // Go's candidate table (authentication_test.go:143-168): Initialize
+    // tolerates only recoverable (auth-required) load failures; the rest
+    // fail Initialize and leave the agent uninitialized.
+    type Candidate = (&'static str, fn() -> anyhow::Error, bool);
+    let cases: Vec<Candidate> = vec![
+        (
+            "model credentials",
+            || {
+                anyhow::Error::new(RequiredEnvError {
+                    missing: vec!["TOKEN".into()],
+                    missing_model_credentials: true,
+                })
+            },
+            true,
+        ),
+        (
+            "tool env",
+            || {
+                anyhow::Error::new(RequiredEnvError {
+                    missing: vec!["TOOL_PATH".into()],
+                    missing_model_credentials: false,
+                })
+            },
+            false,
+        ),
+        (
+            "gateway",
+            || anyhow::Error::new(ConfigError::GatewayAuthentication),
+            true,
+        ),
+        (
+            "bad config",
+            || anyhow::anyhow!("invalid configuration"),
+            false,
+        ),
+        (
+            "canceled",
+            || anyhow::Error::new(ruagent_core::Error::Cancelled),
+            false,
+        ),
+    ];
+    for (name, make_err, recoverable) in cases {
+        let candidate = Agent::new(None, Default::default(), mem_store()).with_load_team(
+            move |_ctx, _working_dir| {
+                let err = make_err();
+                async move { Err(err) }
+            },
+        );
+        let result = candidate
+            .initialize(
+                Context::background(),
+                InitializeRequest {
+                    protocol_version: 1,
+                    ..Default::default()
+                },
+            )
+            .await;
+        if recoverable {
+            result.expect("recoverable load failure keeps Initialize successful");
+            assert!(
+                *candidate.auth_blocked.lock().unwrap(),
+                "{name}: authBlocked set"
+            );
+        } else {
+            assert!(result.is_err(), "{name}: Initialize fails");
+            assert!(
+                !*candidate.initialized.lock().unwrap(),
+                "{name}: not initialized"
+            );
+        }
+    }
+
+    // Go: a never-initialized agent rejects Authenticate (and the staged
+    // Logout) before any method check.
+    let before = Agent::new(None, Default::default(), mem_store());
+    assert!(before
+        .authenticate(
+            Context::background(),
+            AuthenticateRequest {
+                meta: None,
+                method_id: HOST_CREDENTIALS_METHOD.to_string(),
+            },
+        )
+        .await
+        .is_err());
+    assert!(before
+        .logout(Context::background(), LogoutRequest { meta: None })
+        .await
+        .is_err());
+}
+
+/// The -32000 the Go wire test (authentication_test.go:359) observes for
+/// session/new while the agent is auth-blocked: Go's NewSession reaches
+/// `registerSessionIfAbsent`'s `authenticationErrorLocked` (agent.go:501)
+/// after the team loads. Direct-call port: the first load fails
+/// recoverably (Initialize → authBlocked), later loads succeed.
+#[tokio::test]
+async fn new_session_rejected_while_auth_blocked() {
+    let calls = AtomicUsize::new(0);
+    let team = fixture_team();
+    let agent = Agent::new(None, Default::default(), mem_store()).with_load_team(
+        move |_ctx, _working_dir| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let team = Arc::clone(&team);
+            async move {
+                if call == 0 {
+                    Err(anyhow::Error::new(RequiredEnvError {
+                        missing: vec!["TOKEN".into()],
+                        missing_model_credentials: true,
+                    }))
+                } else {
+                    Ok(fixture_load_result(team))
+                }
+            }
+        },
+    );
+    agent
+        .initialize(Context::background(), InitializeRequest::default())
+        .await
+        .expect("Initialize succeeds while blocked");
+    assert!(*agent.auth_blocked.lock().unwrap());
+
+    let working_dir = tempfile::tempdir().unwrap();
+    let err = agent
+        .new_session(
+            &Context::background(),
+            working_dir.path().to_str().unwrap().to_string(),
+        )
+        .await
+        .expect_err("session/new refused while auth-blocked");
+    assert!(
+        matches!(err, NewSessionError::AuthRequired(_)),
+        "err = {err}"
+    );
 }

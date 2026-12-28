@@ -1586,7 +1586,10 @@ pub struct LoadSessionRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_directories: Vec<String>,
     pub cwd: String,
-    pub mcp_servers: Vec<McpServer>,
+    /// Go's nil-vs-empty distinction: an absent `mcpServers` fails
+    /// validation; `"mcpServers": []` passes. A bare `Vec` conflates them.
+    #[serde(default)]
+    pub mcp_servers: Option<Vec<McpServer>>,
     pub session_id: SessionId,
 }
 
@@ -1598,7 +1601,7 @@ impl LoadSessionRequest {
         if go_str_empty(&self.cwd) {
             return Err("cwd is required".into());
         }
-        if self.mcp_servers.is_empty() {
+        if self.mcp_servers.is_none() {
             return Err("mcpServers is required".into());
         }
         Ok(())
@@ -2029,7 +2032,10 @@ pub struct NewSessionRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_directories: Vec<String>,
     pub cwd: String,
-    pub mcp_servers: Vec<McpServer>,
+    /// Go's nil-vs-empty distinction: an absent `mcpServers` fails
+    /// validation; `"mcpServers": []` passes. A bare `Vec` conflates them.
+    #[serde(default)]
+    pub mcp_servers: Option<Vec<McpServer>>,
 }
 
 impl NewSessionRequest {
@@ -2040,7 +2046,7 @@ impl NewSessionRequest {
         if go_str_empty(&self.cwd) {
             return Err("cwd is required".into());
         }
-        if self.mcp_servers.is_empty() {
+        if self.mcp_servers.is_none() {
             return Err("mcpServers is required".into());
         }
         Ok(())
@@ -2190,7 +2196,11 @@ pub struct PromptRequest {
     pub meta: Option<HashMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
-    pub prompt: Vec<ContentBlock>,
+    /// Go's `nil`-vs-empty distinction: an absent `prompt` fails validation,
+    /// `"prompt": []` passes it. `Option` preserves that (a bare `Vec` would
+    /// conflate the two).
+    #[serde(default)]
+    pub prompt: Option<Vec<ContentBlock>>,
     pub session_id: SessionId,
 }
 
@@ -2199,7 +2209,7 @@ impl PromptRequest {
     ///
     /// Dispatch maps a failure to `invalid_params`, matching the Go SDK.
     pub fn validate(&self) -> Result<(), String> {
-        if self.prompt.is_empty() {
+        if self.prompt.is_none() {
             return Err("prompt is required".into());
         }
         Ok(())

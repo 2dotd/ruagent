@@ -1147,6 +1147,8 @@ mod tests {
     use crate::cmd::root::{build_command, Changed, Io, RootFlags, Stdin};
     use crate::test_support::{lock, EnvGuard};
     use clap::FromArgMatches;
+    use std::io::Read;
+    use std::sync::Mutex;
 
     /// Fixed in-memory stdin buffer (Go `cmd.SetIn(strings.NewReader(...))`).
     impl Stdin for std::io::Cursor<Vec<u8>> {}
@@ -1387,17 +1389,86 @@ mod tests {
     }
 
     /// Extra (Rust-only, no Go counterpart at this layer): the full
+    /// Stdio stand-ins for the handshake test, mirroring a real client: it
+    /// keeps stdin open until the response lands. The watcher thread
+    /// releases [`HeldStdin`] once the initialize response line shows up in
+    /// the shared stdout buffer. Releasing only after `run` returns would
+    /// deadlock — `run` returns when the connection closes, and the
+    /// connection closes when stdin hits EOF. (With an immediate EOF the
+    /// connection's `done` fires and `run` stops the agent before the
+    /// spawned dispatch task ever runs; Go's SDK has the same race — its
+    /// tests hold the pipe open.)
+    struct HeldStdin {
+        data: std::io::Cursor<Vec<u8>>,
+        release: Arc<Mutex<bool>>,
+    }
+
+    impl HeldStdin {
+        fn new(data: Vec<u8>, release: Arc<Mutex<bool>>) -> Self {
+            Self {
+                data: std::io::Cursor::new(data),
+                release,
+            }
+        }
+    }
+
+    impl Read for HeldStdin {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = std::io::Read::read(&mut self.data, buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            while !*self.release.lock().unwrap() {
+                std::thread::yield_now();
+            }
+            Ok(0)
+        }
+    }
+
+    impl Stdin for HeldStdin {}
+
+    /// Polls the shared stdout buffer every 10 ms; releases on the response
+    /// line or after 30 s so a broken handshake fails the assertions
+    /// instead of hanging the suite.
+    fn spawn_release_watcher(
+        buf: Arc<Mutex<Vec<u8>>>,
+        release: Arc<Mutex<bool>>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let responded = {
+                    let b = buf.lock().unwrap();
+                    String::from_utf8_lossy(&b).lines().any(|l| {
+                        serde_json::from_str::<serde_json::Value>(l).is_ok_and(|v| {
+                            v["id"] == serde_json::json!(0)
+                                && (v.get("result").is_some() || v.get("error").is_some())
+                        })
+                    })
+                };
+                if responded || std::time::Instant::now() >= deadline {
+                    *release.lock().unwrap() = true;
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        })
+    }
+
     /// `serve acp` wiring over in-memory pipes — an `initialize` request on
-    /// stdin comes back as a JSON-RPC response on stdout, proving the Io
+    /// stdin comes back as a JSON-RPC result on stdout, proving the Io
     /// bridge, the SDK connection and the agent dispatch work together.
-    /// The Initialize RPC itself is staged (internal error); the canary
-    /// assertions below are replaced with protocolVersion/capabilities
-    /// result checks when that chunk lands.
     #[test]
     fn acp_initialize_handshake_over_pipes() {
         let _lock = lock();
         let home = tempfile::tempdir().unwrap();
         let _h = EnvGuard::set("HOME", home.path().to_str().unwrap());
+        let _up = EnvGuard::set("USERPROFILE", home.path().to_str().unwrap());
+        // The default agent's model chain needs provider credentials to
+        // resolve at load; dummy keys keep construction offline (the same
+        // pattern the teamloader load tests use).
+        let _o = EnvGuard::set("OPENAI_API_KEY", "dummy");
+        let _a = EnvGuard::set("ANTHROPIC_API_KEY", "dummy");
         let db_dir = tempfile::tempdir().unwrap();
         let session_db = db_dir.path().join("session.db");
 
@@ -1417,8 +1488,13 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1}}"#,
             "\n",
         );
-        let mut stdin = std::io::Cursor::new(request.to_string().into_bytes());
-        let mut out = Vec::new();
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let out_buf = Arc::clone(&buf);
+        let release = Arc::new(Mutex::new(false));
+        let release_after = Arc::clone(&release);
+        let watcher = spawn_release_watcher(Arc::clone(&buf), Arc::clone(&release));
+        let mut stdin = HeldStdin::new(request.to_string().into_bytes(), release);
+        let mut out = SharedOut(buf);
         let mut err = Vec::new();
         let mut io = Io {
             stdin: &mut stdin,
@@ -1431,24 +1507,27 @@ mod tests {
             changed: Changed(Some(&m)),
         };
         let result = ServeCmd { command }.run(&mut ctx);
+        let _ = watcher.join();
+        // Safety net: if run returned without a response (watcher timed
+        // out), unblock the stdin bridge so the scope join can finish.
+        *release_after.lock().unwrap() = true;
         assert!(result.is_ok(), "serve acp: {result:?}");
 
         // The scope join orders the drain before the return, so the single
-        // response line is already in `out`: check the JSON-RPC envelope.
-        let text = String::from_utf8(out).unwrap();
+        // response line is already in the shared buffer: check the JSON-RPC
+        // envelope.
+        let text = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
         let line = text.lines().next().expect("initialize response line");
         let resp: serde_json::Value = serde_json::from_str(line).expect("valid JSON-RPC");
         assert_eq!(resp["jsonrpc"], "2.0");
         assert_eq!(resp["id"], 0);
-        // Staged-Initialize canary: the dispatch reached the agent and it
-        // answered with the staged internal error.
-        assert_eq!(resp["error"]["code"], -32603);
+        let result = &resp["result"];
+        assert_eq!(result["protocolVersion"], 1, "initialize result: {resp}");
         assert!(
-            resp["error"]["data"]["error"]
-                .as_str()
-                .is_some_and(|e| e.contains("initialize is not ported")),
-            "staged initialize error: {resp}"
+            result["agentCapabilities"]["loadSession"].is_boolean(),
+            "agent capabilities: {resp}"
         );
+        assert!(result["authMethods"].is_array(), "auth methods: {resp}");
         assert!(session_db.exists());
     }
 

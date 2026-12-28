@@ -608,8 +608,7 @@ impl Agent for ExtEchoAgent {
             return Err(echo_error(method, "_vendor.test/echo"));
         }
         let raw = params.ok_or_else(|| RequestError::invalid_params(None))?;
-        let p: ExtEchoParams =
-            serde_json::from_str(raw.get()).map_err(RequestError::internal)?;
+        let p: ExtEchoParams = serde_json::from_str(raw.get()).map_err(RequestError::internal)?;
         serde_json::to_value(ExtEchoResult { msg: p.msg }).map_err(RequestError::internal)
     }
 }
@@ -795,12 +794,10 @@ impl Client for CountingClient {
         _: RequestPermissionRequest,
     ) -> Result<RequestPermissionResponse, RequestError> {
         Ok(RequestPermissionResponse {
-            outcome: RequestPermissionOutcome::Selected(
-                RequestPermissionOutcomeSelected {
-                    option_id: "allow".into(),
-                    ..Default::default()
-                },
-            ),
+            outcome: RequestPermissionOutcome::Selected(RequestPermissionOutcomeSelected {
+                option_id: "allow".into(),
+                ..Default::default()
+            }),
             ..Default::default()
         })
     }
@@ -923,8 +920,7 @@ impl Client for ExtClient {
             return Err(echo_error(method, "_vendor.test/echo"));
         }
         let raw = params.ok_or_else(|| RequestError::invalid_params(None))?;
-        let p: ExtEchoParams =
-            serde_json::from_str(raw.get()).map_err(RequestError::internal)?;
+        let p: ExtEchoParams = serde_json::from_str(raw.get()).map_err(RequestError::internal)?;
         serde_json::to_value(ExtEchoResult { msg: p.msg }).map_err(RequestError::internal)
     }
 }
@@ -1013,7 +1009,7 @@ async fn prompt_cancellation_sends_cancel_and_allows_new_session() {
             &Context::background(),
             NewSessionRequest {
                 cwd: "/".into(),
-                mcp_servers: vec![McpServer::default()],
+                mcp_servers: Some(vec![McpServer::default()]),
                 ..Default::default()
             },
         )
@@ -1032,7 +1028,7 @@ async fn prompt_cancellation_sends_cancel_and_allows_new_session() {
                 &turn_ctx_spawn,
                 PromptRequest {
                     session_id: prompt_session_id,
-                    prompt: vec![text_block("hello")],
+                    prompt: Some(vec![text_block("hello")]),
                     ..Default::default()
                 },
             )
@@ -1065,7 +1061,7 @@ async fn prompt_cancellation_sends_cancel_and_allows_new_session() {
             &Context::background(),
             NewSessionRequest {
                 cwd: "/".into(),
-                mcp_servers: vec![McpServer::default()],
+                mcp_servers: Some(vec![McpServer::default()]),
                 ..Default::default()
             },
         )
@@ -1117,7 +1113,7 @@ async fn prompt_waits_for_session_updates_complete() {
             &Context::background(),
             NewSessionRequest {
                 cwd: "/".into(),
-                mcp_servers: vec![McpServer::default()],
+                mcp_servers: Some(vec![McpServer::default()]),
                 ..Default::default()
             },
         )
@@ -1129,7 +1125,7 @@ async fn prompt_waits_for_session_updates_complete() {
             &Context::background(),
             PromptRequest {
                 session_id: sess.session_id,
-                prompt: vec![text_block("test")],
+                prompt: Some(vec![text_block("test")]),
                 ..Default::default()
             },
         )
@@ -1175,11 +1171,7 @@ async fn agent_dispatch_allows_partial_unstable_method_implementation() {
     let raw = serde_json::value::RawValue::from_string(params).unwrap();
 
     let result = dispatcher
-        .handle(
-            Context::background(),
-            AGENT_METHOD_SESSION_FORK,
-            Some(raw),
-        )
+        .handle(Context::background(), AGENT_METHOD_SESSION_FORK, Some(raw))
         .await
         .expect("unexpected request error");
     assert!(
@@ -1236,7 +1228,10 @@ async fn extension_methods_unknown_request_returns_method_not_found() {
 #[tokio::test]
 async fn extension_methods_unknown_notification_handler_is_invoked() {
     let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<()>(1);
-    let (client, _agent) = wired_pair(Arc::new(ExtNotifyAgent { done: done_tx }), Arc::new(NoopClient));
+    let (client, _agent) = wired_pair(
+        Arc::new(ExtNotifyAgent { done: done_tx }),
+        Arc::new(NoopClient),
+    );
 
     client
         .notify_extension(
@@ -1330,7 +1325,11 @@ async fn request_round_trip<T: serde::de::DeserializeOwned + Send + 'static>(
 ) -> T {
     let handle = tokio::spawn(fut);
     let req = peer.next().await;
-    assert_eq!(req["method"], json!(method), "unexpected method on the wire");
+    assert_eq!(
+        req["method"],
+        json!(method),
+        "unexpected method on the wire"
+    );
     let id = req["id"].clone();
     peer.send(
         &serde_json::to_string(&json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap(),
@@ -1351,7 +1350,11 @@ async fn notification_round_trip(
 ) {
     let handle = tokio::spawn(fut);
     let req = peer.next().await;
-    assert_eq!(req["method"], json!(method), "unexpected method on the wire");
+    assert_eq!(
+        req["method"],
+        json!(method),
+        "unexpected method on the wire"
+    );
     assert!(req.get("id").is_none(), "notification must not carry an id");
     tokio::time::timeout(WAIT, handle)
         .await
@@ -1370,17 +1373,13 @@ async fn typed_agent_calls_emit_expected_methods() {
 
     // --- elicitation/complete notification ---
     let a = agent.clone();
-    notification_round_trip(
-        &mut peer,
-        CLIENT_METHOD_ELICITATION_COMPLETE,
-        async move {
-            a.unstable_complete_elicitation(
-                &Context::background(),
-                UnstableCompleteElicitationNotification::default(),
-            )
-            .await
-        },
-    )
+    notification_round_trip(&mut peer, CLIENT_METHOD_ELICITATION_COMPLETE, async move {
+        a.unstable_complete_elicitation(
+            &Context::background(),
+            UnstableCompleteElicitationNotification::default(),
+        )
+        .await
+    })
     .await;
 
     // --- elicitation/create request (union response) ---
@@ -1426,7 +1425,10 @@ async fn typed_agent_calls_emit_expected_methods() {
         &mut peer,
         CLIENT_METHOD_FS_WRITE_TEXT_FILE,
         jv(&WriteTextFileResponse::default()),
-        async move { a.write_text_file(&Context::background(), WriteTextFileRequest::default()).await },
+        async move {
+            a.write_text_file(&Context::background(), WriteTextFileRequest::default())
+                .await
+        },
     )
     .await;
 
@@ -1436,7 +1438,10 @@ async fn typed_agent_calls_emit_expected_methods() {
         &mut peer,
         CLIENT_METHOD_MCP_CONNECT,
         jv(&UnstableConnectMcpResponse::default()),
-        async move { a.unstable_connect_mcp(&Context::background(), UnstableConnectMcpRequest::default()).await },
+        async move {
+            a.unstable_connect_mcp(&Context::background(), UnstableConnectMcpRequest::default())
+                .await
+        },
     )
     .await;
     let a = agent.clone();
@@ -1444,7 +1449,13 @@ async fn typed_agent_calls_emit_expected_methods() {
         &mut peer,
         CLIENT_METHOD_MCP_DISCONNECT,
         jv(&UnstableDisconnectMcpResponse::default()),
-        async move { a.unstable_disconnect_mcp(&Context::background(), UnstableDisconnectMcpRequest::default()).await },
+        async move {
+            a.unstable_disconnect_mcp(
+                &Context::background(),
+                UnstableDisconnectMcpRequest::default(),
+            )
+            .await
+        },
     )
     .await;
 
@@ -1463,21 +1474,17 @@ async fn typed_agent_calls_emit_expected_methods() {
 
     // --- session/update notification ---
     let a = agent.clone();
-    notification_round_trip(
-        &mut peer,
-        CLIENT_METHOD_SESSION_UPDATE,
-        async move {
-            a.session_update(
-                &Context::background(),
-                SessionNotification {
-                    session_id: "s-1".into(),
-                    update: update_agent_message_text("hi"),
-                    ..Default::default()
-                },
-            )
-            .await
-        },
-    )
+    notification_round_trip(&mut peer, CLIENT_METHOD_SESSION_UPDATE, async move {
+        a.session_update(
+            &Context::background(),
+            SessionNotification {
+                session_id: "s-1".into(),
+                update: update_agent_message_text("hi"),
+                ..Default::default()
+            },
+        )
+        .await
+    })
     .await;
 
     // --- terminal ---
@@ -1486,7 +1493,10 @@ async fn typed_agent_calls_emit_expected_methods() {
         &mut peer,
         CLIENT_METHOD_TERMINAL_CREATE,
         jv(&CreateTerminalResponse::default()),
-        async move { a.create_terminal(&Context::background(), CreateTerminalRequest::default()).await },
+        async move {
+            a.create_terminal(&Context::background(), CreateTerminalRequest::default())
+                .await
+        },
     )
     .await;
     let a = agent.clone();
@@ -1494,7 +1504,10 @@ async fn typed_agent_calls_emit_expected_methods() {
         &mut peer,
         CLIENT_METHOD_TERMINAL_KILL,
         jv(&KillTerminalResponse::default()),
-        async move { a.kill_terminal(&Context::background(), KillTerminalRequest::default()).await },
+        async move {
+            a.kill_terminal(&Context::background(), KillTerminalRequest::default())
+                .await
+        },
     )
     .await;
     let a = agent.clone();
@@ -1502,7 +1515,10 @@ async fn typed_agent_calls_emit_expected_methods() {
         &mut peer,
         CLIENT_METHOD_TERMINAL_OUTPUT,
         jv(&TerminalOutputResponse::default()),
-        async move { a.terminal_output(&Context::background(), TerminalOutputRequest::default()).await },
+        async move {
+            a.terminal_output(&Context::background(), TerminalOutputRequest::default())
+                .await
+        },
     )
     .await;
     let a = agent.clone();
@@ -1510,7 +1526,10 @@ async fn typed_agent_calls_emit_expected_methods() {
         &mut peer,
         CLIENT_METHOD_TERMINAL_RELEASE,
         jv(&ReleaseTerminalResponse::default()),
-        async move { a.release_terminal(&Context::background(), ReleaseTerminalRequest::default()).await },
+        async move {
+            a.release_terminal(&Context::background(), ReleaseTerminalRequest::default())
+                .await
+        },
     )
     .await;
     let a = agent.clone();
@@ -1518,7 +1537,13 @@ async fn typed_agent_calls_emit_expected_methods() {
         &mut peer,
         CLIENT_METHOD_TERMINAL_WAIT_FOR_EXIT,
         jv(&WaitForTerminalExitResponse::default()),
-        async move { a.wait_for_terminal_exit(&Context::background(), WaitForTerminalExitRequest::default()).await },
+        async move {
+            a.wait_for_terminal_exit(
+                &Context::background(),
+                WaitForTerminalExitRequest::default(),
+            )
+            .await
+        },
     )
     .await;
 }

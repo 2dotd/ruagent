@@ -454,13 +454,13 @@ fn json_golden_method_payloads() {
             meta: None,
             additional_directories: vec![],
             cwd: "/home/user/project".into(),
-            mcp_servers: vec![McpServer::Stdio(McpServerStdio {
+            mcp_servers: Some(vec![McpServer::Stdio(McpServerStdio {
                 meta: None,
                 args: vec!["--stdio".into()],
                 command: "/path/to/mcp-server".into(),
                 env: vec![],
                 name: "filesystem".into(),
-            })],
+            })]),
         }],
     );
     run_golden(
@@ -477,14 +477,14 @@ fn json_golden_method_payloads() {
         vec![PromptRequest {
             meta: None,
             message_id: None,
-            prompt: vec![
+            prompt: Some(vec![
                 text_block("Can you analyze this code for potential issues?"),
                 resource_block(text_resource(
                     "file:///home/user/project/main.py",
                     "text/x-python",
                     "def process_data(items):\n    for item in items:\n        print(item)",
                 )),
-            ],
+            ]),
             session_id: "sess_abc123def456".into(),
         }],
     );

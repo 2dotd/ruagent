@@ -23,9 +23,10 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | SDK `testdata/json_golden/` (33 files) + `json_parity_test.go` | `sdk::types_tests` + `testdata/json_golden/` | done (5 tests) |
 | acp-go-sdk `extensions.go` | `sdk::extensions` | done (13 tests) |
 | acp-go-sdk `agent_gen.go` (agent-side dispatch), `client_gen.go` (client side) | `sdk::agent`, `sdk::client` | done (9 + 2 tests) |
-| `agent.go` (session path resolution: `resolveSessionPath`, `defaultWorkingDir`, `workspaceSnapshot`, `pathRoots`, `dedupePaths`, `resolveWorkingDir`; Agent layer: `Agent` struct, `NewAgent`, `NewSession` RPC, session-lifecycle skeleton, `loadTeam` seam) | `agent` | done (9 tests: 2 Go tests 1:1 + 7 edge) — remaining RPC handlers (`Initialize`/`LoadSession`/`Prompt`/`Steer`/`CloseSession`), full `lifecycle.go` operation tracking, `Stop` draining pending (real `teamloader` wiring landed in chunk 4's `run.rs`) |
+| `agent.go` (session path resolution: `resolveSessionPath`, `defaultWorkingDir`, `workspaceSnapshot`, `pathRoots`, `dedupePaths`, `resolveWorkingDir`; Agent layer: `Agent` struct, `NewAgent`, `NewSession` RPC, session-lifecycle skeleton, `loadTeam` seam; `Initialize`/`Authenticate`/`Logout` RPCs + `session/cancel` cancel plumbing) | `agent` | done (12 tests: Go tests 1:1 + edge) — remaining: `LoadSession`/`Steer`/`CloseSession` RPC handlers, full `lifecycle.go` operation tracking, `Stop` draining pending (real `teamloader` wiring landed in chunk 4's `run.rs`) |
 | `run.go`, `registry.go` (`Run` entry: source resolve + SQLite store + agent/connection + shutdown joins; `createToolsetRegistry`: ACP toolset registry wrap) | `run`, `registry` | done (5 tests: 1 Go test 1:1 + 4 edge) — elicitation transport wrapper (`NewConnection`), terminal/filesystem toolset branches staged. CLI wiring landed (chunk 5): `crates/cli` `serve acp` → `AcpCmd::serve` bridges the process streams through duplex pipes and calls `ruagent_acp::run` (see `docs/port/cli.md` § serve acp wiring) |
-| `authentication.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `replay.go`, `terminal*.go`, `tracing.go` | one module per file, same names | todo |
+| `authentication.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `replay.go`, `terminal*.go`, `tracing.go` | one module per file, same names | partial — `authentication.go`'s `Authenticate`/`Logout` RPCs ported (minimal synchronous Logout; the full lifecycle-aware Logout pending); rest todo |
+| `runagent.go`, `prompt.go`, `turn.go`, `usage`/`outcome`/`toolcall` wiring of the `Prompt` RPC (`runAgent`/`runAgentEvent` turn machinery, `session/update` emission, tool-call wire layer) | `prompt` | done (9 tests in `prompt_tests.rs`) — `availableCommands` emission, steering, elicitation, MCP process lifecycle pending |
 | `toolcall.go` (pure wire content builders: start/complete/update payloads, title+detail, tool kind, locations, argument parsing, todo plan-update trio) | `toolcall` | done (19 tests) — `*fileChange` diff branch of `buildToolCallComplete` pending with filesystem.go |
 | `steering.go` (pure wire types, `parseSteerRequest`, `turnSteering` state machine only) | `steering` | done (21 tests) — `Agent.Steer` RPC, `runSteeredTurn`, session lock/ctx wiring pending |
 | `tool_lifecycle.go` (pure state/helpers of the `toolCallTracker`) | `tool_lifecycle` | done (15 state tests) — wire builders landed in `toolcall`; a test-only wire harness (`tool_lifecycle_wire_tests.rs`) ports 9 wire-side lifecycle Go tests 1:1 (incl. the `ToolCallConfirmation` permission flow); `TestToolLifecycleRuntimeRejectAndPolicyDeny` ignored pending the `Agent.Prompt`/`runtime.New`/session-permission layers; `Prompt`/`promptOutcome` stop reasons pending |
@@ -59,7 +60,19 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 
 - **Required slices**: Go marshals a nil required slice as `null`; Rust serializes
   `[]` (serde has no nil-slice distinction). Wire-compatible with all golden
-  fixtures (they never contain `null` for required arrays).
+  fixtures (they never contain `null` for required arrays). Exception: the
+  three request fields whose presence Go's `Validate` distinguishes
+  (`PromptRequest.Prompt`, `NewSessionRequest.McpServers`,
+  `LoadSessionRequest.McpServers` — `== nil` checks at types_gen.go:2496/
+  3259/3868) are `Option<Vec<T>>` + `#[serde(default)]` so absent (`None` →
+  `null`) and empty (`Some([])` → `[]`) stay distinct on the wire and in
+  validation, matching Go; the rest keep the plain-`Vec` deviation.
+- **`Agent.conn` is a `Weak` back-reference** (like the toolset registry's
+  `Weak<Agent>`): the connection's dispatcher graph owns the agent, so a
+  strong `Arc` there would be an unbreakable cycle (agent ↔ connection)
+  that outlives `run` and pins the transport writer — Go's GC hides the
+  equivalent cycle. Readers (`sendUpdate`, permission round-trips,
+  `read_text_file`) upgrade; a dead connection errors like Go's nil.
 - **Go zero-value unions**: in Go, a zero-value union marshals as a serde error
   (no discriminator); Rust enums make that state unrepresentable, so the
   deviation is unobservable. Union `Serialize` force-inserts the discriminator
@@ -228,7 +241,7 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | audio_test.go | TestAudioReplayBoundsAndExclusions | | pending |
 | audio_test.go | TestPromptAudioWireToProvider | | pending |
 | authentication_test.go | TestACPAuthenticationCredentialRefreshAndLogout | | pending |
-| authentication_test.go | TestACPAuthenticationRejectsInvalidMethodsAndErrors | | pending |
+| authentication_test.go | TestACPAuthenticationRejectsInvalidMethodsAndErrors | `agent::agent_tests::authentication_rejects_invalid_methods_and_errors` | ported |
 | authentication_test.go | TestACPAuthenticationLaterCredentialFailure | | pending |
 | authentication_test.go | TestACPAuthenticationCancellationWinsCredentialFailure | | pending |
 | authentication_test.go | TestACPLogoutCanceledWaiterJoinsWithStop | | pending |
@@ -236,7 +249,7 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | authentication_test.go | TestACPLogoutCleanupErrorStickyAndIsolated | | pending |
 | authentication_test.go | TestACPAuthenticationFailedReloadStaysBlocked | | pending |
 | authentication_test.go | TestACPAuthenticationRefreshWaitsForLiveSessions | | pending |
-| authentication_test.go | TestACPAuthenticationWire | | pending |
+| authentication_test.go | TestACPAuthenticationWire | `prompt::prompt_tests::acp_authentication_wire` | ported |
 | authentication_test.go | TestACPLogoutRetiresMCPAndDrainsForeground | | pending |
 | authentication_test.go | TestACPLogoutJoinsAdmittedDeletion | | pending |
 | authentication_test.go | TestACPAuthenticationStopAndDeadline | | pending |
@@ -413,7 +426,7 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | load_test.go | TestLoadRegistrationLoserReplaysWinner | | pending |
 | load_test.go | TestLoadCanceledColdConstructionCleansCandidate | | pending |
 | load_test.go | TestLoadReplacesClientMCPWithoutInvokingTools | | pending |
-| load_test.go | TestInitializeAdvertisesLoadSession | | pending |
+| load_test.go | TestInitializeAdvertisesLoadSession | `agent::agent_tests::initialize_advertises_load_session` | ported |
 | load_test.go | TestLoadAbandonedCallDoesNotConsumeReusedIDResult | | pending |
 | load_test.go | TestLoadOversizedOptionalMetadataDoesNotPreventReplay | | pending |
 | load_test.go | TestLoadSQLiteActiveIncludesPersistedPartialAndError | | pending |
@@ -475,13 +488,13 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | resume_test.go | TestResumeRejectsUnavailableSavedWorkspace | | pending |
 | runagent_drain_test.go | TestPrompt_DrainsBeforeReleasingTurn | | pending |
 | runagent_test.go | TestPrompt_EscapingGeneratedMediaCompletesWithoutElicitation | | pending |
-| runagent_test.go | TestPromptReplacementCancelsQueuedTurnWithoutSideEffects | | pending |
-| runagent_test.go | TestPromptRejectsCanceledContextBeforeAdmission | | pending |
+| runagent_test.go | TestPromptReplacementCancelsQueuedTurnWithoutSideEffects | `prompt::prompt_tests::prompt_replacement_cancels_queued_turn_without_side_effects` | ported |
+| runagent_test.go | TestPromptRejectsCanceledContextBeforeAdmission | `prompt::prompt_tests::prompt_rejects_canceled_context_before_admission` | ported |
 | runagent_test.go | TestCloseSessionCancelsActiveAndQueuedPrompts | | pending |
 | runagent_test.go | TestRunAgent_EmitsAvailableCommandsFirst | | pending |
-| runagent_test.go | TestRunAgent_StreamsAssistantAndDiagnosticEvents | | pending |
-| runagent_test.go | TestRunAgent_SessionTitleUpdate | | pending |
-| runagent_test.go | TestRunAgent_TokenUsageUpdates | | pending |
+| runagent_test.go | TestRunAgent_StreamsAssistantAndDiagnosticEvents | `prompt::prompt_tests::run_agent_streams_assistant_and_diagnostic_events` | ported (one fewer update: `availableCommands` emission staged) |
+| runagent_test.go | TestRunAgent_SessionTitleUpdate | `prompt::prompt_tests::run_agent_session_title_update` | ported (one fewer update: `availableCommands` emission staged) |
+| runagent_test.go | TestRunAgent_TokenUsageUpdates | `prompt::prompt_tests::run_agent_token_usage_with_cost` + `run_agent_token_usage_without_cost` + `run_agent_nil_usage_emits_nothing` | ported (3 subtests 1:1; usage update lands at updates[0] — `availableCommands` staged) |
 | runagent_test.go | TestRunAgent_ToolCallLifecycle | | pending |
 | runagent_test.go | TestRunAgent_ToolCallResponseWithoutStartCreatesTerminalCall | | pending |
 | runagent_test.go | TestRunAgent_ToolCallConfirmationRequestFields | | pending |
@@ -1067,16 +1080,17 @@ integer precision where Go's `float64` would round beyond 2^53. Tests are
 additive coverage derived from the Go source (the 10 `toolcall_test.go`
 ledger rows stay pending until a 1:1 pass); no new dependencies.
 
-### `src/agent.rs` — `pkg/acp/agent.go` (session path resolution + Agent layer) — 9 tests (`agent_tests.rs`)
+### `src/agent.rs` — `pkg/acp/agent.go` (session path resolution + Agent layer + Initialize/Authenticate/Logout RPCs) — 12 tests (`agent_tests.rs`)
 
 Chunk 2 ported the session path-resolution slice (agent.go:1128-1218) as
 free functions over the session-map state; chunk 3 adds the Agent layer:
 the `Agent` struct (agent.go:30-64), `NewAgent` (310-328), the `NewSession`
-RPC (520-600) and the session-lifecycle skeleton. Still pending:
-`Initialize`/`LoadSession`/`Prompt`/`Steer`/`CloseSession` RPC handlers,
-the full `lifecycle.go` operation tracking, `Stop` draining, elicitation/
-auth/terminal state, and `refreshCommands` (the `loadTeam` closure's real
-`teamloader.LoadWithConfig` wiring landed in chunk 4's `run.rs`).
+RPC (520-600) and the session-lifecycle skeleton; chunk 6 adds the
+`Initialize` (agent.go:338-419), `Authenticate` and (minimal synchronous)
+`Logout` RPC handlers. Still pending: `LoadSession`/`Steer`/`CloseSession`
+RPC handlers, the full `lifecycle.go` operation tracking, `Stop` draining,
+elicitation/terminal state, and `refreshCommands` (the `loadTeam` closure's
+real `teamloader.LoadWithConfig` wiring landed in chunk 4's `run.rs`).
 
 | Go (agent.go / agent_test.go) | Rust |
 | --- | --- |
@@ -1094,6 +1108,12 @@ auth/terminal state, and `refreshCommands` (the `loadTeam` closure's real
 | `(*Agent).Stop` (lifecycle.go:211) | `Agent::stop` — sets the stopped flag; pending-operation draining lands with the lifecycle chunk |
 | `TestResolveSessionPathUsesSessionRoots` (agent_test.go:115) | `resolve_session_path_uses_session_roots` — 1:1 (relative → working dir, absolute-in-additional → additional dir, outside dir → "escapes the working directory") |
 | `TestACPSessionPersistence` (agent_test.go:152) | `acp_session_persistence` — 1:1: temp SQLite store, mock provider streaming one assistant delta + finish/usage, minimal team with root agent, `NewAgent(nil, &RuntimeConfig{}, sessStore)`, `NewSession{Cwd}`, user message, drain `RunStream`, assert summaries/loaded session title ("ACP Session"), working dir, and user+assistant messages persisted |
+| `Initialize` (agent.go:338-419) | `Agent::initialize`/`initialize_inner` — stopped/already-initializing guards under the flag mutexes, `load_team` with the Go auth-required tolerance (`is_authentication_required` walks the anyhow chain for `ConfigError`/`RequiredEnvError`), capability snapshot (`client_fs`/`client_terminal`/elicitation), `initialized`+`authBlocked`+team updates; the load future is !Send so `run.rs` bridges it on a worker thread (see the run.rs section) |
+| `Authenticate` (authentication.go:63-125) | `Agent::authenticate`/`authenticate_inner` — guard order 1:1 (cancelled → stopped/!initialized → non-host-credentials method → already-authenticating → no-op when not blocked without refresh → sessions-alive rejection), then `auth_blocked` + reload |
+| `Logout` (delete.go/authentication.go) | minimal synchronous port — `logging_out` check-and-set flag guards ctx-cancelled + stopped/!initialized; `auth_blocked=true`, team → None, `stop_tool_sets` under `without_cancel` + 30s timeout (error/timeout → `internal_error("connection cleanup failed")`), `auth_run_config=None`; `Authenticate` resets the flag. The full lifecycle-aware Logout (waiter joins, MCP retirement, foreground drain) lands with the lifecycle chunk |
+| `TestInitializeAdvertisesLoadSession` (load_test.go:564) | `initialize_advertises_load_session` — 1:1 |
+| `TestACPAuthenticationRejectsInvalidMethodsAndErrors` (authentication_test.go:128) | `authentication_rejects_invalid_methods_and_errors` — 1:1: unadvertised methods → -32602 on an initialized agent; Initialize tolerates only auth-required load failures; never-initialized rejects Authenticate/Logout |
+| (additive) | `new_session_rejected_while_auth_blocked` — the -32000 the Go wire test (authentication_test.go:359) observes for session/new while auth-blocked, as a direct-call port |
 
 Deviations: Go's `a.sessions` map sits behind `a.mu` — the chunk-2 seam
 functions still take the map by reference (the `Agent` now owns it under a
@@ -1140,16 +1160,60 @@ oneshot receiver — a `+ Sync` bound at teamloader would remove the bridge.
 The registry holds `Weak<Agent>` instead of Go's `*Agent` (cycle avoidance);
 `CreateTool` upgrades it where Go would nil-check. The test feeds stdin via
 a duplex stream (this workspace's tokio-util `SyncIoBridge` bridges
-async→sync, the opposite direction). The SDK trait impl answers the pending
-RPC handlers with `internal_error` naming the method (staged); `NewSession`
-delegates to `Agent::new_session` after `validate_client_mcp_servers` (the
-validated servers reach `newRuntime` with the MCP chunk). The 4 registry
-tests are additive (Go has none).
+async→sync, the opposite direction). The SDK trait impl answered the
+pending RPC handlers with `internal_error` naming the method (staged in
+chunk 4; `Initialize`/`Authenticate`/`Logout`/`Prompt`/`session/cancel`
+landed in chunk 6, `LoadSession`/`Steer`/`CloseSession` remain);
+`NewSession` delegates to `Agent::new_session` after
+`validate_client_mcp_servers` (the validated servers reach `newRuntime`
+with the MCP chunk). The 4 registry tests are additive (Go has none).
 
-pkg/acp totals so far: **168 tests** (`tool_name` 3 + `message_ids` 7 +
+### `src/prompt.rs` — `pkg/acp/runagent.go` + `prompt.go` (turn machinery, `Prompt` RPC, `session/update` emission) — 9 tests (`prompt_tests.rs`)
+
+Chunk 6 ports the turn machinery: the `Prompt` RPC handler (admission chain:
+per-session run token, replacement preemption, canceled-context rejection
+before admission), `runAgent`/`runAgentEvent` streaming the runtime event
+stream as `session/update` notifications (assistant text deltas, tool-call
+lifecycle wire layer, session title, token usage with optional cost), the
+`session/cancel` plumbing, and the `ResourceLinkClient` impl over the
+agent's connection. Still pending: `availableCommands` emission (updates
+start at the first real event instead), steering (`Steer` RPC), elicitation,
+MCP process lifecycle, generated-media escaping.
+
+| Go (runagent.go / runagent_test.go / authentication_test.go) | Rust |
+| --- | --- |
+| `Prompt` admission + replacement (runagent.go) | `Agent::prompt` — queued-turn preemption cancels the prior run's context and answers the preempted prompt cancelled at admission without side effects (1:1 with `TestPromptReplacementCancelsQueuedTurnWithoutSideEffects`) |
+| `runAgent`/`runAgentEvent` | `run_agent`/`run_agent_event` — event stream → `session/update` emission; `send_update`/`emit_usage` wire strings verified against the Go writers (`usage_update`/`session_info_update` tags, `"USD"` currency, `context_limit <= 0` skip, cost only when `> 0`) |
+| tool-call wire layer | `prompt.rs` tool builders — confirmation/permission round-trips write through `Agent.conn` (the `Weak` back-reference; see Deviations) |
+| `ResourceLinkClient` (content.go:95-97) | `ResourceLinkClient for Agent` — `supports_client_read_text_file` + `read_text_file` over the connection |
+| errors | Go plain `errors.New` guards → `RequestError::internal_error` via `wire_error`; ctx-canceled → `request_cancelled` (-32800) |
+| `TestRunAgent_StreamsAssistantAndDiagnosticEvents` (runagent_test.go:670) | `run_agent_streams_assistant_and_diagnostic_events` — 1:1 minus one update (Go's `availableCommands` at updates[0] is staged) |
+| `TestRunAgent_SessionTitleUpdate` (703) | `run_agent_session_title_update` — same deviation |
+| `TestRunAgent_TokenUsageUpdates` (722, 3 subtests) | `run_agent_token_usage_with_cost`/`without_cost`/`nil_usage_emits_nothing` — usage update lands at updates[0]; Go's nil `*Usage` is the default-`Usage` event here (`emit_usage` skips the non-positive context limit) |
+| `TestPromptRejectsCanceledContextBeforeAdmission` (321) | `prompt_rejects_canceled_context_before_admission` — 1:1 |
+| `TestACPAuthenticationWire` (authentication_test.go:337) | `acp_authentication_wire` — 1:1: unadvertised method rejected, logout blocks session creation, host-credentials re-auth succeeds, second logout succeeds |
+| (additive) | `acp_pipe_initialize_new_prompt` — initialize → session/new → session/prompt over in-memory pipes against a fake provider (the acp-crate counterpart of the CLI's `acp_initialize_handshake_over_pipes`) |
+
+Fixtures: `FakeRuntime` (pre-filled cloned `Event`s, `on_run_stream` hook,
+`resume_calls` recorder) and `BlockingRuntime` (atomic counters,
+started/first-canceled channels, release gate) stand in for
+`runtime.New`/`session.Session` the way Go's `fakeRuntime` does;
+`RunAgentFixture` wires the duplex pipes + a JSON-line reader.
+
+Deviations: the Rust `runAgent` tests assert one fewer update than Go
+(`availableCommands` emission staged — documented per-row above); Go's
+`Session.runtime` is a nil-able interface, Rust holds
+`Option<Arc<dyn Runtime>>` so tests inject the fakes; `Event::SessionTitle`
+has no public constructor, so the title test builds the event via
+`serde_json::from_value`. The pipe test mirrors a real client: stdin stays
+open until the response lands (an immediate EOF races the dispatched
+handler against `run`'s deferred `stop()` — Go's SDK has the same race; its
+tests hold the pipe open).
+
+pkg/acp totals so far: **180 tests** (`tool_name` 3 + `message_ids` 7 +
 `pathcase` 2 + `filesystem` 10 + `content` 7 + `mcp` 9 + `resume` 11 +
 `outcome` 15 + `commands` 10 + `usage` 7 + `list` 8 + `steering` 21 +
-`tool_lifecycle` 15 + 9 wire + 1 ignored + `toolcall` 19 + `agent` 9 +
-`run` 1 + `registry` 4), passing under `cargo test -p ruagent-acp`
-(80 SDK + 168 `pkg/acp` = 248; 247 passing + 1 ignored); `cargo clippy
--p ruagent-acp --all-targets -- -D warnings` clean.
+`tool_lifecycle` 15 + 9 wire + 1 ignored + `toolcall` 19 + `agent` 12 +
+`run` 1 + `registry` 4 + `prompt` 9), passing under `cargo test -p
+ruagent-acp` (80 SDK + 180 `pkg/acp` = 260; 259 passing + 1 ignored);
+`cargo clippy -p ruagent-acp --all-targets -- -D warnings` clean.

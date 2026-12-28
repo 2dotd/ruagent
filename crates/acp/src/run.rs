@@ -98,11 +98,19 @@ where
                     .build()
                     .expect("acp load-team worker runtime");
                 let result = runtime.block_on(async move {
+                    // Go's LoadWithConfig reads a.runtimeConfig(ctx)
+                    // (agent.go:325); agent.rs injects the effective config
+                    // (auth reload included) as a context value, so prefer
+                    // it over the captured original.
+                    let config = match ctx.value::<RuntimeConfig>() {
+                        Some(rc) => rc.clone_config(),
+                        None => run_config.clone_config(),
+                    };
                     let opts = LoadOptions::new()
                         .with_working_dir(working_dir)
                         .with_toolset_registry(registry)
                         .with_provider_registry(Some(new_default_registry()));
-                    load_with_config(&ctx, &source, &run_config, opts).await
+                    load_with_config(&ctx, &source, &config, opts).await
                 });
                 // Receiver gone: the caller stopped waiting; drop the result.
                 let _ = tx.send(result);
@@ -118,7 +126,10 @@ where
 
     // Go: conn := acpAgent.NewConnection(stdout, stdin) — the elicitation
     // transport wrapper is unported (module docs); plain SDK connection.
-    let conn = AgentSideConnection::new(acp_agent.clone(), stdout, stdin);
+    // Go SetAgentConnection (agent.go:332-335) hands the agent the outbound
+    // side so prompt turns can stream session updates.
+    let conn = Arc::new(AgentSideConnection::new(acp_agent.clone(), stdout, stdin));
+    acp_agent.set_agent_connection(&conn);
 
     // Go: select { <-ctx.Done(): return ctx.Err(); <-conn.Done(): return nil }.
     // Deviation: CancellationToken carries no deadline, so the cancel branch

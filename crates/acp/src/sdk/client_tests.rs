@@ -425,7 +425,7 @@ async fn typed_client_calls_emit_expected_methods() {
                 &Context::background(),
                 PromptRequest {
                     session_id: "s-1".into(),
-                    prompt: vec![text_block("hello")],
+                    prompt: Some(vec![text_block("hello")]),
                     ..Default::default()
                 },
             )
