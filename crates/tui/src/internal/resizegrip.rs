@@ -226,7 +226,9 @@ mod tests {
 
     // TestIndependentHoverFades
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // serializes theme readers; single-threaded test runtime
     async fn independent_hover_fades() {
+        let _g = styles::test_lock();
         let sched = Arc::new(TestScheduler {
             now: Mutex::new(UNIX_EPOCH + Duration::from_secs(1)),
         });
@@ -293,7 +295,9 @@ mod tests {
 
     // TestDragPinsActiveStyleWithoutTicking
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // serializes theme readers; single-threaded test runtime
     async fn drag_pins_active_style_without_ticking() {
+        let _g = styles::test_lock();
         let sched = Arc::new(TestScheduler {
             now: Mutex::new(UNIX_EPOCH + Duration::from_secs(1)),
         });
@@ -319,6 +323,7 @@ mod tests {
     // TestSidebarNearHoverBrightness
     #[test]
     fn sidebar_near_hover_brightness() {
+        let _g = styles::test_lock();
         let mut r = Reveal::default();
         r.set(true, false, false);
         let s = styles::current();

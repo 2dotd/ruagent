@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::styles::{self, InputStyles};
 use crate::tea::{
@@ -24,6 +24,8 @@ pub struct Text {
     focused: bool,
     virtual_cursor: bool,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    styles: InputStyles,
+    styles_configured: bool,
 }
 
 impl std::fmt::Debug for Text {
@@ -85,6 +87,19 @@ impl Text {
         }
     }
 
+    pub fn set_styles(&mut self, styles: InputStyles) {
+        self.styles = styles;
+        self.styles_configured = true;
+    }
+
+    pub fn styles(&self) -> InputStyles {
+        self.styles.clone()
+    }
+
+    pub fn set_width(&mut self, width: usize) {
+        self.width = width;
+    }
+
     pub fn on_cursor_change<F>(&mut self, f: F)
     where
         F: Fn() + Send + Sync + 'static,
@@ -100,6 +115,10 @@ impl Text {
 
     pub fn update(&mut self, msg: &Msg) -> Cmd {
         if !self.focused {
+            return Cmd::none();
+        }
+        if let Some(paste) = msg.downcast_ref::<PasteMsg>() {
+            self.insert_str(&paste.content);
             return Cmd::none();
         }
         let Some(k) = msg.downcast_ref::<KeyPressMsg>() else {
@@ -131,20 +150,27 @@ impl Text {
         } else if code == KEY_END {
             self.cursor = self.value.chars().count();
         } else if !k.0.text.is_empty() {
-            let mut chars: Vec<char> = self.value.chars().collect();
-            for ch in k.0.text.chars() {
-                if self.char_limit > 0 && chars.len() >= self.char_limit {
-                    break;
-                }
-                chars.insert(self.cursor, ch);
-                self.cursor += 1;
-            }
-            self.value = chars.into_iter().collect();
+            self.insert_str(&k.0.text);
         }
         Cmd::none()
     }
 
+    fn insert_str(&mut self, text: &str) {
+        let mut chars: Vec<char> = self.value.chars().collect();
+        for ch in text.chars() {
+            if self.char_limit > 0 && chars.len() >= self.char_limit {
+                break;
+            }
+            chars.insert(self.cursor, ch);
+            self.cursor += 1;
+        }
+        self.value = chars.into_iter().collect();
+    }
+
     pub fn view(&self) -> String {
+        if self.styles_configured {
+            return self.view_styled();
+        }
         if self.value.is_empty() && !self.focused {
             return format!("{}{}", self.prompt, self.placeholder);
         }
@@ -162,6 +188,135 @@ impl Text {
             (" ".to_string(), String::new())
         };
         format!("{}{before}\x1b[7m{cur}\x1b[0m{after}", self.prompt)
+    }
+
+    fn view_styled(&self) -> String {
+        let state = if self.focused {
+            &self.styles.focused
+        } else {
+            &self.styles.blurred
+        };
+        let prompt = if self.prompt.is_empty() {
+            String::new()
+        } else {
+            state.base.render(&self.prompt)
+        };
+        let chars: Vec<char> = self.value.chars().collect();
+        let cursor = self.cursor.min(chars.len());
+        let show_cursor = self.focused && self.virtual_cursor;
+        let limit = self.width;
+
+        if chars.is_empty() {
+            if !self.focused {
+                return format!("{prompt}{}", state.placeholder.render(&self.placeholder));
+            }
+            if self.placeholder.is_empty() {
+                if show_cursor {
+                    return format!(
+                        "{prompt}{}",
+                        self.cursor_style(state.base.clone()).render(" ")
+                    );
+                }
+                return prompt;
+            }
+            if !show_cursor {
+                return format!("{prompt}{}", state.placeholder.render(&self.placeholder));
+            }
+            let mut iter = self.placeholder.chars();
+            let first = iter.next().unwrap_or(' ');
+            let rest: String = iter.collect();
+            let cur = self
+                .cursor_style(state.base.clone())
+                .render(&first.to_string());
+            let tail = if rest.is_empty() {
+                String::new()
+            } else {
+                state.placeholder.render(&rest)
+            };
+            return format!("{prompt}{cur}{tail}");
+        }
+
+        let widths: Vec<usize> = chars
+            .iter()
+            .map(|c| UnicodeWidthChar::width(*c).unwrap_or(0))
+            .collect();
+        let cursor_width = if show_cursor {
+            chars
+                .get(cursor)
+                .and_then(|c| UnicodeWidthChar::width(*c))
+                .unwrap_or(1)
+                .max(1)
+        } else {
+            0
+        };
+
+        let mut start = 0;
+        if limit > 0 && show_cursor {
+            while start < cursor {
+                let before: usize = widths[start..cursor].iter().sum();
+                if before + cursor_width <= limit {
+                    break;
+                }
+                start += 1;
+            }
+        }
+
+        let mut remaining = if limit > 0 { limit } else { usize::MAX };
+        let mut before = String::new();
+        for (i, ch) in chars.iter().enumerate().take(cursor).skip(start) {
+            if widths[i] > remaining {
+                break;
+            }
+            before.push(*ch);
+            remaining -= widths[i];
+        }
+
+        if !show_cursor {
+            let mut rendered = state.base.render(&before);
+            for (i, ch) in chars.iter().enumerate().skip(cursor) {
+                if widths[i] > remaining {
+                    break;
+                }
+                remaining -= widths[i];
+                rendered.push_str(&state.base.render(&ch.to_string()));
+            }
+            if start > 0 && before.is_empty() {
+                rendered = String::new();
+            }
+            return format!("{prompt}{rendered}");
+        }
+
+        if cursor_width > remaining {
+            return format!("{prompt}{}", state.base.render(&before));
+        }
+        remaining = remaining.saturating_sub(cursor_width);
+        let cursor_char = chars.get(cursor).copied().unwrap_or(' ');
+        let cur = self
+            .cursor_style(state.base.clone())
+            .render(&cursor_char.to_string());
+        let mut after = String::new();
+        for (i, ch) in chars.iter().enumerate().skip(cursor + 1) {
+            if widths[i] > remaining {
+                break;
+            }
+            remaining -= widths[i];
+            after.push(*ch);
+        }
+        let before_rendered = if before.is_empty() {
+            String::new()
+        } else {
+            state.base.render(&before)
+        };
+        let after_rendered = if after.is_empty() {
+            String::new()
+        } else {
+            state.base.render(&after)
+        };
+        format!("{prompt}{before_rendered}{cur}{after_rendered}")
+    }
+
+    fn cursor_style(&self, base: crate::lipgloss::Style) -> crate::lipgloss::Style {
+        base.reverse(true).foreground(self.styles.cursor_color)
     }
 }
 

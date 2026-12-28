@@ -13,6 +13,7 @@ pub mod clipboard;
 pub mod commands;
 pub mod components;
 pub mod core;
+pub mod dialog;
 pub mod elicitform;
 pub mod glamour;
 pub mod history;

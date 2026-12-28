@@ -1,0 +1,46 @@
+//! Port of `docker-agent/pkg/tui/dialog/common/dialog.go`.
+
+use std::any::Any;
+
+use crate::core::layout::Model;
+use crate::tea::Msg;
+
+/// `OpenDialogMsg` opens a new dialog; `originating_event` marks it as a
+/// background dialog tied to the active tab.
+pub struct OpenDialogMsg {
+    pub model: Box<dyn Dialog>,
+    pub originating_event: Option<Msg>,
+}
+
+/// `CloseDialogMsg` closes the topmost dialog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CloseDialogMsg {
+    pub elicitation_id: String,
+}
+
+/// `CloseAllDialogsMsg` closes every dialog in the stack.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CloseAllDialogsMsg;
+
+/// `Broadcastable` marks messages delivered to every dialog in the stack.
+pub trait Broadcastable: Send {
+    fn broadcast_to_dialogs(&self);
+}
+
+/// `Dialog` is a `layout.Model` with a centered screen position.
+pub trait Dialog: Model {
+    fn position(&mut self) -> (i32, i32);
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+}
+
+/// `CenterPosition` returns `(row, col)` centering a dialog on the screen.
+pub fn center_position(
+    screen_width: i32,
+    screen_height: i32,
+    dialog_width: i32,
+    dialog_height: i32,
+) -> (i32, i32) {
+    let col = ((screen_width - dialog_width) / 2).max(0);
+    let row = ((screen_height - dialog_height) / 2).max(0);
+    (row, col)
+}
