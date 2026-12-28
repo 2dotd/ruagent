@@ -45,6 +45,9 @@ pub trait McpClient: Send + Sync + 'static {
     /// Blocks until the server closes the connection; `None` = graceful.
     async fn wait(&self) -> Option<lifecycle::Error>;
     async fn close(&self, ctx: &Context) -> lifecycle::Result<()>;
+    /// Go's shutdown type-switches on `*sessionRemoteClient` to force-close a
+    /// half-built connection (cancel lifetime + close connection); default no-op.
+    fn force_close(&self) {}
     /// Go type switches on `*stdioMCPClient` / `*remoteMCPClient`.
     fn as_any(&self) -> &dyn Any;
 }

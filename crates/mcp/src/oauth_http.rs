@@ -122,18 +122,85 @@ fn redirect_policy(ssrf: bool) -> reqwest::redirect::Policy {
     })
 }
 
+/// Scheme + host + effective port, normalized for comparison (Go
+/// `upstream.origin` semantics: lowercase, default ports folded away). The
+/// session-remote redirect policy pins every hop to the endpoint's origin.
+fn effective_origin(url: &Url) -> (String, String, u16) {
+    let port = url
+        .port_or_known_default()
+        .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
+    (
+        url.scheme().to_ascii_lowercase(),
+        url.host_str().unwrap_or("").to_ascii_lowercase(),
+        port,
+    )
+}
+
+/// Go's session-remote RoundTripper re-checks the origin on every hop (it
+/// re-enters `RoundTrip`); reqwest follows redirects inside `execute()`, so
+/// the policy is the counterpart: bounded hops, origin pinning, and the IP
+/// -literal SSRF guard on each hop.
+fn session_remote_redirect_policy(endpoint: &Url) -> reqwest::redirect::Policy {
+    let origin = effective_origin(endpoint);
+    let proxies = Arc::new(ssrf::proxy_dial_allowlist());
+    reqwest::redirect::Policy::custom(move |attempt| {
+        let hops = attempt.previous().len();
+        let res = ssrf::check_bounded(hops, MAX_REDIRECTS).and_then(|()| {
+            if effective_origin(attempt.url()) != origin {
+                return Err("redirect leaves the configured origin".to_string());
+            }
+            guard_hop(attempt.url(), &proxies)
+        });
+        match res {
+            Ok(()) => attempt.follow(),
+            Err(e) => attempt.error(e),
+        }
+    })
+}
+
+/// SSRF-guarded builder: 30s wall-clock + connect + keepalive timeouts and
+/// the public-IP DNS resolver. Shared by the guarded branch of
+/// [`client_for_allow_private_ips`] and the session-remote client.
+fn guarded_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(DIAL_TIMEOUT)
+        .connect_timeout(DIAL_TIMEOUT)
+        .tcp_keepalive(DIAL_TIMEOUT)
+        .dns_resolver(Arc::new(SsrfResolver::new()))
+}
+
 /// Go `httpclient.ClientForAllowPrivateIPs` (30s wall-clock timeout, as the
 /// OAuth flows pass): 10-hop bounded redirects; when `allow_private_ips` is
 /// false the client is SSRF-safe as described in the module docs.
 pub(crate) fn client_for_allow_private_ips(allow_private_ips: bool) -> reqwest::Client {
-    let b = reqwest::Client::builder().timeout(DIAL_TIMEOUT);
     let b = if allow_private_ips {
-        b.redirect(redirect_policy(false))
+        reqwest::Client::builder()
+            .timeout(DIAL_TIMEOUT)
+            .redirect(redirect_policy(false))
     } else {
-        b.connect_timeout(DIAL_TIMEOUT)
-            .tcp_keepalive(DIAL_TIMEOUT)
-            .dns_resolver(Arc::new(SsrfResolver::new()))
-            .redirect(redirect_policy(true))
+        guarded_builder().redirect(redirect_policy(true))
     };
+    b.build().expect("static reqwest client config")
+}
+
+/// Go `sessionRemoteClient`'s per-connection base client, built once per
+/// `initialize` (session_remote.go:65). Go dials through a bare SSRF-safe
+/// transport (`httpclient.TransportForAllowPrivateIPs(false)`): a dial timeout
+/// and keepalive but **no** wall-clock total timeout, so long-lived SSE
+/// streams survive (reqwest's `Client::timeout` is wall-clock and would kill
+/// them, so it is deliberately not set). reqwest's cookie store is per-client,
+/// so a fresh client per connection reproduces Go's per-connection cookie jar.
+/// Redirects are pinned to the endpoint origin (Go's RoundTripper re-checks
+/// origin per hop). `guarded` adds the SSRF DNS resolver; the session-remote
+/// test seam passes `false` to reach a local (private) server.
+pub(crate) fn session_remote_client(endpoint: &Url, guarded: bool) -> reqwest::Client {
+    let mut b = reqwest::Client::builder()
+        .connect_timeout(DIAL_TIMEOUT)
+        .tcp_keepalive(DIAL_TIMEOUT)
+        .cookie_store(true)
+        .redirect(session_remote_redirect_policy(endpoint));
+    if guarded {
+        b = b.dns_resolver(Arc::new(SsrfResolver::new()));
+    }
     b.build().expect("static reqwest client config")
 }

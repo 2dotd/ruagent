@@ -14,8 +14,8 @@ use rmcp::model::{
     GetPromptResult, InitializeResult, Prompt, Tool,
 };
 use rmcp::transport::streamable_http_client::{
-    StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
-    StreamableHttpPostResponse, SseError,
+    SseError, StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
+    StreamableHttpPostResponse,
 };
 use rmcp::transport::StreamableHttpClientTransport;
 use ruagent_core::Context;
@@ -148,7 +148,9 @@ impl RemoteMcpClient {
     /// connections that never touch OAuth do not build it (deviation,
     /// docs/port/mcp.md). Instance identity is identical either way.
     pub fn token_store(&self) -> Arc<dyn OAuthTokenStore> {
-        self.token_store.clone().unwrap_or_else(new_keyring_token_store)
+        self.token_store
+            .clone()
+            .unwrap_or_else(new_keyring_token_store)
     }
 
     /// Go `createHTTPClient`: the cookie jar keeps sticky-session cookies set
@@ -235,7 +237,9 @@ pub fn is_private_ip(ip: IpAddr) -> bool {
                 || v6.is_unspecified()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
-                || v6.to_ipv4_mapped().is_some_and(|v4| is_private_ip(IpAddr::V4(v4)))
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_private_ip(IpAddr::V4(v4)))
         }
     }
 }
@@ -357,10 +361,7 @@ impl StreamableHttpClient for PerRequestEnvClient {
         last_event_id: Option<String>,
         auth_header: Option<String>,
         mut custom_headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<
-        BoxStream<'static, Result<Sse, SseError>>,
-        StreamableHttpError<Self::Error>,
-    > {
+    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
         self.expand_into(&mut custom_headers).await?;
         <reqwest::Client as StreamableHttpClient>::get_stream(
             &self.inner,
@@ -402,12 +403,14 @@ impl McpClient for RemoteMcpClient {
         for (k, v) in self.expand_headers(ctx).await {
             let name = HeaderName::from_bytes(k.as_bytes())
                 .map_err(|e| lifecycle::Error::msg(format!("invalid header name {k:?}: {e}")))?;
-            let value = HeaderValue::from_str(&v)
-                .map_err(|e| lifecycle::Error::msg(format!("invalid value for header {k:?}: {e}")))?;
+            let value = HeaderValue::from_str(&v).map_err(|e| {
+                lifecycle::Error::msg(format!("invalid value for header {k:?}: {e}"))
+            })?;
             custom.insert(name, value);
         }
         let http = self.create_http_client()?;
-        let config = StreamableHttpClientTransportConfig::with_uri(self.url.as_str()).custom_headers(custom);
+        let config =
+            StreamableHttpClientTransportConfig::with_uri(self.url.as_str()).custom_headers(custom);
         // Env-backed `${env.X}` header templates are re-expanded per request
         // when an env provider is configured (Go per-request resolution).
         match self.env.clone() {
@@ -496,8 +499,8 @@ impl McpClient for RemoteMcpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::sync::Mutex;
 
     use rmcp::model::{
         CallToolResponse, ContentBlock, ListToolsResult, PaginatedRequestParams,
@@ -516,15 +519,31 @@ mod tests {
     fn sanitize_remote_address_rows() {
         let rows = [
             ("plain", "https://example.com/mcp", "example.com"),
-            ("host with port", "https://example.com:8443/mcp", "example.com:8443"),
-            ("userinfo stripped", "https://alice:s3cret@example.com/mcp", "example.com"),
-            ("query stripped", "https://example.com/mcp?api_key=s3cret", "example.com"),
+            (
+                "host with port",
+                "https://example.com:8443/mcp",
+                "example.com:8443",
+            ),
+            (
+                "userinfo stripped",
+                "https://alice:s3cret@example.com/mcp",
+                "example.com",
+            ),
+            (
+                "query stripped",
+                "https://example.com/mcp?api_key=s3cret",
+                "example.com",
+            ),
             (
                 "userinfo and query stripped",
                 "https://alice:s3cret@example.com:8443/mcp?api_key=x",
                 "example.com:8443",
             ),
-            ("fragment stripped", "https://example.com/mcp#frag", "example.com"),
+            (
+                "fragment stripped",
+                "https://example.com/mcp#frag",
+                "example.com",
+            ),
             ("hostless empty fallback", "not-a-url", ""),
             ("empty input", "", ""),
         ];
@@ -537,7 +556,9 @@ mod tests {
     #[test]
     fn sanitize_url_for_log_strips_secrets() {
         assert_eq!(
-            sanitize_url_for_log("https://alice:s3cret@example.com:8443/mcp?api_key=secret#fragment"),
+            sanitize_url_for_log(
+                "https://alice:s3cret@example.com:8443/mcp?api_key=secret#fragment"
+            ),
             "https://example.com:8443/mcp"
         );
         assert_eq!(sanitize_url_for_log("not-a-url"), "");
@@ -551,7 +572,19 @@ mod tests {
 
     #[test]
     fn private_ip_classification() {
-        for ip in ["127.0.0.1", "10.0.0.1", "192.168.1.1", "172.16.0.1", "169.254.1.1", "100.64.0.1", "::1", "fc00::1", "fe80::1", "::ffff:10.0.0.1", "0.0.0.0"] {
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "192.168.1.1",
+            "172.16.0.1",
+            "169.254.1.1",
+            "100.64.0.1",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+            "0.0.0.0",
+        ] {
             assert!(is_private_ip(ip.parse().unwrap()), "{ip}");
         }
         for ip in ["8.8.8.8", "1.1.1.1", "2606:4700::1111"] {
@@ -570,15 +603,34 @@ mod tests {
     #[tokio::test]
     async fn env_placeholders_expand_and_keep_unknown() {
         let ctx = Context::background();
-        assert_eq!(expand_env_placeholders(&ctx, "Bearer ${env.TOKEN}", &Env).await, "Bearer t0k");
-        assert_eq!(expand_env_placeholders(&ctx, "${ env.TOKEN }/${env.NOPE}/${headers.X}", &Env).await, "t0k/${env.NOPE}/${headers.X}");
-        assert_eq!(expand_env_placeholders(&ctx, "no ${ close", &Env).await, "no ${ close");
-        assert_eq!(expand_env_placeholders(&ctx, "ünï ${env.TOKEN}", &Env).await, "ünï t0k");
+        assert_eq!(
+            expand_env_placeholders(&ctx, "Bearer ${env.TOKEN}", &Env).await,
+            "Bearer t0k"
+        );
+        assert_eq!(
+            expand_env_placeholders(&ctx, "${ env.TOKEN }/${env.NOPE}/${headers.X}", &Env).await,
+            "t0k/${env.NOPE}/${headers.X}"
+        );
+        assert_eq!(
+            expand_env_placeholders(&ctx, "no ${ close", &Env).await,
+            "no ${ close"
+        );
+        assert_eq!(
+            expand_env_placeholders(&ctx, "ünï ${env.TOKEN}", &Env).await,
+            "ünï t0k"
+        );
     }
 
     #[tokio::test]
     async fn rejects_private_ips_by_default() {
-        let c = RemoteMcpClient::new("http://127.0.0.1:1/mcp", "streamable", BTreeMap::new(), false, None, None);
+        let c = RemoteMcpClient::new(
+            "http://127.0.0.1:1/mcp",
+            "streamable",
+            BTreeMap::new(),
+            false,
+            None,
+            None,
+        );
         let e = c.initialize(&Context::background()).await.unwrap_err();
         assert!(e.to_string().contains("private address"), "{e}");
     }
@@ -586,7 +638,14 @@ mod tests {
     #[tokio::test]
     async fn unsupported_transports_error() {
         for t in ["sse", "websocket"] {
-            let c = RemoteMcpClient::new("https://example.com/mcp", t, BTreeMap::new(), false, None, None);
+            let c = RemoteMcpClient::new(
+                "https://example.com/mcp",
+                t,
+                BTreeMap::new(),
+                false,
+                None,
+                None,
+            );
             let e = c.initialize(&Context::background()).await.unwrap_err();
             assert!(e.to_string().contains("unsupported transport type"), "{e}");
         }
@@ -604,8 +663,18 @@ mod tests {
             .await;
         let mut headers = BTreeMap::new();
         headers.insert("X-Custom-Auth".to_string(), "custom-auth-value".to_string());
-        headers.insert("Authorization".to_string(), "Bearer ${env.TOKEN}".to_string());
-        let c = RemoteMcpClient::new(&server.uri(), "streamable", headers, true, Some(Arc::new(Env)), None);
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer ${env.TOKEN}".to_string(),
+        );
+        let c = RemoteMcpClient::new(
+            &server.uri(),
+            "streamable",
+            headers,
+            true,
+            Some(Arc::new(Env)),
+            None,
+        );
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             c.initialize(&Context::background()),
@@ -613,7 +682,10 @@ mod tests {
         .await;
         let reqs = server.received_requests().await.unwrap();
         assert!(!reqs.is_empty(), "server received no request");
-        assert_eq!(reqs[0].headers.get("x-custom-auth").unwrap(), "custom-auth-value");
+        assert_eq!(
+            reqs[0].headers.get("x-custom-auth").unwrap(),
+            "custom-auth-value"
+        );
         assert_eq!(reqs[0].headers.get("authorization").unwrap(), "Bearer t0k");
     }
 
@@ -638,7 +710,10 @@ mod tests {
             }
         }
         fn set(&self, k: &str, v: &str) {
-            self.vals.write().unwrap().insert(k.to_string(), v.to_string());
+            self.vals
+                .write()
+                .unwrap()
+                .insert(k.to_string(), v.to_string());
         }
     }
 
@@ -669,7 +744,9 @@ mod tests {
 
     /// A real rmcp streamable-HTTP server (session manager + default config),
     /// mirroring Go's `gomcp.NewStreamableHTTPHandler`.
-    fn mcp_service<S>(handler: S) -> rmcp::transport::streamable_http_server::tower::StreamableHttpService<
+    fn mcp_service<S>(
+        handler: S,
+    ) -> rmcp::transport::streamable_http_server::tower::StreamableHttpService<
         S,
         rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
     >
@@ -717,7 +794,10 @@ mod tests {
         )
         .await;
         let reqs = server.received_requests().await.unwrap();
-        assert!(!reqs.is_empty(), "server did not receive request within timeout");
+        assert!(
+            !reqs.is_empty(),
+            "server did not receive request within timeout"
+        );
         assert!(
             reqs[0].headers.get("authorization").is_none(),
             "no credentials should be attached without configuration"
@@ -750,7 +830,10 @@ mod tests {
         .await
         .expect("initialize hung")
         .unwrap_err();
-        assert!(e.to_string().contains(MSG), "error must carry the server message: {e}");
+        assert!(
+            e.to_string().contains(MSG),
+            "error must carry the server message: {e}"
+        );
     }
 
     // ---- Port of TestCreateHTTPClient_PersistsCookies ----
@@ -798,8 +881,15 @@ mod tests {
         http.get(&url).send().await.unwrap();
         http.get(&url).send().await.unwrap();
 
-        assert_eq!(expect.count.load(SeqCst), 2, "handler should have served both requests");
-        assert!(!expect.first_had_cookie.load(SeqCst), "first request must not carry mcp_session cookie");
+        assert_eq!(
+            expect.count.load(SeqCst),
+            2,
+            "handler should have served both requests"
+        );
+        assert!(
+            !expect.first_had_cookie.load(SeqCst),
+            "first request must not carry mcp_session cookie"
+        );
         assert!(
             expect.second_saw_cookie.load(SeqCst),
             "subsequent request must carry mcp_session=abc123 (cookie jar must persist)"
@@ -820,7 +910,14 @@ mod tests {
             .respond_with(ResponseTemplate::new(204))
             .mount(&server)
             .await;
-        let c = RemoteMcpClient::new(&server.uri(), "streamable", BTreeMap::new(), true, None, None);
+        let c = RemoteMcpClient::new(
+            &server.uri(),
+            "streamable",
+            BTreeMap::new(),
+            true,
+            None,
+            None,
+        );
         let e = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             c.initialize(&Context::background()),
@@ -847,8 +944,15 @@ mod tests {
             None,
             None,
         );
-        let client = ts.client().as_any().downcast_ref::<RemoteMcpClient>().unwrap();
-        assert!(client.allow_private_ips(), "allow_private_ips should be stored on remote client");
+        let client = ts
+            .client()
+            .as_any()
+            .downcast_ref::<RemoteMcpClient>()
+            .unwrap();
+        assert!(
+            client.allow_private_ips(),
+            "allow_private_ips should be stored on remote client"
+        );
     }
 
     // ---- Port of TestRemoteClientCallToolAbortsOnContextCancellation ----
@@ -929,8 +1033,16 @@ mod tests {
             dropped: Arc::new(AtomicBool::new(false)),
             release: Arc::new(tokio::sync::Notify::new()),
         };
-        let url = spawn_router(axum::Router::new().fallback_service(mcp_service(srv.clone()))).await;
-        let c = Arc::new(RemoteMcpClient::new(&url, "streamable", BTreeMap::new(), true, None, None));
+        let url =
+            spawn_router(axum::Router::new().fallback_service(mcp_service(srv.clone()))).await;
+        let c = Arc::new(RemoteMcpClient::new(
+            &url,
+            "streamable",
+            BTreeMap::new(),
+            true,
+            None,
+            None,
+        ));
         let ctx = Context::background();
         c.initialize(&ctx).await.expect("initialize");
         // Unblock cleanup even if cancellation delivery is what failed.
@@ -1003,7 +1115,9 @@ mod tests {
                 .body(axum::body::Body::empty())
                 .unwrap();
         }
-        let body = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let v: Value = serde_json::from_slice(&body).unwrap();
         let id = v.get("id").cloned().unwrap_or(Value::Null);
         if id.is_null() {
@@ -1051,8 +1165,10 @@ mod tests {
                     .into_response()
                 } else {
                     // Round 2: retry carrying the keyed response + echoed state.
-                    *s.retry_request_state.lock().unwrap() =
-                        params.get("requestState").and_then(Value::as_str).map(String::from);
+                    *s.retry_request_state.lock().unwrap() = params
+                        .get("requestState")
+                        .and_then(Value::as_str)
+                        .map(String::from);
                     *s.retry_response.lock().unwrap() =
                         responses.and_then(|r| r.get("confirm").cloned());
                     s.retry_seen.store(true, SeqCst);
@@ -1104,7 +1220,9 @@ mod tests {
                     messages.lock().unwrap().push(p.message.clone());
                     Ok(ElicitationResult {
                         action: ElicitationAction::Accept,
-                        content: [("confirmed".to_string(), json!(true))].into_iter().collect(),
+                        content: [("confirmed".to_string(), json!(true))]
+                            .into_iter()
+                            .collect(),
                     })
                 })
             }
@@ -1116,7 +1234,11 @@ mod tests {
             .await
             .expect("MRT call must complete");
 
-        assert_eq!(elicit_calls.load(SeqCst), 1, "elicitation handler must run exactly once");
+        assert_eq!(
+            elicit_calls.load(SeqCst),
+            1,
+            "elicitation handler must run exactly once"
+        );
         assert_eq!(
             *elicit_messages.lock().unwrap(),
             vec!["Deploy to production?".to_string()],
@@ -1127,13 +1249,21 @@ mod tests {
             2,
             "tool handler must run exactly twice: initial call + middleware retry"
         );
-        assert!(srv.retry_seen.load(SeqCst), "server never observed the retry");
+        assert!(
+            srv.retry_seen.load(SeqCst),
+            "server never observed the retry"
+        );
         assert_eq!(
             srv.retry_request_state.lock().unwrap().as_deref(),
             Some("deploy-state-42"),
             "retry must echo the exact request state of the input-required result"
         );
-        let resp = srv.retry_response.lock().unwrap().clone().expect("keyed response");
+        let resp = srv
+            .retry_response
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("keyed response");
         assert_eq!(resp["action"], "accept");
         assert_eq!(resp["content"], json!({"confirmed": true}));
 
@@ -1146,7 +1276,10 @@ mod tests {
             })
             .collect();
         assert_eq!(text, vec!["deployed".to_string()]);
-        assert!(result.is_error.is_none_or(|e| !e), "final result must not be an error");
+        assert!(
+            result.is_error.is_none_or(|e| !e),
+            "final result must not be an error"
+        );
         c.close(&ctx).await.ok();
     }
 
@@ -1206,7 +1339,10 @@ mod tests {
         let cap = Capture::default();
         let app = axum::Router::new()
             .fallback_service(mcp_service(PingServer))
-            .layer(axum::middleware::from_fn_with_state(cap.clone(), capture_mw));
+            .layer(axum::middleware::from_fn_with_state(
+                cap.clone(),
+                capture_mw,
+            ));
         let url = spawn_router(app).await;
 
         let env = Arc::new(MutableEnv::new(&[("TOKEN", "token-1")]));
@@ -1220,18 +1356,30 @@ mod tests {
         let list = || async { c.list_tools(&ctx).await.expect("tools/list") };
         list().await;
         let before = cap.headers.lock().unwrap().len();
-        assert!(before > 0, "server should have seen the initialize + tools/list requests");
+        assert!(
+            before > 0,
+            "server should have seen the initialize + tools/list requests"
+        );
         for v in values_since(&cap, 0, "x-env-token") {
-            assert_eq!(v, "token-1", "every request before the rotation must carry the initial env value");
+            assert_eq!(
+                v, "token-1",
+                "every request before the rotation must carry the initial env value"
+            );
         }
 
         // Rotate the env-backed value; the SAME live connection must pick it up.
         env.set("TOKEN", "token-2");
         list().await;
         let values = values_since(&cap, before, "x-env-token");
-        assert!(!values.is_empty(), "second tools/list must reach the server");
+        assert!(
+            !values.is_empty(),
+            "second tools/list must reach the server"
+        );
         for v in values {
-            assert_eq!(v, "token-2", "requests after the env rotation must carry the fresh value, not the stale one");
+            assert_eq!(
+                v, "token-2",
+                "requests after the env rotation must carry the fresh value, not the stale one"
+            );
         }
         c.close(&ctx).await.ok();
     }
@@ -1258,7 +1406,9 @@ mod tests {
                 .body(axum::body::Body::empty())
                 .unwrap();
         }
-        let body = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let v: Value = serde_json::from_slice(&body).unwrap();
         let id = v.get("id").cloned().unwrap_or(Value::Null);
         if id.is_null() {
@@ -1350,10 +1500,16 @@ mod tests {
         ts.start(&ctx)
             .await
             .expect("Start must succeed against a GitHub-style MCP endpoint");
-        let tools = ts.list_tools(&ctx).await.expect("Tools must succeed after Start");
+        let tools = ts
+            .list_tools(&ctx)
+            .await
+            .expect("Tools must succeed after Start");
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "github_issue_read");
-        assert!(srv.tools_lists.load(SeqCst) > 0, "tools/list must actually reach the server");
+        assert!(
+            srv.tools_lists.load(SeqCst) > 0,
+            "tools/list must actually reach the server"
+        );
 
         // 🔁 The supervisor's restart channel is private; assert the
         // no-restart behaviour instead: the toolset stays Ready and the

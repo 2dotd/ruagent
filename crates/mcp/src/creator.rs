@@ -16,8 +16,8 @@ use ruagent_tools::workingdir;
 
 use crate::gateway::{parse_server_ref, GatewayToolset, ServerSpecResolver};
 use crate::remote::expand_env_placeholders;
-use crate::toolset::{merge_child_env, Toolset};
 use crate::tokenstore::oauth_token_store_from_context;
+use crate::toolset::{merge_child_env, Toolset};
 
 /// What `CreateToolSet` reads from Go's `config.RuntimeConfig`.
 pub struct CreateOpts {
@@ -37,15 +37,17 @@ pub async fn create_tool_set(
     if !toolset.working_dir.is_empty() && toolset.r#ref.is_empty() {
         workingdir::check_dir_exists(&cwd, "mcp")?;
     }
-    let policy = Some(policy_from_config(&toolset.name, toolset.lifecycle.as_ref()));
+    let policy = Some(policy_from_config(
+        &toolset.name,
+        toolset.lifecycle.as_ref(),
+    ));
     let allow_private_ips = toolset.allow_private_ips == Some(true);
 
     if !toolset.r#ref.is_empty() {
         let server = parse_server_ref(&toolset.r#ref);
-        let resolver = opts
-            .gateway
-            .as_ref()
-            .ok_or_else(|| format!("fetching MCP server spec for {server:?}: MCP catalog is not available"))?;
+        let resolver = opts.gateway.as_ref().ok_or_else(|| {
+            format!("fetching MCP server spec for {server:?}: MCP catalog is not available")
+        })?;
         let spec = resolver
             .server_spec(ctx, server)
             .await
@@ -77,14 +79,32 @@ pub async fn create_tool_set(
             ));
         }
         let env = expand_env(ctx, toolset, opts.env.as_ref()).await?;
-        let provider: Arc<dyn Provider> = Arc::new(MultiProvider::new(vec![Arc::new(EnvListProvider::new(env)), opts.env.clone()]));
-        let gt = GatewayToolset::new(&toolset.name, server, spec.secrets, &toolset.config, provider, &cwd, policy)?;
+        let provider: Arc<dyn Provider> = Arc::new(MultiProvider::new(vec![
+            Arc::new(EnvListProvider::new(env)),
+            opts.env.clone(),
+        ]));
+        let gt = GatewayToolset::new(
+            &toolset.name,
+            server,
+            spec.secrets,
+            &toolset.config,
+            provider,
+            &cwd,
+            policy,
+        )?;
         return Ok(gt);
     }
 
     if !toolset.command.is_empty() {
         let env = merge_child_env(expand_env(ctx, toolset, opts.env.as_ref()).await?);
-        let ts: Arc<dyn ToolSet> = Toolset::new_command(&toolset.name, &toolset.command, toolset.args.clone(), env, &cwd, policy);
+        let ts: Arc<dyn ToolSet> = Toolset::new_command(
+            &toolset.name,
+            &toolset.command,
+            toolset.args.clone(),
+            env,
+            &cwd,
+            policy,
+        );
         return Ok(ts);
     }
 
@@ -95,7 +115,11 @@ pub async fn create_tool_set(
     Err("mcp toolset requires either ref, command, or remote configuration".into())
 }
 
-async fn expand_env(ctx: &Context, toolset: &latest::Toolset, env: &dyn Provider) -> Result<Vec<String>, String> {
+async fn expand_env(
+    ctx: &Context,
+    toolset: &latest::Toolset,
+    env: &dyn Provider,
+) -> Result<Vec<String>, String> {
     environment::expand_all(ctx, &environment::to_values(&toolset.env), env)
         .await
         .map_err(|e| format!("failed to expand the tool's environment variables: {e}"))
@@ -105,7 +129,11 @@ async fn expand_env(ctx: &Context, toolset: &latest::Toolset, env: &dyn Provider
 /// the connection); header placeholders are expanded per connect.
 /// Returns the concrete `Arc<Toolset>` like Go's `*Toolset` (callers upcast
 /// to `Arc<dyn ToolSet>` where needed).
-pub async fn remote_tool_set_from_config(ctx: &Context, toolset: &latest::Toolset, env: Arc<dyn Provider>) -> Arc<Toolset> {
+pub async fn remote_tool_set_from_config(
+    ctx: &Context,
+    toolset: &latest::Toolset,
+    env: Arc<dyn Provider>,
+) -> Arc<Toolset> {
     let url = expand_env_placeholders(ctx, &toolset.remote.url, env.as_ref()).await;
     let ts = Toolset::new_remote(
         &toolset.name,
@@ -116,7 +144,10 @@ pub async fn remote_tool_set_from_config(ctx: &Context, toolset: &latest::Toolse
         Some(env),
         // Go mcp.go:166 — the config-remote path reads the context store.
         oauth_token_store_from_context(ctx),
-        Some(policy_from_config(&toolset.name, toolset.lifecycle.as_ref())),
+        Some(policy_from_config(
+            &toolset.name,
+            toolset.lifecycle.as_ref(),
+        )),
     );
     ts.set_standalone_sse(toolset.remote.standalone_sse);
     ts
@@ -139,7 +170,10 @@ mod tests {
     fn opts(wd: &str, gateway: Option<Arc<dyn ServerSpecResolver>>) -> CreateOpts {
         CreateOpts {
             working_dir: wd.into(),
-            env: Arc::new(MapEnvProvider::new([("HOST", "example.com"), ("TOKEN", "t")])),
+            env: Arc::new(MapEnvProvider::new([
+                ("HOST", "example.com"),
+                ("TOKEN", "t"),
+            ])),
             gateway,
         }
     }
@@ -161,7 +195,9 @@ mod tests {
     impl ServerSpecResolver for Catalog {
         async fn server_spec(&self, _: &Context, name: &str) -> ruagent_core::Result<ServerSpec> {
             if name == "missing" {
-                return Err(ruagent_core::Error::Other(anyhow::anyhow!("not in catalog")));
+                return Err(ruagent_core::Error::Other(anyhow::anyhow!(
+                    "not in catalog"
+                )));
             }
             Ok(self.0.clone())
         }
@@ -170,7 +206,11 @@ mod tests {
     #[tokio::test]
     async fn command_toolset() {
         let ctx = Context::background();
-        let t = latest::Toolset { command: "python".into(), args: vec!["-m".into(), "srv".into()], ..Default::default() };
+        let t = latest::Toolset {
+            command: "python".into(),
+            args: vec!["-m".into(), "srv".into()],
+            ..Default::default()
+        };
         let ts = create_tool_set(&ctx, &t, &opts("", None)).await.unwrap();
         assert_eq!(describe(&ts), "mcp(stdio cmd=python args_len=2)");
         let k = ruagent_tools::graph::as_::<dyn Kinder>(&ts).unwrap();
@@ -180,49 +220,108 @@ mod tests {
     #[tokio::test]
     async fn remote_toolset_expands_url_and_sets_kind() {
         let ctx = Context::background();
-        let mut t = latest::Toolset { name: "r".into(), ..Default::default() };
+        let mut t = latest::Toolset {
+            name: "r".into(),
+            ..Default::default()
+        };
         t.remote.url = "https://${env.HOST}/mcp".into();
         t.remote.transport_type = "streamable".into();
         let ts = create_tool_set(&ctx, &t, &opts("", None)).await.unwrap();
-        assert_eq!(describe(&ts), "mcp(remote host=example.com transport=streamable)");
-        assert_eq!(ruagent_tools::graph::as_::<dyn Kinder>(&ts).unwrap().kind(), "Remote MCP");
+        assert_eq!(
+            describe(&ts),
+            "mcp(remote host=example.com transport=streamable)"
+        );
+        assert_eq!(
+            ruagent_tools::graph::as_::<dyn Kinder>(&ts).unwrap().kind(),
+            "Remote MCP"
+        );
     }
 
     #[tokio::test]
     async fn missing_configuration_and_working_dir_errors() {
         let ctx = Context::background();
         let e = err(create_tool_set(&ctx, &latest::Toolset::default(), &opts("", None)).await);
-        assert_eq!(e, "mcp toolset requires either ref, command, or remote configuration");
-        let t = latest::Toolset { command: "x".into(), working_dir: "/definitely/not/here".into(), ..Default::default() };
+        assert_eq!(
+            e,
+            "mcp toolset requires either ref, command, or remote configuration"
+        );
+        let t = latest::Toolset {
+            command: "x".into(),
+            working_dir: "/definitely/not/here".into(),
+            ..Default::default()
+        };
         assert!(err(create_tool_set(&ctx, &t, &opts("", None)).await).contains("does not exist"));
-        let mut t = latest::Toolset { command: "x".into(), ..Default::default() };
+        let mut t = latest::Toolset {
+            command: "x".into(),
+            ..Default::default()
+        };
         t.env.insert("A".into(), "${UNSET_RUAGENT_X}".into());
-        assert!(err(create_tool_set(&ctx, &t, &opts("", None)).await).starts_with("failed to expand the tool's environment variables"));
+        assert!(err(create_tool_set(&ctx, &t, &opts("", None)).await)
+            .starts_with("failed to expand the tool's environment variables"));
     }
 
     #[tokio::test]
     async fn ref_toolsets_through_the_catalog_seam() {
         let ctx = Context::background();
-        let t = latest::Toolset { r#ref: "docker:github-official".into(), ..Default::default() };
-        assert!(err(create_tool_set(&ctx, &t, &opts("", None)).await).contains("catalog is not available"));
+        let t = latest::Toolset {
+            r#ref: "docker:github-official".into(),
+            ..Default::default()
+        };
+        assert!(err(create_tool_set(&ctx, &t, &opts("", None)).await)
+            .contains("catalog is not available"));
 
         let local: Arc<dyn ServerSpecResolver> = Arc::new(Catalog(ServerSpec::default()));
-        let ts = create_tool_set(&ctx, &t, &opts("", Some(local.clone()))).await.unwrap();
-        assert_eq!(ruagent_tools::graph::as_::<dyn Describer>(&ts).unwrap().describe(), "mcp(ref=github-official)");
-        let bad = latest::Toolset { r#ref: "docker:missing".into(), ..Default::default() };
-        assert!(err(create_tool_set(&ctx, &bad, &opts("", Some(local.clone()))).await).contains("not in catalog"));
-        let private = latest::Toolset { r#ref: "docker:x".into(), allow_private_ips: Some(true), ..Default::default() };
-        assert!(err(create_tool_set(&ctx, &private, &opts("", Some(local))).await).contains("allow_private_ips is only supported"));
+        let ts = create_tool_set(&ctx, &t, &opts("", Some(local.clone())))
+            .await
+            .unwrap();
+        assert_eq!(
+            ruagent_tools::graph::as_::<dyn Describer>(&ts)
+                .unwrap()
+                .describe(),
+            "mcp(ref=github-official)"
+        );
+        let bad = latest::Toolset {
+            r#ref: "docker:missing".into(),
+            ..Default::default()
+        };
+        assert!(
+            err(create_tool_set(&ctx, &bad, &opts("", Some(local.clone()))).await)
+                .contains("not in catalog")
+        );
+        let private = latest::Toolset {
+            r#ref: "docker:x".into(),
+            allow_private_ips: Some(true),
+            ..Default::default()
+        };
+        assert!(
+            err(create_tool_set(&ctx, &private, &opts("", Some(local))).await)
+                .contains("allow_private_ips is only supported")
+        );
 
         let remote: Arc<dyn ServerSpecResolver> = Arc::new(Catalog(ServerSpec {
             kind: "remote".into(),
-            remote: RemoteSpec { url: "https://api.example.com/mcp".into(), transport_type: "streamable".into() },
+            remote: RemoteSpec {
+                url: "https://api.example.com/mcp".into(),
+                transport_type: "streamable".into(),
+            },
             secrets: vec![],
         }));
-        let ts = create_tool_set(&ctx, &t, &opts("", Some(remote.clone()))).await.unwrap();
-        assert_eq!(describe(&ts), "mcp(remote host=api.example.com transport=streamable)");
-        let with_wd = latest::Toolset { r#ref: "docker:x".into(), working_dir: "sub".into(), ..Default::default() };
-        assert!(err(create_tool_set(&ctx, &with_wd, &opts("", Some(remote))).await).contains("working_dir is not supported"));
+        let ts = create_tool_set(&ctx, &t, &opts("", Some(remote.clone())))
+            .await
+            .unwrap();
+        assert_eq!(
+            describe(&ts),
+            "mcp(remote host=api.example.com transport=streamable)"
+        );
+        let with_wd = latest::Toolset {
+            r#ref: "docker:x".into(),
+            working_dir: "sub".into(),
+            ..Default::default()
+        };
+        assert!(
+            err(create_tool_set(&ctx, &with_wd, &opts("", Some(remote))).await)
+                .contains("working_dir is not supported")
+        );
     }
 
     // ---- Port of TestNewRemoteToolsetFromConfig ----
@@ -244,7 +343,10 @@ mod tests {
             }
         }
         fn set(&self, k: &str, v: &str) {
-            self.vals.write().unwrap().insert(k.to_string(), v.to_string());
+            self.vals
+                .write()
+                .unwrap()
+                .insert(k.to_string(), v.to_string());
         }
     }
 
@@ -258,7 +360,10 @@ mod tests {
     #[tokio::test]
     async fn remote_toolset_from_config() {
         let ctx = Context::background();
-        let env_concrete = Arc::new(MutableEnv::new(&[("URL", "https://example.com/mcp"), ("TOKEN", "initial")]));
+        let env_concrete = Arc::new(MutableEnv::new(&[
+            ("URL", "https://example.com/mcp"),
+            ("TOKEN", "initial"),
+        ]));
         let env: Arc<dyn Provider> = env_concrete.clone();
         let cfg = latest::Toolset {
             name: "demo".into(),
@@ -266,7 +371,10 @@ mod tests {
                 url: "${env.URL}".into(),
                 transport_type: "streamable".into(),
                 headers: BTreeMap::from([("X-Token".to_string(), "${env.TOKEN}".to_string())]),
-                oauth: Some(latest::RemoteOAuthConfig { client_id: "demo".into(), ..Default::default() }),
+                oauth: Some(latest::RemoteOAuthConfig {
+                    client_id: "demo".into(),
+                    ..Default::default()
+                }),
                 standalone_sse: true,
             },
             allow_private_ips: Some(true),
@@ -283,15 +391,32 @@ mod tests {
 
         let ts = remote_tool_set_from_config(&ctx, &cfg, env).await;
         assert!(!ts.is_started());
-        assert_eq!(ts.call_timeout(), Duration::from_secs(60), "call_timeout must come from the lifecycle config");
+        assert_eq!(
+            ts.call_timeout(),
+            Duration::from_secs(60),
+            "call_timeout must come from the lifecycle config"
+        );
 
-        let client = ts.client().as_any().downcast_ref::<RemoteMcpClient>().unwrap();
+        let client = ts
+            .client()
+            .as_any()
+            .downcast_ref::<RemoteMcpClient>()
+            .unwrap();
         // Go asserts tokenStore + oauthConfig identity here; the ctx-store
         // seam closes the tokenStore half now, oauthConfig lands with the
         // RemoteMcpClient ↔ OAuthTransport wiring (wave-1b-4).
-        assert!(Arc::ptr_eq(&client.token_store(), &store), "the context token store must be the client's store");
-        assert!(client.standalone_sse(), "standalone_sse must be forwarded to the client");
-        assert!(client.allow_private_ips(), "allow_private_ips must be forwarded to the client");
+        assert!(
+            Arc::ptr_eq(&client.token_store(), &store),
+            "the context token store must be the client's store"
+        );
+        assert!(
+            client.standalone_sse(),
+            "standalone_sse must be forwarded to the client"
+        );
+        assert!(
+            client.allow_private_ips(),
+            "allow_private_ips must be forwarded to the client"
+        );
 
         // The URL expanded once at construction and identifies the connection.
         env_concrete.set("TOKEN", "rotated");

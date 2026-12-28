@@ -34,12 +34,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
-use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::oauthflow::OAuthToken;
 use crate::tokenstore::{
-    OAuthTokenEntry, OAuthTokenStore, new_in_memory_token_store, set_default_token_store_factory,
+    new_in_memory_token_store, set_default_token_store_factory, OAuthTokenEntry, OAuthTokenStore,
 };
 
 mod filekeyring;
@@ -158,7 +158,10 @@ impl ArrayKeyring {
 
 impl Keyring for ArrayKeyring {
     fn get(&self, key: &str) -> anyhow::Result<Item> {
-        lock_items(&self.items).get(key).cloned().ok_or_else(|| anyhow::Error::new(KeyNotFound))
+        lock_items(&self.items)
+            .get(key)
+            .cloned()
+            .ok_or_else(|| anyhow::Error::new(KeyNotFound))
     }
 
     fn set(&self, item: Item) -> anyhow::Result<()> {
@@ -177,8 +180,12 @@ impl Keyring for ArrayKeyring {
 }
 
 // Poison-tolerant (house precedent: tokenstore::lock_defaults).
-fn lock_items(items: &Mutex<BTreeMap<String, Item>>) -> std::sync::MutexGuard<'_, BTreeMap<String, Item>> {
-    items.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+fn lock_items(
+    items: &Mutex<BTreeMap<String, Item>>,
+) -> std::sync::MutexGuard<'_, BTreeMap<String, Item>> {
+    items
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Go `write func(string, []byte) error` — injectable so tests can
@@ -218,14 +225,21 @@ impl KeyringTokenStore {
             ring,
             file_path,
             write: Arc::new(write_token_file),
-            state: Mutex::new(State { cache: BTreeMap::new(), key: None, loaded: false, load_err: None }),
+            state: Mutex::new(State {
+                cache: BTreeMap::new(),
+                key: None,
+                loaded: false,
+                load_err: None,
+            }),
         }
     }
 
     // Poison-tolerant (Go's sync.Mutex survives panics; house precedent:
     // tokenstore::lock_defaults).
     fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Go `load`: decrypts the on-disk token file on first use and caches
@@ -310,8 +324,8 @@ impl KeyringTokenStore {
     /// prepended to the ciphertext.
     fn decrypt_into(&self, key: &[u8], data: &[u8], state: &mut State) -> anyhow::Result<()> {
         let plaintext = open(key, data)?;
-        let cache: BTreeMap<String, OAuthToken> =
-            serde_json::from_slice(&plaintext).map_err(|err| anyhow::anyhow!("failed to unmarshal token bundle: {err}"))?;
+        let cache: BTreeMap<String, OAuthToken> = serde_json::from_slice(&plaintext)
+            .map_err(|err| anyhow::anyhow!("failed to unmarshal token bundle: {err}"))?;
         state.cache = cache;
         Ok(())
     }
@@ -371,7 +385,10 @@ impl KeyringTokenStore {
                     legacy_keys.push(key);
                     continue;
                 }
-                if key == LEGACY_BUNDLE_KEY || key == ENCRYPTION_KEY_ITEM || !key.starts_with(LEGACY_TOKEN_PREFIX) {
+                if key == LEGACY_BUNDLE_KEY
+                    || key == ENCRYPTION_KEY_ITEM
+                    || !key.starts_with(LEGACY_TOKEN_PREFIX)
+                {
                     continue;
                 }
 
@@ -383,7 +400,9 @@ impl KeyringTokenStore {
                     Ok(token) => token,
                     Err(_) => continue,
                 };
-                let url = key.strip_prefix(LEGACY_TOKEN_PREFIX).expect("prefix checked above");
+                let url = key
+                    .strip_prefix(LEGACY_TOKEN_PREFIX)
+                    .expect("prefix checked above");
                 legacy_tokens.insert(url.to_string(), token);
                 legacy_keys.push(key);
             }
@@ -413,8 +432,8 @@ impl KeyringTokenStore {
     fn persist_locked(&self, state: &mut State) -> anyhow::Result<()> {
         let key = self.encryption_key(state)?;
 
-        let plaintext =
-            serde_json::to_vec(&state.cache).map_err(|err| anyhow::anyhow!("failed to marshal token bundle: {err}"))?;
+        let plaintext = serde_json::to_vec(&state.cache)
+            .map_err(|err| anyhow::anyhow!("failed to marshal token bundle: {err}"))?;
 
         let sealed = seal(&key, &plaintext)?;
 
@@ -498,7 +517,10 @@ impl OAuthTokenStore for KeyringTokenStore {
             state
                 .cache
                 .iter()
-                .map(|(url, token)| OAuthTokenEntry { resource_url: url.clone(), token: token.clone() })
+                .map(|(url, token)| OAuthTokenEntry {
+                    resource_url: url.clone(),
+                    token: token.clone(),
+                })
                 .collect(),
         )
     }
@@ -532,7 +554,11 @@ fn seal(key: &[u8], plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
     // separately — the caller appends it (Go's gcm.Seal returns
     // nonce || ciphertext || tag in one buffer).
     let tag = gcm
-        .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut in_out)
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::empty(),
+            &mut in_out,
+        )
         .map_err(|err| anyhow::anyhow!("failed to seal token file: {err}"))?;
     let mut sealed = Vec::with_capacity(nonce.len() + in_out.len() + tag.as_ref().len());
     sealed.extend_from_slice(&nonce);
@@ -548,7 +574,8 @@ fn open(key: &[u8], data: &[u8]) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("token file too short");
     }
     let (nonce, ciphertext) = data.split_at(ring::aead::NONCE_LEN);
-    let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| anyhow::anyhow!("invalid nonce"))?;
+    let nonce =
+        Nonce::try_assume_unique_for_key(nonce).map_err(|_| anyhow::anyhow!("invalid nonce"))?;
     let mut in_out = ciphertext.to_vec();
     let plaintext = gcm
         .open_in_place(nonce, Aad::empty(), &mut in_out)
@@ -563,7 +590,8 @@ fn parent_dir(path: &Path) -> &Path {
 
 /// Go `ensurePrivateDir`: owner-only directory for token material.
 fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
-    create_dir_0700(dir).map_err(|err| anyhow::anyhow!("failed to create token directory: {err}"))?;
+    create_dir_0700(dir)
+        .map_err(|err| anyhow::anyhow!("failed to create token directory: {err}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -613,7 +641,11 @@ fn open_keyring() -> anyhow::Result<Option<Arc<dyn Keyring>>> {
 ///
 /// Deviation: openers return `Ok(None)` for Go's `(nil, nil)`; both are
 /// treated like an error and fall through (docs/port/keyringstore.md).
-fn build_default_store<N, F>(config_dir: &Path, open_native: N, open_fallback: F) -> Arc<dyn OAuthTokenStore>
+fn build_default_store<N, F>(
+    config_dir: &Path,
+    open_native: N,
+    open_fallback: F,
+) -> Arc<dyn OAuthTokenStore>
 where
     N: Fn() -> anyhow::Result<Option<Arc<dyn Keyring>>>,
     F: Fn(&Path) -> anyhow::Result<Option<Arc<dyn Keyring>>>,
@@ -622,7 +654,9 @@ where
     let ring = match native {
         Ok(Some(ring)) => ring,
         Ok(None) => {
-            tracing::warn!("OS keyring not available, falling back to file-based OAuth token store");
+            tracing::warn!(
+                "OS keyring not available, falling back to file-based OAuth token store"
+            );
             match open_fallback_ring(config_dir, open_fallback) {
                 Some(ring) => ring,
                 None => return new_in_memory_token_store(),
@@ -636,7 +670,10 @@ where
             }
         }
     };
-    Arc::new(KeyringTokenStore::new(ring, config_dir.join(TOKEN_FILE_NAME)))
+    Arc::new(KeyringTokenStore::new(
+        ring,
+        config_dir.join(TOKEN_FILE_NAME),
+    ))
 }
 
 fn open_fallback_ring<F>(config_dir: &Path, open_fallback: F) -> Option<Arc<dyn Keyring>>
@@ -646,7 +683,9 @@ where
     match open_fallback(&config_dir.join(FALLBACK_KEYRING_DIR)) {
         Ok(Some(ring)) => Some(ring),
         Ok(None) => {
-            tracing::warn!("File-based keyring not available, falling back to in-memory token store");
+            tracing::warn!(
+                "File-based keyring not available, falling back to in-memory token store"
+            );
             None
         }
         Err(err) => {
@@ -673,7 +712,11 @@ fn default_store() -> Arc<dyn OAuthTokenStore> {
             if cfg!(test) {
                 new_in_memory_token_store()
             } else {
-                build_default_store(&ruagent_support::paths::get_config_dir(), open_keyring, filekeyring::open_file_keyring)
+                build_default_store(
+                    &ruagent_support::paths::get_config_dir(),
+                    open_keyring,
+                    filekeyring::open_file_keyring,
+                )
             }
         })
         .clone()

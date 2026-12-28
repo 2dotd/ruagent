@@ -27,7 +27,10 @@ use crate::oauthflow::now_epoch_secs;
 const EPOCH_2025: f64 = 1_735_689_600.0;
 
 fn token(access: &str) -> OAuthToken {
-    OAuthToken { access_token: access.into(), ..Default::default() }
+    OAuthToken {
+        access_token: access.into(),
+        ..Default::default()
+    }
 }
 
 /// Go `newTestStore`: returns a KeyringTokenStore backed by an in-memory
@@ -42,8 +45,12 @@ fn new_test_store() -> (KeyringTokenStore, Arc<ArrayKeyring>, TempDir) {
 
 fn seed_legacy_token(ring: &ArrayKeyring, url: &str, token: &OAuthToken) {
     let data = serde_json::to_vec(token).expect("marshal legacy token");
-    ring.set(Item { key: format!("{LEGACY_TOKEN_PREFIX}{url}"), data, ..Item::default() })
-        .expect("seed legacy item");
+    ring.set(Item {
+        key: format!("{LEGACY_TOKEN_PREFIX}{url}"),
+        data,
+        ..Item::default()
+    })
+    .expect("seed legacy item");
 }
 
 /// Go's owner-only permission assertion: 0600 on unix. Windows has no POSIX
@@ -54,7 +61,12 @@ fn assert_owner_only(path: &Path) {
     {
         use std::os::unix::fs::MetadataExt;
         let mode = std::fs::metadata(path).expect("stat").mode() & 0o777;
-        assert_eq!(mode, 0o600, "{} permissions = {mode:o}, want 600", path.display());
+        assert_eq!(
+            mode,
+            0o600,
+            "{} permissions = {mode:o}, want 600",
+            path.display()
+        );
     }
     #[cfg(not(unix))]
     {
@@ -74,7 +86,11 @@ struct CountingKeyring {
 
 impl CountingKeyring {
     fn new() -> Self {
-        Self { inner: ArrayKeyring::new(), gets: AtomicUsize::new(0), sets: AtomicUsize::new(0) }
+        Self {
+            inner: ArrayKeyring::new(),
+            gets: AtomicUsize::new(0),
+            sets: AtomicUsize::new(0),
+        }
     }
 
     fn reset(&self) {
@@ -83,7 +99,10 @@ impl CountingKeyring {
     }
 
     fn counts(&self) -> (usize, usize) {
-        (self.gets.load(Ordering::SeqCst), self.sets.load(Ordering::SeqCst))
+        (
+            self.gets.load(Ordering::SeqCst),
+            self.sets.load(Ordering::SeqCst),
+        )
     }
 }
 
@@ -158,7 +177,10 @@ fn keyring_token_store_round_trip() {
     let resource_url = "https://example.com/mcp";
 
     // Initially no token.
-    assert!(store.get_token(resource_url).is_err(), "expected error for missing token");
+    assert!(
+        store.get_token(resource_url).is_err(),
+        "expected error for missing token"
+    );
 
     // Store a token.
     let token = OAuthToken {
@@ -178,7 +200,10 @@ fn keyring_token_store_round_trip() {
 
     // Remove it.
     store.remove_token(resource_url).expect("RemoveToken");
-    assert!(store.get_token(resource_url).is_err(), "expected error after RemoveToken");
+    assert!(
+        store.get_token(resource_url).is_err(),
+        "expected error after RemoveToken"
+    );
 }
 
 /// Go `TestKeyringTokenStore_JSONRoundTrip`: verifies OAuthToken
@@ -273,8 +298,14 @@ fn encrypted_store_reads_touch_keyring_once() {
     }
 
     let (gets, sets) = ring.counts();
-    assert_eq!(gets, 1, "expected exactly 1 underlying keyring Get (encryption key), got {gets}");
-    assert_eq!(sets, 0, "read-only path must not write to the keyring, got {sets} Set calls");
+    assert_eq!(
+        gets, 1,
+        "expected exactly 1 underlying keyring Get (encryption key), got {gets}"
+    );
+    assert_eq!(
+        sets, 0,
+        "read-only path must not write to the keyring, got {sets} Set calls"
+    );
 }
 
 /// Go `TestEncryptedStore_WritesTouchKeyringOnce`: repeated writes within a
@@ -291,14 +322,19 @@ fn encrypted_store_writes_touch_keyring_once() {
         let url = format!("https://server-{i}.example/mcp");
         store.store_token(&url, &token("at")).expect("StoreToken");
     }
-    store.remove_token("https://server-0.example/mcp").expect("RemoveToken");
+    store
+        .remove_token("https://server-0.example/mcp")
+        .expect("RemoveToken");
 
     // The encryption key is fetched and created once on the first
     // operation; every subsequent write must reuse the cached key and not
     // touch the encryption-key item again. (The one-time Set is the key
     // creation.)
     let (_, sets) = ring.counts();
-    assert_eq!(sets, 1, "expected exactly 1 keyring Set (key creation) across many writes, got {sets}");
+    assert_eq!(
+        sets, 1,
+        "expected exactly 1 keyring Set (key creation) across many writes, got {sets}"
+    );
 }
 
 /// Go `TestEncryptedStore_GetMissDoesNotCreateKeyringItem`.
@@ -308,10 +344,16 @@ fn encrypted_store_get_miss_does_not_create_keyring_item() {
     let dir = TempDir::new().expect("tempdir");
     let store = KeyringTokenStore::new(ring.clone(), dir.path().join(TOKEN_FILE_NAME));
 
-    assert!(store.get_token("https://missing.example/mcp").is_err(), "expected missing token error");
+    assert!(
+        store.get_token("https://missing.example/mcp").is_err(),
+        "expected missing token error"
+    );
 
     let keys = ring.keys().expect("Keys");
-    assert!(keys.is_empty(), "missing-token lookup should not create keyring entries, got {keys:?}");
+    assert!(
+        keys.is_empty(),
+        "missing-token lookup should not create keyring entries, got {keys:?}"
+    );
 }
 
 /// Go `TestEncryptedStore_CrossProcessStoresMerge`.
@@ -324,11 +366,19 @@ fn encrypted_store_cross_process_stores_merge() {
     let process_a = KeyringTokenStore::new(ring.clone(), path.clone());
     let process_b = KeyringTokenStore::new(ring.clone(), path.clone());
 
-    process_a.store_token("https://a.example/mcp", &token("a")).expect("processA initial StoreToken");
+    process_a
+        .store_token("https://a.example/mcp", &token("a"))
+        .expect("processA initial StoreToken");
     // Process B loads the same initial state before A writes again.
-    process_b.get_token("https://a.example/mcp").expect("processB load");
-    process_a.store_token("https://c.example/mcp", &token("c")).expect("processA second StoreToken");
-    process_b.store_token("https://b.example/mcp", &token("b")).expect("processB StoreToken");
+    process_b
+        .get_token("https://a.example/mcp")
+        .expect("processB load");
+    process_a
+        .store_token("https://c.example/mcp", &token("c"))
+        .expect("processA second StoreToken");
+    process_b
+        .store_token("https://b.example/mcp", &token("b"))
+        .expect("processB StoreToken");
 
     let fresh = KeyringTokenStore::new(ring, path);
     for (url, want) in [
@@ -373,12 +423,16 @@ fn encrypted_store_file_is_not_plaintext() {
     let (store, _ring, _dir) = new_test_store();
 
     const SECRET: &str = "super-secret-access-token-value";
-    store.store_token("https://a.example/mcp", &token(SECRET)).expect("StoreToken");
+    store
+        .store_token("https://a.example/mcp", &token(SECRET))
+        .expect("StoreToken");
 
     let data = std::fs::read(&store.file_path).expect("ReadFile");
     assert!(!data.is_empty(), "token file is empty");
     assert!(
-        !data.windows(SECRET.len()).any(|window| window == SECRET.as_bytes()),
+        !data
+            .windows(SECRET.len())
+            .any(|window| window == SECRET.as_bytes()),
         "access token found in plaintext in the token file"
     );
 }
@@ -388,7 +442,9 @@ fn encrypted_store_file_is_not_plaintext() {
 #[test]
 fn encrypted_store_file_permissions() {
     let (store, _ring, _dir) = new_test_store();
-    store.store_token("https://a.example/mcp", &token("x")).expect("StoreToken");
+    store
+        .store_token("https://a.example/mcp", &token("x"))
+        .expect("StoreToken");
     assert_owner_only(&store.file_path);
 }
 
@@ -402,11 +458,22 @@ fn encrypted_store_legacy_bundle_migration() {
     let path = dir.path().join(TOKEN_FILE_NAME);
 
     let bundle: BTreeMap<String, OAuthToken> = BTreeMap::from([
-        ("https://legacy-a.example/mcp".to_string(), token("legacy-a")),
-        ("https://legacy-b.example/mcp".to_string(), token("legacy-b")),
+        (
+            "https://legacy-a.example/mcp".to_string(),
+            token("legacy-a"),
+        ),
+        (
+            "https://legacy-b.example/mcp".to_string(),
+            token("legacy-b"),
+        ),
     ]);
     let data = serde_json::to_vec(&bundle).expect("marshal legacy bundle");
-    ring.set(Item { key: LEGACY_BUNDLE_KEY.to_string(), data, ..Item::default() }).expect("seed legacy bundle");
+    ring.set(Item {
+        key: LEGACY_BUNDLE_KEY.to_string(),
+        data,
+        ..Item::default()
+    })
+    .expect("seed legacy bundle");
 
     let store = KeyringTokenStore::new(ring.clone(), path.clone());
     for (url, want) in &bundle {
@@ -416,7 +483,11 @@ fn encrypted_store_legacy_bundle_migration() {
 
     // The legacy bundle key must be gone; only the encryption key remains.
     let keys = ring.keys().expect("Keys");
-    assert_eq!(keys, vec![ENCRYPTION_KEY_ITEM.to_string()], "expected only encryption key after migration, got {keys:?}");
+    assert_eq!(
+        keys,
+        vec![ENCRYPTION_KEY_ITEM.to_string()],
+        "expected only encryption key after migration, got {keys:?}"
+    );
 
     // Tokens must now survive a reload purely from the file.
     let fresh = KeyringTokenStore::new(ring, path);
@@ -434,7 +505,10 @@ fn encrypted_store_legacy_per_token_migration() {
     let dir = TempDir::new().expect("tempdir");
     let path = dir.path().join(TOKEN_FILE_NAME);
 
-    let urls = ["https://legacy-a.example/mcp", "https://legacy-b.example/mcp"];
+    let urls = [
+        "https://legacy-a.example/mcp",
+        "https://legacy-b.example/mcp",
+    ];
     for url in urls {
         seed_legacy_token(&ring, url, &token(&format!("legacy-{url}")));
     }
@@ -454,7 +528,11 @@ fn encrypted_store_legacy_per_token_migration() {
     }
 
     let keys = ring.keys().expect("Keys");
-    assert_eq!(keys, vec![ENCRYPTION_KEY_ITEM.to_string()], "expected only encryption key after migration, got {keys:?}");
+    assert_eq!(
+        keys,
+        vec![ENCRYPTION_KEY_ITEM.to_string()],
+        "expected only encryption key after migration, got {keys:?}"
+    );
 }
 
 /// Go `TestEncryptedStore_LegacyBundleWinsOverPerTokenMigration`.
@@ -466,12 +544,18 @@ fn encrypted_store_legacy_bundle_wins_over_per_token_migration() {
     const URL: &str = "https://legacy.example/mcp";
 
     seed_legacy_token(&ring, URL, &token("old-per-token"));
-    let bundle_data =
-        serde_json::to_vec(&BTreeMap::from([(URL.to_string(), token("new-bundle"))])).expect("marshal legacy bundle");
-    ring.set(Item { key: LEGACY_BUNDLE_KEY.to_string(), data: bundle_data, ..Item::default() })
-        .expect("seed legacy bundle");
+    let bundle_data = serde_json::to_vec(&BTreeMap::from([(URL.to_string(), token("new-bundle"))]))
+        .expect("marshal legacy bundle");
+    ring.set(Item {
+        key: LEGACY_BUNDLE_KEY.to_string(),
+        data: bundle_data,
+        ..Item::default()
+    })
+    .expect("seed legacy bundle");
 
-    let got = KeyringTokenStore::new(ring, path).get_token(URL).expect("GetToken");
+    let got = KeyringTokenStore::new(ring, path)
+        .get_token(URL)
+        .expect("GetToken");
     assert_eq!(got.access_token, "new-bundle", "want newer bundle token");
 }
 
@@ -483,10 +567,17 @@ fn encrypted_store_legacy_bundle_wins_over_per_token_migration() {
 fn encrypted_store_migration_keeps_legacy_on_persist_failure() {
     let ring = Arc::new(ArrayKeyring::new());
 
-    let bundle: BTreeMap<String, OAuthToken> =
-        BTreeMap::from([("https://legacy-a.example/mcp".to_string(), token("legacy-a"))]);
+    let bundle: BTreeMap<String, OAuthToken> = BTreeMap::from([(
+        "https://legacy-a.example/mcp".to_string(),
+        token("legacy-a"),
+    )]);
     let data = serde_json::to_vec(&bundle).expect("marshal legacy bundle");
-    ring.set(Item { key: LEGACY_BUNDLE_KEY.to_string(), data, ..Item::default() }).expect("seed legacy bundle");
+    ring.set(Item {
+        key: LEGACY_BUNDLE_KEY.to_string(),
+        data,
+        ..Item::default()
+    })
+    .expect("seed legacy bundle");
 
     let dir = TempDir::new().expect("tempdir");
     let mut store = KeyringTokenStore::new(ring.clone(), dir.path().join(TOKEN_FILE_NAME));
@@ -495,7 +586,9 @@ fn encrypted_store_migration_keeps_legacy_on_persist_failure() {
     });
 
     // The token is still served from the in-memory cache for this session.
-    let got = store.get_token("https://legacy-a.example/mcp").expect("GetToken after failed-persist migration");
+    let got = store
+        .get_token("https://legacy-a.example/mcp")
+        .expect("GetToken after failed-persist migration");
     assert_eq!(got.access_token, "legacy-a");
 
     // The legacy bundle must still be in the keyring so the next process
@@ -518,7 +611,9 @@ fn encrypted_store_store_refuses_after_unreadable_file() {
     let store = KeyringTokenStore::new(ring, blocker.join(TOKEN_FILE_NAME));
 
     assert!(
-        store.store_token("https://a.example/mcp", &token("a")).is_err(),
+        store
+            .store_token("https://a.example/mcp", &token("a"))
+            .is_err(),
         "StoreToken should refuse to overwrite after unreadable token file"
     );
 }
@@ -535,7 +630,10 @@ fn encrypted_store_remove_persists() {
     store.remove_token(url).expect("RemoveToken");
 
     let fresh = KeyringTokenStore::new(ring, store.file_path);
-    assert!(fresh.get_token(url).is_err(), "expected GetToken to fail after RemoveToken");
+    assert!(
+        fresh.get_token(url).is_err(),
+        "expected GetToken to fail after RemoveToken"
+    );
 }
 
 /// Go `TestEncryptedStore_CorruptFile`: a corrupt token file doesn't crash
@@ -546,15 +644,24 @@ fn encrypted_store_corrupt_file() {
 
     // Seed the encryption key by writing a real token first, then clobber
     // the file with garbage that won't decrypt.
-    store.store_token("https://seed.example/mcp", &token("seed")).expect("seed StoreToken");
+    store
+        .store_token("https://seed.example/mcp", &token("seed"))
+        .expect("seed StoreToken");
     std::fs::write(&store.file_path, b"not-encrypted-garbage").expect("clobber file");
 
     let fresh = KeyringTokenStore::new(ring.clone(), store.file_path.clone());
-    assert!(fresh.get_token("https://anything.example/mcp").is_err(), "expected GetToken to report missing token");
+    assert!(
+        fresh.get_token("https://anything.example/mcp").is_err(),
+        "expected GetToken to report missing token"
+    );
 
     // StoreToken on top of a corrupt file should overwrite it.
-    fresh.store_token("https://anything.example/mcp", &token("fresh")).expect("StoreToken after corrupt file");
-    let got = fresh.get_token("https://anything.example/mcp").expect("GetToken after recovery");
+    fresh
+        .store_token("https://anything.example/mcp", &token("fresh"))
+        .expect("StoreToken after corrupt file");
+    let got = fresh
+        .get_token("https://anything.example/mcp")
+        .expect("GetToken after recovery");
     assert_eq!(got.access_token, "fresh");
 }
 
@@ -564,12 +671,17 @@ fn encrypted_store_corrupt_file() {
 fn encrypted_store_list_returns_all_entries() {
     let (store, ring, _dir) = new_test_store();
 
-    store.store_token("https://a.example/mcp", &token("a")).expect("StoreToken");
-    store.store_token("https://b.example/mcp", &token("b")).expect("StoreToken");
+    store
+        .store_token("https://a.example/mcp", &token("a"))
+        .expect("StoreToken");
+    store
+        .store_token("https://b.example/mcp", &token("b"))
+        .expect("StoreToken");
 
     // Reload from the ring + file (mirroring what a fresh process would do).
-    let entries =
-        KeyringTokenStore::new(ring, store.file_path).list_oauth_tokens().expect("keyring store is a lister");
+    let entries = KeyringTokenStore::new(ring, store.file_path)
+        .list_oauth_tokens()
+        .expect("keyring store is a lister");
     assert_eq!(entries.len(), 2, "expected 2 entries, got {:?}", entries);
     let mut by_url = BTreeMap::new();
     for entry in &entries {
@@ -585,7 +697,9 @@ fn encrypted_store_list_returns_all_entries() {
 /// not once per token operation.
 #[test]
 fn encrypted_store_keyring_failure_is_cached_once() {
-    let ring = Arc::new(FailingKeyring { get_err: "simulated denied access" });
+    let ring = Arc::new(FailingKeyring {
+        get_err: "simulated denied access",
+    });
     let dir = TempDir::new().expect("tempdir");
     let store = KeyringTokenStore::new(ring, dir.path().join(TOKEN_FILE_NAME));
 
@@ -606,8 +720,16 @@ fn encrypted_store_keyring_failure_is_cached_once() {
 #[test]
 fn secure_backends_exclude_generic_file() {
     for backend in SECURE_BACKENDS {
-        assert_ne!(backend, BackendType::File, "secureBackends must not contain the generic File backend");
-        assert_ne!(backend, BackendType::Pass, "secureBackends must not contain the generic Pass backend");
+        assert_ne!(
+            backend,
+            BackendType::File,
+            "secureBackends must not contain the generic File backend"
+        );
+        assert_ne!(
+            backend,
+            BackendType::Pass,
+            "secureBackends must not contain the generic Pass backend"
+        );
     }
 }
 
@@ -619,11 +741,19 @@ fn open_file_keyring_persists() {
     let dir = TempDir::new().expect("tempdir");
     let keyring_dir = dir.path().join(FALLBACK_KEYRING_DIR);
 
-    let ring = open_file_keyring(&keyring_dir).expect("openFileKeyring").expect("file keyring available");
-    ring.set(Item { key: ENCRYPTION_KEY_ITEM.to_string(), data: b"secret".to_vec(), ..Item::default() })
-        .expect("Set");
+    let ring = open_file_keyring(&keyring_dir)
+        .expect("openFileKeyring")
+        .expect("file keyring available");
+    ring.set(Item {
+        key: ENCRYPTION_KEY_ITEM.to_string(),
+        data: b"secret".to_vec(),
+        ..Item::default()
+    })
+    .expect("Set");
 
-    let reopened = open_file_keyring(&keyring_dir).expect("reopen openFileKeyring").expect("file keyring available");
+    let reopened = open_file_keyring(&keyring_dir)
+        .expect("reopen openFileKeyring")
+        .expect("file keyring available");
     let item = reopened.get(ENCRYPTION_KEY_ITEM).expect("Get after reopen");
     assert_eq!(item.data, b"secret");
 }
@@ -637,15 +767,21 @@ fn file_keyring_backed_store_persists_across_reload() {
     let keyring_dir = root.path().join(FALLBACK_KEYRING_DIR);
     let token_path = root.path().join(TOKEN_FILE_NAME);
 
-    let ring = open_file_keyring(&keyring_dir).expect("openFileKeyring").expect("file keyring available");
+    let ring = open_file_keyring(&keyring_dir)
+        .expect("openFileKeyring")
+        .expect("file keyring available");
 
     const URL: &str = "https://mcp.notion.com/sse";
     KeyringTokenStore::new(ring, token_path.clone())
         .store_token(URL, &token("notion-token"))
         .expect("StoreToken");
 
-    let reopened = open_file_keyring(&keyring_dir).expect("reopen openFileKeyring").expect("file keyring available");
-    let got = KeyringTokenStore::new(reopened, token_path).get_token(URL).expect("GetToken after reload");
+    let reopened = open_file_keyring(&keyring_dir)
+        .expect("reopen openFileKeyring")
+        .expect("file keyring available");
+    let got = KeyringTokenStore::new(reopened, token_path)
+        .get_token(URL)
+        .expect("GetToken after reload");
     assert_eq!(got.access_token, "notion-token");
 }
 
@@ -674,7 +810,10 @@ fn file_keyring_passphrase_random_and_persistent() {
     let dir_b = other_root.path().join(FALLBACK_KEYRING_DIR);
     ensure_private_dir(&dir_b).expect("ensurePrivateDir");
     let other = file_keyring_passphrase(&dir_b).expect("fileKeyringPassphrase (dirB)");
-    assert_ne!(other, first, "two independent installs must not share a passphrase");
+    assert_ne!(
+        other, first,
+        "two independent installs must not share a passphrase"
+    );
 }
 
 /// Go `TestBuildDefaultStore_PrefersNativeKeyring`: the native keyring is
@@ -694,7 +833,10 @@ fn build_default_store_prefers_native_keyring() {
         },
     );
 
-    assert!(store.as_any().is::<KeyringTokenStore>(), "expected *KeyringTokenStore");
+    assert!(
+        store.as_any().is::<KeyringTokenStore>(),
+        "expected *KeyringTokenStore"
+    );
     assert!(
         !fallback_called.load(Ordering::SeqCst),
         "fallback keyring must not be opened when the native keyring succeeds"
@@ -719,10 +861,23 @@ fn build_default_store_falls_back_to_file_keyring() {
         },
     );
 
-    let ks = store.as_any().downcast_ref::<KeyringTokenStore>().expect("expected *KeyringTokenStore");
-    assert!(Arc::ptr_eq(&ks.ring, &fallback), "expected the store to be backed by the fallback keyring");
-    let got_dir = got_dir.lock().unwrap().clone().expect("fallback opener called");
-    assert_eq!(got_dir.file_name().and_then(|name| name.to_str()), Some(FALLBACK_KEYRING_DIR));
+    let ks = store
+        .as_any()
+        .downcast_ref::<KeyringTokenStore>()
+        .expect("expected *KeyringTokenStore");
+    assert!(
+        Arc::ptr_eq(&ks.ring, &fallback),
+        "expected the store to be backed by the fallback keyring"
+    );
+    let got_dir = got_dir
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("fallback opener called");
+    assert_eq!(
+        got_dir.file_name().and_then(|name| name.to_str()),
+        Some(FALLBACK_KEYRING_DIR)
+    );
 }
 
 /// Go `TestBuildDefaultStore_FallsBackToMemory`: the last-resort in-memory
@@ -736,7 +891,10 @@ fn build_default_store_falls_back_to_memory() {
         |_dir: &Path| anyhow::bail!("no file keyring"),
     );
 
-    assert!(!store.as_any().is::<KeyringTokenStore>(), "expected in-memory store, got *KeyringTokenStore");
+    assert!(
+        !store.as_any().is::<KeyringTokenStore>(),
+        "expected in-memory store, got *KeyringTokenStore"
+    );
 }
 
 /// Go `TestBuildDefaultStore_NilRingFallsThrough`: an opener returning
@@ -754,8 +912,14 @@ fn build_default_store_nil_ring_falls_through() {
         || Ok(None),
         |_dir: &Path| Ok(Some(fallback.clone())),
     );
-    let ks = store.as_any().downcast_ref::<KeyringTokenStore>().expect("expected *KeyringTokenStore");
-    assert!(Arc::ptr_eq(&ks.ring, &fallback), "a nil native ring must fall through to the fallback keyring");
+    let ks = store
+        .as_any()
+        .downcast_ref::<KeyringTokenStore>()
+        .expect("expected *KeyringTokenStore");
+    assert!(
+        Arc::ptr_eq(&ks.ring, &fallback),
+        "a nil native ring must fall through to the fallback keyring"
+    );
 
     // Both openers return Ok(None): must land on the in-memory store.
     let mem_store = build_default_store(dir.path(), || Ok(None), |_dir: &Path| Ok(None));
@@ -818,9 +982,15 @@ fn keyring_token_store_concurrent_access() {
 fn file_keyring_items_are_owner_only() {
     let dir = TempDir::new().expect("tempdir");
     let keyring_dir = dir.path().join(FALLBACK_KEYRING_DIR);
-    let ring = open_file_keyring(&keyring_dir).expect("openFileKeyring").expect("file keyring available");
-    ring.set(Item { key: "oauth:secret-item".to_string(), data: b"secret-value".to_vec(), ..Item::default() })
-        .expect("Set");
+    let ring = open_file_keyring(&keyring_dir)
+        .expect("openFileKeyring")
+        .expect("file keyring available");
+    ring.set(Item {
+        key: "oauth:secret-item".to_string(),
+        data: b"secret-value".to_vec(),
+        ..Item::default()
+    })
+    .expect("Set");
 
     let item_path = keyring_dir.join(hex::encode("oauth:secret-item"));
     assert!(item_path.exists(), "item file should exist");
@@ -836,19 +1006,34 @@ fn file_keyring_items_are_owner_only() {
 fn file_keyring_corrupt_file_reads_error() {
     let dir = TempDir::new().expect("tempdir");
     let keyring_dir = dir.path().join(FALLBACK_KEYRING_DIR);
-    let ring = open_file_keyring(&keyring_dir).expect("openFileKeyring").expect("file keyring available");
-    ring.set(Item { key: "oauth:item".to_string(), data: b"x".to_vec(), ..Item::default() }).expect("Set");
+    let ring = open_file_keyring(&keyring_dir)
+        .expect("openFileKeyring")
+        .expect("file keyring available");
+    ring.set(Item {
+        key: "oauth:item".to_string(),
+        data: b"x".to_vec(),
+        ..Item::default()
+    })
+    .expect("Set");
 
     // Clobber the sealed item with garbage: Get must report a decrypt
     // failure, not return the garbage or crash.
     let item_path = keyring_dir.join(hex::encode("oauth:item"));
     std::fs::write(&item_path, b"not-encrypted-garbage").expect("clobber item");
     let err = ring.get("oauth:item").expect_err("corrupt item must error");
-    assert!(err.to_string().contains("decrypt"), "unexpected error: {err}");
+    assert!(
+        err.to_string().contains("decrypt"),
+        "unexpected error: {err}"
+    );
 
     // An empty passphrase file must be rejected on open. (map to () so
     // expect_err's Debug bound sees a Debuggable Ok type.)
     std::fs::write(keyring_dir.join(FALLBACK_PASSPHRASE_FILE), b"").expect("empty passphrase");
-    let err = open_file_keyring(&keyring_dir).map(|_| ()).expect_err("empty passphrase must error");
-    assert!(err.to_string().contains("passphrase is empty"), "unexpected error: {err}");
+    let err = open_file_keyring(&keyring_dir)
+        .map(|_| ())
+        .expect_err("empty passphrase must error");
+    assert!(
+        err.to_string().contains("passphrase is empty"),
+        "unexpected error: {err}"
+    );
 }

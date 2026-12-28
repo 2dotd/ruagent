@@ -70,7 +70,9 @@ fn defaults() -> &'static Mutex<Defaults> {
 /// SetDefaultTokenStoreFactory panic test), and Go's mutex survives the
 /// equivalent unwind.
 fn lock_defaults() -> std::sync::MutexGuard<'static, Defaults> {
-    defaults().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    defaults()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn in_memory_factory() -> OAuthTokenStoreFactory {
@@ -128,7 +130,9 @@ pub fn with_oauth_token_store(ctx: &Context, store: Option<Arc<dyn OAuthTokenSto
 /// [`with_oauth_token_store`], or `None` when the process-wide default
 /// applies.
 pub fn oauth_token_store_from_context(ctx: &Context) -> Option<Arc<dyn OAuthTokenStore>> {
-    ctx.value::<Option<Arc<dyn OAuthTokenStore>>>().cloned().flatten()
+    ctx.value::<Option<Arc<dyn OAuthTokenStore>>>()
+        .cloned()
+        .flatten()
 }
 
 /// Go `OAuthTokenEntry`: pairs a stored OAuth token with its resource URL.
@@ -143,7 +147,9 @@ pub struct OAuthTokenEntry {
 /// error.
 pub fn list_oauth_tokens() -> anyhow::Result<Vec<OAuthTokenEntry>> {
     let store = new_keyring_token_store();
-    store.list_oauth_tokens().ok_or_else(|| anyhow::anyhow!("persistent OAuth token store not available"))
+    store
+        .list_oauth_tokens()
+        .ok_or_else(|| anyhow::anyhow!("persistent OAuth token store not available"))
 }
 
 /// Go `RemoveOAuthToken`: deletes the token stored for `resource_url`.
@@ -173,7 +179,10 @@ impl OAuthTokenStore for InMemoryTokenStore {
     }
 
     fn store_token(&self, resource_url: &str, token: &OAuthToken) -> anyhow::Result<()> {
-        self.tokens.write().unwrap().insert(resource_url.to_string(), token.clone());
+        self.tokens
+            .write()
+            .unwrap()
+            .insert(resource_url.to_string(), token.clone());
         Ok(())
     }
 
@@ -245,7 +254,10 @@ mod tests {
     }
 
     fn token(access: &str) -> OAuthToken {
-        OAuthToken { access_token: access.into(), ..Default::default() }
+        OAuthToken {
+            access_token: access.into(),
+            ..Default::default()
+        }
     }
 
     // ---- tokenstore_factory_test.go ----
@@ -257,7 +269,10 @@ mod tests {
         let _reset = reset_default_store();
         let a = default_token_store();
         let b = default_token_store();
-        assert!(Arc::ptr_eq(&a, &b), "default_token_store must return the same instance on every call");
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "default_token_store must return the same instance on every call"
+        );
     }
 
     /// Go `TestSetDefaultTokenStoreFactory_UsesFactory`.
@@ -269,7 +284,10 @@ mod tests {
         let want_handle = want.clone();
         set_default_token_store_factory(Some(Arc::new(move || want_handle.clone())));
         let got = default_token_store();
-        assert!(Arc::ptr_eq(&got, &want), "default_token_store must use the registered factory");
+        assert!(
+            Arc::ptr_eq(&got, &want),
+            "default_token_store must use the registered factory"
+        );
     }
 
     /// Go `TestSetDefaultTokenStoreFactory_NilFallsBackToInMemory`.
@@ -280,7 +298,10 @@ mod tests {
         set_default_token_store_factory(None);
         let store = default_token_store();
         assert!(
-            store.as_any().downcast_ref::<InMemoryTokenStore>().is_some(),
+            store
+                .as_any()
+                .downcast_ref::<InMemoryTokenStore>()
+                .is_some(),
             "nil factory must fall back to the in-memory store"
         );
     }
@@ -297,7 +318,10 @@ mod tests {
         let result = std::panic::catch_unwind(|| {
             set_default_token_store_factory(Some(Arc::new(|| new_in_memory_token_store())));
         });
-        assert!(result.is_err(), "expected panic when setting factory after store creation");
+        assert!(
+            result.is_err(),
+            "expected panic when setting factory after store creation"
+        );
     }
 
     // ---- tokenstore_context_test.go ----
@@ -358,15 +382,23 @@ mod tests {
         // store (transportA.tokenStore via createHTTPClient); the transport
         // core landed in wave-1b-3, the client wiring lands in wave-1b-4.
 
-        store_a.store_token(CTX_STORE_TEST_URL, &token("a")).unwrap();
+        store_a
+            .store_token(CTX_STORE_TEST_URL, &token("a"))
+            .unwrap();
         assert!(
-            client_b.token_store().get_token(CTX_STORE_TEST_URL).is_err(),
+            client_b
+                .token_store()
+                .get_token(CTX_STORE_TEST_URL)
+                .is_err(),
             "session B must not see session A's token"
         );
         let tok = store_a.get_token(CTX_STORE_TEST_URL).unwrap();
         assert_eq!(tok.access_token, "a");
 
-        assert!(!default_store_initialized(), "an override must not build the process-wide store");
+        assert!(
+            !default_store_initialized(),
+            "an override must not build the process-wide store"
+        );
     }
 
     /// Go `TestWithOAuthTokenStore_SharedOverrideIsSharedWithinTeam`.
@@ -384,7 +416,10 @@ mod tests {
 
         assert!(Arc::ptr_eq(&first.token_store(), &store));
         assert!(Arc::ptr_eq(&second.token_store(), &store));
-        first.token_store().store_token(CTX_STORE_TEST_URL, &token("shared")).unwrap();
+        first
+            .token_store()
+            .store_token(CTX_STORE_TEST_URL, &token("shared"))
+            .unwrap();
         let tok = second.token_store().get_token(CTX_STORE_TEST_URL).unwrap();
         assert_eq!(tok.access_token, "shared");
 
@@ -403,7 +438,10 @@ mod tests {
         // Rust resolves lazily on first access, so touch it before the
         // initialization flag check (docs/port/mcp.md).
         let store = client.token_store();
-        assert!(default_store_initialized(), "no override must keep building the process-wide store");
+        assert!(
+            default_store_initialized(),
+            "no override must keep building the process-wide store"
+        );
         assert!(Arc::ptr_eq(&store, &new_keyring_token_store()));
 
         // A nil override explicitly resets to the default, and the exported
@@ -411,9 +449,28 @@ mod tests {
         let ctx = with_oauth_token_store(&Context::background(), None);
         let via_nil_ts = new_remote_toolset_from_context(&ctx).await;
         let via_nil = remote_client(&via_nil_ts);
-        assert!(Arc::ptr_eq(&via_nil.token_store(), &new_keyring_token_store()));
-        let exported = Toolset::new_remote("remote", CTX_STORE_TEST_URL, "streamable", BTreeMap::new(), false, None, None, None);
-        let exported_client = exported.client().as_any().downcast_ref::<RemoteMcpClient>().unwrap();
-        assert!(Arc::ptr_eq(&exported_client.token_store(), &new_keyring_token_store()));
+        assert!(Arc::ptr_eq(
+            &via_nil.token_store(),
+            &new_keyring_token_store()
+        ));
+        let exported = Toolset::new_remote(
+            "remote",
+            CTX_STORE_TEST_URL,
+            "streamable",
+            BTreeMap::new(),
+            false,
+            None,
+            None,
+            None,
+        );
+        let exported_client = exported
+            .client()
+            .as_any()
+            .downcast_ref::<RemoteMcpClient>()
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &exported_client.token_store(),
+            &new_keyring_token_store()
+        ));
     }
 }

@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientConfig,
-    DEFAULT_MRTR_MAX_ROUNDS, ElicitRequestParams, ElicitResult, ElicitationAction as WireAction,
-    ElicitationCapability, FormElicitationCapability, GetPromptRequestParams, GetPromptResult,
-    Implementation, InitializeResult, InputRequest, InputRequests, InputResponses, Prompt, Tool,
-    UrlElicitationCapability,
+    ElicitRequestParams, ElicitResult, ElicitationAction as WireAction, ElicitationCapability,
+    FormElicitationCapability, GetPromptRequestParams, GetPromptResult, Implementation,
+    InitializeResult, InputRequest, InputRequests, InputResponses, Prompt, Tool,
+    UrlElicitationCapability, DEFAULT_MRTR_MAX_ROUNDS,
 };
 use rmcp::service::{
     ClientInitializeError, NotificationContext, RequestContext, RoleClient,
@@ -196,8 +196,29 @@ impl SessionClient {
         T: IntoTransport<RoleClient, E, A>,
         E: std::error::Error + Send + Sync + 'static,
     {
+        self.connect_with_ct(transport, CancellationToken::new())
+            .await
+    }
+
+    /// [`connect`](Self::connect) with an explicit lifecycle token: cancelling
+    /// `ct` interrupts the handshake (`ClientInitializeError::Cancelled`), and
+    /// once the handshake completed it is the running service's cancellation
+    /// token. Pass a *child* of any longer-lived lifetime token when the
+    /// transport's own cleanup traffic (e.g. the streamable client's
+    /// session-deletion DELETE) must outlive a graceful close — see
+    /// `SessionRemoteClient::initialize`. Go `client.Connect(lifetime, ...)`
+    /// (session_remote.go:115).
+    pub async fn connect_with_ct<T, E, A>(
+        &self,
+        transport: T,
+        ct: CancellationToken,
+    ) -> lifecycle::Result<InitializeResult>
+    where
+        T: IntoTransport<RoleClient, E, A>,
+        E: std::error::Error + Send + Sync + 'static,
+    {
         let running = Handler(self.shared.clone())
-            .serve(transport)
+            .serve_with_ct(transport, ct)
             .await
             .map_err(init_error)?;
         let info = running
@@ -271,6 +292,21 @@ impl SessionClient {
         Ok(())
     }
 
+    /// Go `sessionRemoteClient.forceClose`'s session half: mark the session
+    /// closed-by-us and cancel the running service, returning without waiting
+    /// for it to finish (fire-and-forget, like go-sdk `conn.Close()`'s ignored
+    /// error). The events/skills/tasks counterparts of `forceClose` have no
+    /// counterpart in this port (docs/port/mcp.md).
+    pub(crate) fn force_close_session(&self) {
+        if let Some(s) = self.session() {
+            s.closed_by_us
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(t) = s.cancel.lock().unwrap().take() {
+                t.cancel();
+            }
+        }
+    }
+
     async fn with_ctx<T>(
         ctx: &Context,
         fut: impl std::future::Future<Output = Result<T, ServiceError>>,
@@ -325,8 +361,7 @@ impl SessionClient {
             match resp {
                 CallToolResponse::Complete(result) => return Ok(result),
                 CallToolResponse::InputRequired(ir) => {
-                    let had_requests =
-                        ir.input_requests.as_ref().is_some_and(|r| !r.is_empty());
+                    let had_requests = ir.input_requests.as_ref().is_some_and(|r| !r.is_empty());
                     if !had_requests && ir.request_state.is_none() {
                         return Err(lifecycle::Error::msg(
                             "server returned input_required without requests or state",
@@ -440,7 +475,10 @@ impl SessionClient {
     /// Go `elicitationContext`: with exactly one in-flight scoped call, the
     /// elicitation runs in that call's scope and ends with it; otherwise the
     /// scope is stripped so it can't be misrouted.
-    pub(crate) fn elicitation_context(&self, fallback: &Context) -> (Context, Box<dyn FnOnce() + Send>) {
+    pub(crate) fn elicitation_context(
+        &self,
+        fallback: &Context,
+    ) -> (Context, Box<dyn FnOnce() + Send>) {
         let inf = self.shared.inflight.lock().unwrap();
         if inf.calls.len() == 1 {
             let call = inf.calls.values().next().unwrap();

@@ -15,7 +15,7 @@ use ruagent_core::tools::{Tool, ToolSet};
 use ruagent_core::{Context, Error, Result};
 use ruagent_platform::environment::Provider;
 use ruagent_tools::capabilities::{
-    ChangeSubscriber, Describer, Instructable, Named, Restartable, Startable, StartReporter,
+    ChangeSubscriber, Describer, Instructable, Named, Restartable, StartReporter, Startable,
 };
 use ruagent_tools::lifecycle::Policy;
 use serde::{Deserialize, Serialize};
@@ -102,7 +102,13 @@ impl GatewayToolset {
             .into_bytes();
         let policy = policy.unwrap_or_default();
         let client = Arc::new(StdioMcpClient::new("docker", vec![], vec![], cwd));
-        let inner = Toolset::with_client(name, "docker", &format!("mcp(ref={server_name})"), client, policy);
+        let inner = Toolset::with_client(
+            name,
+            "docker",
+            &format!("mcp(ref={server_name})"),
+            client,
+            policy,
+        );
         Ok(Arc::new(Self {
             inner,
             server_name: server_name.to_string(),
@@ -122,9 +128,10 @@ impl GatewayToolset {
             return Ok(());
         }
         run_startup_sweep();
-        let secrets = write_secrets_to_file(ctx, &self.server_name, &self.secrets, self.env.as_ref())
-            .await
-            .map_err(|e| format!("writing secrets to file: {e}"))?;
+        let secrets =
+            write_secrets_to_file(ctx, &self.server_name, &self.secrets, self.env.as_ref())
+                .await
+                .map_err(|e| format!("writing secrets to file: {e}"))?;
         let config = match write_temp_file(CONFIG_FILE_PREFIX, &self.config) {
             Ok(p) => p,
             Err(e) => {
@@ -170,7 +177,9 @@ impl GatewayToolset {
 
     pub async fn start(&self, ctx: &Context) -> Result<()> {
         let mut files = self.files.lock().await;
-        self.prepare(ctx, &mut files).await.map_err(|e| Error::Other(anyhow::anyhow!(e)))?;
+        self.prepare(ctx, &mut files)
+            .await
+            .map_err(|e| Error::Other(anyhow::anyhow!(e)))?;
         if let Err(e) = self.inner.start(ctx).await {
             let _ = Self::clean_up(&mut files);
             return Err(e);
@@ -180,7 +189,9 @@ impl GatewayToolset {
 
     pub async fn restart(&self, ctx: &Context) -> Result<()> {
         let mut files = self.files.lock().await;
-        self.prepare(ctx, &mut files).await.map_err(|e| Error::Other(anyhow::anyhow!(e)))?;
+        self.prepare(ctx, &mut files)
+            .await
+            .map_err(|e| Error::Other(anyhow::anyhow!(e)))?;
         if let Err(e) = self.inner.restart(ctx).await {
             let _ = Self::clean_up(&mut files);
             return Err(e);
@@ -221,7 +232,10 @@ pub async fn write_secrets_to_file(
     for s in secrets {
         let v = env.get(ctx, &s.env).await.unwrap_or_default();
         if v.is_empty() {
-            return Err(format!("missing environment variable {} required by MCP server {server}", s.env));
+            return Err(format!(
+                "missing environment variable {} required by MCP server {server}",
+                s.env
+            ));
         }
         if v.contains(['\n', '\r']) {
             return Err(format!("secret {} contains newline characters", s.env));
@@ -245,20 +259,34 @@ pub fn write_temp_file(prefix: &str, content: &[u8]) -> std::io::Result<PathBuf>
 
 /// Go `parseGatewayTempName`: `(pid, ours)`.
 pub fn parse_gateway_temp_name(name: &str) -> (Option<&str>, bool) {
-    let Some(rest) = name.strip_prefix(SECRETS_FILE_PREFIX).or_else(|| name.strip_prefix(CONFIG_FILE_PREFIX)) else {
+    let Some(rest) = name
+        .strip_prefix(SECRETS_FILE_PREFIX)
+        .or_else(|| name.strip_prefix(CONFIG_FILE_PREFIX))
+    else {
         return (None, false);
     };
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     match rest.split_once('-') {
         None => (None, digits(rest)),
         // Random suffixes from tempfile are alphanumeric (Go's are digits).
-        Some((pid, random)) if digits(pid) && !random.is_empty() && random.bytes().all(|b| b.is_ascii_alphanumeric()) => (Some(pid), true),
+        Some((pid, random))
+            if digits(pid)
+                && !random.is_empty()
+                && random.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            (Some(pid), true)
+        }
         Some(_) => (None, false),
     }
 }
 
 /// Go `sweepStaleGatewayTempFiles`: removes other processes' files older than `max_age`.
-pub fn sweep_stale_gateway_temp_files(dir: &Path, current_pid: u32, now: SystemTime, max_age: Duration) -> std::io::Result<()> {
+pub fn sweep_stale_gateway_temp_files(
+    dir: &Path,
+    current_pid: u32,
+    now: SystemTime,
+    max_age: Duration,
+) -> std::io::Result<()> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -276,7 +304,9 @@ pub fn sweep_stale_gateway_temp_files(dir: &Path, current_pid: u32, now: SystemT
         if !ours || pid == Some(own.as_str()) {
             continue;
         }
-        let Ok(modified) = e.metadata().and_then(|m| m.modified()) else { continue };
+        let Ok(modified) = e.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
         if modified >= cutoff {
             continue;
         }
@@ -307,8 +337,18 @@ impl ToolSet for GatewayToolset {
 
     fn provide(self: Arc<Self>, cap: TypeId) -> Option<Box<dyn Any + Send + Sync>> {
         // Lifecycle goes through the wrapper (temp files); the rest delegates.
-        ruagent_tools::provide_caps!(self, cap, dyn Startable, dyn Restartable, dyn StartReporter, dyn Describer, dyn Named, dyn Instructable, Self)
-            .or_else(|| self.inner.clone().provide(cap))
+        ruagent_tools::provide_caps!(
+            self,
+            cap,
+            dyn Startable,
+            dyn Restartable,
+            dyn StartReporter,
+            dyn Describer,
+            dyn Named,
+            dyn Instructable,
+            Self
+        )
+        .or_else(|| self.inner.clone().provide(cap))
     }
 }
 
@@ -367,15 +407,24 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn env(pairs: &[(&str, &str)]) -> Arc<dyn Provider> {
-        let m: BTreeMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let m: BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         Arc::new(MapEnvProvider::new(m))
     }
 
     #[test]
     fn parse_names() {
-        assert_eq!(parse_server_ref("docker:github-official"), "github-official");
+        assert_eq!(
+            parse_server_ref("docker:github-official"),
+            "github-official"
+        );
         assert_eq!(parse_server_ref("fetch"), "fetch");
-        assert_eq!(parse_gateway_temp_name("mcp-secrets-123-abc9"), (Some("123"), true));
+        assert_eq!(
+            parse_gateway_temp_name("mcp-secrets-123-abc9"),
+            (Some("123"), true)
+        );
         assert_eq!(parse_gateway_temp_name("mcp-config-42"), (None, true));
         assert_eq!(parse_gateway_temp_name("mcp-config-x-1"), (None, false));
         assert_eq!(parse_gateway_temp_name("other-1-2"), (None, false));
@@ -385,20 +434,44 @@ mod tests {
     #[test]
     fn sweep_removes_only_stale_foreign_files() {
         let d = tempfile::tempdir().unwrap();
-        for n in ["mcp-secrets-1-a", "mcp-config-2-b", "mcp-secrets-999-own", "unrelated", "mcp-secretsX-1-a"] {
+        for n in [
+            "mcp-secrets-1-a",
+            "mcp-config-2-b",
+            "mcp-secrets-999-own",
+            "unrelated",
+            "mcp-secretsX-1-a",
+        ] {
             std::fs::write(d.path().join(n), "x").unwrap();
         }
         std::fs::create_dir(d.path().join("mcp-config-3-dir")).unwrap();
         let later = SystemTime::now() + Duration::from_secs(48 * 3600);
         sweep_stale_gateway_temp_files(d.path(), 999, later, STALE_TEMP_FILE_AGE).unwrap();
-        let mut left: Vec<String> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let mut left: Vec<String> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
         left.sort();
-        assert_eq!(left, ["mcp-config-3-dir", "mcp-secrets-999-own", "mcp-secretsX-1-a", "unrelated"]);
+        assert_eq!(
+            left,
+            [
+                "mcp-config-3-dir",
+                "mcp-secrets-999-own",
+                "mcp-secretsX-1-a",
+                "unrelated"
+            ]
+        );
         // Fresh files survive.
         std::fs::write(d.path().join("mcp-secrets-1-a"), "x").unwrap();
-        sweep_stale_gateway_temp_files(d.path(), 999, SystemTime::now(), STALE_TEMP_FILE_AGE).unwrap();
+        sweep_stale_gateway_temp_files(d.path(), 999, SystemTime::now(), STALE_TEMP_FILE_AGE)
+            .unwrap();
         assert!(d.path().join("mcp-secrets-1-a").exists());
-        assert!(sweep_stale_gateway_temp_files(&d.path().join("missing"), 1, SystemTime::now(), STALE_TEMP_FILE_AGE).is_ok());
+        assert!(sweep_stale_gateway_temp_files(
+            &d.path().join("missing"),
+            1,
+            SystemTime::now(),
+            STALE_TEMP_FILE_AGE
+        )
+        .is_ok());
     }
 
     #[test]
@@ -448,10 +521,10 @@ mod tests {
         // places the file in std::env::temp_dir like Go's redirectTempDir.
         let p = write_temp_file(SECRETS_FILE_PREFIX, b"KEY=value").unwrap();
         assert!(
-            p.file_name().unwrap().to_string_lossy().starts_with(&format!(
-                "{SECRETS_FILE_PREFIX}{}-",
-                std::process::id()
-            )),
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&format!("{SECRETS_FILE_PREFIX}{}-", std::process::id())),
             "{}",
             p.display()
         );
@@ -468,21 +541,61 @@ mod tests {
     #[tokio::test]
     async fn write_secrets_to_file_rows() {
         let ctx = Context::background();
-        let secrets = vec![Secret { name: "github.token".into(), env: "GH_TOKEN".into(), ..Default::default() }];
-        let p = write_secrets_to_file(&ctx, "github", &secrets, env(&[("GH_TOKEN", "t0k")]).as_ref()).await.unwrap();
+        let secrets = vec![Secret {
+            name: "github.token".into(),
+            env: "GH_TOKEN".into(),
+            ..Default::default()
+        }];
+        let p = write_secrets_to_file(
+            &ctx,
+            "github",
+            &secrets,
+            env(&[("GH_TOKEN", "t0k")]).as_ref(),
+        )
+        .await
+        .unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "github.token=t0k");
-        assert!(p.file_name().unwrap().to_string_lossy().starts_with(&format!("mcp-secrets-{}-", std::process::id())));
+        assert!(p
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(&format!("mcp-secrets-{}-", std::process::id())));
         std::fs::remove_file(p).unwrap();
-        let e = write_secrets_to_file(&ctx, "github", &secrets, env(&[]).as_ref()).await.unwrap_err();
-        assert_eq!(e, "missing environment variable GH_TOKEN required by MCP server github");
-        let e = write_secrets_to_file(&ctx, "github", &secrets, env(&[("GH_TOKEN", "a\nb")]).as_ref()).await.unwrap_err();
+        let e = write_secrets_to_file(&ctx, "github", &secrets, env(&[]).as_ref())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e,
+            "missing environment variable GH_TOKEN required by MCP server github"
+        );
+        let e = write_secrets_to_file(
+            &ctx,
+            "github",
+            &secrets,
+            env(&[("GH_TOKEN", "a\nb")]).as_ref(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(e, "secret GH_TOKEN contains newline characters");
     }
 
     #[tokio::test]
     async fn gateway_is_inert_until_start_and_failed_start_leaves_no_files() {
-        let secrets = vec![Secret { name: "s".into(), env: "MISSING".into(), ..Default::default() }];
-        let gt = GatewayToolset::new("gh", "github-official", secrets, &serde_json::json!({"a": 1}), env(&[]), "", None).unwrap();
+        let secrets = vec![Secret {
+            name: "s".into(),
+            env: "MISSING".into(),
+            ..Default::default()
+        }];
+        let gt = GatewayToolset::new(
+            "gh",
+            "github-official",
+            secrets,
+            &serde_json::json!({"a": 1}),
+            env(&[]),
+            "",
+            None,
+        )
+        .unwrap();
         assert!(!gt.files_exist().await);
         assert_eq!(gt.describe(), "mcp(ref=github-official)");
         assert!(gt.start(&Context::background()).await.is_err());

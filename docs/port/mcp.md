@@ -34,7 +34,7 @@ client features; server feature only for in-process test servers).
 | `pending_oauth.go`, `oauthflow/server.go` (loopback callback server + browser-opener seam) | `mcp::pending_oauth`, `mcp::oauthflow::server` | **done** (wave-1b-4) |
 | `oauth_login.go`, interactive flow drivers (`handleOAuthFlow`/managed/unmanaged) | — | deferred (wave-1b-4 remainder; `keyringstore/` done — `docs/port/keyringstore.md`) |
 | `events*.go`, `tasks*.go`, `skills*.go`, `apps.go`, `sse_body.go` (experimental extensions) | — | deferred (off by default in Go) |
-| `session_remote.go`, `NewSessionToolsetCommand` (session-owned connections) | `mcp::session_remote` | **partial** (slice 1: `sessionRemoteError` + `sessionRemoteHTTP` + body/wait; `NewSessionRemoteToolset`, initialize/close, legacy SSE pending) |
+| `session_remote.go`, `NewSessionToolsetCommand` (session-owned connections) | `mcp::session_remote`, `mcp::toolset::Toolset::new_session_remote` | **done** (session-remote: `sessionRemoteError` + `sessionRemoteHTTP` + body/wait, `SessionRemoteBackend` (rmcp `StreamableHttpClient`), `SessionRemoteClient`, `Toolset::new_session_remote`; `NewSessionToolsetCommand` (stdio session toolset) pending) |
 | legacy `sse` transport | — | deferred: rmcp 3 has no legacy SSE client |
 | `unix://` remote URLs | — | deferred |
 
@@ -382,7 +382,9 @@ delayed-write double wrap the accepted stream. Go's
 conn after the flow returns; the Rust port does the same via a captured
 `TcpStream` slot.
 
-#### session_remote.go (slice 1) → session_remote_test.go (1 of 10) → 3 Rust tests
+#### session_remote.go → session_remote_test.go (10 of 10) → 12 Rust tests
+
+Slice 1 (`sessionRemoteError` + `sessionRemoteHTTP` + body/wait):
 
 | Go test | Rust test (`session_remote::tests`) | Status |
 |---|---|---|
@@ -390,12 +392,53 @@ conn after the flow returns; the Rust port does the same via a captured
 | — (Rust-only edge) | `literal_headers_are_stamped_and_replace` | literal headers override caller's same-name header |
 | — (Rust-only edge) | `dropping_body_finishes_request` | RAII Drop net drains `wait` (Go requires explicit Close) |
 
-Deferred to the toolset slice (need `NewSessionRemoteToolset`):
-TestSessionRemoteLifetimeAndLiteralHeaders, TestSessionRemoteCancelsSetup,
-TestSessionRemoteRejectsAuthRedirectsAndDiscoveredOrigins,
-TestSessionRemotePrivateNetworkPolicy, TestSessionRemoteCloseDeadlineAndNoReconnect,
-TestSessionRemoteLegacyDelete, TestSessionRemoteFailedSubscriptionCleanup,
-TestSessionRemoteDoesNotResumeInterruptedStream, TestSessionRemoteStartAfterStop.
+Toolset slice (`SessionRemoteClient` + `SessionRemoteBackend` + `Toolset::new_session_remote`):
+
+| Go test | Rust test (`session_remote::tests`) | Status |
+|---|---|---|
+| TestSessionRemoteLifetimeAndLiteralHeaders | `lifetime_and_literal_headers` | 🔁 streamable arm only (Go also runs "sse"); real rmcp server via axum `fallback_service`; literal `Authorization` echoed per request, `owner` cookie must echo the request's `X-Session`, Start-then-cancel keeps both toolsets serving |
+| TestSessionRemoteCancelsSetup | `cancels_setup` | 🔁 "initialize" phase only; the "headers"/"endpoint" phases are legacy-SSE specific and the "subscription" phase drives the unported events extension |
+| TestSessionRemoteRejectsAuthRedirectsAndDiscoveredOrigins | `rejects_auth_redirects` | 🔁 401 + redirect arms on "streamable"; the "endpoint"/"userinfo" arms drive the legacy SSE endpoint-event flow. Origin-pinned redirects never fetch the target; errors carry no query/header secrets; exactly one request |
+| TestSessionRemotePrivateNetworkPolicy | `private_network_policy` | 🔁 Go dials "sse" and the guard rejects at dial time; this port's guard is the pre-dial literal/localhost check in `initialize` (mirrors `RemoteMcpClient::check_private_ip`), so the arm runs "streamable" against 127.0.0.1 and asserts zero requests |
+| TestSessionRemoteCloseDeadlineAndNoReconnect | `close_deadline_and_no_reconnect` | 🔁 streamable arm only; blocking tool, Stop under a caller deadline, in-flight call joins, post-Stop calls fail without touching the server |
+| TestSessionRemoteLegacyDelete | `legacy_delete` | 🔁 hand-rolled server answers GET 405: rmcp starts a GET stream listener after a legacy initialize carrying a session id (version 2025-11-25 < 2026-07-28) and tolerates 405; go-sdk sends no GET, so Go's server has no such arm. Both DELETE arms: graceful (session-id header asserted) and stalled (deadline) |
+| TestSessionRemoteFailedSubscriptionCleanup | `failed_connection_cleans_up_without_reconnect` | 🔁 rescoped: `subscriptions/listen` is the events extension (unported), and rmcp treats post-handshake request failures as request failures, not connection failures. The portable failure point is the handshake itself — a server that accepts `initialize` but rejects `notifications/initialized` kills the worker after the session is established. Asserts: Start fails, never Ready, Stop drains, no reconnect, request count stable. Go's `http.closed` drain flag and the broken stream's dead request ctx have no observable hook here (initialize's error arm drains through `http.wait()` instead) |
+| TestSessionRemoteDoesNotResumeInterruptedStream | `does_not_resume_interrupted_stream` | 🔁 deviations: Go's catch-all POST arm is 405, which also hits `notifications/initialized` — go-sdk tolerates that, but rmcp fails the handshake on any POST error — so the catch-all is 202. The initialize reply carries no `Mcp-Session-Id` (as in Go), which also keeps rmcp's GET listener from ever starting; a resumable SSE stream ending before its RPC result must not be resumed (gets == 0) |
+| TestSessionRemoteStartAfterStop | `start_after_stop` | 🔁 streamable arm only; 3× start/call/stop cycles |
+
+Design notes and deviations:
+
+- **Handshake mode**: `SessionClient::connect_with_ct` uses `Handler(...).serve_with_ct(transport, ct)` —
+  default legacy initialize-first, no `server/discover`. Hand-rolled test servers must answer
+  `initialize` with protocolVersion `2025-11-25` (echoing a `2026-07-28` push would move the client
+  into standard-headers mode). Go servers' `server/discover` arms stay unused.
+- **Cancellation split**: Go has two lifetimes — the HTTP wrapper's (`sessionRemoteHTTP.ctx`) and the
+  connection's (what `sessionClient.Close`/`conn.Close()` cancels); `forceClose`'s `cancel()` hits the
+  wrapper's only after the SDK session is closed, so go-sdk's session-deletion DELETE still passes the
+  wrapper's gate. The port reproduces the split with `connect_with_ct(transport, lifetime.cancel.child_token())`:
+  closing the service cancels the child (lifetime stays alive for the cleanup DELETE); cancelling
+  `lifetime` (force close, parent watcher) also cancels the service.
+- **Backend**: `SessionRemoteBackend` implements rmcp's `StreamableHttpClient` (RPITIT — plain
+  `async fn`, not `#[async_trait]`); POST/GET/DELETE classification mirrors rmcp's reqwest backend
+  verbatim. `error_for_status()` becomes `UnexpectedServerResponse("HTTP {status}")` (no URL leak).
+  `NeverRetry` is `#[non_exhaustive]` in rmcp, so Go's `MaxRetries: -1` uses a local `NoSseRetry`
+  (`SseRetryPolicy` returning `None`); `StreamableHttpResponseLimits` is `#[non_exhaustive]` and is
+  mutated via `Default`. `.build()` errors wrap as `lifecycle::Error::foreign` (rmcp's own backend
+  has `E = reqwest::Error` there).
+- **Transport config**: `reinit_on_expired_session = false` (rmcp default is true; Go's go-sdk never
+  re-initializes). rmcp 3 has no standalone-SSE toggle (Go `DisableStandaloneSSE: true`).
+- **Private network**: production `Toolset::new_session_remote` is guarded (pre-dial
+  literal/localhost check, message "failed to connect to MCP server: refusing to connect to private
+  address {host} (set allow_private_ips to permit)"); `#[cfg(test)] new_session_remote_unguarded`
+  injects `oauth_http::session_remote_client(&url, false)` and skips the check.
+- **Stop deadline**: Go's `Supervisor.Stop` returns `context.DeadlineExceeded` on caller deadline;
+  `supervisor.stop` reports caller cancellation as the `Canceled` sentinel — asserted as such in
+  `legacy_delete`'s stall arm.
+- **Error mapping**: `sessionRemoteError`'s `CodeMethodNotFound` branch belongs to the toolset layer;
+  events/skills/tasks branches of Go's `initialize` are skipped (extensions unported).
+- **teamloader**: no teamloader test ports here — Go's teamloader never constructs session-remote
+  toolsets (only `pkg/acp/mcp.go` calls `NewSessionRemoteToolset`); the existing teamloader suite
+  passes unchanged.
 
 ### New edge-case tests (Rust only, planned)
 

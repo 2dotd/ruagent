@@ -432,7 +432,9 @@ pub(crate) fn parse_token_response(body: &[u8]) -> Result<OAuthToken> {
         if !resp.error.is_empty() {
             return Err(anyhow!("token endpoint returned error: {}", resp.error));
         }
-        return Err(anyhow!("token endpoint returned ok:false with no error details"));
+        return Err(anyhow!(
+            "token endpoint returned ok:false with no error details"
+        ));
     }
 
     let mut token = OAuthToken {
@@ -576,7 +578,10 @@ pub(crate) async fn exchange_code_for_token_with_client(
 
     let mut req = client
         .post(token_endpoint)
-        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
         .body(data.encode())
         .build()
         .map_err(|e| anyhow!("failed to create token request: {e}"))?;
@@ -648,7 +653,10 @@ pub(crate) async fn refresh_access_token_with_client(
 
     let mut req = client
         .post(token_endpoint)
-        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
         .body(data.encode())
         .build()
         .map_err(|e| anyhow!("failed to create refresh request: {e}"))?;
@@ -723,9 +731,8 @@ pub(crate) async fn register_client_with_client(
         ));
     }
 
-    let mut auth_method = select_token_endpoint_auth_method(
-        &auth_metadata.token_endpoint_auth_methods_supported,
-    )?;
+    let mut auth_method =
+        select_token_endpoint_auth_method(&auth_metadata.token_endpoint_auth_methods_supported)?;
 
     let mut req_body = serde_json::Map::new();
     req_body.insert("redirect_uris".into(), serde_json::json!([redirect_uri]));
@@ -794,7 +801,9 @@ pub(crate) async fn register_client_with_client(
         auth_method = "client_secret_basic".to_string();
     }
     if !supported_client_auth_method(&auth_method) {
-        return Err(anyhow!("unsupported token endpoint auth method {auth_method:?}"));
+        return Err(anyhow!(
+            "unsupported token endpoint auth method {auth_method:?}"
+        ));
     }
     Ok((resp_body.client_id, resp_body.client_secret, auth_method))
 }
@@ -822,7 +831,10 @@ pub(crate) fn select_token_endpoint_auth_method(supported: &[String]) -> Result<
 /// client can actually send. Empty is the legacy client_secret_post stored
 /// on tokens from before the field existed.
 pub(crate) fn supported_client_auth_method(method: &str) -> bool {
-    matches!(method, "" | "client_secret_post" | "client_secret_basic" | "none")
+    matches!(
+        method,
+        "" | "client_secret_post" | "client_secret_basic" | "none"
+    )
 }
 
 #[cfg(test)]
@@ -836,17 +848,37 @@ mod tests {
     fn is_expired_matches_go_semantics() {
         // Zero/None expiry never expires.
         assert!(!OAuthToken::default().is_expired());
-        assert!(!OAuthToken { expires_at: None, ..Default::default() }.is_expired());
+        assert!(!OAuthToken {
+            expires_at: None,
+            ..Default::default()
+        }
+        .is_expired());
 
         let now = now_epoch_secs();
         // Expired an hour ago.
-        assert!(OAuthToken { expires_at: Some(now - 3600.0), ..Default::default() }.is_expired());
+        assert!(OAuthToken {
+            expires_at: Some(now - 3600.0),
+            ..Default::default()
+        }
+        .is_expired());
         // One hour out.
-        assert!(!OAuthToken { expires_at: Some(now + 3600.0), ..Default::default() }.is_expired());
+        assert!(!OAuthToken {
+            expires_at: Some(now + 3600.0),
+            ..Default::default()
+        }
+        .is_expired());
         // Inside the 30s safety margin counts as expired.
-        assert!(OAuthToken { expires_at: Some(now + 10.0), ..Default::default() }.is_expired());
+        assert!(OAuthToken {
+            expires_at: Some(now + 10.0),
+            ..Default::default()
+        }
+        .is_expired());
         // Outside the margin does not.
-        assert!(!OAuthToken { expires_at: Some(now + 60.0), ..Default::default() }.is_expired());
+        assert!(!OAuthToken {
+            expires_at: Some(now + 60.0),
+            ..Default::default()
+        }
+        .is_expired());
     }
 
     /// Go `TestOAuthTokenClientCredentials_JSONRoundTrip` (oauth_test.go:353).
@@ -889,8 +921,14 @@ mod tests {
         let data = serde_json::to_string(&token).unwrap();
         let raw: serde_json::Value = serde_json::from_str(&data).unwrap();
 
-        assert!(raw.get("client_id").is_none(), "client_id should be omitted when empty");
-        assert!(raw.get("client_secret").is_none(), "client_secret should be omitted when empty");
+        assert!(
+            raw.get("client_id").is_none(),
+            "client_id should be omitted when empty"
+        );
+        assert!(
+            raw.get("client_secret").is_none(),
+            "client_secret should be omitted when empty"
+        );
     }
 
     // ---- auth-method tests (Go oauthflow/authmethod_test.go) ----
@@ -1235,7 +1273,14 @@ mod tests {
         let client = reqwest::Client::new();
 
         let tok = exchange_code_for_token_with_client(
-            &client, &origin, "code", "ver", ID, SECRET, "http://127.0.0.1/cb", "",
+            &client,
+            &origin,
+            "code",
+            "ver",
+            ID,
+            SECRET,
+            "http://127.0.0.1/cb",
+            "",
             "client_secret_basic",
         )
         .await
@@ -1253,7 +1298,8 @@ mod tests {
         let exchange = by_grant("authorization_code");
         assert_eq!(exchange.authorization, want, "exchange Authorization");
         assert!(
-            !exchange.form.contains_key("client_id") && !exchange.form.contains_key("client_secret"),
+            !exchange.form.contains_key("client_id")
+                && !exchange.form.contains_key("client_secret"),
             "exchange form still has credentials: {:?}",
             exchange.form
         );
@@ -1303,7 +1349,15 @@ mod tests {
         let client = reqwest::Client::new();
 
         let tok = exchange_code_for_token_with_client(
-            &client, &origin, "code", "ver", "cid", "sec", "http://127.0.0.1/cb", "", "none",
+            &client,
+            &origin,
+            "code",
+            "ver",
+            "cid",
+            "sec",
+            "http://127.0.0.1/cb",
+            "",
+            "none",
         )
         .await
         .unwrap();
@@ -1335,7 +1389,10 @@ mod tests {
                 other => panic!("unexpected grant_type {other:?}"),
             }
         }
-        assert!(saw_exchange && saw_refresh, "saw exchange={saw_exchange} refresh={saw_refresh}");
+        assert!(
+            saw_exchange && saw_refresh,
+            "saw exchange={saw_exchange} refresh={saw_refresh}"
+        );
     }
 
     /// Go `TestLegacyEmptyMethodStillPostsSecret`
@@ -1359,7 +1416,10 @@ mod tests {
         // A token stored before token_endpoint_auth_method existed.
         let raw = r#"{"access_token":"old","refresh_token":"rt","client_id":"cid","client_secret":"sec"}"#;
         let loaded: OAuthToken = serde_json::from_str(raw).unwrap();
-        assert_eq!(loaded.token_endpoint_auth_method, "", "legacy method must decode empty");
+        assert_eq!(
+            loaded.token_endpoint_auth_method, "",
+            "legacy method must decode empty"
+        );
 
         let refreshed = refresh_access_token_with_client(
             &reqwest::Client::new(),
@@ -1377,7 +1437,10 @@ mod tests {
         assert_eq!(c.form["client_id"], "cid");
         assert_eq!(c.form["client_secret"], "sec");
         assert_eq!(c.authorization, "");
-        assert_eq!(refreshed.token_endpoint_auth_method, "", "legacy method changed");
+        assert_eq!(
+            refreshed.token_endpoint_auth_method, "",
+            "legacy method changed"
+        );
     }
 
     /// Go `TestUnsupportedAuthMethodIsRejected`
@@ -1398,9 +1461,10 @@ mod tests {
             ],
             ..Default::default()
         };
-        let err = register_client_with_client(&reqwest::Client::new(), &meta, "http://127.0.0.1/cb", &[])
-            .await
-            .unwrap_err();
+        let err =
+            register_client_with_client(&reqwest::Client::new(), &meta, "http://127.0.0.1/cb", &[])
+                .await
+                .unwrap_err();
         let msg = format!("{err:?}");
         assert!(
             msg.contains("no usable token endpoint auth method"),
@@ -1425,9 +1489,10 @@ mod tests {
             token_endpoint_auth_methods_supported: vec!["client_secret_post".to_string()],
             ..Default::default()
         };
-        let err = register_client_with_client(&reqwest::Client::new(), &meta, "http://127.0.0.1/cb", &[])
-            .await
-            .unwrap_err();
+        let err =
+            register_client_with_client(&reqwest::Client::new(), &meta, "http://127.0.0.1/cb", &[])
+                .await
+                .unwrap_err();
         let msg = format!("{err:?}");
         assert!(msg.contains("private_key_jwt"), "negotiated err = {msg}");
 

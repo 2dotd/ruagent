@@ -23,8 +23,12 @@ pub(super) fn lock_token_file(path: &Path) -> anyhow::Result<LockGuard> {
 
     if let Some(dir) = lock_path.parent() {
         if !dir.as_os_str().is_empty() {
-            create_dir_0700(dir)
-                .map_err(|err| anyhow::anyhow!("creating OAuth token lock directory {}: {err}", dir.display()))?;
+            create_dir_0700(dir).map_err(|err| {
+                anyhow::anyhow!(
+                    "creating OAuth token lock directory {}: {err}",
+                    dir.display()
+                )
+            })?;
         }
     }
 
@@ -35,15 +39,19 @@ pub(super) fn lock_token_file(path: &Path) -> anyhow::Result<LockGuard> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let file = opts
-        .open(lock_path)
-        .map_err(|err| anyhow::anyhow!("opening OAuth token lock file {}: {err}", lock_path.display()))?;
+    let file = opts.open(lock_path).map_err(|err| {
+        anyhow::anyhow!(
+            "opening OAuth token lock file {}: {err}",
+            lock_path.display()
+        )
+    })?;
 
     // Go: `unix.Flock(fd, LOCK_EX)` (blocking) / `windows.LockFileEx`.
     // On failure `file` is dropped here, closing the descriptor (Go closes
     // it explicitly).
-    FileExt::lock_exclusive(&file)
-        .map_err(|err| anyhow::anyhow!("locking OAuth token file {}: {err}", lock_path.display()))?;
+    FileExt::lock_exclusive(&file).map_err(|err| {
+        anyhow::anyhow!("locking OAuth token file {}: {err}", lock_path.display())
+    })?;
 
     Ok(LockGuard(file))
 }

@@ -15,15 +15,15 @@ use ruagent_core::{Context, Error, Result};
 use ruagent_platform::environment::Provider;
 use ruagent_tools::capabilities::{
     ChangeSubscriber, ChangeSubscribers, Describer, Elicitable, Instructable, Kinder, Named,
-    OAuthCapable, OAuthSuccessHandler, Restartable, Startable, StartReporter, Unsubscribe,
+    OAuthCapable, OAuthSuccessHandler, Restartable, StartReporter, Startable, Unsubscribe,
 };
 use ruagent_tools::elicitation::ElicitationHandler;
 use ruagent_tools::interactive::{
     without_interactive_prompts, AuthorizationRequiredError, OAuthDeclinedError,
 };
 use ruagent_tools::lifecycle::{
-    self, classify, is_background_reconnect, Connector, Policy, Restart, Sentinel, Session,
-    StateInfo, Supervisor,
+    self, classify, is_background_reconnect, BoxFuture, Connector, Policy, Restart, Sentinel,
+    Session, ShutdownFn, StateInfo, Supervisor,
 };
 use ruagent_tools::status::Statable;
 
@@ -32,6 +32,7 @@ use crate::client::McpClient;
 use crate::content::process_mcp_content;
 use crate::prompts::PromptInfo;
 use crate::remote::{header_names, sanitize_remote_address, RemoteMcpClient};
+use crate::session_remote::SessionRemoteClient;
 use crate::stdio::StdioMcpClient;
 use crate::tokenstore::OAuthTokenStore;
 
@@ -68,6 +69,11 @@ pub struct Toolset {
     st: Mutex<CacheState>,
     tools_changed: ChangeSubscribers,
     me: Weak<Toolset>,
+    /// Go `sessionOwned`: the connection is explicitly replaced, never
+    /// auto-reconnected (mcp.go:215). Set only by the session-remote
+    /// constructor; drives the shutdown hook, refresh skip, retry skip and
+    /// stop error passthrough.
+    session_owned: bool,
 }
 
 impl Toolset {
@@ -129,6 +135,63 @@ impl Toolset {
         )
     }
 
+    /// Go `NewSessionRemoteToolset` (session_remote.go:22): an owned,
+    /// public-network-only connection using literal headers. Authentication
+    /// and replacement belong to the caller, not OAuth.
+    pub fn new_session_remote(
+        name: &str,
+        endpoint: &str,
+        transport: &str,
+        headers: BTreeMap<String, String>,
+    ) -> Arc<Self> {
+        Self::new_session_remote_inner(name, endpoint, transport, headers, true)
+    }
+
+    /// Go's `localSessionRemote` test seam (session_remote_test.go:26-32):
+    /// swaps the SSRF-safe base transport for a plain one so tests can reach
+    /// a local (private) server. `guarded = false` drops the pre-dial
+    /// private-address check and the SSRF DNS resolver.
+    #[cfg(test)]
+    pub(crate) fn new_session_remote_unguarded(
+        name: &str,
+        endpoint: &str,
+        transport: &str,
+        headers: BTreeMap<String, String>,
+    ) -> Arc<Self> {
+        Self::new_session_remote_inner(name, endpoint, transport, headers, false)
+    }
+
+    fn new_session_remote_inner(
+        name: &str,
+        endpoint: &str,
+        transport: &str,
+        headers: BTreeMap<String, String>,
+        guarded: bool,
+    ) -> Arc<Self> {
+        tracing::debug!(
+            server = %sanitize_remote_address(endpoint),
+            transport,
+            header_names = ?header_names(&headers),
+            "Creating session remote MCP toolset"
+        );
+        let desc = build_remote_description(endpoint, transport);
+        let client = Arc::new(SessionRemoteClient::new(
+            endpoint, transport, headers, guarded,
+        ));
+        // Go: lifecycle.Policy{Restart: lifecycle.RestartNever} — no OAuth, no
+        // reconnect (session_remote.go:28); not `remote_policy`.
+        Self::with_owned_client(
+            name,
+            &sanitize_remote_address(endpoint),
+            &desc,
+            client,
+            Policy {
+                restart: Restart::Never,
+                ..Default::default()
+            },
+        )
+    }
+
     /// Wires a toolset to any client; Go `newTestToolset` + constructors.
     pub fn with_client(
         name: &str,
@@ -137,9 +200,33 @@ impl Toolset {
         client: Arc<dyn McpClient>,
         policy: Policy,
     ) -> Arc<Self> {
+        Self::with_client_inner(name, log_id, description, client, policy, false)
+    }
+
+    /// Go `NewSessionRemoteToolset`'s constructor path: `sessionOwned: true`
+    /// installs the shutdown hook (mcp.go:401) and flips the owned-session
+    /// behaviours at mcp.go:669/681/957 + `Toolset.Stop`.
+    pub(crate) fn with_owned_client(
+        name: &str,
+        log_id: &str,
+        description: &str,
+        client: Arc<dyn McpClient>,
+        policy: Policy,
+    ) -> Arc<Self> {
+        Self::with_client_inner(name, log_id, description, client, policy, true)
+    }
+
+    fn with_client_inner(
+        name: &str,
+        log_id: &str,
+        description: &str,
+        client: Arc<dyn McpClient>,
+        policy: Policy,
+        session_owned: bool,
+    ) -> Arc<Self> {
         let call_timeout = policy.call_timeout;
         Arc::new_cyclic(|me: &Weak<Toolset>| {
-            let supervisor = new_supervisor(me.clone(), log_id, policy);
+            let supervisor = new_supervisor(me.clone(), log_id, policy, session_owned);
             Toolset {
                 name: name.to_string(),
                 client,
@@ -150,6 +237,7 @@ impl Toolset {
                 st: Mutex::new(CacheState::default()),
                 tools_changed: ChangeSubscribers::default(),
                 me: me.clone(),
+                session_owned,
             }
         })
     }
@@ -219,6 +307,11 @@ impl Toolset {
     /// Go `Stop`. Idempotent.
     pub async fn stop(&self, ctx: &Context) -> Result<()> {
         tracing::debug!(server = %self.log_id, "Stopping MCP toolset");
+        if self.session_owned {
+            // Go `Toolset.Stop`: owned connections surface the supervisor
+            // error verbatim — no swallow, no log.
+            return self.supervisor.stop(ctx).await.map_err(Into::into);
+        }
         match self.supervisor.stop(ctx).await {
             Err(e) if !ctx.is_cancelled() => {
                 tracing::error!(server = %self.log_id, error = %e, "Failed to stop MCP toolset");
@@ -403,7 +496,11 @@ impl Toolset {
         params: CallToolRequestParams,
     ) -> lifecycle::Result<rmcp::model::CallToolResult> {
         match self.client.call_tool(call_ctx, params.clone()).await {
-            Err(e) if is_connection_error(&e) && !call_ctx.is_cancelled() => {
+            // Go mcp.go:957 — owned sessions are explicitly replaced, never
+            // reconnected behind a failed call.
+            Err(e)
+                if is_connection_error(&e) && !call_ctx.is_cancelled() && !self.session_owned =>
+            {
                 tracing::warn!(tool = %call.function.name, server = %self.log_id, error = %e, "MCP call failed, forcing reconnect and retrying");
                 self.supervisor
                     .restart_and_wait(call_ctx, SESSION_MISSING_RETRY_TIMEOUT)
@@ -514,9 +611,20 @@ pub fn merge_child_env(configured: Vec<String>) -> Vec<String> {
     env
 }
 
-fn new_supervisor(ts: Weak<Toolset>, log_id: &str, base: Policy) -> Arc<Supervisor> {
+fn new_supervisor(
+    ts: Weak<Toolset>,
+    log_id: &str,
+    base: Policy,
+    session_owned: bool,
+) -> Arc<Supervisor> {
     let mut policy = base;
-    policy.shutdown = None;
+    // Go `newSupervisor`: owned connections keep transport cleanup inside the
+    // supervisor's stop barrier; everything else uses the default teardown.
+    policy.shutdown = if session_owned {
+        Some(session_shutdown(ts.clone()))
+    } else {
+        None
+    };
     policy.logger = Some(format!("mcp.supervisor server={log_id}"));
     let w = ts.clone();
     let policy = policy
@@ -543,6 +651,48 @@ fn new_supervisor(ts: Weak<Toolset>, log_id: &str, base: Policy) -> Arc<Supervis
             }
         });
     Supervisor::new(log_id, Arc::new(ClientConnector { ts }), policy)
+}
+
+/// Go `Toolset.shutdown`, installed only for session-owned toolsets:
+/// force-close when the stop context completes, run the supervisor's teardown,
+/// then finalize (client close + guard drain). Deviation: the first non-nil
+/// error is returned instead of Go's `errors.Join` aggregate — the supervisor
+/// only checks nil-ness, and cancellation still wins when nothing else failed.
+fn session_shutdown(ts: Weak<Toolset>) -> ShutdownFn {
+    Arc::new(
+        move |ctx: Context, teardown: BoxFuture<lifecycle::Result<()>>| {
+            let ts = ts.clone();
+            Box::pin(async move {
+                let Some(ts) = ts.upgrade() else {
+                    return teardown.await;
+                };
+                let client = ts.client.clone();
+                // Go `context.AfterFunc(ctx, forceClose)`: a stuck teardown is
+                // unblocked by force-closing the connection.
+                let watching = client.clone();
+                let watch_ctx = ctx.clone();
+                let watcher = tokio::spawn(async move {
+                    watch_ctx.cancelled().await;
+                    watching.force_close();
+                });
+                let teardown = teardown.await;
+                let finalize = client.close(&ctx).await;
+                watcher.abort();
+                client.force_close();
+                let mut err = teardown.err();
+                if err.is_none() {
+                    err = finalize.err();
+                }
+                if err.is_none() && ctx.is_cancelled() {
+                    err = Some(lifecycle::Error::canceled());
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            })
+        },
+    )
 }
 
 /// Go `clientConnector`: owns the initialize handshake.
@@ -576,20 +726,30 @@ impl Connector for ClientConnector {
             }
             let Some(ts) = w.upgrade() else { return };
             ts.st.lock().unwrap().invalidate();
+            if ts.session_owned {
+                // Go mcp.go:669 — owned sessions invalidate but never refresh
+                // behind a notification (there is no auto-reconnect to catch up).
+                return;
+            }
             tracing::debug!(server = %ts.log_id, "MCP server notified tool list changed, refreshing");
             let r = r.clone();
             tokio::spawn(async move { ts.refresh_tool_cache(&r).await });
         })));
         let (w, r) = (self.ts.clone(), refresh.clone());
-        ts.client.set_prompt_list_changed_handler(Some(Arc::new(move || {
-            if r.is_cancelled() {
-                return;
-            }
-            let Some(ts) = w.upgrade() else { return };
-            ts.st.lock().unwrap().invalidate();
-            let r = r.clone();
-            tokio::spawn(async move { ts.refresh_prompt_cache(&r).await });
-        })));
+        ts.client
+            .set_prompt_list_changed_handler(Some(Arc::new(move || {
+                if r.is_cancelled() {
+                    return;
+                }
+                let Some(ts) = w.upgrade() else { return };
+                ts.st.lock().unwrap().invalidate();
+                if ts.session_owned {
+                    // Go mcp.go:681 — see the tool-list handler above.
+                    return;
+                }
+                let r = r.clone();
+                tokio::spawn(async move { ts.refresh_prompt_cache(&r).await });
+            })));
 
         let result = match ts.client.initialize(&ctx).await {
             Ok(r) => r,

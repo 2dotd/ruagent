@@ -41,7 +41,7 @@ use ruagent_config::latest::RemoteOAuthConfig;
 use ruagent_core::Context;
 use ruagent_platform::upstream;
 use ruagent_tools::elicitation::{
-    ElicitationHandler, ElicitParams, ElicitationAction, ElicitationResult,
+    ElicitParams, ElicitationAction, ElicitationHandler, ElicitationResult,
 };
 use ruagent_tools::interactive::{
     interactive_prompts_allowed, AuthorizationRequiredError, OAuthDeclinedError,
@@ -422,14 +422,18 @@ impl OAuth {
         {
             Ok(req) => req,
             Err(err) => {
-                return FetchAttempt::Failed(anyhow!("creating metadata request for {safe_url}: {err}"));
+                return FetchAttempt::Failed(anyhow!(
+                    "creating metadata request for {safe_url}: {err}"
+                ));
             }
         };
         let resp = match self.client.execute(req).await {
             Ok(resp) => resp,
             // Go drops the underlying detail here ("request failed").
             Err(_) => {
-                return FetchAttempt::Failed(anyhow!("fetching metadata from {safe_url}: request failed"));
+                return FetchAttempt::Failed(anyhow!(
+                    "fetching metadata from {safe_url}: request failed"
+                ));
             }
         };
 
@@ -536,15 +540,20 @@ pub(crate) fn validate_and_fill_defaults(
         metadata.response_modes_supported = vec!["query".to_string(), "fragment".to_string()];
     }
     if metadata.grant_types_supported.is_empty() {
-        metadata.grant_types_supported = vec!["authorization_code".to_string(), "implicit".to_string()];
+        metadata.grant_types_supported =
+            vec!["authorization_code".to_string(), "implicit".to_string()];
     }
     if metadata.token_endpoint_auth_methods_supported.is_empty() {
         // RFC 8414: omitting token_endpoint_auth_methods_supported means
         // only client_secret_basic is supported.
         metadata.token_endpoint_auth_methods_supported = vec!["client_secret_basic".to_string()];
     }
-    if metadata.revocation_endpoint_auth_methods_supported.is_empty() {
-        metadata.revocation_endpoint_auth_methods_supported = vec!["client_secret_basic".to_string()];
+    if metadata
+        .revocation_endpoint_auth_methods_supported
+        .is_empty()
+    {
+        metadata.revocation_endpoint_auth_methods_supported =
+            vec!["client_secret_basic".to_string()];
     }
     if metadata.authorization_endpoint.is_empty() {
         metadata.authorization_endpoint = format!("{auth_server_url}/authorize");
@@ -889,8 +898,7 @@ impl OAuthTransport {
     /// Go `waitTimeoutOrDefault` (oauth.go:561).
     #[allow(dead_code)] // Read by the unmanaged driver (wave-1b-4).
     pub(crate) fn wait_timeout_or_default(&self) -> Duration {
-        self.wait_timeout
-            .unwrap_or(UNMANAGED_OAUTH_WAIT_TIMEOUT)
+        self.wait_timeout.unwrap_or(UNMANAGED_OAUTH_WAIT_TIMEOUT)
     }
 
     /// Go `unmanagedRedirectURI` (oauth.go:1477): the redirect_uri
@@ -1229,12 +1237,7 @@ impl OAuthTransport {
     }
 
     /// Go `authorizeOnce` (oauth.go:683): first-contact 401 handler.
-    async fn authorize_once(
-        &self,
-        ctx: &Context,
-        auth_server: &str,
-        www_auth: &str,
-    ) -> Result<()> {
+    async fn authorize_once(&self, ctx: &Context, auth_server: &str, www_auth: &str) -> Result<()> {
         let _flow_guard = self.oauth_flow_mu.lock().await;
 
         if self.get_valid_token(ctx).await.is_some() {
@@ -1295,11 +1298,7 @@ impl OAuthTransport {
     /// backoff to avoid hammering the token endpoint on repeated failures,
     /// and resets it on success. Deviation: the otel refresh span is
     /// skipped (no otel wiring in this port).
-    async fn refresh_stored_token(
-        &self,
-        _ctx: &Context,
-        prev: &OAuthToken,
-    ) -> Result<OAuthToken> {
+    async fn refresh_stored_token(&self, _ctx: &Context, prev: &OAuthToken) -> Result<OAuthToken> {
         // Avoid hammering the token endpoint if a recent refresh failed.
         const REFRESH_BACKOFF: Duration = Duration::from_secs(30);
         let failed_at = self.state.lock().unwrap().refresh_failed_at;
@@ -1681,8 +1680,14 @@ impl OAuthTransport {
             }
         }
 
-        let code = content.get("code").and_then(|v| v.as_str()).unwrap_or_default();
-        let state = content.get("state").and_then(|v| v.as_str()).unwrap_or_default();
+        let code = content
+            .get("code")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let state = content
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
         if code.is_empty() || state.is_empty() {
             return Err(anyhow!(
                 "elicitation reply must include either access_token or {{code, state}}"
@@ -1977,13 +1982,17 @@ mod tests {
 
         // Explicit well-known URL passes through.
         let explicit = "https://auth.example.com/.well-known/oauth-authorization-server";
-        assert_eq!(super::metadata_discovery_urls(explicit).unwrap(), vec![explicit]);
+        assert_eq!(
+            super::metadata_discovery_urls(explicit).unwrap(),
+            vec![explicit]
+        );
 
         // Query string is rejected: RFC 8414 §2 forbids query components on
         // issuer URLs. Multi-tenant Keycloak installations sometimes
         // advertise query-bearing URLs anyway; surface the misconfiguration
         // instead of silently building wrong discovery URLs.
-        let err = super::metadata_discovery_urls("https://auth.example.com/realms/r?x=1").unwrap_err();
+        let err =
+            super::metadata_discovery_urls("https://auth.example.com/realms/r?x=1").unwrap_err();
         assert!(err.to_string().contains("query"), "{err}");
 
         // Fragment is rejected.
@@ -2064,7 +2073,11 @@ mod tests {
                 r#"Bearer resource="https://x", scope="read write""#,
                 Some(vec!["read", "write"]),
             ),
-            ("unquoted single scope", "Bearer scope=read", Some(vec!["read"])),
+            (
+                "unquoted single scope",
+                "Bearer scope=read",
+                Some(vec!["read"]),
+            ),
             ("no scope parameter", r#"Bearer resource="https://x""#, None),
             ("empty header", "", None),
             (
@@ -2082,7 +2095,11 @@ mod tests {
                 r#"Bearer error_description="try scope=bogus", scope="read write""#,
                 Some(vec!["read", "write"]),
             ),
-            ("parameter name is case-insensitive", r#"Bearer SCOPE="read write""#, Some(vec!["read", "write"])),
+            (
+                "parameter name is case-insensitive",
+                r#"Bearer SCOPE="read write""#,
+                Some(vec!["read", "write"]),
+            ),
             (
                 "parameter ordering does not matter",
                 r#"Bearer scope="read write", resource="https://x", resource_metadata="https://y""#,
@@ -2098,8 +2115,14 @@ mod tests {
             ),
         ];
         for (name, www_auth, want) in cases {
-            let want: Option<Vec<String>> = want.clone().map(|v| v.into_iter().map(String::from).collect());
-            assert_eq!(&super::challenge_scopes_from_www_auth(www_auth), &want, "case {name}");
+            let want: Option<Vec<String>> = want
+                .clone()
+                .map(|v| v.into_iter().map(String::from).collect());
+            assert_eq!(
+                &super::challenge_scopes_from_www_auth(www_auth),
+                &want,
+                "case {name}"
+            );
         }
     }
 
@@ -2118,7 +2141,8 @@ mod tests {
     /// (oauth_test.go:1147).
     #[test]
     fn resource_metadata_from_www_auth_falls_back_to_legacy_resource_param() {
-        const HEADER: &str = r#"Bearer resource="https://mcp.example.test/.well-known/oauth-protected-resource""#;
+        const HEADER: &str =
+            r#"Bearer resource="https://mcp.example.test/.well-known/oauth-protected-resource""#;
         assert_eq!(
             resource_metadata_from_www_auth(HEADER),
             "https://mcp.example.test/.well-known/oauth-protected-resource"
@@ -2161,7 +2185,11 @@ mod tests {
             ),
         ];
         for (name, www_auth, want) in cases {
-            assert_eq!(resource_metadata_from_www_auth(www_auth), *want, "case {name}");
+            assert_eq!(
+                resource_metadata_from_www_auth(www_auth),
+                *want,
+                "case {name}"
+            );
         }
     }
 
@@ -2176,9 +2204,15 @@ mod tests {
         let www_auth = r#"Basic realm="corp", Bearer resource_metadata="https://real.test/prm""#;
         assert_eq!(
             parse_auth_params(www_auth),
-            smap(&[("realm", "corp"), ("resource_metadata", "https://real.test/prm")])
+            smap(&[
+                ("realm", "corp"),
+                ("resource_metadata", "https://real.test/prm")
+            ])
         );
-        assert_eq!(resource_metadata_from_www_auth(www_auth), "https://real.test/prm");
+        assert_eq!(
+            resource_metadata_from_www_auth(www_auth),
+            "https://real.test/prm"
+        );
 
         // Basic then Bearer: scope and error on the later challenge both survive.
         let www_auth = r#"Basic realm="corp", Bearer error="invalid_token", scope="read write""#;
@@ -2198,7 +2232,10 @@ mod tests {
             super::challenge_scopes_from_www_auth(www_auth),
             Some(vec!["read".to_string(), "write".to_string()])
         );
-        assert_eq!(resource_metadata_from_www_auth(www_auth), "https://real.test/prm");
+        assert_eq!(
+            resource_metadata_from_www_auth(www_auth),
+            "https://real.test/prm"
+        );
 
         // Single-challenge behavior is unchanged.
         let www_auth = r#"Bearer resource_metadata="https://real.test/prm", scope="read write", error="invalid_token""#;
@@ -2231,9 +2268,11 @@ mod tests {
         let www_auth = r#"Negotiate YWxhZGRpbjpvcGVuc2VzYW1l=, Bearer scope="read""#;
         let got = parse_auth_params(www_auth);
         assert_eq!(got.get("scope").map(String::as_str), Some("read"));
-        assert!(
-            got.get("ywxhzgrpbjpvcgvuc2vzyw1l").map(String::as_str).unwrap_or("").is_empty()
-        );
+        assert!(got
+            .get("ywxhzgrpbjpvcgvuc2vzyw1l")
+            .map(String::as_str)
+            .unwrap_or("")
+            .is_empty());
         assert_eq!(got.len(), 2);
     }
 
@@ -2320,7 +2359,10 @@ mod tests {
             .get_authorization_server_metadata(&format!("{origin}/mcp"))
             .await
             .unwrap();
-        assert_eq!(md.authorization_endpoint, format!("{origin}/oauth/authorize"));
+        assert_eq!(
+            md.authorization_endpoint,
+            format!("{origin}/oauth/authorize")
+        );
         assert_eq!(md.token_endpoint, format!("{origin}/oauth/token"));
         assert_eq!(
             md.registration_endpoint,
@@ -2358,7 +2400,10 @@ mod tests {
             .get_authorization_server_metadata(&format!("{origin}/tenant"))
             .await
             .unwrap();
-        assert_eq!(md.authorization_endpoint, format!("{origin}/tenant/authorize"));
+        assert_eq!(
+            md.authorization_endpoint,
+            format!("{origin}/tenant/authorize")
+        );
         assert_eq!(md.token_endpoint, format!("{origin}/tenant/token"));
     }
 
@@ -2398,7 +2443,10 @@ mod tests {
             .get_authorization_server_metadata(&format!("{origin}/tenant"))
             .await
             .expect("a 403 on a speculative candidate must not abort the probe");
-        assert_eq!(md.authorization_endpoint, format!("{origin}/tenant/authorize"));
+        assert_eq!(
+            md.authorization_endpoint,
+            format!("{origin}/tenant/authorize")
+        );
     }
 
     /// Go `TestGetAuthorizationServerMetadata_AllUnreachableSurfacesError`
@@ -2427,7 +2475,8 @@ mod tests {
     /// fabricated defaults rather than erroring out.
     #[tokio::test]
     async fn get_authorization_server_metadata_all_404_falls_back_to_defaults() {
-        let origin = spawn_router(axum::Router::new().fallback(|| async { StatusCode::NOT_FOUND })).await;
+        let origin =
+            spawn_router(axum::Router::new().fallback(|| async { StatusCode::NOT_FOUND })).await;
 
         let issuer = format!("{origin}/tenant");
         let md = OAuth::new(reqwest::Client::new())
@@ -2530,12 +2579,7 @@ mod tests {
                     get(move || {
                         count.fetch_add(1, Ordering::SeqCst);
                         let body = body.clone();
-                        async move {
-                            (
-                                StatusCode::from_u16(status).unwrap(),
-                                Body::from(body),
-                            )
-                        }
+                        async move { (StatusCode::from_u16(status).unwrap(), Body::from(body)) }
                     }),
                 )
             })
@@ -2647,8 +2691,9 @@ mod tests {
         let origin = spawn_router_with_origin(move |origin| {
             // Go's fallback2 handler embeds r.Host in the resource field;
             // the bound origin's host:port is the same value.
-            let body =
-                format!(r#"{{"resource":"{origin}","authorization_servers":["https://as.example.test"]}}"#);
+            let body = format!(
+                r#"{{"resource":"{origin}","authorization_servers":["https://as.example.test"]}}"#
+            );
             let (order1, methods1) = (order0.clone(), methods0.clone());
             let (order2, methods2) = (order0.clone(), methods0.clone());
             axum::Router::new()
@@ -2694,7 +2739,10 @@ mod tests {
             &format!("{origin}/primary"),
             "https://auth.example.test",
             &ProtectedResourceMetadataOptions {
-                fallback_candidate_urls: vec![format!("{origin}/fallback1"), format!("{origin}/fallback2")],
+                fallback_candidate_urls: vec![
+                    format!("{origin}/fallback1"),
+                    format!("{origin}/fallback2"),
+                ],
                 ..Default::default()
             },
         )
@@ -2710,7 +2758,10 @@ mod tests {
             vec!["GET", "GET", "GET"],
             "every candidate request, including fallbacks, must use GET"
         );
-        assert_eq!(result.authorization_servers, vec!["https://as.example.test"]);
+        assert_eq!(
+            result.authorization_servers,
+            vec!["https://as.example.test"]
+        );
     }
 
     /// Go `TestFetchProtectedResourceMetadata_FallbackHardStopsAndExhaustion`
@@ -2772,8 +2823,9 @@ mod tests {
                 calls: AtomicUsize,
                 methods: Mutex<Vec<String>>,
             }
-            let slots: Vec<Arc<Slot>> =
-                (0..NUM_CANDIDATE_SLOTS).map(|_| Arc::new(Slot::default())).collect();
+            let slots: Vec<Arc<Slot>> = (0..NUM_CANDIDATE_SLOTS)
+                .map(|_| Arc::new(Slot::default()))
+                .collect();
             let (statuses, bodies) = (case.statuses.clone(), case.bodies.clone());
 
             let slots_for_router = slots.clone();
@@ -2789,7 +2841,10 @@ mod tests {
                             let (statuses, bodies) = (statuses.clone(), bodies.clone());
                             async move {
                                 slot.calls.fetch_add(1, Ordering::SeqCst);
-                                slot.methods.lock().unwrap().push(method.as_str().to_string());
+                                slot.methods
+                                    .lock()
+                                    .unwrap()
+                                    .push(method.as_str().to_string());
                                 if i >= statuses.len() {
                                     return (StatusCode::NOT_FOUND, Body::empty());
                                 }
@@ -2803,7 +2858,9 @@ mod tests {
             })
             .await;
 
-            let fallbacks: Vec<String> = (1..NUM_CANDIDATE_SLOTS).map(|i| format!("{origin}/c{i}")).collect();
+            let fallbacks: Vec<String> = (1..NUM_CANDIDATE_SLOTS)
+                .map(|i| format!("{origin}/c{i}"))
+                .collect();
             let result = super::fetch_protected_resource_metadata(
                 &reqwest::Client::new(),
                 &format!("{origin}/c0"),
@@ -2842,7 +2899,12 @@ mod tests {
                 assert!(err.contains(want_err), "case {}: {err}", case.name);
             } else {
                 let got = result.unwrap();
-                assert_eq!(got.authorization_servers, case.want_servers.unwrap(), "case {}", case.name);
+                assert_eq!(
+                    got.authorization_servers,
+                    case.want_servers.unwrap(),
+                    "case {}",
+                    case.name
+                );
             }
         }
     }
@@ -2893,7 +2955,10 @@ mod tests {
         .await;
 
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("failed to fetch protected resource metadata"), "{err}");
+        assert!(
+            err.contains("failed to fetch protected resource metadata"),
+            "{err}"
+        );
         assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             fallback_calls.load(Ordering::SeqCst),
@@ -2910,8 +2975,8 @@ mod transport_tests {
     use axum::body::Bytes;
     use axum::extract::Json;
     use axum::http::{header, HeaderMap, StatusCode};
-    use axum::response::Redirect;
     use axum::response::IntoResponse as _;
+    use axum::response::Redirect;
     use axum::routing::{any, get, post};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use ruagent_tools::interactive::without_interactive_prompts;
@@ -3000,7 +3065,10 @@ mod transport_tests {
 
     /// Go `clientCredsElicit` (oauth_test.go:2906): captures the
     /// oauth_client_credentials request and answers with the given result.
-    fn client_creds_elicitation(captured: CapturedElicit, result: ElicitationResult) -> ElicitationHandler {
+    fn client_creds_elicitation(
+        captured: CapturedElicit,
+        result: ElicitationResult,
+    ) -> ElicitationHandler {
         Arc::new(move |_ctx: Context, params: ElicitParams| {
             *captured.lock().unwrap() = Some(params);
             let result = result.clone();
@@ -3011,8 +3079,7 @@ mod transport_tests {
     /// A POST request shaped like the MCP calls the tests issue
     /// (Content-Type: application/json, body "{}").
     fn mcp_request(url: &str) -> reqwest::Request {
-        let mut req =
-            reqwest::Request::new(reqwest::Method::POST, url::Url::parse(url).unwrap());
+        let mut req = reqwest::Request::new(reqwest::Method::POST, url::Url::parse(url).unwrap());
         *req.body_mut() = Some(reqwest::Body::from("{}"));
         req.headers_mut().insert(
             reqwest::header::CONTENT_TYPE,
@@ -3034,8 +3101,7 @@ mod transport_tests {
                     i += 1;
                 }
                 b'%' if i + 2 < bytes.len() => {
-                    let hex =
-                        std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("00");
+                    let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("00");
                     out.push(u8::from_str_radix(hex, 16).unwrap_or(b'?'));
                     i += 3;
                 }
@@ -3073,9 +3139,7 @@ mod transport_tests {
     /// Like `spawn_router`, but builds the router through a factory that
     /// receives the bound origin, so handlers can embed it in JSON bodies
     /// the way Go handlers close over `srv.URL`.
-    async fn spawn_router_with_origin(
-        router: impl FnOnce(String) -> axum::Router,
-    ) -> String {
+    async fn spawn_router_with_origin(router: impl FnOnce(String) -> axum::Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let origin = format!("http://127.0.0.1:{}", addr.port());
@@ -3168,27 +3232,25 @@ mod transport_tests {
         let received: Arc<Mutex<(String, String)>> =
             Arc::new(Mutex::new((String::new(), String::new())));
         let rx = received.clone();
-        let origin = spawn_router(
-            axum::Router::new().route(
-                "/token",
-                post(move |body: Bytes| {
-                    let rx = rx.clone();
-                    async move {
-                        let form = parse_form(&String::from_utf8_lossy(&body));
-                        *rx.lock().unwrap() = (
-                            form.get("client_id").cloned().unwrap_or_default(),
-                            form.get("client_secret").cloned().unwrap_or_default(),
-                        );
-                        Json(json!({
-                            "access_token": "at-new",
-                            "token_type": "Bearer",
-                            "expires_in": 3600,
-                            "refresh_token": "rt-new",
-                        }))
-                    }
-                }),
-            ),
-        )
+        let origin = spawn_router(axum::Router::new().route(
+            "/token",
+            post(move |body: Bytes| {
+                let rx = rx.clone();
+                async move {
+                    let form = parse_form(&String::from_utf8_lossy(&body));
+                    *rx.lock().unwrap() = (
+                        form.get("client_id").cloned().unwrap_or_default(),
+                        form.get("client_secret").cloned().unwrap_or_default(),
+                    );
+                    Json(json!({
+                        "access_token": "at-new",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "refresh_token": "rt-new",
+                    }))
+                }
+            }),
+        ))
         .await;
 
         let token = oauthflow::exchange_code_for_token_with_client(
@@ -3219,28 +3281,26 @@ mod transport_tests {
         let received: Arc<Mutex<(String, String)>> =
             Arc::new(Mutex::new((String::new(), String::new())));
         let rx = received.clone();
-        let origin = spawn_router(
-            axum::Router::new().route(
-                "/",
-                post(move |body: Bytes| {
-                    let rx = rx.clone();
-                    async move {
-                        let form = parse_form(&String::from_utf8_lossy(&body));
-                        *rx.lock().unwrap() = (
-                            form.get("client_id").cloned().unwrap_or_default(),
-                            form.get("client_secret").cloned().unwrap_or_default(),
-                        );
-                        Json(json!({
-                            "access_token": "at-refreshed",
-                            "token_type": "Bearer",
-                            "expires_in": 7200,
-                            // Server does NOT return a new refresh_token —
-                            // the old one should be preserved.
-                        }))
-                    }
-                }),
-            ),
-        )
+        let origin = spawn_router(axum::Router::new().route(
+            "/",
+            post(move |body: Bytes| {
+                let rx = rx.clone();
+                async move {
+                    let form = parse_form(&String::from_utf8_lossy(&body));
+                    *rx.lock().unwrap() = (
+                        form.get("client_id").cloned().unwrap_or_default(),
+                        form.get("client_secret").cloned().unwrap_or_default(),
+                    );
+                    Json(json!({
+                        "access_token": "at-refreshed",
+                        "token_type": "Bearer",
+                        "expires_in": 7200,
+                        // Server does NOT return a new refresh_token —
+                        // the old one should be preserved.
+                    }))
+                }
+            }),
+        ))
         .await;
 
         let token = oauthflow::refresh_access_token_with_client(
@@ -3271,26 +3331,24 @@ mod transport_tests {
     /// `authed_user`.
     #[tokio::test]
     async fn exchange_code_for_token_slack_nested_response() {
-        let origin = spawn_router(
-            axum::Router::new().route(
-                "/",
-                post(|| async {
-                    Json(json!({
-                        "ok": true,
-                        "app_id": "A12345678",
-                        "authed_user": {
-                            "id": "U12345678",
-                            "scope": "search:read.public,users:read",
-                            "token_type": "user",
-                            "access_token": "xoxp-slack-user-token",
-                            "expires_in": 43200,
-                            "refresh_token": "xoxe-1-slack-refresh",
-                        },
-                        "team": {"id": "T12345678", "name": "My Workspace"},
-                    }))
-                }),
-            ),
-        )
+        let origin = spawn_router(axum::Router::new().route(
+            "/",
+            post(|| async {
+                Json(json!({
+                    "ok": true,
+                    "app_id": "A12345678",
+                    "authed_user": {
+                        "id": "U12345678",
+                        "scope": "search:read.public,users:read",
+                        "token_type": "user",
+                        "access_token": "xoxp-slack-user-token",
+                        "expires_in": 43200,
+                        "refresh_token": "xoxe-1-slack-refresh",
+                    },
+                    "team": {"id": "T12345678", "name": "My Workspace"},
+                }))
+            }),
+        ))
         .await;
 
         let token = oauthflow::exchange_code_for_token_with_client(
@@ -3321,12 +3379,10 @@ mod transport_tests {
     /// Go `TestExchangeCodeForToken_SlackOkFalse` (oauth_test.go:508).
     #[tokio::test]
     async fn exchange_code_for_token_slack_ok_false() {
-        let origin = spawn_router(
-            axum::Router::new().route(
-                "/",
-                post(|| async { Json(json!({"ok": false, "error": "invalid_code"})) }),
-            ),
-        )
+        let origin = spawn_router(axum::Router::new().route(
+            "/",
+            post(|| async { Json(json!({"ok": false, "error": "invalid_code"})) }),
+        ))
         .await;
 
         let err = oauthflow::exchange_code_for_token_with_client(
@@ -3351,12 +3407,10 @@ mod transport_tests {
     /// Go `TestExchangeCodeForToken_MissingAccessToken` (oauth_test.go:532).
     #[tokio::test]
     async fn exchange_code_for_token_missing_access_token() {
-        let origin = spawn_router(
-            axum::Router::new().route(
-                "/",
-                post(|| async { Json(json!({"token_type": "Bearer"})) }),
-            ),
-        )
+        let origin = spawn_router(axum::Router::new().route(
+            "/",
+            post(|| async { Json(json!({"token_type": "Bearer"})) }),
+        ))
         .await;
 
         let err = oauthflow::exchange_code_for_token_with_client(
@@ -3385,19 +3439,17 @@ mod transport_tests {
     async fn exchange_code_for_token_with_resource_sends_resource() {
         let got_resource: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let gr = got_resource.clone();
-        let origin = spawn_router(
-            axum::Router::new().route(
-                "/",
-                post(move |body: Bytes| {
-                    let gr = gr.clone();
-                    async move {
-                        let form = parse_form(&String::from_utf8_lossy(&body));
-                        *gr.lock().unwrap() = form.get("resource").cloned();
-                        Json(json!({"access_token": "at", "token_type": "Bearer"}))
-                    }
-                }),
-            ),
-        )
+        let origin = spawn_router(axum::Router::new().route(
+            "/",
+            post(move |body: Bytes| {
+                let gr = gr.clone();
+                async move {
+                    let form = parse_form(&String::from_utf8_lossy(&body));
+                    *gr.lock().unwrap() = form.get("resource").cloned();
+                    Json(json!({"access_token": "at", "token_type": "Bearer"}))
+                }
+            }),
+        ))
         .await;
 
         oauthflow::exchange_code_for_token_with_client(
@@ -3427,19 +3479,16 @@ mod transport_tests {
     async fn refresh_access_token_sends_empty_client_id_when_not_stored() {
         let received: Arc<Mutex<Option<BTreeMap<String, String>>>> = Arc::new(Mutex::new(None));
         let rx = received.clone();
-        let origin = spawn_router(
-            axum::Router::new().route(
-                "/",
-                post(move |body: Bytes| {
-                    let rx = rx.clone();
-                    async move {
-                        *rx.lock().unwrap() =
-                            Some(parse_form(&String::from_utf8_lossy(&body)));
-                        Json(json!({"access_token": "new-at", "token_type": "Bearer"}))
-                    }
-                }),
-            ),
-        )
+        let origin = spawn_router(axum::Router::new().route(
+            "/",
+            post(move |body: Bytes| {
+                let rx = rx.clone();
+                async move {
+                    *rx.lock().unwrap() = Some(parse_form(&String::from_utf8_lossy(&body)));
+                    Json(json!({"access_token": "new-at", "token_type": "Bearer"}))
+                }
+            }),
+        ))
         .await;
 
         oauthflow::refresh_access_token_with_client(&allow_private(), &origin, "rt", "", "", "")
@@ -3464,37 +3513,34 @@ mod transport_tests {
     async fn register_client_grant_types_include_refresh_token() {
         let body: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
         let bx = body.clone();
-        let origin = spawn_router(
-            axum::Router::new().route(
-                "/",
-                post(move |Json(b): Json<serde_json::Value>| {
-                    let bx = bx.clone();
-                    async move {
-                        *bx.lock().unwrap() = Some(b);
-                        (
-                            StatusCode::CREATED,
-                            [(header::CONTENT_TYPE, "application/json")],
-                            r#"{"client_id":"test-client","client_secret":"test-secret"}"#,
-                        )
-                    }
-                }),
-            ),
-        )
+        let origin = spawn_router(axum::Router::new().route(
+            "/",
+            post(move |Json(b): Json<serde_json::Value>| {
+                let bx = bx.clone();
+                async move {
+                    *bx.lock().unwrap() = Some(b);
+                    (
+                        StatusCode::CREATED,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"client_id":"test-client","client_secret":"test-secret"}"#,
+                    )
+                }
+            }),
+        ))
         .await;
 
         let meta = AuthorizationServerMetadata {
             registration_endpoint: origin.clone(),
             ..Default::default()
         };
-        let (client_id, client_secret, auth_method) =
-            oauthflow::register_client_with_client(
-                &allow_private(),
-                &meta,
-                "https://example.test/oauth/cb",
-                &[],
-            )
-            .await
-            .expect("RegisterClient");
+        let (client_id, client_secret, auth_method) = oauthflow::register_client_with_client(
+            &allow_private(),
+            &meta,
+            "https://example.test/oauth/cb",
+            &[],
+        )
+        .await
+        .expect("RegisterClient");
 
         assert_eq!(client_id, "test-client");
         assert_eq!(client_secret, "test-secret");
@@ -3611,7 +3657,11 @@ mod transport_tests {
             STATE,
             CHALLENGE,
             RESOURCE,
-            &["openid".to_string(), "profile".to_string(), "email".to_string()],
+            &[
+                "openid".to_string(),
+                "profile".to_string(),
+                "email".to_string(),
+            ],
         );
         check(&result, Some("openid profile email"), &[]);
     }
@@ -3641,22 +3691,25 @@ mod transport_tests {
                         }
                     }),
                 )
-                .route("/token", post(move |body: Bytes| {
-                    let rx = rx.clone();
-                    async move {
-                        let form = parse_form(&String::from_utf8_lossy(&body));
-                        *rx.lock().unwrap() = (
-                            form.get("client_id").cloned().unwrap_or_default(),
-                            form.get("client_secret").cloned().unwrap_or_default(),
-                        );
-                        Json(json!({
-                            "access_token": "fresh-at",
-                            "token_type": "Bearer",
-                            "expires_in": 3600,
-                            "refresh_token": "fresh-rt",
-                        }))
-                    }
-                }))
+                .route(
+                    "/token",
+                    post(move |body: Bytes| {
+                        let rx = rx.clone();
+                        async move {
+                            let form = parse_form(&String::from_utf8_lossy(&body));
+                            *rx.lock().unwrap() = (
+                                form.get("client_id").cloned().unwrap_or_default(),
+                                form.get("client_secret").cloned().unwrap_or_default(),
+                            );
+                            Json(json!({
+                                "access_token": "fresh-at",
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                                "refresh_token": "fresh-rt",
+                            }))
+                        }
+                    }),
+                )
         })
         .await;
 
@@ -3732,23 +3785,26 @@ mod transport_tests {
                         }
                     }),
                 )
-                .route("/token", post(move |headers: HeaderMap, body: Bytes| {
-                    let ah = ah.clone();
-                    let rb = rb.clone();
-                    async move {
-                        *ah.lock().unwrap() = headers
-                            .get(header::AUTHORIZATION)
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_string);
-                        *rb.lock().unwrap() = Some(String::from_utf8_lossy(&body).into_owned());
-                        Json(json!({
-                            "access_token": "fresh-at",
-                            "token_type": "Bearer",
-                            "expires_in": 3600,
-                            "refresh_token": "fresh-rt",
-                        }))
-                    }
-                }))
+                .route(
+                    "/token",
+                    post(move |headers: HeaderMap, body: Bytes| {
+                        let ah = ah.clone();
+                        let rb = rb.clone();
+                        async move {
+                            *ah.lock().unwrap() = headers
+                                .get(header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string);
+                            *rb.lock().unwrap() = Some(String::from_utf8_lossy(&body).into_owned());
+                            Json(json!({
+                                "access_token": "fresh-at",
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                                "refresh_token": "fresh-rt",
+                            }))
+                        }
+                    }),
+                )
         })
         .await;
 
@@ -3790,11 +3846,17 @@ mod transport_tests {
         );
         let form = parse_form(&raw_body.lock().unwrap().clone().unwrap_or_default());
         assert!(
-            form.get("client_id").map(String::as_str).unwrap_or("").is_empty(),
+            form.get("client_id")
+                .map(String::as_str)
+                .unwrap_or("")
+                .is_empty(),
             "basic auth must strip client_id from the form"
         );
         assert!(
-            form.get("client_secret").map(String::as_str).unwrap_or("").is_empty(),
+            form.get("client_secret")
+                .map(String::as_str)
+                .unwrap_or("")
+                .is_empty(),
             "basic auth must strip client_secret from the form"
         );
 
@@ -3826,18 +3888,21 @@ mod transport_tests {
                         }
                     }),
                 )
-                .route("/token", post(move || {
-                    let rc = rc.clone();
-                    async move {
-                        rc.fetch_add(1, Ordering::SeqCst);
-                        Json(json!({
-                            "access_token": "fresh-at",
-                            "token_type": "Bearer",
-                            "expires_in": 3600,
-                            "refresh_token": "fresh-rt",
-                        }))
-                    }
-                }))
+                .route(
+                    "/token",
+                    post(move || {
+                        let rc = rc.clone();
+                        async move {
+                            rc.fetch_add(1, Ordering::SeqCst);
+                            Json(json!({
+                                "access_token": "fresh-at",
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                                "refresh_token": "fresh-rt",
+                            }))
+                        }
+                    }),
+                )
         })
         .await;
 
@@ -3900,7 +3965,10 @@ mod transport_tests {
         );
 
         assert!(
-            transport.get_valid_token(&Context::default()).await.is_none(),
+            transport
+                .get_valid_token(&Context::default())
+                .await
+                .is_none(),
             "expected nil when configured scopes exceed stored scopes"
         );
 
@@ -4030,7 +4098,11 @@ mod transport_tests {
     /// selectDCRScopes stamps the stored side.
     #[tokio::test]
     async fn get_valid_token_configured_scope_normalization_matches_dcr_selection() {
-        let configured: Vec<String> = vec![" read ".to_string(), "read".to_string(), " write ".to_string()];
+        let configured: Vec<String> = vec![
+            " read ".to_string(),
+            "read".to_string(),
+            " write ".to_string(),
+        ];
 
         let store = new_in_memory_token_store();
         store
@@ -4042,7 +4114,8 @@ mod transport_tests {
                     // What a prior successful DCR selection actually
                     // stamped: the normalized form of these same
                     // configured scopes.
-                    requested_scopes: select_dcr_scopes(&configured, &[], &[]).expect("normalized scopes"),
+                    requested_scopes: select_dcr_scopes(&configured, &[], &[])
+                        .expect("normalized scopes"),
                     ..Default::default()
                 },
             )
@@ -4080,8 +4153,8 @@ mod transport_tests {
     async fn does_not_forward_bearer_across_origins() {
         let redirected_authorization: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let ra = redirected_authorization.clone();
-        let destination = spawn_router(
-            axum::Router::new().fallback(any(move |headers: HeaderMap| {
+        let destination =
+            spawn_router(axum::Router::new().fallback(any(move |headers: HeaderMap| {
                 let ra = ra.clone();
                 async move {
                     *ra.lock().unwrap() = headers
@@ -4090,9 +4163,8 @@ mod transport_tests {
                         .map(str::to_string);
                     StatusCode::NO_CONTENT
                 }
-            })),
-        )
-        .await;
+            })))
+            .await;
 
         let source_authorization: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let sa = source_authorization.clone();
@@ -4127,8 +4199,7 @@ mod transport_tests {
 
         let transport = new_transport(&source, store, None, None, None, None);
 
-        let req =
-            reqwest::Request::new(reqwest::Method::GET, url::Url::parse(&source).unwrap());
+        let req = reqwest::Request::new(reqwest::Method::GET, url::Url::parse(&source).unwrap());
         let resp = transport
             .round_trip(&Context::default(), req)
             .await
@@ -4136,7 +4207,11 @@ mod transport_tests {
         assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
 
         assert_eq!(
-            source_authorization.lock().unwrap().clone().unwrap_or_default(),
+            source_authorization
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_default(),
             "Bearer stored-at",
             "source must receive the bearer token"
         );
@@ -4154,24 +4229,24 @@ mod transport_tests {
     async fn retry_failure_exposes_response_body() {
         const ERR_BODY: &str = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"insufficient_scope: missing users:read"}}"#;
 
-        let origin = spawn_router(
-            axum::Router::new().fallback(any(|headers: HeaderMap| {
-                async move {
-                    if headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
-                        == Some("Bearer stored-at")
-                    {
-                        (
-                            StatusCode::BAD_REQUEST,
-                            [(header::CONTENT_TYPE, "application/json")],
-                            ERR_BODY,
-                        )
-                            .into_response()
-                    } else {
-                        StatusCode::UNAUTHORIZED.into_response()
-                    }
+        let origin = spawn_router(axum::Router::new().fallback(any(
+            |headers: HeaderMap| async move {
+                if headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    == Some("Bearer stored-at")
+                {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        ERR_BODY,
+                    )
+                        .into_response()
+                } else {
+                    StatusCode::UNAUTHORIZED.into_response()
                 }
-            })),
-        )
+            },
+        )))
         .await;
 
         let store = new_in_memory_token_store();
@@ -4208,16 +4283,14 @@ mod transport_tests {
     async fn non_retry_failure_exposes_response_body() {
         const ERR_BODY: &str = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"App is not enabled for Slack MCP server access."}}"#;
 
-        let origin = spawn_router(
-            axum::Router::new().fallback(any(|| async {
-                (
-                    StatusCode::BAD_REQUEST,
-                    [(header::CONTENT_TYPE, "application/json")],
-                    ERR_BODY,
-                )
-                    .into_response()
-            })),
-        )
+        let origin = spawn_router(axum::Router::new().fallback(any(|| async {
+            (
+                StatusCode::BAD_REQUEST,
+                [(header::CONTENT_TYPE, "application/json")],
+                ERR_BODY,
+            )
+                .into_response()
+        })))
         .await;
 
         let store = new_in_memory_token_store();
@@ -4242,10 +4315,7 @@ mod transport_tests {
             .expect("round_trip");
 
         assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
-        let body = resp
-            .bytes()
-            .await
-            .expect("reading body on first attempt");
+        let body = resp.bytes().await.expect("reading body on first attempt");
         assert_eq!(body.as_ref(), ERR_BODY.as_bytes());
     }
 
@@ -4271,14 +4341,7 @@ mod transport_tests {
         )
         .await;
 
-        let transport = new_transport(
-            &origin,
-            new_in_memory_token_store(),
-            None,
-            None,
-            None,
-            None,
-        );
+        let transport = new_transport(&origin, new_in_memory_token_store(), None, None, None, None);
 
         let ctx = without_interactive_prompts(&Context::default());
         let req = mcp_request(&origin);
@@ -4366,17 +4429,20 @@ mod transport_tests {
                         }
                     }),
                 )
-                .route("/token", post(move || {
-                    let tc = tc.clone();
-                    async move {
-                        tc.fetch_add(1, Ordering::SeqCst);
-                        (
-                            StatusCode::BAD_REQUEST,
-                            [(header::CONTENT_TYPE, "application/json")],
-                            r#"{"error":"invalid_grant"}"#,
-                        )
-                    }
-                }))
+                .route(
+                    "/token",
+                    post(move || {
+                        let tc = tc.clone();
+                        async move {
+                            tc.fetch_add(1, Ordering::SeqCst);
+                            (
+                                StatusCode::BAD_REQUEST,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                r#"{"error":"invalid_grant"}"#,
+                            )
+                        }
+                    }),
+                )
                 .fallback(any(|| async {
                     (
                         StatusCode::UNAUTHORIZED,
@@ -4448,13 +4514,16 @@ mod transport_tests {
         let tc = token_calls.clone();
         let origin = spawn_router(
             axum::Router::new()
-                .route("/token", post(move || {
-                    let tc = tc.clone();
-                    async move {
-                        tc.fetch_add(1, Ordering::SeqCst);
-                        StatusCode::BAD_REQUEST
-                    }
-                }))
+                .route(
+                    "/token",
+                    post(move || {
+                        let tc = tc.clone();
+                        async move {
+                            tc.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::BAD_REQUEST
+                        }
+                    }),
+                )
                 .fallback(any(|| async {
                     (
                         StatusCode::UNAUTHORIZED,
@@ -4483,14 +4552,7 @@ mod transport_tests {
             )
             .unwrap();
 
-        let transport = new_transport(
-            &origin,
-            store,
-            None,
-            None,
-            None,
-            Some(allow_private()),
-        );
+        let transport = new_transport(&origin, store, None, None, None, Some(allow_private()));
 
         let ctx = without_interactive_prompts(&Context::default());
         let req = mcp_request(&origin);
@@ -4561,13 +4623,16 @@ mod transport_tests {
         let tc = token_calls.clone();
         let origin = spawn_router(
             axum::Router::new()
-                .route("/token", post(move || {
-                    let tc = tc.clone();
-                    async move {
-                        tc.fetch_add(1, Ordering::SeqCst);
-                        StatusCode::BAD_REQUEST
-                    }
-                }))
+                .route(
+                    "/token",
+                    post(move || {
+                        let tc = tc.clone();
+                        async move {
+                            tc.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::BAD_REQUEST
+                        }
+                    }),
+                )
                 .fallback(any(|| async {
                     // Main endpoint: 401 with Bearer realm but NO error= code.
                     (
@@ -4670,13 +4735,16 @@ mod transport_tests {
                         }
                     }),
                 )
-                .route("/token", post(|| async {
-                    Json(json!({
-                        "access_token": "fresh-at",
-                        "token_type": "Bearer",
-                        "expires_in": 3600,
-                    }))
-                }))
+                .route(
+                    "/token",
+                    post(|| async {
+                        Json(json!({
+                            "access_token": "fresh-at",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                        }))
+                    }),
+                )
         })
         .await;
 
@@ -4706,8 +4774,7 @@ mod transport_tests {
             new_transport(&mcp_origin, store, None, None, None, Some(client))
         };
 
-        let safe_transport =
-            mk_transport(oauthflow::http_client_for_allow_private_ips(false));
+        let safe_transport = mk_transport(oauthflow::http_client_for_allow_private_ips(false));
         assert!(
             safe_transport
                 .get_valid_token(&Context::default())
@@ -4720,7 +4787,9 @@ mod transport_tests {
         let got = allow_transport
             .get_valid_token(&Context::default())
             .await
-            .expect("getValidToken with allow_private_ips OAuth client returned nil, want refreshed token");
+            .expect(
+            "getValidToken with allow_private_ips OAuth client returned nil, want refreshed token",
+        );
         assert_eq!(got.access_token, "fresh-at");
     }
 
@@ -4858,15 +4927,13 @@ mod transport_tests {
     async fn resolve_client_credentials_dcr_fails_prompts_user() {
         let register_calls = Arc::new(AtomicI32::new(0));
         let rc = register_calls.clone();
-        let origin = spawn_router(
-            axum::Router::new().fallback(any(move || {
-                let rc = rc.clone();
-                async move {
-                    rc.fetch_add(1, Ordering::SeqCst);
-                    StatusCode::FORBIDDEN
-                }
-            })),
-        )
+        let origin = spawn_router(axum::Router::new().fallback(any(move || {
+            let rc = rc.clone();
+            async move {
+                rc.fetch_add(1, Ordering::SeqCst);
+                StatusCode::FORBIDDEN
+            }
+        })))
         .await;
 
         let captured: CapturedElicit = Arc::new(Mutex::new(None));
@@ -4945,19 +5012,17 @@ mod transport_tests {
         for (configured, want_scopes) in cases {
             let register_calls = Arc::new(AtomicI32::new(0));
             let rc = register_calls.clone();
-            let origin = spawn_router(
-                axum::Router::new().fallback(any(move || {
-                    let rc = rc.clone();
-                    async move {
-                        rc.fetch_add(1, Ordering::SeqCst);
-                        (
-                            StatusCode::OK,
-                            [(header::CONTENT_TYPE, "application/json")],
-                            r#"{"client_id":"should-not-be-used"}"#,
-                        )
-                    }
-                })),
-            )
+            let origin = spawn_router(axum::Router::new().fallback(any(move || {
+                let rc = rc.clone();
+                async move {
+                    rc.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"client_id":"should-not-be-used"}"#,
+                    )
+                }
+            })))
             .await;
 
             let transport = OAuthTransport::new(
@@ -5179,19 +5244,17 @@ mod transport_tests {
         for (configured, challenge_scopes, prm_scopes, want_scope) in cases {
             let got_body: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
             let gb = got_body.clone();
-            let origin = spawn_router(
-                axum::Router::new().fallback(any(move |body: Bytes| {
-                    let gb = gb.clone();
-                    async move {
-                        *gb.lock().unwrap() = serde_json::from_slice(&body).ok();
-                        (
-                            StatusCode::OK,
-                            [(header::CONTENT_TYPE, "application/json")],
-                            r#"{"client_id":"registered-client-id"}"#,
-                        )
-                    }
-                })),
-            )
+            let origin = spawn_router(axum::Router::new().fallback(any(move |body: Bytes| {
+                let gb = gb.clone();
+                async move {
+                    *gb.lock().unwrap() = serde_json::from_slice(&body).ok();
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"client_id":"registered-client-id"}"#,
+                    )
+                }
+            })))
             .await;
 
             let oauth_config = if configured.is_empty() {

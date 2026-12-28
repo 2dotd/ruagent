@@ -34,7 +34,10 @@ struct Server {
 }
 
 fn tool(name: &str) -> Tool {
-    serde_json::from_value(serde_json::json!({"name": name, "description": "d", "inputSchema": {"type": "object"}})).unwrap()
+    serde_json::from_value(
+        serde_json::json!({"name": name, "description": "d", "inputSchema": {"type": "object"}}),
+    )
+    .unwrap()
 }
 
 impl ServerHandler for Server {
@@ -55,7 +58,9 @@ impl ServerHandler for Server {
     ) -> Result<ListToolsResult, ErrorData> {
         *self.peer.lock().unwrap() = Some(ctx.peer.clone());
         let names = self.tools.lock().unwrap().clone();
-        Ok(ListToolsResult::with_all_items(names.into_iter().map(tool).collect()))
+        Ok(ListToolsResult::with_all_items(
+            names.into_iter().map(tool).collect(),
+        ))
     }
 
     async fn call_tool(
@@ -80,13 +85,19 @@ impl ServerHandler for Server {
                     .create_elicitation(params)
                     .await
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-                Ok(CallToolResult::success(vec![ContentBlock::text(format!("{:?}", r.action))]).into())
+                Ok(
+                    CallToolResult::success(vec![ContentBlock::text(format!("{:?}", r.action))])
+                        .into(),
+                )
             }
             "slow" => {
                 ctx.ct.cancelled().await;
                 Err(ErrorData::internal_error("cancelled", None))
             }
-            other => Err(ErrorData::invalid_params(format!("unknown tool {other}"), None)),
+            other => Err(ErrorData::invalid_params(
+                format!("unknown tool {other}"),
+                None,
+            )),
         }
     }
 }
@@ -112,13 +123,21 @@ impl McpClient for Duplex {
     async fn list_tools(&self, ctx: &Context) -> lifecycle::Result<Vec<Tool>> {
         self.session.list_tools(ctx).await
     }
-    async fn call_tool(&self, ctx: &Context, p: CallToolRequestParams) -> lifecycle::Result<CallToolResult> {
+    async fn call_tool(
+        &self,
+        ctx: &Context,
+        p: CallToolRequestParams,
+    ) -> lifecycle::Result<CallToolResult> {
         self.session.call_tool(ctx, p).await
     }
     async fn list_prompts(&self, ctx: &Context) -> lifecycle::Result<Vec<Prompt>> {
         self.session.list_prompts(ctx).await
     }
-    async fn get_prompt(&self, ctx: &Context, p: GetPromptRequestParams) -> lifecycle::Result<GetPromptResult> {
+    async fn get_prompt(
+        &self,
+        ctx: &Context,
+        p: GetPromptRequestParams,
+    ) -> lifecycle::Result<GetPromptResult> {
         self.session.get_prompt(ctx, p).await
     }
     fn set_elicitation_handler(&self, h: Option<ElicitationHandler>) {
@@ -154,7 +173,10 @@ fn setup(tools: &[&'static str]) -> (Arc<Toolset>, Server) {
         session: SessionClient::new("duplex"),
         server: server.clone(),
     });
-    (Toolset::with_client("srv", "duplex", "mcp(test)", client, Policy::default()), server)
+    (
+        Toolset::with_client("srv", "duplex", "mcp(test)", client, Policy::default()),
+        server,
+    )
 }
 
 fn ctx() -> Context {
@@ -172,7 +194,11 @@ async fn lists_and_calls_tools_end_to_end() {
     assert_eq!(tools[0].description, "d");
     let h = tools[0].handler.clone().unwrap();
     let r = h
-        .call(&ctx(), &ToolCall::function("1", "srv_echo", r#"{"id": 9007199254740993, "drop": null}"#), &NoopRuntime)
+        .call(
+            &ctx(),
+            &ToolCall::function("1", "srv_echo", r#"{"id": 9007199254740993, "drop": null}"#),
+            &NoopRuntime,
+        )
         .await
         .unwrap();
     assert_eq!(r.output, r#"{"id":9007199254740993}"#);
@@ -185,7 +211,10 @@ async fn lists_and_calls_tools_end_to_end() {
 async fn server_error_surfaces_as_call_failure() {
     let (ts, _) = setup(&["echo"]);
     ts.start(&ctx()).await.unwrap();
-    let e = ts.call_tool(&ctx(), &ToolCall::function("1", "srv_nope", "{}")).await.unwrap_err();
+    let e = ts
+        .call_tool(&ctx(), &ToolCall::function("1", "srv_nope", "{}"))
+        .await
+        .unwrap_err();
     assert!(e.to_string().starts_with("failed to call tool:"), "{e}");
     ts.stop(&ctx()).await.unwrap();
 }
@@ -201,8 +230,16 @@ async fn tool_list_changed_notification_refreshes_cache() {
     server.tools.lock().unwrap().push("ask");
     let peer = server.peer.lock().unwrap().clone().unwrap();
     peer.notify_tool_list_changed().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), changed.notified()).await.expect("refresh after notification");
-    let names: Vec<String> = ts.list_tools(&ctx()).await.unwrap().into_iter().map(|t| t.name).collect();
+    tokio::time::timeout(Duration::from_secs(5), changed.notified())
+        .await
+        .expect("refresh after notification");
+    let names: Vec<String> = ts
+        .list_tools(&ctx())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
     assert_eq!(names, ["srv_echo", "srv_ask"]);
     ts.stop(&ctx()).await.unwrap();
 }
@@ -228,7 +265,10 @@ async fn elicitation_is_routed_to_the_owning_call_scope() {
         ..Default::default()
     };
     let call_ctx = with_handler_scope(&ctx(), scope);
-    let r = ts.call_tool(&call_ctx, &ToolCall::function("1", "srv_ask", "{}")).await.unwrap();
+    let r = ts
+        .call_tool(&call_ctx, &ToolCall::function("1", "srv_ask", "{}"))
+        .await
+        .unwrap();
     assert_eq!(r.output, "Decline");
     ts.stop(&ctx()).await.unwrap();
 }
@@ -258,10 +298,17 @@ async fn elicitation_cancelled_with_owning_call() {
     let call_ctx = with_handler_scope(&ctx(), scope).child();
     let ts2 = ts.clone();
     let c2 = call_ctx.clone();
-    let called = tokio::spawn(async move { ts2.call_tool(&c2, &ToolCall::function("1", "srv_ask", "{}")).await });
-    tokio::time::timeout(Duration::from_secs(5), entered.cancelled()).await.expect("handler entered");
+    let called = tokio::spawn(async move {
+        ts2.call_tool(&c2, &ToolCall::function("1", "srv_ask", "{}"))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.cancelled())
+        .await
+        .expect("handler entered");
     call_ctx.cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(5), finished.cancelled()).await.expect("nested elicitation outlived owning call");
+    tokio::time::timeout(Duration::from_secs(5), finished.cancelled())
+        .await
+        .expect("nested elicitation outlived owning call");
     assert!(called.await.unwrap().is_err());
     ts.stop(&ctx()).await.unwrap();
 }
@@ -276,10 +323,13 @@ async fn call_cancellation_returns_promptly() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         c2.cancel.cancel();
     });
-    let e = tokio::time::timeout(Duration::from_secs(5), ts.call_tool(&c, &ToolCall::function("1", "srv_slow", "{}")))
-        .await
-        .expect("cancel must end the call")
-        .unwrap_err();
+    let e = tokio::time::timeout(
+        Duration::from_secs(5),
+        ts.call_tool(&c, &ToolCall::function("1", "srv_slow", "{}")),
+    )
+    .await
+    .expect("cancel must end the call")
+    .unwrap_err();
     assert!(matches!(e, ruagent_core::Error::Cancelled), "{e}");
     ts.stop(&ctx()).await.unwrap();
 }
@@ -290,7 +340,10 @@ async fn large_results_pass_through() {
     ts.start(&ctx()).await.unwrap();
     let big = "x".repeat(2 * 1024 * 1024);
     let args = serde_json::json!({ "blob": big }).to_string();
-    let r = ts.call_tool(&ctx(), &ToolCall::function("1", "srv_echo", &args)).await.unwrap();
+    let r = ts
+        .call_tool(&ctx(), &ToolCall::function("1", "srv_echo", &args))
+        .await
+        .unwrap();
     assert!(r.output.len() > 2 * 1024 * 1024);
     ts.stop(&ctx()).await.unwrap();
 }

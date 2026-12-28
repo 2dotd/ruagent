@@ -20,7 +20,9 @@ type CallFn = Arc<
         + Send
         + Sync,
 >;
-type ListFn = Arc<dyn Fn(Context) -> BoxFuture<'static, lifecycle::Result<Vec<rmcp::model::Tool>>> + Send + Sync>;
+type ListFn = Arc<
+    dyn Fn(Context) -> BoxFuture<'static, lifecycle::Result<Vec<rmcp::model::Tool>>> + Send + Sync,
+>;
 type InitFn = Arc<dyn Fn(Context) -> BoxFuture<'static, lifecycle::Result<()>> + Send + Sync>;
 
 /// Go `mockMCPClient` + `reconnectableMockClient` + `failingInitClient`.
@@ -122,7 +124,10 @@ fn test_toolset(name: &str, mock: Mock) -> (Arc<Toolset>, Arc<Mock>) {
 
 fn test_toolset_with(name: &str, mock: Mock, policy: Policy) -> (Arc<Toolset>, Arc<Mock>) {
     let mock = Arc::new(mock);
-    (Toolset::with_client(name, "test", "", mock.clone(), policy), mock)
+    (
+        Toolset::with_client(name, "test", "", mock.clone(), policy),
+        mock,
+    )
 }
 
 fn call(name: &str, args: &str) -> ToolCall {
@@ -144,7 +149,14 @@ fn capture_call(captured: Arc<Mutex<Option<CallToolRequestParams>>>) -> CallFn {
 
 #[test]
 fn describe_stdio() {
-    let ts = Toolset::new_command("", "python", vec!["-m".into(), "mcp_server".into()], vec![], "", None);
+    let ts = Toolset::new_command(
+        "",
+        "python",
+        vec!["-m".into(), "mcp_server".into()],
+        vec![],
+        "",
+        None,
+    );
     assert_eq!(ts.describe(), "mcp(stdio cmd=python args_len=2)");
 }
 
@@ -164,12 +176,22 @@ fn describe_remote_rows() {
         build_remote_description("https://api.example.com/mcp", "streamable"),
         "mcp(remote host=api.example.com transport=streamable)"
     );
-    assert_eq!(build_remote_description("://bad-url", "sse"), "mcp(remote transport=sse)");
+    assert_eq!(
+        build_remote_description("://bad-url", "sse"),
+        "mcp(remote transport=sse)"
+    );
 }
 
 #[test]
 fn name_prefers_configured_name_and_falls_back_to_description() {
-    let ts = Toolset::new_command("github", "docker", vec!["mcp".into(), "gateway".into()], vec![], "", None);
+    let ts = Toolset::new_command(
+        "github",
+        "docker",
+        vec!["mcp".into(), "gateway".into()],
+        vec![],
+        "",
+        None,
+    );
     assert_eq!(Named::name(&*ts), "github");
     let ts = Toolset::new_command("", "python", vec![], vec![], "", None);
     assert_eq!(Named::name(&*ts), "mcp(stdio cmd=python)");
@@ -180,7 +202,16 @@ fn kind_and_working_dir() {
     let stdio = Toolset::new_command("", "python", vec![], vec![], "/srv", None);
     assert_eq!(stdio.kind(), "MCP");
     assert_eq!(stdio.working_dir(), "/srv");
-    let remote = Toolset::new_remote("", "https://example.com/mcp", "streamable", BTreeMap::new(), false, None, None, None);
+    let remote = Toolset::new_remote(
+        "",
+        "https://example.com/mcp",
+        "streamable",
+        BTreeMap::new(),
+        false,
+        None,
+        None,
+        None,
+    );
     assert_eq!(remote.kind(), "Remote MCP");
     assert_eq!(remote.working_dir(), "");
     assert_eq!(remote.log_id(), "example.com");
@@ -233,8 +264,14 @@ async fn tools_and_call_tool_round_trip() {
         assert_eq!(exposed[0].name, want);
         assert_eq!(exposed[0].category, "mcp");
         let h = exposed[0].handler.clone().unwrap();
-        h.call(&ctx(), &call(&exposed[0].name, "{}"), &NoopRuntime).await.unwrap();
-        assert_eq!(captured.lock().unwrap().as_ref().unwrap().name, server_name, "{ts_name}");
+        h.call(&ctx(), &call(&exposed[0].name, "{}"), &NoopRuntime)
+            .await
+            .unwrap();
+        assert_eq!(
+            captured.lock().unwrap().as_ref().unwrap().name,
+            server_name,
+            "{ts_name}"
+        );
     }
 }
 
@@ -249,7 +286,13 @@ async fn call_tool_strips_toolset_name_prefix() {
     ];
     for (ts_name, called, want) in rows {
         let captured = Arc::new(Mutex::new(None));
-        let (ts, _) = test_toolset(ts_name, Mock { call: Some(capture_call(captured.clone())), ..Default::default() });
+        let (ts, _) = test_toolset(
+            ts_name,
+            Mock {
+                call: Some(capture_call(captured.clone())),
+                ..Default::default()
+            },
+        );
         ts.mark_started_for_testing();
         ts.call_tool(&ctx(), &call(called, "{}")).await.unwrap();
         assert_eq!(captured.lock().unwrap().as_ref().unwrap().name, want);
@@ -260,28 +303,56 @@ async fn call_tool_strips_toolset_name_prefix() {
 async fn call_tool_strips_null_arguments() {
     let rows = [
         (r#"{"dir": null, "pattern": null}"#, serde_json::json!({})),
-        (r#"{"dir": ".", "pattern": null, "extra": "value"}"#, serde_json::json!({"dir": ".", "extra": "value"})),
+        (
+            r#"{"dir": ".", "pattern": null, "extra": "value"}"#,
+            serde_json::json!({"dir": ".", "extra": "value"}),
+        ),
         ("{}", serde_json::json!({})),
         ("", serde_json::json!({})),
     ];
     for (args, want) in rows {
         let captured = Arc::new(Mutex::new(None));
-        let (ts, _) = test_toolset("test", Mock { call: Some(capture_call(captured.clone())), ..Default::default() });
+        let (ts, _) = test_toolset(
+            "test",
+            Mock {
+                call: Some(capture_call(captured.clone())),
+                ..Default::default()
+            },
+        );
         ts.mark_started_for_testing();
-        let r = ts.call_tool(&ctx(), &call("test_tool", args)).await.unwrap();
+        let r = ts
+            .call_tool(&ctx(), &call("test_tool", args))
+            .await
+            .unwrap();
         assert_eq!(r.output, "ok");
-        let got = captured.lock().unwrap().as_ref().unwrap().arguments.clone().unwrap();
+        let got = captured
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .arguments
+            .clone()
+            .unwrap();
         assert_eq!(serde_json::Value::Object(got), want, "{args}");
     }
 }
 
 #[tokio::test]
 async fn call_tool_rejects_bad_arguments() {
-    let (ts, _) = test_toolset("t", Mock { call: Some(capture_call(Arc::default())), ..Default::default() });
+    let (ts, _) = test_toolset(
+        "t",
+        Mock {
+            call: Some(capture_call(Arc::default())),
+            ..Default::default()
+        },
+    );
     ts.mark_started_for_testing();
     for (args, msg) in [
         ("{not json", "failed to parse tool arguments:"),
-        (r#"{"a":1} {"b":2}"#, "unexpected trailing data after JSON object"),
+        (
+            r#"{"a":1} {"b":2}"#,
+            "unexpected trailing data after JSON object",
+        ),
         ("[1,2]", "expected a JSON object"),
     ] {
         let e = ts.call_tool(&ctx(), &call("t_x", args)).await.unwrap_err();
@@ -293,7 +364,13 @@ async fn call_tool_rejects_bad_arguments() {
 #[tokio::test]
 async fn call_tool_preserves_large_integers() {
     let captured = Arc::new(Mutex::new(None));
-    let (ts, _) = test_toolset("db", Mock { call: Some(capture_call(captured.clone())), ..Default::default() });
+    let (ts, _) = test_toolset(
+        "db",
+        Mock {
+            call: Some(capture_call(captured.clone())),
+            ..Default::default()
+        },
+    );
     ts.mark_started_for_testing();
     ts.call_tool(
         &ctx(),
@@ -304,7 +381,8 @@ async fn call_tool_preserves_large_integers() {
     )
     .await
     .unwrap();
-    let args = serde_json::to_string(&captured.lock().unwrap().as_ref().unwrap().arguments).unwrap();
+    let args =
+        serde_json::to_string(&captured.lock().unwrap().as_ref().unwrap().arguments).unwrap();
     assert!(args.contains("9007199254740993"), "{args}");
     assert!(args.contains("1234567890123456789"));
     assert!(args.contains("9007199254740995"));
@@ -312,7 +390,10 @@ async fn call_tool_preserves_large_integers() {
 }
 
 fn session_missing() -> lifecycle::Error {
-    lifecycle::Error::wrap(Sentinel::SessionMissing, lifecycle::Error::msg("tools/call"))
+    lifecycle::Error::wrap(
+        Sentinel::SessionMissing,
+        lifecycle::Error::msg("tools/call"),
+    )
 }
 
 #[tokio::test(start_paused = true)]
@@ -337,7 +418,10 @@ async fn call_tool_recovers_from_session_missing() {
         },
     );
     ts.start(&ctx()).await.unwrap();
-    let r = ts.call_tool(&ctx(), &call("test_tool", r#"{"key": "value"}"#)).await.unwrap();
+    let r = ts
+        .call_tool(&ctx(), &call("test_tool", r#"{"key": "value"}"#))
+        .await
+        .unwrap();
     assert_eq!(r.output, "recovered");
     assert_eq!(calls.load(SeqCst), 2, "1 failed + 1 retry");
     ts.stop(&ctx()).await.unwrap();
@@ -358,22 +442,48 @@ async fn call_tool_timeout_fires() {
         call_timeout: Duration::from_millis(50),
         ..Default::default()
     };
-    let (ts, _) = test_toolset_with("test-server", Mock { call: Some(hang_until_cancelled()), ..Default::default() }, policy);
+    let (ts, _) = test_toolset_with(
+        "test-server",
+        Mock {
+            call: Some(hang_until_cancelled()),
+            ..Default::default()
+        },
+        policy,
+    );
     ts.mark_started_for_testing();
     let start = tokio::time::Instant::now();
-    let e = ts.call_tool(&ctx(), &call("test_tool", "{}")).await.unwrap_err();
+    let e = ts
+        .call_tool(&ctx(), &call("test_tool", "{}"))
+        .await
+        .unwrap_err();
     assert!(matches!(e, Error::CallTimeout(ref d) if d == "50ms"), "{e}");
     assert!(e.to_string().contains("timed out"));
     assert!(start.elapsed() < Duration::from_secs(5));
-    assert_eq!(ts.state().state, State::READY, "call_timeout must not disturb lifecycle state");
+    assert_eq!(
+        ts.state().state,
+        State::READY,
+        "call_timeout must not disturb lifecycle state"
+    );
 }
 
 #[tokio::test]
 async fn call_tool_no_timeout_when_unset() {
-    let (ts, _) = test_toolset("t", Mock { call: Some(capture_call(Arc::default())), ..Default::default() });
+    let (ts, _) = test_toolset(
+        "t",
+        Mock {
+            call: Some(capture_call(Arc::default())),
+            ..Default::default()
+        },
+    );
     assert_eq!(ts.call_timeout(), Duration::ZERO);
     ts.mark_started_for_testing();
-    assert_eq!(ts.call_tool(&ctx(), &call("t_x", "{}")).await.unwrap().output, "ok");
+    assert_eq!(
+        ts.call_tool(&ctx(), &call("t_x", "{}"))
+            .await
+            .unwrap()
+            .output,
+        "ok"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -392,7 +502,14 @@ async fn call_tool_parent_cancel_wins_over_timeout() {
             Err(lifecycle::Error::canceled())
         })
     });
-    let (ts, _) = test_toolset_with("t", Mock { call: Some(call_fn), ..Default::default() }, policy);
+    let (ts, _) = test_toolset_with(
+        "t",
+        Mock {
+            call: Some(call_fn),
+            ..Default::default()
+        },
+        policy,
+    );
     ts.mark_started_for_testing();
     let parent = ctx().child();
     let p = parent.clone();
@@ -401,7 +518,10 @@ async fn call_tool_parent_cancel_wins_over_timeout() {
         p.cancel.cancel();
     });
     let e = ts.call_tool(&parent, &call("t_x", "{}")).await.unwrap_err();
-    assert!(matches!(e, Error::Cancelled), "a parent cancel must not be a call_timeout: {e}");
+    assert!(
+        matches!(e, Error::Cancelled),
+        "a parent cancel must not be a call_timeout: {e}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -446,19 +566,46 @@ async fn call_tool_timeout_covers_reconnect_retry() {
 
 #[test]
 fn constructors_set_call_timeout_from_policy() {
-    let p = |s| Some(Policy { call_timeout: Duration::from_secs(s), ..Default::default() });
-    assert_eq!(Toolset::new_command("t", "gopls", vec![], vec![], "", p(42)).call_timeout(), Duration::from_secs(42));
+    let p = |s| {
+        Some(Policy {
+            call_timeout: Duration::from_secs(s),
+            ..Default::default()
+        })
+    };
     assert_eq!(
-        Toolset::new_remote("t", "https://example.com", "streamable", BTreeMap::new(), false, None, None, p(7)).call_timeout(),
+        Toolset::new_command("t", "gopls", vec![], vec![], "", p(42)).call_timeout(),
+        Duration::from_secs(42)
+    );
+    assert_eq!(
+        Toolset::new_remote(
+            "t",
+            "https://example.com",
+            "streamable",
+            BTreeMap::new(),
+            false,
+            None,
+            None,
+            p(7)
+        )
+        .call_timeout(),
         Duration::from_secs(7)
     );
-    assert_eq!(Toolset::new_command("t", "gopls", vec![], vec![], "", None).call_timeout(), Duration::ZERO);
+    assert_eq!(
+        Toolset::new_command("t", "gopls", vec![], vec![], "", None).call_timeout(),
+        Duration::ZERO
+    );
 }
 
 #[test]
 fn remote_policy_rows() {
-    let p = |r| Policy { restart: r, ..Default::default() };
-    assert_eq!(remote_policy(p(Restart::OnFailure)).restart, Restart::Always);
+    let p = |r| Policy {
+        restart: r,
+        ..Default::default()
+    };
+    assert_eq!(
+        remote_policy(p(Restart::OnFailure)).restart,
+        Restart::Always
+    );
     assert_eq!(remote_policy(p(Restart::Never)).restart, Restart::Never);
     assert_eq!(remote_policy(p(Restart::Always)).restart, Restart::Always);
 }
@@ -505,7 +652,10 @@ async fn remote_toolset_reconnects_after_clean_close() {
 fn merge_child_env_toolset_env_wins() {
     std::env::set_var("RUAGENT_ENV_PRECEDENCE_PROBE", "host");
     let env = merge_child_env(vec!["RUAGENT_ENV_PRECEDENCE_PROBE=toolset".into()]);
-    let got: Vec<_> = env.iter().filter(|e| e.starts_with("RUAGENT_ENV_PRECEDENCE_PROBE=")).collect();
+    let got: Vec<_> = env
+        .iter()
+        .filter(|e| e.starts_with("RUAGENT_ENV_PRECEDENCE_PROBE="))
+        .collect();
     assert_eq!(got.len(), 2);
     assert_eq!(got[1], "RUAGENT_ENV_PRECEDENCE_PROBE=toolset");
 }
@@ -561,7 +711,8 @@ fn not_found() -> lifecycle::Error {
 }
 
 fn is_unavailable(e: &Error) -> bool {
-    ruagent_tools::errors::find::<lifecycle::Error>(e).is_some_and(|l| l.is(Sentinel::ServerUnavailable))
+    ruagent_tools::errors::find::<lifecycle::Error>(e)
+        .is_some_and(|l| l.is(Sentinel::ServerUnavailable))
 }
 
 #[tokio::test]
@@ -608,7 +759,10 @@ async fn startable_tool_set_retry_across_turns() {
     }
     s.start(&ctx()).await.unwrap();
     assert!(s.is_started().await);
-    assert_eq!(ts.list_tools(&ctx()).await.unwrap()[0].name, "retry-test_ping");
+    assert_eq!(
+        ts.list_tools(&ctx()).await.unwrap()[0].name,
+        "retry-test_ping"
+    );
     s.stop(&ctx()).await.unwrap();
 }
 
@@ -625,12 +779,21 @@ async fn auth_failures_are_permanent_and_others_wrapped() {
         lifecycle::Error::msg("boom")
     }
     let (ts, _) = test_toolset("t", failing_init(other, 1));
-    assert_eq!(ts.start(&ctx()).await.unwrap_err().to_string(), "failed to initialize MCP client: boom");
+    assert_eq!(
+        ts.start(&ctx()).await.unwrap_err().to_string(),
+        "failed to initialize MCP client: boom"
+    );
 }
 
 #[tokio::test]
 async fn instructions_come_from_initialize() {
-    let (ts, _) = test_toolset("t", Mock { blocking_wait: true, ..Default::default() });
+    let (ts, _) = test_toolset(
+        "t",
+        Mock {
+            blocking_wait: true,
+            ..Default::default()
+        },
+    );
     ts.start(&ctx()).await.unwrap();
     assert_eq!(ts.instructions(), "be nice");
     ts.stop(&ctx()).await.unwrap();
@@ -709,11 +872,16 @@ async fn connection_close_cancels_refreshes_and_not_newer_connection() {
         },
     );
     ts.mark_started_for_testing();
-    let connector = ClientConnector { ts: Arc::downgrade(&ts) };
+    let connector = ClientConnector {
+        ts: Arc::downgrade(&ts),
+    };
     let first = connector.connect(ctx()).await.unwrap();
     let old_tools = mock.tool_handler.lock().unwrap().clone().unwrap();
     old_tools();
-    let tool_ctx = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+    let tool_ctx = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     let second = connector.connect(ctx()).await.unwrap();
     let newer = ts.st.lock().unwrap().refresh_ctx.clone().unwrap();
     first.close(&ctx()).await.unwrap();
@@ -721,7 +889,11 @@ async fn connection_close_cancels_refreshes_and_not_newer_connection() {
     assert!(!newer.is_cancelled());
     let generation = ts.st.lock().unwrap().cache_gen;
     old_tools();
-    assert_eq!(ts.st.lock().unwrap().cache_gen, generation, "stale handler must be a no-op");
+    assert_eq!(
+        ts.st.lock().unwrap().cache_gen,
+        generation,
+        "stale handler must be a no-op"
+    );
     second.close(&ctx()).await.unwrap();
     assert!(newer.is_cancelled());
 }
@@ -753,6 +925,10 @@ async fn instructions_concurrent() {
 fn connection_error_classification() {
     assert!(is_connection_error(&session_missing()));
     assert!(is_connection_error(&eof()));
-    assert!(is_connection_error(&lifecycle::Error::msg("write: broken pipe")));
-    assert!(!is_connection_error(&lifecycle::Error::msg("tool exploded")));
+    assert!(is_connection_error(&lifecycle::Error::msg(
+        "write: broken pipe"
+    )));
+    assert!(!is_connection_error(&lifecycle::Error::msg(
+        "tool exploded"
+    )));
 }

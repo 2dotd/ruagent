@@ -24,7 +24,8 @@ use std::sync::Arc;
 use anyhow::Context;
 
 use super::{
-    ENCRYPTION_KEY_SIZE, FALLBACK_PASSPHRASE_FILE, Item, KeyNotFound, Keyring, ensure_private_dir, open, seal,
+    ensure_private_dir, open, seal, Item, KeyNotFound, Keyring, ENCRYPTION_KEY_SIZE,
+    FALLBACK_PASSPHRASE_FILE,
 };
 
 /// Go `openFileKeyring`: returns a file-backed keyring rooted in `dir`.
@@ -51,20 +52,24 @@ pub(super) fn file_keyring_passphrase(dir: &Path) -> anyhow::Result<String> {
             if data.is_empty() {
                 anyhow::bail!("file keyring passphrase is empty: {}", path.display());
             }
-            String::from_utf8(data).map_err(|err| anyhow::anyhow!("failed to read file keyring passphrase: {err}"))
+            String::from_utf8(data)
+                .map_err(|err| anyhow::anyhow!("failed to read file keyring passphrase: {err}"))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let mut secret = vec![0u8; ENCRYPTION_KEY_SIZE];
             use ring::rand::{SecureRandom, SystemRandom};
-            SystemRandom::new()
-                .fill(&mut secret)
-                .map_err(|err| anyhow::anyhow!("failed to generate file keyring passphrase: {err}"))?;
+            SystemRandom::new().fill(&mut secret).map_err(|err| {
+                anyhow::anyhow!("failed to generate file keyring passphrase: {err}")
+            })?;
             let encoded = hex::encode(secret);
-            ruagent_support::atomicfile::write(&path, encoded.as_bytes(), 0o600)
-                .map_err(|err| anyhow::anyhow!("failed to persist file keyring passphrase: {err}"))?;
+            ruagent_support::atomicfile::write(&path, encoded.as_bytes(), 0o600).map_err(
+                |err| anyhow::anyhow!("failed to persist file keyring passphrase: {err}"),
+            )?;
             Ok(encoded)
         }
-        Err(err) => Err(anyhow::anyhow!("failed to read file keyring passphrase: {err}")),
+        Err(err) => Err(anyhow::anyhow!(
+            "failed to read file keyring passphrase: {err}"
+        )),
     }
 }
 
@@ -82,7 +87,10 @@ impl FileKeyring {
         let digest = ring::digest::digest(&ring::digest::SHA256, passphrase.as_bytes());
         let mut key = [0u8; ENCRYPTION_KEY_SIZE];
         key.copy_from_slice(digest.as_ref());
-        Self { dir: dir.to_path_buf(), key }
+        Self {
+            dir: dir.to_path_buf(),
+            key,
+        }
     }
 
     /// Go `filenameEscape(key)`: hex keeps any key (URLs contain `/` and
@@ -103,11 +111,15 @@ impl Keyring for FileKeyring {
                 return Err(anyhow::Error::new(KeyNotFound));
             }
             Err(err) => {
-                return Err(anyhow::anyhow!("failed to read keyring item {}: {err}", path.display()));
+                return Err(anyhow::anyhow!(
+                    "failed to read keyring item {}: {err}",
+                    path.display()
+                ));
             }
         };
         let plaintext = open(&self.key, &data)?;
-        serde_json::from_slice(&plaintext).map_err(|err| anyhow::anyhow!("failed to unmarshal keyring item: {err}"))
+        serde_json::from_slice(&plaintext)
+            .map_err(|err| anyhow::anyhow!("failed to unmarshal keyring item: {err}"))
     }
 
     /// Go `fileKeyring.Set`: encrypt the item, write 0600.
@@ -124,7 +136,9 @@ impl Keyring for FileKeyring {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts.open(&path).with_context(|| format!("opening keyring item {}", path.display()))?;
+        let mut file = opts
+            .open(&path)
+            .with_context(|| format!("opening keyring item {}", path.display()))?;
         file.write_all(&sealed).context("writing keyring item")?;
         Ok(())
     }
@@ -132,7 +146,8 @@ impl Keyring for FileKeyring {
     /// Go `fileKeyring.Remove`.
     fn remove(&self, key: &str) -> anyhow::Result<()> {
         let path = self.item_path(key);
-        std::fs::remove_file(&path).with_context(|| format!("removing keyring item {}", path.display()))
+        std::fs::remove_file(&path)
+            .with_context(|| format!("removing keyring item {}", path.display()))
     }
 
     /// Go `fileKeyring.Keys`: every item file in the directory. The
