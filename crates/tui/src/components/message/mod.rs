@@ -10,9 +10,7 @@ use std::sync::Arc;
 
 use crate::animation::Runtime as AnimRuntime;
 use crate::ansi;
-use crate::components::markdown::{
-    self, CodeBlock, FastRenderer, IncrementalRenderer,
-};
+use crate::components::markdown::{self, CodeBlock, FastRenderer, IncrementalRenderer};
 use crate::components::spinner::{Mode as SpinnerMode, Spinner};
 use crate::core::layout::{Model as LayoutModel, Sizeable};
 use crate::image::{self, Inline, MarkdownReference};
@@ -282,7 +280,10 @@ impl MessageView {
         if self.message.kind != MessageType::User {
             return false;
         }
-        let content = self.message.content.trim_end_matches(['\n', '\r', '\t', ' ']);
+        let content = self
+            .message
+            .content
+            .trim_end_matches(['\n', '\r', '\t', ' ']);
         if content.matches('\n').count() < MAX_USER_MESSAGE_LINES {
             return false;
         }
@@ -360,8 +361,7 @@ impl MessageView {
         let header = action_row(inner_width, self.hovered, &[MESSAGE_COPY_LABEL]);
         if self.stream_lines.header_key != header || width_changed {
             self.stream_lines.header_key = header.clone();
-            self.stream_lines.header_lines =
-                styled_assistant_lines(&message_style, width, &header);
+            self.stream_lines.header_lines = styled_assistant_lines(&message_style, width, &header);
         }
         let mut tail_lines = styled_assistant_lines(&message_style, width, &parts.mutable_tail);
         if !parts.mutable_tail.is_empty() && !parts.stable_prefix.is_empty() {
@@ -528,18 +528,12 @@ impl MessageView {
                 &self.message.content,
                 width,
             ),
-            MessageType::AgentHandoff => render_agent_transition(
-                &self.message.sender,
-                "─►",
-                &self.message.content,
-                width,
-            ),
-            MessageType::AgentDelegation => render_agent_transition(
-                &self.message.sender,
-                "calls",
-                &self.message.content,
-                width,
-            ),
+            MessageType::AgentHandoff => {
+                render_agent_transition(&self.message.sender, "─►", &self.message.content, width)
+            }
+            MessageType::AgentDelegation => {
+                render_agent_transition(&self.message.sender, "calls", &self.message.content, width)
+            }
             MessageType::Welcome => {
                 let message_style = st.welcome_message_style.clone();
                 let content = preserve_line_breaks(&self.message.content);
@@ -846,6 +840,10 @@ impl LayoutModel for MessageView {
     fn set_selected(&mut self, selected: bool) {
         MessageView::set_selected(self, selected);
     }
+
+    fn stop_animation(&mut self) {
+        MessageView::stop_animation(self);
+    }
 }
 
 fn next_unresolved_image_opener(
@@ -983,7 +981,12 @@ fn action_row(inner_width: usize, show: bool, labels: &[&str]) -> String {
     format!("{}{}", " ".repeat(padding), st.muted_style.render(&joined))
 }
 
-fn render_agent_transition(from_agent: &str, connector: &str, to_agent: &str, width: usize) -> String {
+fn render_agent_transition(
+    from_agent: &str,
+    connector: &str,
+    to_agent: &str,
+    width: usize,
+) -> String {
     let st = styles::current();
     let line = format!(
         "{}{}{}",
@@ -1022,5 +1025,9 @@ pub(crate) fn preserve_indentation(line: &str) -> String {
     if leading_spaces == 0 {
         return line.to_string();
     }
-    format!("{}{}", "\u{00A0}".repeat(leading_spaces), &line[leading_spaces..])
+    format!(
+        "{}{}",
+        "\u{00A0}".repeat(leading_spaces),
+        &line[leading_spaces..]
+    )
 }

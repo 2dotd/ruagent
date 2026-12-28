@@ -79,6 +79,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/components/tool/userprompt` | `tui::components::tool::userprompt` (`userprompt.rs` = `userprompt.go`) |
 | `pkg/tui/components/tool/defaults` | `tui::components::tool::defaults` (`defaults.rs` = `defaults.go` + `defaults_test.go`; `editfile` excluded until `editfile::new` lands) |
 | `pkg/tui/components/reasoningblock` | `tui::components::reasoningblock` (`mod.rs` = `reasoningblock.go`, `tests.rs` = `reasoningblock_test.go`; also `layout::Model` optional-view/stop hooks, `image::from_tool_result`, `TickMsg: Default`) |
+| `pkg/tui/components/transcript` | `tui::components::transcript` (`mod.rs` = `transcript.go`, `tests.rs` = `transcript_test.go`) |
 
 ## Patterns and mapping
 
@@ -382,6 +383,19 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     and re-renders; it holds `styles::test_lock()` and restores the
     ambient theme from a Drop guard (Go's `t.Cleanup`), so a failed
     assertion cannot leak the light theme into later tests.
+49. **`Transcript` message ownership and `update` fanout**: Go stores
+    `[]*types.Message` shared with its views; the Rust `MessageView` owns a
+    `Message` value and tool views hold `Arc<Mutex<Message>>`, so
+    `Transcript` stores `Arc<Mutex<Message>>` and passes a snapshot to
+    `MessageView` (re-sent via `set_message` after every content mutation).
+    `messages()` returns the backing `&[Arc<Mutex<Message>>]` (Deviation 18
+    precedent). `tea.Msg` is a non-cloneable boxed value: with one view
+    `update` moves the original box (preserving arbitrary message types);
+    with several views it reconstructs the clonable messages the ported
+    views consume (`TickMsg`, `ThemeChangedMsg`, `ImageRenderingChangedMsg`,
+    `WindowSizeMsg`, `MarkdownImagesLoadedMsg`) per view and drops unknown
+    non-cloneable payloads (Go forwards every `tea.Msg` value to all views).
+    `with_tool_renderers` takes `Arc<Registry>` (Go shares a pointer).
 
 ## Verification against Go
 
@@ -807,6 +821,28 @@ and component view land in later slices.
 |---|---|---|
 | TestTokenizeForWordDiff (6 cases) | editfile::test_tokenize_for_word_diff | P |
 | TestTokenizeForWordDiffPreservesInvalidUTF8Bytes | editfile::test_tokenize_for_word_diff_preserves_every_source_byte | P (Deviation 48: Go feeds raw `0xff`; Rust `&str` is UTF-8, so U+FFFD — what Go's decoder yields — stands in; concat==input invariant kept) |
+
+### components/transcript (`src/components/transcript/tests.rs`, 15 tests)
+
+Go source: `pkg/tui/components/transcript/transcript_test.go`.
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestAppendAndRender | append_and_render | P |
+| TestAppendToLastMessageStreamsIntoSameMessage | append_to_last_message_streams_into_same_message | P |
+| TestAppendToLastMessageReplacesSpinner | append_to_last_message_replaces_spinner | P |
+| TestAppendToLastMessageNewMessagePerSender | append_to_last_message_new_message_per_sender | P |
+| TestAddOrUpdateToolCall | add_or_update_tool_call | P |
+| TestSetToolStatus | set_tool_status | P |
+| TestFinalizeToolCalls | finalize_tool_calls | P |
+| TestConsecutiveToolCallsGroupTightly | consecutive_tool_calls_group_tightly | P |
+| TestRemoveLast | remove_last | P |
+| TestRebuildPreservesContent | rebuild_preserves_content | P |
+| TestRenderReflowsOnWidthChange | render_reflows_on_width_change | P |
+| TestAddOrUpdateToolCallArgumentsAndStartedAt | add_or_update_tool_call_arguments_and_started_at | P |
+| TestSetToolStatusRunningSetsStartedAt | set_tool_status_running_sets_started_at | P |
+| TestTransferTaskGetsSeparator | transfer_task_gets_separator | P |
+| TestMessages | messages_returns_slice | P |
 
 ### messages (`src/messages/session.rs`, 2 tests)
 
