@@ -4,8 +4,10 @@ use ruagent_tui::components::markdown::{new_renderer_without_copy_icon, FastRend
 use ruagent_tui::lipgloss::{new_style, Style};
 use ruagent_tui::styles;
 
-use super::style::{st_reasoning, st_user_box, PROMPT_TEXT, PROMPT_WIDTH};
+use super::style::{st_muted, st_reasoning, st_user_box, PROMPT_TEXT, PROMPT_WIDTH};
 use super::text::{display_width, wrap_ansi};
+use super::tool::split_rendered_lines;
+use super::transcript::{PendingUserKind, PendingUserMessage};
 
 pub(crate) const SEQ_PROMPT_START: &str = "\x1b]133;A;redraw=0\x07";
 pub(crate) const SEQ_OUTPUT_START: &str = "\x1b]133;C\x07";
@@ -53,6 +55,16 @@ pub fn render_user_lines_with(
     out
 }
 
+/// `RenderPendingUserLines`: renders a queued steering or follow-up user message.
+pub fn render_pending_user_lines(msg: &PendingUserMessage, width: usize) -> Vec<String> {
+    let label = match msg.kind {
+        PendingUserKind::FollowUp => "Follow-up: ",
+        PendingUserKind::Steer => "Steering: ",
+    };
+    let muted = st_muted();
+    render_user_lines_with(&format!("{label}{}", msg.display), width, muted.clone(), muted)
+}
+
 /// `RenderReasoningLines`: renders agent reasoning as dimmed italic text.
 pub fn render_reasoning_lines(text: &str, width: usize) -> Vec<String> {
     let text = text.trim();
@@ -76,9 +88,7 @@ pub fn render_assistant_lines(text: &str, width: usize) -> Vec<String> {
 }
 
 /// `renderTransformedLines`: renders display-transformer output, keeping
-/// the transformer's SGR styling. Used by the transcript (blocked pending
-/// the `pkg/tools` port); kept `pub(crate)` for that landing.
-#[allow(dead_code)]
+/// the transformer's SGR styling.
 pub(crate) fn render_transformed_lines(text: &str, width: usize) -> Vec<String> {
     let renderer = FastRenderer::new(width).hide_copy_icon().allow_sgr();
     render_with(&renderer, text, width)
@@ -122,28 +132,6 @@ pub fn render_notice_lines(prefix: &str, text: &str, width: usize, style: Style)
             prefix.to_string()
         };
         out.push(style.render(&format!("{p}{line}")));
-    }
-    out
-}
-
-/// `splitRenderedLines` (defined in `tool.go`, which is blocked pending the
-/// `pkg/tools` port): splits rendered output into rows no wider than
-/// `width`, hard-wrapping the over-wide ones. Private here until `tool.go`
-/// lands, then this collapses to a call into that module.
-fn split_rendered_lines(rendered: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let rendered = rendered.trim_end_matches('\n');
-    if rendered.is_empty() {
-        return Vec::new();
-    }
-
-    let mut out = Vec::new();
-    for line in rendered.split('\n') {
-        if display_width(line) > width {
-            out.extend(wrap_ansi(line, width));
-        } else {
-            out.push(line.to_string());
-        }
     }
     out
 }

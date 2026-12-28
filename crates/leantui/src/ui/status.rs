@@ -7,11 +7,10 @@
 //! sites); `ComposeLine`'s gap uses saturating subtraction (Go relies on
 //! `max(1, …)` over a non-negative expression — see the port comment).
 
+use ruagent_support::path::shorten_home;
+use ruagent_tui::components::toolcommon::format_cost_usd;
 use ruagent_tui::lipgloss::Style;
 use ruagent_tui::styles::ContextGaugeLevel;
-
-use crate::shims::path::shorten_home;
-use crate::shims::toolcommon::format_cost_usd;
 
 use super::style::{
     st_accent, st_error, st_muted, st_secondary, st_warning,

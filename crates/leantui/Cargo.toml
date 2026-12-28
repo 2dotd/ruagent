@@ -6,9 +6,12 @@ license.workspace = true
 
 [dependencies]
 ruagent-core.workspace = true
+ruagent-support.workspace = true
+ruagent-tools.workspace = true
 # Not yet in [workspace.dependencies]; reference by path until the
 # coordinator adds it (crates/tui is owned by qw-c1).
 ruagent-tui = { path = "../tui" }
+regex = "1"
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
@@ -22,6 +25,8 @@ crossterm = "0.28"
 unicode-width = "0.1"
 # OSC 52 clipboard encoding (shims/ansi.rs).
 base64 = "0.22"
+# Syntax highlighting for ui/writefile.rs.
+syntect = { version = "5.2", default-features = false, features = ["default-syntaxes", "parsing", "regex-fancy"] }
 
 [dev-dependencies]
 # Editor history tests need isolated directories (Go: t.TempDir()).

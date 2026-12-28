@@ -30,6 +30,14 @@ will replace them; no real network or real TTY in tests.
 | `ui/mermaid_test.go` | `ui/render.rs` tests | ported (1/1) |
 | `ui/main_test.go` (`TestMain`) | — | deviation, see below |
 | `ui/boundary_test.go` | `crates/leantui/tests/boundary.rs` | ported (1/1 tests) |
+| `ui/image.go` | `ui/image.rs` | ported (1/1 tests) |
+| `ui/autocomplete.go` | `ui/autocomplete.rs` | ported (10/10 tests from `autocomplete_test.go`) |
+| `ui/elicitation.go` | `ui/elicitation.rs` | ported (9/9 tests from `elicitation_test.go`) |
+| `ui/tool.go` | `ui/tool.rs` | ported (9/9 tests from `tool_test.go`, `TestWriteFilePreviewModes` in `transcript.rs`) |
+| `ui/toolstate.go` | `ui/toolstate.rs` | ported (no Go test file; exercised by `tool.rs`) |
+| `ui/writefile.go` | `ui/writefile.rs` | ported (3/3 tests from `writefile_test.go`) |
+| `ui/transcript.go` | `ui/transcript.rs` | ported (2/2 `transcript_test.go` + 6/6 `transform_test.go` + 1/1 `TestWriteFilePreviewModes`) |
+| `ui/screen.go` | `ui/screen.rs` | ported (no Go test file) |
 | `commands.go` (root) | `src/commands.rs` | ported (micro-batch 6; no Go test file, 1 sanity test) |
 | `doc.go` (root + ui) | crate/module docs | covered by `lib.rs` docs |
 | root controller: `leantui.go`, `update.go`, `events.go`, … | — | pending — see the deferred inventory below |
@@ -40,8 +48,11 @@ Shims (`src/shims/`, all `pub(crate)`, each naming its Go replacement):
 |---|---|---|
 | `shims/ansi.rs` | `github.com/charmbracelet/x/ansi` v0.12.0 (`wrap.go`, `cursor.go`, `screen.go`, `kitty.go`, `clipboard.go`, `title.go`) | full `x/ansi` port in `ruagent-tui` |
 | `shims/history.rs` | `pkg/history` (`history.go`) | `pkg/history` port |
-| `shims/path.rs` | `pkg/path` (`display.go`) | `pkg/path` port |
-| `shims/toolcommon.rs` | `pkg/tui/components/toolcommon` (`tokencount.go`) | `toolcommon` port (`ru-tui-chat` wave) |
+| `shims/completion.rs` | `pkg/tui/components/completion` (`completion.go`) | `completion` port in `ruagent-tui` |
+| `shims/elicitform.rs` | `pkg/tui/elicitform` (`field.go`, `schema.go`, `validation.go`) | `elicitform` port in `ruagent-tui` |
+| `shims/markdowntransform.rs` | `pkg/markdowntransform` (`markdowntransform.go`, `display.go`) | `pkg/markdowntransform` port |
+| — (`shims/path.rs` removed) | `pkg/path` (`display.go`) | replaced by `ruagent-support::path` |
+| — (`shims/toolcommon.rs` removed) | `pkg/tui/components/toolcommon` (`tokencount.go`) | replaced by `ruagent-tui::components::toolcommon` |
 
 ## Patterns and mapping
 
@@ -278,18 +289,9 @@ gate step (2026-12-25): Go `func Test` count per file vs matching Rust tests.
 Imports verified against the Go sources on 2026-12-26. "ruagent-tui" paths
 are workspace crates; everything else names an unported Go package.
 
-### `ui/` (7 files + tests)
+### `ui/`
 
-| Go file | Exact blockers (unported Go packages) | Notes |
-|---|---|---|
-| `ui/tool.go` (+ `tool_test.go`, `transform_test.go`) | `pkg/tools`, `pkg/tui/components/tool` (+ `tool/defaults`, `toolcommon`), `pkg/tui/service`, `pkg/tui/types` | `tui/animation` and `tui/components/markdown` now exist as `ruagent-tui` modules; `splitRenderedLines` pure body already mirrored privately in `render.rs` |
-| `ui/toolstate.go` | `pkg/tools`, `pkg/tui/types` | — |
-| `ui/writefile.go` (+ `writefile_test.go`) | `pkg/tools/builtin/filesystem/types`, `pkg/tui/components/spinner`, `toolcommon`, `pkg/tui/service`, `pkg/tui/types` | `tui/animation` satisfied via `ruagent-tui` |
-| `ui/transcript.go` (+ `transcript_test.go`) | `pkg/markdowntransform`, `pkg/tools`, `pkg/tui/service`, `pkg/tui/streamcontent`, `pkg/tui/types` | `RenderPendingUserLines` (`PendingUserMessage`) waits on this; `tui/components/markdown` satisfied |
-| `ui/screen.go` | `pkg/tui/service` | `pkg/history` shim exists (`shims/history.rs`) |
-| `ui/autocomplete.go` (+ test) | `pkg/tui/components/completion` | — |
-| `ui/elicitation.go` (+ test) | `pkg/tools`, `pkg/tui/elicitform` | — |
-| `ui/image.go` (+ `image_test.go`) | `pkg/tui/image` (kitty protocol) | coordinator deferred (Option A condition 2) |
+All `pkg/leantui/ui/*.go` files are ported.
 
 ### Root `pkg/leantui` (controller wave)
 

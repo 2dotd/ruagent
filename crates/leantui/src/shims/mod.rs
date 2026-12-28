@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 pub(crate) mod ansi;
+pub(crate) mod completion;
+pub(crate) mod elicitform;
 pub(crate) mod history;
-pub(crate) mod path;
-pub(crate) mod toolcommon;
+pub(crate) mod markdowntransform;
