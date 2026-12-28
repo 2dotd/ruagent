@@ -550,6 +550,7 @@ impl LocalRuntime {
                 description: i.description,
                 provider: i.provider,
                 model: i.model,
+                thinking: String::new(),
             })
             .collect()
     }

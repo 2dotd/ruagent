@@ -1,6 +1,7 @@
 //! Port of `pkg/tui/core` (`core.go`, `events.go`, `keys.go`) and
 //! `core/layout`.
 
+pub mod input;
 pub mod layout;
 mod keys;
 

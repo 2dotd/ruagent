@@ -19,7 +19,7 @@ pub fn render(title: &str, content: &str, width: usize) -> String {
         Some(style_title),
     );
     let body = styles::render_composite(
-        &style_body.width(width).padding(&[0, 0, 0, 0]),
+        &style_body.width(width).padding_bottom(0),
         content,
     );
     lipgloss::join_vertical(Position::TOP, &[&header, &body])

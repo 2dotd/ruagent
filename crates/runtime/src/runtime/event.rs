@@ -82,6 +82,8 @@ pub struct AgentDetails {
     pub description: String,
     pub provider: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thinking: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
