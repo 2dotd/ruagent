@@ -29,6 +29,7 @@ use ruagent_tools::builtin::environment::EnvironmentToolSet;
 use ruagent_tools::builtin::fetch::{FetchToolSet, HeaderExpander as FetchHeaderExpander};
 use ruagent_tools::builtin::filesystem::FilesystemToolSet;
 use ruagent_tools::builtin::memory;
+use ruagent_tools::builtin::modelpicker::ModelPickerToolSet;
 use ruagent_tools::builtin::plan;
 use ruagent_tools::builtin::random::RandomToolSet;
 use ruagent_tools::builtin::scheduler::SchedulerToolSet;
@@ -279,6 +280,21 @@ pub fn default_toolset_creators() -> HashMap<String, ToolsetCreator> {
             "think".to_string(),
             creator(|| async { ThinkToolSet::create().map(|ts| ts as Arc<dyn ToolSet>) }),
         ),
+        // Go `teamloader.CreatorFromToolset(modelpicker.CreateToolSet)`
+        // (toolsets.go:63, registered as `model_picker`): the constructor
+        // only reads the YAML declaration (`models`), and the tools carry
+        // runtime-handler names the dispatcher owns.
+        (
+            "model_picker".to_string(),
+            creator_from_toolset(|toolset| {
+                let toolset = toolset.clone();
+                async move {
+                    ModelPickerToolSet::create_tool_set(&toolset)
+                        .map(|ts| ts as Arc<dyn ToolSet>)
+                        .map_err(|e| Error::Other(anyhow::anyhow!(e)))
+                }
+            }),
+        ),
         // Go `teamloader.CreatorFromToolset(todo.CreateToolSet)`: the
         // constructor only reads the YAML declaration (`shared`).
         (
@@ -501,6 +517,65 @@ mod tests {
             ]
         );
         assert!(!dir.path().join("tasks.json").exists());
+    }
+
+    /// Port addition (Go's `registry_test.go` has no model_picker case):
+    /// the creator yields the two runtime-handler tools in Go's `Tools()`
+    /// order, is Instructable but not Startable, and rejects a declaration
+    /// without models.
+    #[tokio::test]
+    async fn model_picker_creator_yields_runtime_handler_toolset() {
+        let registry = new_default_toolset_registry();
+        assert!(registry.has("model_picker"));
+
+        let ts = registry
+            .create_tool(
+                &Context::background(),
+                &Toolset {
+                    r#type: "model_picker".into(),
+                    models: vec!["openai/gpt-4o".into(), "anthropic/claude-sonnet-4-0".into()],
+                    ..Default::default()
+                },
+                ".",
+                &run_config("."),
+                "test-agent",
+            )
+            .await
+            .expect("model_picker toolset creates with the default registry");
+        assert!(
+            ruagent_tools::graph::as_::<dyn ruagent_tools::capabilities::Instructable>(&ts)
+                .is_some()
+        );
+        assert!(
+            ruagent_tools::graph::as_::<dyn ruagent_tools::capabilities::Startable>(&ts).is_none()
+        );
+
+        let all_tools = ts.tools(&Context::background()).await.unwrap();
+        let names: Vec<&str> = all_tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["change_model", "revert_model"]);
+        // The runtime owns execution: no Go-style Handler, only the
+        // RuntimeHandler names.
+        for t in &all_tools {
+            assert!(t.handler.is_none());
+            assert!(!t.runtime_handler.is_empty());
+        }
+
+        // A declaration without models fails at creation.
+        let err = registry
+            .create_tool(
+                &Context::background(),
+                &toolset("model_picker"),
+                ".",
+                &run_config("."),
+                "test-agent",
+            )
+            .await
+            .err()
+            .expect("declaration without models must fail");
+        assert!(
+            format!("{err}").contains("requires at least one model"),
+            "{err}"
+        );
     }
 
     /// Go `toolsets/random_test.go` `TestRandomToolsetFromConfig`: an agent

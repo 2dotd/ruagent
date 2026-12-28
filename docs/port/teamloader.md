@@ -227,8 +227,10 @@ Owner: qw-a1 (herdr `qw-a1`).
   DONE — `ShellToolSet` impls core `ToolSet` and
   `registry::tests::create_tool_shell_real_creator` wires it; the remaining
   `DefaultToolsetCreators` modules — a2a, api, agent, file, mcpcatalog,
-  modelpicker, openapi, rag, mcp — are still pending (think/todo landed with
-  `toolsets/creators.rs`, qw-f3 2026-12-27).)
+  openapi, rag, mcp — are still pending (think/todo landed with
+  `toolsets/creators.rs`, qw-f3 2026-12-27; modelpicker landed as
+  `model_picker` via `creator_from_toolset(modelpicker.CreateToolSet)`,
+  qw-f3 2026-12-28).)
 - ~~`tools` skillstool (Go `pkg/tools/builtin/skills`)~~ DONE (qw-b1,
   2026-12-27) — `builtin::skills::{SkillsToolSet, PreparedSkillFork,
   RunSkillArgs}` ports `New`/`SetForkToolSets`/`PrepareForkSubSession` +
