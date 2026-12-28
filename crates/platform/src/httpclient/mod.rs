@@ -169,21 +169,37 @@ pub fn user_agent() -> String {
     )
 }
 
+fn build_client(redirect: reqwest::redirect::Policy) -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(user_agent())
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .redirect(redirect)
+        .build()
+        .expect("static reqwest config")
+}
+
 impl HttpClient {
     /// Port of `httpclient.NewHTTPClient`: fixed User-Agent, no transparent gzip
     /// (it breaks SSE streaming, docker-agent#1956).
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent(user_agent())
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .build()
-            .expect("static reqwest config");
         Self {
-            client,
+            client: build_client(reqwest::redirect::Policy::default()),
             middlewares: vec![],
             retry: RetryPolicy::default(),
+        }
+    }
+
+    /// Go `http.Client.CheckRedirect = http.ErrUseLastResponse`: never follow
+    /// redirects; the last response is returned to the caller as-is. A
+    /// reqwest policy cannot change after construction, so the underlying
+    /// client is rebuilt with the same static config; middleware and retry
+    /// policy carry over — mirroring Go's post-construction override.
+    pub fn no_redirect(self) -> Self {
+        Self {
+            client: build_client(reqwest::redirect::Policy::none()),
+            ..self
         }
     }
 

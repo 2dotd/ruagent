@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod effort;
+pub mod evaluator;
 pub mod modelerrors;
 pub mod provider;
 

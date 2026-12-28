@@ -126,6 +126,18 @@ impl ModelOptions {
     }
 }
 
+/// Go `options.ForEvaluator` (options.go:173): apply the caller opts, then
+/// the evaluator's explicit models-gateway bypass.
+pub fn for_evaluator(cfg: &ruagent_config::latest::EvaluatorConfig, opts: &[Opt]) -> ModelOptions {
+    let mut m = apply(opts);
+    if cfg.bypass_models_gateway {
+        if let Some(o) = with_gateway("") {
+            o(&mut m);
+        }
+    }
+    m
+}
+
 pub fn apply(opts: &[Opt]) -> ModelOptions {
     let mut m = ModelOptions::default();
     for o in opts.iter().flatten() {
