@@ -22,7 +22,7 @@ use ruagent_tui::types::ToolStatus;
 
 use crate::elicitation::{handle_authorization, ElicitationQueue, ElicitationRequest};
 use crate::leantui::format_window_title;
-use crate::shims::completion::Item as CompletionItem;
+use ruagent_tui::components::completion::Item as CompletionItem;
 use crate::side_query::SideQueryDone;
 use crate::ui::image::InlineImage;
 use crate::ui::render::{render_notice_lines, render_user_lines};

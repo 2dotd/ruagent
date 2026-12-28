@@ -63,6 +63,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/components/tool` (increment 2, in progress) | `tui::components::tool` (`mod.rs` = `factory.go`, `api.rs` = `api/apitool.go`, `defaulttool.rs` = `defaulttool/render.go`, `inline_images.rs` = `inline_images.go`; batch A landed: `handoff.rs`, `codemode.rs`, `readfile.rs`, `writefile.rs`, `directorytree.rs`, `listdirectory.rs`; batch B landed: `searchfilescontent.rs`, `plantool.rs`, `transfertask.rs`, `readmultiplefiles.rs`, `todotool.rs` (component.go only — sidebar defers to the chat wave); batch C landed: `shell/` (`mod.rs` = `shell.go`, `preview.rs` = `preview.go` + an `x/ansi` `hardwrap` copy); remaining: editfile + the `defaults` bundle) |
 | `github.com/docker/go-units` (`HumanSize`) | `tui::human_size` (decimal base-1000 sizes; every consumer — tool/api, dialog/file_picker, editor — lives in `crates/tui`) |
 | `pkg/tui/elicitform` | `tui::elicitform` (`mod.rs` = `field.go` + `schema.go` + `validation.go`, `tests.rs` = `field_test.go` + `schema_test.go` + `validation_test.go`) |
+| `pkg/tui/components/completion` | `tui::components::completion` (`mod.rs` = `completion.go`, `tests.rs` = `completion_test.go` + `circular_navigation_test.go` + `disabled_test.go`) |
 
 ## Patterns and mapping
 

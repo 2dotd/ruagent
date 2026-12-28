@@ -1,5 +1,6 @@
 //! Port of `pkg/tui/components`.
 
+pub mod completion;
 pub mod latex;
 pub mod markdown;
 pub mod mermaid;

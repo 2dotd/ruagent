@@ -1,7 +1,7 @@
 //! Port of `pkg/leantui/ui/autocomplete.go`: command, scoped-argument, and
 //! file completion popups.
 
-use crate::shims::completion::{filter_items, Item, MatchMode};
+use ruagent_tui::components::completion::{filter_items, Item, MatchMode};
 
 use super::commands::{filter_commands, filter_scoped_commands, Command};
 use super::style::{st_accent, st_muted};
