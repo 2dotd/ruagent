@@ -9,5 +9,6 @@ pub mod notification;
 pub mod spinner;
 pub mod statusbar;
 pub mod tab;
+pub mod tabbar;
 pub mod tool;
 pub mod toolcommon;

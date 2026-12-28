@@ -68,6 +68,10 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/components/statusbar` | `tui::components::statusbar` (`mod.rs` = `statusbar.go`, `tests.rs` = `statusbar_test.go`) |
 | `pkg/tui/components/tab` | `tui::components::tab` (`mod.rs` = `tab.go`) |
 | `pkg/tui/banner` | `tui::banner` (`mod.rs` = `banner.go`, `canvas.rs` = `canvas.go`, `flock.rs` = `flock.go`, `render.rs` = `render.go`, `snow.rs` = `snow.go`, `tests.rs` = `*_test.go`) |
+| `pkg/tui/components/tabbar` | `tui::components::tabbar` (`mod.rs` = `tabbar.go`, `tab.rs` = `tab.go`, `button_hover.rs` = `button_hover.go`, `tests.rs` = `tabbar_test.go`) |
+| `pkg/tui/service/tuistate` | `tui::service::tuistate` (`tuistate.rs` = `store.go` + `store_test.go`) |
+| `pkg/tui/service/tabstate` | `tui::service::tabstate` (`tabstate.rs` = `state.go` + `state_test.go`) |
+| `pkg/tui/service/supervisor` | `tui::service::supervisor` (`supervisor.rs` = `supervisor.go` + `supervisor_test.go`) |
 
 ## Patterns and mapping
 

@@ -10,6 +10,10 @@ mod embeddedsessionstate;
 mod sessionstate;
 mod staticsessionstate;
 
+pub mod supervisor;
+pub mod tabstate;
+pub mod tuistate;
+
 #[cfg(test)]
 mod tests;
 
