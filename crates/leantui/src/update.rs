@@ -1039,8 +1039,10 @@ impl Model {
         }
     }
 
-    pub(crate) fn resolve_confirm(&mut self, _req: ResumeRequest) {
-        // TODO(app): wire `app.resume(req)` once `ruagent_app::App` exposes it.
+    pub(crate) fn resolve_confirm(&mut self, req: ResumeRequest) {
+        if let Some(app) = self.app.as_ref() {
+            app.resume(req);
+        }
         self.ev.screen.confirm = None;
         if let Some(ev) = self.ev.confirmation_event.take() {
             let se = ruagent_support::programstatus::SessionEvent::ToolCallConfirmation {
@@ -2682,5 +2684,167 @@ mod tests {
 
         assert!(m.handle_slash(&ctx, "/btw what is this?", BusySubmitMode::Steer));
         assert!(transcript_text(&mut m, 80).contains("/btw is not available for this runtime"));
+    }
+}
+
+#[cfg(test)]
+mod confirm_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use ruagent_runtime::runtime::event::AgentContext;
+    use ruagent_runtime::runtime::{CurrentAgentInfo, EventSink, Runtime};
+    use ruagent_runtime::session::store::{InMemorySessionStore, Store};
+    use ruagent_runtime::session::{Message as SessionMessage, Session};
+    use tokio::sync::mpsc;
+
+    use crate::events::{LeanEvent, LeanEventInner};
+
+    struct ConfirmMockRuntime {
+        store: Arc<dyn Store>,
+        resumed: Mutex<Vec<ResumeRequest>>,
+    }
+
+    #[async_trait]
+    impl Runtime for ConfirmMockRuntime {
+        fn current_agent_name(&self, _ctx: &Context) -> String {
+            "root".into()
+        }
+        fn current_agent_info(&self, _ctx: &Context) -> CurrentAgentInfo {
+            CurrentAgentInfo {
+                name: "root".into(),
+                ..Default::default()
+            }
+        }
+        fn set_current_agent(&self, _ctx: &Context, _name: &str) -> ruagent_core::Result<()> {
+            Ok(())
+        }
+        async fn current_agent_tools(&self, _ctx: &Context) -> ruagent_core::Result<Vec<Tool>> {
+            Ok(Vec::new())
+        }
+        async fn restart_toolset(&self, _ctx: &Context, _name: &str) -> ruagent_core::Result<()> {
+            Ok(())
+        }
+        async fn emit_startup_info(
+            &self,
+            _ctx: &Context,
+            _sess: &ruagent_runtime::session::SharedSession,
+            _sink: &EventSink,
+        ) {
+        }
+        fn emit_agent_info(&self, _ctx: &Context, _sink: &EventSink) {}
+        fn reset_startup_info(&self) {}
+        fn session_store(&self) -> Arc<dyn Store> {
+            Arc::clone(&self.store)
+        }
+        fn run_stream(
+            &self,
+            _ctx: &Context,
+            _sess: ruagent_runtime::session::SharedSession,
+        ) -> mpsc::UnboundedReceiver<ruagent_runtime::runtime::Event> {
+            let (_tx, rx) = mpsc::unbounded_channel();
+            rx
+        }
+        async fn run(
+            &self,
+            _ctx: &Context,
+            _sess: ruagent_runtime::session::SharedSession,
+        ) -> ruagent_core::Result<Vec<SessionMessage>> {
+            Ok(Vec::new())
+        }
+        fn resume(&self, _ctx: &Context, req: ResumeRequest) {
+            self.resumed.lock().unwrap().push(req);
+        }
+        fn resume_elicitation(
+            &self,
+            _ctx: &Context,
+            _action: ruagent_runtime::runtime::resume::ElicitationAction,
+            _content: serde_json::Map<String, serde_json::Value>,
+            _elicitation_id: Option<&str>,
+        ) -> ruagent_core::Result<()> {
+            Ok(())
+        }
+        async fn summarize(
+            &self,
+            _ctx: &Context,
+            _sess: &ruagent_runtime::session::SharedSession,
+            _prompt: &str,
+            _sink: &EventSink,
+        ) {
+        }
+        async fn update_session_title(
+            &self,
+            _ctx: &Context,
+            _sess: &ruagent_runtime::session::SharedSession,
+            _title: &str,
+        ) -> ruagent_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn confirm_key_resumes_app_and_clears_prompt() {
+        let ctx = Context::background();
+        let cases = [
+            ('y', ResumeRequest::approve()),
+            ('a', ResumeRequest::approve_tool("shell")),
+            ('b', ResumeRequest::approve_balanced()),
+            ('s', ResumeRequest::approve_autonomous()),
+            ('n', ResumeRequest::reject("rejected by user")),
+        ];
+
+        for (ch, want) in cases {
+            let rt = Arc::new(ConfirmMockRuntime {
+                store: Arc::new(InMemorySessionStore::new()),
+                resumed: Mutex::new(Vec::new()),
+            });
+            let runtime: Arc<dyn Runtime> = rt.clone();
+            let sess = Session::new().shared();
+            let app = ruagent_app::app::App::new(&ctx, runtime, sess, Vec::new());
+
+            let mut m = Model::bare(80);
+            m.app = Some(app);
+
+            m.handle_event(
+                &ctx,
+                LeanEvent {
+                    generation: 0,
+                    inner: LeanEventInner::Runtime(Box::new(
+                        ruagent_runtime::runtime::Event::ToolCallConfirmation {
+                            ctx: AgentContext {
+                                agent_name: "root".into(),
+                                timestamp: Default::default(),
+                            },
+                            tool_call: ToolCall {
+                                id: "tc1".into(),
+                                function: FunctionCall {
+                                    name: "shell".into(),
+                                    arguments: r#"{"cmd":"ls crates | wc -l"}"#.into(),
+                                },
+                                ..Default::default()
+                            },
+                            tool_definition: Tool {
+                                name: "shell".into(),
+                                ..Default::default()
+                            },
+                            metadata: Default::default(),
+                        },
+                    )),
+                    valid: None,
+                },
+            );
+            assert!(m.ev.screen.confirm.is_some(), "key {ch}: confirm prompt must open");
+
+            m.handle_key(
+                &ctx,
+                Key {
+                    typ: KeyType::Rune,
+                    runes: vec![ch],
+                },
+            );
+            assert!(m.ev.screen.confirm.is_none(), "key {ch}: confirm prompt must close");
+            assert_eq!(*rt.resumed.lock().unwrap(), vec![want], "key {ch}");
+        }
     }
 }

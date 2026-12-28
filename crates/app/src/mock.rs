@@ -115,6 +115,7 @@ pub(crate) struct MockRuntime {
     /// probe fails for the base `mockRuntime`); the Rust trait default is a
     /// no-op and App calls unconditionally, so the base mock counts too.
     cancel_elicits: AtomicUsize,
+    resumed_tool_calls: Mutex<Vec<ResumeRequest>>,
 }
 
 impl MockRuntime {
@@ -134,6 +135,7 @@ impl MockRuntime {
             toggle_paused: AtomicBool::new(false),
             mirrors_elicitation: false,
             cancel_elicits: AtomicUsize::new(0),
+            resumed_tool_calls: Mutex::new(Vec::new()),
         }
     }
 
@@ -249,6 +251,13 @@ impl MockRuntime {
     /// Go `elicitationRequestMockRuntime`'s recorded resumes.
     pub(crate) fn resumed_calls(&self) -> Vec<(ElicitationAction, String)> {
         self.resumed.lock().expect("resumed lock poisoned").clone()
+    }
+
+    pub(crate) fn resumed_tool_calls(&self) -> Vec<ResumeRequest> {
+        self.resumed_tool_calls
+            .lock()
+            .expect("resumed tool calls lock poisoned")
+            .clone()
     }
 
     /// Go `backgroundEventMockRuntime.handler`: the background-event
@@ -461,7 +470,12 @@ impl Runtime for MockRuntime {
     async fn run(&self, _ctx: &Context, _sess: SharedSession) -> Result<Vec<Message>> {
         Ok(Vec::new())
     }
-    fn resume(&self, _ctx: &Context, _req: ResumeRequest) {}
+    fn resume(&self, _ctx: &Context, req: ResumeRequest) {
+        self.resumed_tool_calls
+            .lock()
+            .expect("resumed tool calls lock poisoned")
+            .push(req);
+    }
     // Go `backgroundEventMockRuntime` / `elicitationRequestMockRuntime`:
     // capture the handler App.Start registers so tests can drive the sink.
     fn on_background_event(&self, handler: Option<Arc<dyn Fn(Event) + Send + Sync>>) {

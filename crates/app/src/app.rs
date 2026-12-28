@@ -2505,6 +2505,12 @@ impl App {
         );
     }
 
+    /// Go `Resume` (`pkg/app/app.go:1312`): forwards a tool-confirmation
+    /// verdict to the runtime.
+    pub fn resume(&self, req: ruagent_runtime::runtime::ResumeRequest) {
+        self.runtime.resume(&self.base_ctx, req);
+    }
+
     /// Go `ResumeElicitation`: forwards an elicitation answer to the
     /// runtime unchanged. There is no dedupe state to clear any more
     /// (#3584): the runtime's per-request waiter registry is the sole

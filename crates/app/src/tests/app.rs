@@ -215,6 +215,25 @@ fn resume_elicitation_forwards_id() {
     assert_eq!(resumed[0], (ElicitationAction::Accept, "eid-clear".to_string()));
 }
 
+#[test]
+fn resume_forwards_to_runtime() {
+    let ctx = Context::background();
+    let rt = Arc::new(MockRuntime::new());
+    let runtime: Arc<dyn Runtime> = rt.clone();
+    let app = App::new(&ctx, runtime, test_session(), Vec::<Opt>::new());
+
+    app.resume(ruagent_runtime::runtime::ResumeRequest::approve());
+    app.resume(ruagent_runtime::runtime::ResumeRequest::reject("no"));
+
+    assert_eq!(
+        rt.resumed_tool_calls(),
+        vec![
+            ruagent_runtime::runtime::ResumeRequest::approve(),
+            ruagent_runtime::runtime::ResumeRequest::reject("no"),
+        ]
+    );
+}
+
 /// Go `TestAppRunKeepsWorkScopedToOriginalSession`, one entry point: Run
 /// and RunWithMessage must hand the session current at spawn time to the
 /// background work — never re-read the field, which races with
