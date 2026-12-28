@@ -67,6 +67,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/components/notification` | `tui::components::notification` (`mod.rs` = `notification.go`, `avoidance.rs` = `avoidance.go`, `tests.rs` = `notification_test.go`) |
 | `pkg/tui/components/statusbar` | `tui::components::statusbar` (`mod.rs` = `statusbar.go`, `tests.rs` = `statusbar_test.go`) |
 | `pkg/tui/components/tab` | `tui::components::tab` (`mod.rs` = `tab.go`) |
+| `pkg/tui/banner` | `tui::banner` (`mod.rs` = `banner.go`, `canvas.rs` = `canvas.go`, `flock.rs` = `flock.go`, `render.rs` = `render.go`, `snow.rs` = `snow.go`, `tests.rs` = `*_test.go`) |
 
 ## Patterns and mapping
 

@@ -6,6 +6,7 @@
 
 pub mod animation;
 pub mod ansi;
+pub mod banner;
 pub mod bubbles;
 pub mod chroma;
 pub mod clipboard;
