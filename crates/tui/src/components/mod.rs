@@ -18,5 +18,6 @@ pub mod tab;
 pub mod tabbar;
 pub mod tool;
 pub mod toolcommon;
+pub mod toolconfirm;
 pub mod transcript;
 pub mod workblock;

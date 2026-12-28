@@ -56,6 +56,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/animation` | `tui::animation` (`mod.rs`, `coordinator.rs` = `Runtime`/`Scheduler`/legacy facade, `subscription.rs`, `transition.rs`, `hover.rs`, `spinners.rs`, `stopper.rs`, `durations.rs`, `animationtest.rs` = `Clock`) |
 | `pkg/tui/components/spinner` | `tui::components::spinner` (`mod.rs` = `spinner.go`, `tests.rs` = `spinner_test.go` + `theme_refresh_test.go`) |
 | `pkg/tui/components/toolcommon` | `tui::components::toolcommon` (`mod.rs`, `base.rs` = `base.go`, `common.rs` = `common.go`, `effort_gauge.rs` = `effort_gauge.go`, `hyperlink.rs` = `hyperlink.go`, `pluralize.rs`, `runewidth.rs`, `thinking.rs`, `tokencount.rs`, `truncate.rs` = `truncate.go`) |
+| `pkg/tui/components/toolconfirm` | `tui::components::toolconfirm` (`mod.rs` = `toolconfirm.go`, `tests.rs` = `toolconfirm_test.go`) |
 | `pkg/tui/service` | `tui::service` (`sessionstate.rs` = `SessionState`/`SessionStateReader`/`PauseState`/`SessionTitleEvent`, `staticsessionstate.rs`, `embeddedsessionstate.rs`; `supervisor`/`tabstate`/`tuistate` land with later waves) |
 | `pkg/tui/streamcontent` | `tui::streamcontent` (`Identity`/`Tracker`/`Streams`) |
 | `pkg/tui/image` (partial) | `tui::image` (`Inline` + `RenderMarkers`/`cellSize`/`rowsFor`/FNV marker registry/`SetRenderingEnabled`; PNG loading and the terminal writer land with the image wave) |
@@ -903,6 +904,17 @@ here), marked not-Go-ports: `attachment_default_is_empty`,
 | TestReasoningPreviewPersistsAfterReasoningAndWorkSettle | preview_retirement::test_reasoning_preview_persists_after_reasoning_and_work_settle | P |
 | TestRetainedReasoningSurvivesResizeExpandAndHide | preview_retirement::test_retained_reasoning_survives_resize_expand_and_hide | P |
 | BenchmarkCollapsedThousandChildrenHeaderFoldAndExpandedCachedHover | — | S (benchmark) |
+
+### components/toolconfirm (`components/toolconfirm/tests.rs`, 6 tests)
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestPermissionHelpersDelegate | test_permission_helpers_delegate | P |
+| TestOptionsHelpUsesThePattern | test_options_help_uses_the_pattern | P |
+| TestDecisionResume | test_decision_resume | P |
+| TestRejectionReasonsAreStable | test_rejection_reasons_are_stable | P |
+| TestKeyMapDecisionFor | test_key_map_decision_for | P |
+| TestDecisionForAction | test_decision_for_action | P |
 
 ## Deferred (next round / later waves)
 
