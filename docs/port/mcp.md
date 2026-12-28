@@ -24,7 +24,7 @@ client features; server feature only for in-process test servers).
 | `interactive.go` | re-export of `ruagent_tools::interactive` | **done** |
 | `creator.go`, `CreateToolSet` | `mcp::creator` (`ensureCommand`/toolinstall and the experimental toggles are not wired) | **done** |
 | `gateway.go` (`docker:` refs) | `mcp::gateway`; catalog lookup goes through the `ServerSpecResolver` seam until `platform-ext::gateway` is wired | **done** (seam) |
-| `builtin/mcpcatalog` | `mcp::tools::builtin::mcpcatalog` | after toolset |
+| `builtin/mcpcatalog` | `mcp::mcpcatalog` | **done** (qw-f2 2026-12-28; placement deviation: lives in `crates/mcp`, not `crates/tools/src/builtin` — it needs `mcp::toolset::Toolset::new_remote` + `mcp::tokenstore`, and `ruagent-mcp` already depends on `ruagent-tools`, so a tools placement would be a dependency cycle; `SetExperimentalEvents`/`SetExperimentalTasks` skipped — no Rust setters; Go's DCR-challenge-PRM test skipped — no process-wide OAuth HTTP-client swap seam; `OAuthTransport` wiring into `RemoteMcpClient` still pending wave-1b-4, so the 401 fixtures surface transport errors — covered by a fake-driven test for the `is_authorization_required` branch) |
 | `tokenstore.go` | `mcp::tokenstore` | **done** (wave-1b-1; `keyringstore/` ported in qw-c3 — see `docs/port/keyringstore.md`) |
 | `oauthflow/types.go` (`OAuthToken`) | `mcp::oauthflow` | **done** (wave-1b-1; flows core wave-1b-3; server/callback + `oauth_login` wave-1b-4) |
 | `oauthflow/types.go` (`AuthorizationServerMetadata`) | `mcp::oauthflow::AuthorizationServerMetadata` (aliased at crate root, as oauth_helpers.go:24) | **done** (wave-1b-2) |

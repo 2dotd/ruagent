@@ -13,6 +13,12 @@ ruagent-model.workspace = true
 ruagent-config.workspace = true
 ruagent-configload.workspace = true
 ruagent-tools.workspace = true
+# Production: registers the `mcp_catalog` creator (Go toolsets.go:61,
+# `CreatorFromToolset(mcpcatalog.CreateToolSet)` — its constructor only
+# reads the YAML declaration). The `mcp` type itself stays unregistered:
+# its creator needs app-layer CreateOpts (working dir, env provider,
+# `docker:` gateway resolver).
+ruagent-mcp.workspace = true
 ruagent-platform.workspace = true
 ruagent-support.workspace = true
 anyhow.workspace = true
@@ -36,9 +42,5 @@ pretty_assertions.workspace = true
 # Go's httptest servers; the version already resolves for model/cli/mcp, so
 # this adds a dep edge, not a new package.
 wiremock = "0.6"
-# Test-only: the registry tests mirror Go's test-local `testToolsetRegistry`
-# (registry_test.go:31) with the real `ruagent-mcp` creator; the production
-# registry wiring lands with the app layer.
-ruagent-mcp.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

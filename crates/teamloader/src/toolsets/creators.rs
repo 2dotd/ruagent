@@ -5,17 +5,17 @@
 //! types; `ruagent-tools` carries real implementations for `shell`,
 //! `filesystem`, `think`, `todo` (ported alongside this registry) plus
 //! `calculator`, `environment`, `random`, `plan`, `user_prompt`, `memory`,
-//! `scheduler`, `webhook` and `fetch` (slices 2-5) — the rest of the catalog
-//! is name-constants only
-//! or blocked on unported infrastructure (see `docs/port/teamloader.md`),
-//! so this registry registers exactly those thirteen. An agent YAML declaring
-//! any other type still gets the loader's skip-with-warning, as before this
-//! port.
+//! `scheduler`, `tasks`, `webhook` and `fetch` (slices 2-5) — the rest of the
+//! catalog is name-constants only or blocked on unported infrastructure
+//! (see `docs/port/teamloader.md`), so this registry registers those
+//! fourteen plus `mcp_catalog`. An agent YAML declaring any other type
+//! still gets the loader's skip-with-warning, as before this port.
 //!
 //! `mcp` is deliberately absent even though `ruagent-mcp` has a real
-//! creator: it is a dev-dependency of this crate (its tests wire the creator
-//! through `testutil::mcp_creator`), and promoting it to a production
-//! dependency is a coordinator call, not a test-unblocking one.
+//! creator: that creator needs app-layer `CreateOpts` (working dir, env
+//! provider, `docker:` gateway resolver), so its production wiring lands
+//! with the app layer, not here. `mcp_catalog` only reads the YAML
+//! declaration, so it is registered here (Go toolsets.go:61).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -330,6 +330,19 @@ pub fn tasks_creator() -> ToolsetCreator {
     })
 }
 
+/// Go `mcp_catalog` creator (`toolsets.go:61`):
+/// `teamloader.CreatorFromToolset(mcpcatalog.CreateToolSet)` — the
+/// constructor only reads the YAML declaration (`allowed_servers` /
+/// `blocked_servers`), so the declaration is everything it needs.
+pub fn mcp_catalog_creator() -> ToolsetCreator {
+    creator_from_toolset(|toolset| {
+        // The boxed future is 'static, so it owns a clone of the
+        // borrowed declaration.
+        let toolset = toolset.clone();
+        async move { ruagent_mcp::mcpcatalog::create_tool_set(&toolset) }
+    })
+}
+
 /// Go `DefaultToolsetCreators`: maps every built-in toolset type to its
 /// creator. Callers may copy and trim it before building a registry. See the
 /// module docs for the staged subset.
@@ -342,6 +355,8 @@ pub fn default_toolset_creators() -> HashMap<String, ToolsetCreator> {
         ("fetch".to_string(), fetch_creator()),
         ("file".to_string(), file_creator()),
         ("filesystem".to_string(), filesystem_creator()),
+        // Go `teamloader.CreatorFromToolset(mcpcatalog.CreateToolSet)`.
+        ("mcp_catalog".to_string(), mcp_catalog_creator()),
         ("memory".to_string(), memory_creator()),
         ("plan".to_string(), plan_creator()),
         ("random".to_string(), random_creator()),
@@ -428,6 +443,7 @@ mod tests {
         assert!(registry.has("environment"));
         assert!(registry.has("fetch"));
         assert!(registry.has("filesystem"));
+        assert!(registry.has("mcp_catalog"));
         assert!(registry.has("memory"));
         assert!(registry.has("plan"));
         assert!(registry.has("random"));
@@ -450,6 +466,43 @@ mod tests {
             .await
             .expect("filesystem toolset creates with the default registry");
         assert_eq!(ruagent_tools::named::get_name(&ts), "filesystem");
+    }
+
+    /// The `mcp_catalog` creator through the default registry (Go has no
+    /// registry test for it; this is the wiring smoke test): the created
+    /// set exposes the discover/activate meta-tools, with disable and
+    /// reset_auth still hidden until a server is enabled.
+    #[tokio::test]
+    async fn default_registry_creates_mcp_catalog() {
+        let registry = new_default_toolset_registry();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ts = registry
+            .create_tool(
+                &Context::background(),
+                &toolset("mcp_catalog"),
+                ".",
+                &run_config(&dir.path().to_string_lossy()),
+                "test-agent",
+            )
+            .await
+            .expect("mcp_catalog toolset creates with the default registry");
+
+        let tools = ts
+            .tools(&Context::background())
+            .await
+            .expect("mcp_catalog tools");
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&ruagent_mcp::mcpcatalog::TOOL_NAME_SEARCH));
+        assert!(names.contains(&ruagent_mcp::mcpcatalog::TOOL_NAME_LIST));
+        assert!(names.contains(&ruagent_mcp::mcpcatalog::TOOL_NAME_ENABLE));
+        assert!(
+            !names.contains(&ruagent_mcp::mcpcatalog::TOOL_NAME_DISABLE),
+            "disable stays hidden until a server is enabled"
+        );
+        assert!(
+            !names.contains(&ruagent_mcp::mcpcatalog::TOOL_NAME_RESET_AUTH),
+            "reset_auth stays hidden until a server is enabled"
+        );
     }
 
     /// Go `scheduler_test.go` `TestToolSetImplementsInterfaces` through the

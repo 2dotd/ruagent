@@ -240,6 +240,10 @@ Owner: qw-a1 (herdr `qw-a1`).
   to `ApiExpander`, qw-f3 2026-12-28).)
   to `ApiExpander`, qw-f3 2026-12-28; file landed via `file_creator()`
   wrapping `FilesystemToolSet::new_from_config`, qw-f3 2026-12-28).)
+  `DefaultToolsetCreators` modules — a2a, api, agent, file, modelpicker,
+  openapi, rag, mcp — are still pending (think/todo landed with
+  `toolsets/creators.rs`, qw-f3 2026-12-27; mcpcatalog landed there too,
+  qw-f2 2026-12-28, as `mcp_catalog` via `creator_from_toolset`).)
 - ~~`tools` skillstool (Go `pkg/tools/builtin/skills`)~~ DONE (qw-b1,
   2026-12-27) — `builtin::skills::{SkillsToolSet, PreparedSkillFork,
   RunSkillArgs}` ports `New`/`SetForkToolSets`/`PrepareForkSubSession` +
