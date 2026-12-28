@@ -6,7 +6,10 @@ license.workspace = true
 
 [dependencies]
 ruagent-core.workspace = true
+ruagent-app.workspace = true
+ruagent-runtime.workspace = true
 ruagent-support.workspace = true
+ruagent-platform.workspace = true
 ruagent-tools.workspace = true
 # Not yet in [workspace.dependencies]; reference by path until the
 # coordinator adds it (crates/tui is owned by qw-c1).
@@ -18,6 +21,7 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 # Raw-mode TTY for ui/terminal.go (coordinator-approved 2026-12-25).
 crossterm = "0.28"

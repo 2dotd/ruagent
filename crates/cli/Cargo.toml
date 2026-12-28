@@ -16,6 +16,8 @@ path = "src/main.rs"
 # as they land; see docs/port/cli.md "Deviations".
 [dependencies]
 ruagent-core.workspace = true
+ruagent-app.workspace = true
+ruagent-leantui = { path = "../leantui" }
 ruagent-teamloader.workspace = true
 ruagent-support.workspace = true
 ruagent-config.workspace = true

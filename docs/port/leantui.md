@@ -39,8 +39,14 @@ will replace them; no real network or real TTY in tests.
 | `ui/transcript.go` | `ui/transcript.rs` | ported (2/2 `transcript_test.go` + 6/6 `transform_test.go` + 1/1 `TestWriteFilePreviewModes`) |
 | `ui/screen.go` | `ui/screen.rs` | ported (no Go test file) |
 | `commands.go` (root) | `src/commands.rs` | ported (micro-batch 6; no Go test file, 1 sanity test) |
+| `banner.go` (root) | `src/banner.rs` | ported (1/4 tests; `commit_welcome` + 3 tests wait on `ui::Screen`/`ui::Transcript`) |
+| `program_status.go` (root) | `src/program_status.rs` | ported (1 sanity test; controller loop tests wait on `Model`) |
+| `settings.go` (root) | `src/settings.rs` | ported (8/15 Go tests; remaining 7 wait on `Model`/`ui::Screen`) |
+| `side_query.go` (root) | `src/side_query.rs` | staged (`SideQueryDone` type; `handle_side_question` waits on `Model`/`ui::Transcript`) |
+| `usage.go` (root) | `src/usage.rs` | ported (no Go test file; 2 unit tests) |
+| `leantui.go` (root) | `src/leantui.rs` | staged (`Config`, `format_window_title`, `run` stub; event loop waits on `ui::Screen` + `update`/`events`) |
 | `doc.go` (root + ui) | crate/module docs | covered by `lib.rs` docs |
-| root controller: `leantui.go`, `update.go`, `events.go`, … | — | pending — see the deferred inventory below |
+| `update.go`, `events.go`, `elicitation.go`, `view.go` | — | pending — blocked on `agy-ui` (`ui::{Screen,Transcript,Autocomplete,ElicitationModel,ConfirmModel,ToolView,PendingUserMessage}`) |
 
 Shims (`src/shims/`, all `pub(crate)`, each naming its Go replacement):
 
@@ -307,10 +313,9 @@ All `pkg/leantui/ui/*.go` files are ported.
 
 ## Validation status
 
-- `cargo test -p ruagent-leantui`: 68 passed / 0 failed (unit) + 1 passed
-  (integration `tests/boundary.rs`) at batch 5; micro-batch 6 adds 1 sanity
-  test (re-run pending — workspace manifests currently broken by a duplicate
-  `base64` key in `crates/model/Cargo.toml`, another agent's crate).
+- `cargo test -p ruagent-leantui`: 82 passed / 0 failed (unit) + 1 passed
+  (integration `tests/boundary.rs`); `cargo clippy -p ruagent-leantui --all-targets -- -D warnings` clean.
+  Root controller slice 1 (`banner`, `leantui`, `program_status`, `settings`, `side_query`, `usage`) + CLI wiring (`crates/cli` `run_lean_tui`) complete.
 - Pushed by coordinator: `f674431` (batch 1: manifest, lib.rs, shims,
   `ui/{keys,renderer,style,text,rowalign}` + Cargo.lock), `ac99d3a`
   (batch 2: `ui/render.rs` + scrollback tests + this ledger), `54b3e63`

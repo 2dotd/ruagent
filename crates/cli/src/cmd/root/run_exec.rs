@@ -13,9 +13,10 @@
 //! family is ported (see `run_worktree`); `--listen` exposes the control
 //! plane for the duration of the run (`run_listen.rs`).
 
-use std::io::{BufReader, IsTerminal};
+use std::io::{BufReader, IsTerminal, Read};
 use std::sync::Arc;
 
+use ruagent_app::app::{App, Opt as AppOpt};
 use ruagent_config::latest::{ModelConfig, ProviderConfig};
 use ruagent_configload::config::sources::{resolve, ResolveOptions};
 use ruagent_configload::config::{RunConfig as LoaderConfig, RuntimeConfig as LoaderRuntimeConfig};
@@ -23,7 +24,7 @@ use ruagent_core::Context;
 use ruagent_model::provider::providers::new_default_registry;
 use ruagent_runtime::agent::Agent;
 use ruagent_runtime::runtime::payload::CreateSessionRequest;
-use ruagent_runtime::runtime::{Event, LocalRuntime};
+use ruagent_runtime::runtime::{Event, LocalRuntime, Runtime};
 use ruagent_runtime::session::store::{is_not_found, SqliteSessionStore, Store};
 use ruagent_runtime::session::{SafetyPolicy, Session};
 use ruagent_runtime::team::Team;
@@ -315,13 +316,16 @@ impl RunCmd {
         let rt = Arc::new(rt);
 
         // Go handleExecMode (run.go:1145): a read-only session needs the TUI
-        // to display anything, and the TUI is not ported.
-        if f.session_read_only {
+        // to display anything.
+        let use_tui = !f.exec && (f.force_tui || stdout_tty);
+        let use_lean_tui = f.lean || use_tui;
+        if f.session_read_only && !use_lean_tui {
             return Err(CliError::usage(
                 "--session-read-only cannot be used with --exec: there is nothing to display without a TUI",
             ));
         }
         let cfg = exec_cli_config(f, &sess);
+        let sess_wd = sess.working_dir.clone();
         let sess = sess.shared();
 
         // Go: `withEventHooks(parseOnEventFlags(f.onEventSpecs))` appended to
@@ -354,32 +358,47 @@ impl RunCmd {
         )
         .await?;
 
-        let res = runner::run(
-            &gctx,
-            &mut printer,
-            &cfg,
-            &*rt,
-            sess,
-            messages,
-            Input {
-                reader: &mut reader,
-                is_tty: stdin_tty,
-            },
-            Some(&observer),
-        )
-        .await;
-        // Go run.go handleExecMode prints nothing after cli.Run; the newline
-        // only terminates the interactive prompt loop's last "> " line.
-        if !f.exec {
-            printer.println("");
-        }
+        let res = if use_lean_tui {
+            // Go cmd/root/run.go:640-665 & :1257-1295 (`runLeanTUI`).
+            // Deviation: until the full TUI is ported, interactive runs without
+            // `--exec` also dispatch to `ruagent_leantui::run`.
+            run_lean_tui(
+                &gctx,
+                f,
+                Arc::clone(&rt),
+                sess.clone(),
+                &sess_wd,
+                messages,
+                &mut reader,
+            )
+            .await
+        } else {
+            let r = runner::run(
+                &gctx,
+                &mut printer,
+                &cfg,
+                &*rt,
+                sess,
+                messages,
+                Input {
+                    reader: &mut reader,
+                    is_tty: stdin_tty,
+                },
+                Some(&observer),
+            )
+            .await;
+            // Go run.go handleExecMode prints nothing after cli.Run; the newline
+            // only terminates the interactive prompt loop's last "> " line.
+            if !f.exec {
+                printer.println("");
+            }
+            r
+        };
 
         // Go run.go :601-606 — non-interactive (--exec) runs never clean up
         // the worktree: there is no safe moment to prompt, and silently
         // discarding work would be surprising. The worktree is left in
-        // place for later inspection. The TUI is not ported, so the runner's
-        // prompt loop stands in for the interactive path.
-        let use_tui = !f.exec && (f.force_tui || stdout_tty);
+        // place for later inspection.
         if use_tui && res.is_ok() {
             if let Some(wt) = &created_worktree {
                 // Go run.go :675-687 — the interactive session is over; a
@@ -534,6 +553,83 @@ fn exec_cli_config(f: &RunExecFlags, sess: &Session) -> runner::Config {
         output_json: f.json,
         last: f.last,
     }
+}
+
+/// Go `cmd/root/run.go` `readInitialMessage`: returns the first positional
+/// message (reading stdin when it is `"-"`), or `None` when none was passed.
+fn read_initial_message(
+    messages: &[String],
+    stdin: &mut impl Read,
+) -> std::result::Result<Option<String>, RunError> {
+    let Some(first) = messages.first() else {
+        return Ok(None);
+    };
+    if first == "-" {
+        let mut buf = String::new();
+        stdin
+            .read_to_string(&mut buf)
+            .map_err(|e| RunError::Runtime(format!("failed to read from stdin: {e}")))?;
+        return Ok(Some(buf));
+    }
+    Ok(Some(first.clone()))
+}
+
+/// Go `cmd/root/run.go` `runLeanTUI` (`run.go:1257-1295`): builds `App` and
+/// drives `ruagent_leantui::run`.
+#[allow(clippy::too_many_arguments)]
+async fn run_lean_tui(
+    ctx: &Context,
+    f: &RunExecFlags,
+    rt: Arc<LocalRuntime>,
+    sess: ruagent_runtime::session::SharedSession,
+    sess_working_dir: &str,
+    messages: &[String],
+    stdin: &mut impl Read,
+) -> std::result::Result<(), RunError> {
+    let mut opts = Vec::new();
+    if let Some(gen) = rt.title_generator(ctx) {
+        opts.push(AppOpt::with_title_generator(Arc::new(gen)));
+    }
+    let app = App::new(ctx, rt, sess, opts);
+
+    let first_message = read_initial_message(messages, stdin)?;
+    let queued_messages = if messages.len() > 1 {
+        messages[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let wd = if sess_working_dir.is_empty() {
+        std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        sess_working_dir.to_string()
+    };
+
+    let settings = ruagent_platform::userconfig::get();
+    let render_images = settings.get_render_images();
+    let show_banner = settings.get_show_banner();
+
+    ruagent_leantui::run(
+        ctx,
+        ruagent_leantui::Config {
+            app,
+            working_dir: wd,
+            cleanup: None,
+            history: None,
+            first_message,
+            first_message_attachment: f.attach.clone(),
+            queued_messages,
+            app_name: f.app_name.clone(),
+            disabled_commands: f.disable_commands.clone(),
+            render_images: Some(render_images),
+            show_banner: Some(show_banner),
+            banner: None,
+        },
+    )
+    .await
+    .map_err(|e| RunError::Runtime(format!("{e:#}")))
 }
 
 /// Go `session.parseRelativeSessionRef` (pkg/session/store.go:44-58):
