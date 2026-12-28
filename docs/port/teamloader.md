@@ -44,10 +44,12 @@ Owner: qw-a1 (herdr `qw-a1`).
    (`testutil::shell_creator`, `testutil::background_jobs_creator` and
    `testutil::mcp_creator` — the `ruagent-mcp` creator API has stabilised,
    closing the seven `TestCreateMCPTool_*` rows, and the `ruagent-tools`
-   backgroundjobs port closed `TestCreateBackgroundJobsTool`); fetch/lsp are
-   name-constants only in `ruagent-tools`, so the Go-named tests needing them
-   stay `blocked` below (blockers ledgered per row) and registry semantics
-   stay covered by fake creators meanwhile.
+   backgroundjobs port closed `TestCreateBackgroundJobsTool`); fetch gained
+   a real creator in slice 5 (2026-12-28, `toolsets::creators::fetch_creator`
+   — Go has no `TestCreateFetchTool` row to close); lsp is name-constants
+   only in `ruagent-tools`, so the Go-named tests needing it stay `blocked`
+   below (blockers ledgered per row) and registry semantics stay covered by
+   fake creators meanwhile.
 4. **`Error::Other`.** Go `fmt.Errorf("unknown toolset type: %s", …)` maps to
    `ruagent_core::Error::Other(anyhow!(…))` (displays without prefix).
 5. **`prepare_config` staged deviations** (teamloader.go:271-379):
@@ -301,7 +303,7 @@ only `ported`/`adapted` as covered. Rust tests live beside the code
 | `TestWithModelOverride_DoesNotMutateOriginal` | `…_does_not_mutate_original` | ported |
 | `TestWithModelOverride_Unwrap` | `…_unwrap` | ported |
 | `TestWithModelOverride_Instructions` | `…_instructions` | ported |
-| `registry_test.go` `testToolsetRegistry` + `TestCreateShellTool` | `registry::tests::create_tool_shell_real_creator` | adapted (Go's helper wires 5 real creators — shell/background_jobs/mcp/fetch/lsp; shell, background_jobs and mcp are wired for real via `testutil::{shell_creator, background_jobs_creator, mcp_creator}`, fetch/lsp stay unported in `ruagent-tools`. Fake-creator tests below cover registry semantics meanwhile) |
+| `registry_test.go` `testToolsetRegistry` + `TestCreateShellTool` | `registry::tests::create_tool_shell_real_creator` | adapted (Go's helper wires 5 real creators — shell/background_jobs/mcp/fetch/lsp; shell, background_jobs and mcp are wired for real via `testutil::{shell_creator, background_jobs_creator, mcp_creator}`, fetch since slice 5 via `toolsets::creators::fetch_creator`, lsp stays unported in `ruagent-tools`. Fake-creator tests below cover registry semantics meanwhile) |
 | `TestCreateBackgroundJobsTool` | `registry::tests::create_tool_background_jobs_real_creator` | ported 2026-12-27 (qw-g4): the real creator `testutil::background_jobs_creator` wraps `BackgroundJobsToolSet::create` (`ruagent-tools`, ported from Go `backgroundjobs.go:511`); beyond Go's NoError + NotNil the five Go tool names are asserted. Creation only detects the shell and expands the env — no process is spawned |
 | `TestCreateMCPTool_CommandNotFound_CreatesToolsetAnyway` | `registry::tests::create_mcp_tool_command_not_found_creates_toolset_anyway` | adapted (real `ruagent-mcp` creator via `testutil::mcp_creator` — deviation 3 updated; Go's `DOCKER_AGENT_TOOLS_DIR`/`DOCKER_AGENT_AUTO_INSTALL` toolinstall env knobs have no counterpart (ruagent wires no auto-install, `version` inert); Go's NotNil → the `Ok` + the describe assertion pins identity) |
 | `TestCreateMCPTool_BareCommandNotFound_CreatesToolsetAnyway` | `registry::tests::create_mcp_tool_bare_command_not_found_creates_toolset_anyway` | adapted (same deviations as the row above) |
@@ -606,4 +608,36 @@ tools 818, runtime 541, model 472, cli 421+50 e2e all pass; clippy clean
   already in `crates/tools/Cargo.toml`; Cargo.lock untouched). tools 637
   tests (+59 across the two slices), teamloader 295 (+1 webhook creator
   test), clippy clean `--all-targets -- -D warnings`.
+- Re-audit 2026-12-28 (qw-f3 builtin-toolset-registry slice 5, fetch): the
+  registry grows from twelve to thirteen types — `fetch` joins the set. New
+  `ruagent-tools` port (Go `pkg/tools/builtin/fetch` 1:1, tests included):
+  `fetch` (`fetch.go`: HTTP(S) fetch honouring robots.txt, domain
+  allow/block lists, the SSRF dial policy, per-call header expansion and
+  text/markdown/html response conversion; fetch_test.go 41/41 +
+  expander_test.go 2/2 → 43 Rust tests, plus 24 port-internal unit tests:
+  `robots.rs` ports temoto/robotstxt (14), `html2text.rs` ports
+  k3a/html2text (7), `markdown/` ports the commonmark-based converter with
+  a Go-oracle ground-truth suite (3, 146/146 oracle shapes),
+  `entities.rs` carries the 2032-entry HTML entity table). Fetch
+  deviations (module docs in `builtin/fetch/mod.rs`): the expander is
+  injected by the caller (JS engine unported — `fetch_creator` adapts
+  `EnvExpander` behind a `HeaderExpander` wrapper; `expand_map` loops
+  `expand` per value since `Expander` has no map form); Go's
+  `http.Client.Timeout` whole-chain budget bounds each hop with the
+  remaining time (`redirect.rs` ports the `net/http` redirect loop with
+  error strings pinned verbatim); Go's `net.Dialer.Control` SSRF check
+  splits into `SsrfResolver` (hostname dials) + `guard_url` (IP literals,
+  checked before every send incl. per-hop redirects); `url.Parse` opaque
+  URLs and `URL.Host` case/port normalisation follow the Rust `url` crate;
+  `resp.Status` reports the canonical reason phrase; invalid-UTF-8 bodies
+  replace with U+FFFD; fetch's `CheckRedirect` strips every expanded
+  caller header on any cross-host redirect (subsumes the stdlib
+  sensitive-header strip); Go's nil/typed-nil expander collapses into
+  `Option::None` (empty header map = Go's nil map: no expansion, no
+  panic). New dependencies: `html5ever`/`markup5ever_rcdom` 0.39 (HTML
+  parsing), `ipnet` 2.12 (CIDR matching); dev-deps `wiremock` 0.6.5 +
+  `tempfile`/`pretty_assertions`/tokio `test-util` (Cargo.lock updated by
+  cargo only). tools 732 tests (+95 vs the slice-4 ledger count; the fetch
+  port itself adds 67), teamloader 304 (+1 fetch creator test), clippy
+  clean `--all-targets -- -D warnings`.
 

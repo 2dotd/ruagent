@@ -40,9 +40,15 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # memory toolset: RFC3339 timestamps (Go time.Now().Format(time.RFC3339)).
 # Version + features match the other crates already in Cargo.lock (offline-safe).
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# tasks toolset: task IDs (Go uuid.NewV4, github.com/google/uuid). Version
+# already in Cargo.lock (offline-safe).
+uuid = { version = "1", features = ["v4"] }
 # calculator toolset: exact rational arithmetic (Go math/big.Rat). Version
 # already in Cargo.lock (offline-safe).
 num-bigint = "0.4.8"
+html5ever = "0.39"
+markup5ever_rcdom = "0.39"
+ipnet = "2.12"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

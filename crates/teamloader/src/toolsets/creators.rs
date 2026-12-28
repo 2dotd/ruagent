@@ -5,10 +5,10 @@
 //! types; `ruagent-tools` carries real implementations for `shell`,
 //! `filesystem`, `think`, `todo` (ported alongside this registry) plus
 //! `calculator`, `environment`, `random`, `plan`, `user_prompt`, `memory`,
-//! `scheduler` and `webhook` (slices 2-4) — the rest of the catalog is
-//! name-constants only
+//! `scheduler`, `webhook` and `fetch` (slices 2-5) — the rest of the catalog
+//! is name-constants only
 //! or blocked on unported infrastructure (see `docs/port/teamloader.md`),
-//! so this registry registers exactly those twelve. An agent YAML declaring
+//! so this registry registers exactly those thirteen. An agent YAML declaring
 //! any other type still gets the loader's skip-with-warning, as before this
 //! port.
 //!
@@ -26,6 +26,7 @@ use ruagent_core::tools::ToolSet;
 use ruagent_core::Error;
 use ruagent_tools::builtin::calculator::CalculatorToolSet;
 use ruagent_tools::builtin::environment::EnvironmentToolSet;
+use ruagent_tools::builtin::fetch::{FetchToolSet, HeaderExpander as FetchHeaderExpander};
 use ruagent_tools::builtin::filesystem::FilesystemToolSet;
 use ruagent_tools::builtin::memory;
 use ruagent_tools::builtin::plan;
@@ -185,6 +186,50 @@ pub fn webhook_creator() -> ToolsetCreator {
     })
 }
 
+/// Go `fetch.CreateToolSet` builds a `js.NewJsExpander(envProvider)` from
+/// the runtime config inside the constructor; the JavaScript engine is not
+/// ported, so the fetch creator adapts the engine-less [`EnvExpander`] to
+/// the toolset's [`FetchHeaderExpander`] — the same deviation the loader's
+/// `WithExpander` documents.
+struct FetchExpander(EnvExpander);
+
+#[async_trait]
+impl FetchHeaderExpander for FetchExpander {
+    /// Go `js.Expander.ExpandMap` binds env (and tools) to a VM and expands
+    /// every value; [`Expander`] has no map form, so the adapter expands
+    /// value-by-value with no bound names — the same resolution result for
+    /// `${env.NAME}` references.
+    async fn expand_map(
+        &self,
+        ctx: &Context,
+        values: &HashMap<String, String>,
+    ) -> HashMap<String, String> {
+        let mut out = HashMap::with_capacity(values.len());
+        for (k, v) in values {
+            out.insert(k.clone(), self.0.expand(ctx, v, &HashMap::new()).await);
+        }
+        out
+    }
+}
+
+/// Go `fetch.Creator` (builtin/fetch/creator.go:17), registered at
+/// toolsets.go:55: the declaration's domains/headers plus the runtime
+/// config's env provider build the set.
+pub fn fetch_creator() -> ToolsetCreator {
+    Arc::new(|_ctx, toolset, _parent_dir, run_config, _agent_name| {
+        // The boxed future is 'static, so it owns clones of the borrowed
+        // inputs instead of referencing them.
+        let toolset = toolset.clone();
+        let env = run_config.env_provider();
+        Box::pin(async move {
+            let expander = Arc::new(FetchExpander(EnvExpander::new(env)));
+            FetchToolSet::create_tool_set(&toolset, expander)
+                .map(|ts| ts as Arc<dyn ToolSet>)
+                .map_err(|e| Error::Other(anyhow::anyhow!(e)))
+        })
+    })
+}
+
 /// Go `DefaultToolsetCreators`: maps every built-in toolset type to its
 /// creator. Callers may copy and trim it before building a registry. See the
 /// module docs for the staged subset.
@@ -192,6 +237,8 @@ pub fn default_toolset_creators() -> HashMap<String, ToolsetCreator> {
     HashMap::from([
         ("calculator".to_string(), calculator_creator()),
         ("environment".to_string(), environment_creator()),
+        // Go `teamloader.Creator(fetch.CreateToolSet)`.
+        ("fetch".to_string(), fetch_creator()),
         ("filesystem".to_string(), filesystem_creator()),
         ("memory".to_string(), memory_creator()),
         ("plan".to_string(), plan_creator()),
@@ -260,6 +307,7 @@ mod tests {
         let registry = new_default_toolset_registry();
         assert!(registry.has("calculator"));
         assert!(registry.has("environment"));
+        assert!(registry.has("fetch"));
         assert!(registry.has("filesystem"));
         assert!(registry.has("memory"));
         assert!(registry.has("plan"));
@@ -352,6 +400,37 @@ mod tests {
         let all_tools = ts.tools(&Context::background()).await.unwrap();
         let names: Vec<&str> = all_tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["send_webhook"]);
+    }
+
+    /// Port addition (Go's `registry_test.go` has no fetch-specific case):
+    /// the creator yields the `fetch` tool and the set is Instructable but
+    /// not Startable (Go `TestFetchTool_StartStop`).
+    #[tokio::test]
+    async fn fetch_creator_yields_instructable_toolset() {
+        let registry = new_default_toolset_registry();
+        assert!(registry.has("fetch"));
+        let ts = registry
+            .create_tool(
+                &Context::background(),
+                &toolset("fetch"),
+                ".",
+                &run_config("."),
+                "test-agent",
+            )
+            .await
+            .expect("fetch toolset creates with the default registry");
+        assert_eq!(ruagent_tools::named::get_name(&ts), "fetch");
+        assert!(
+            ruagent_tools::graph::as_::<dyn ruagent_tools::capabilities::Instructable>(&ts)
+                .is_some()
+        );
+        assert!(
+            ruagent_tools::graph::as_::<dyn ruagent_tools::capabilities::Startable>(&ts).is_none()
+        );
+
+        let all_tools = ts.tools(&Context::background()).await.unwrap();
+        let names: Vec<&str> = all_tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["fetch"]);
     }
 
     /// Go `toolsets/random_test.go` `TestRandomToolsetFromConfig`: an agent
