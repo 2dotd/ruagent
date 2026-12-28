@@ -29,10 +29,10 @@ client features; server feature only for in-process test servers).
 | `oauthflow/types.go` (`OAuthToken`) | `mcp::oauthflow` | **done** (wave-1b-1; flows core wave-1b-3; server/callback + `oauth_login` wave-1b-4) |
 | `oauthflow/types.go` (`AuthorizationServerMetadata`) | `mcp::oauthflow::AuthorizationServerMetadata` (aliased at crate root, as oauth_helpers.go:24) | **done** (wave-1b-2) |
 | `oauth.go` helper surface (RFC 7235 parsing, RFC 9728 PRM fetch, RFC 8414 discovery, scope selection) | `mcp::oauth` | **done** (wave-1b-2) |
-| `oauth.go` `oauthTransport` (round_trip, silent refresh, elicitation, client-credentials resolution, redirect-URI precedence) | `mcp::oauth::OAuthTransport` | **done** core (wave-1b-3); interactive flow drivers behind the crate-private `OAuthFlowDriver` seam (wave-1b-4) |
+| `oauth.go` `oauthTransport` (round_trip, silent refresh, elicitation, client-credentials resolution, redirect-URI precedence) | `mcp::oauth::OAuthTransport` | **done** core (wave-1b-3); interactive flow drivers implemented behind the crate-private `OAuthFlowDriver` seam (wave-1b-4) |
 | `oauthflow/oauthflow.go` flows core (exchange/refresh/register/authorization-URL builders) | `mcp::oauthflow` | **done** (wave-1b-3) |
 | `pending_oauth.go`, `oauthflow/server.go` (loopback callback server + browser-opener seam) | `mcp::pending_oauth`, `mcp::oauthflow::server` | **done** (wave-1b-4) |
-| `oauth_login.go`, interactive flow drivers (`handleOAuthFlow`/managed/unmanaged) | — | deferred (wave-1b-4 remainder; `keyringstore/` done — `docs/port/keyringstore.md`) |
+| `oauth_login.go`, interactive flow drivers (`handleOAuthFlow`/managed/unmanaged) | `mcp::oauth_login`, `mcp::oauth` drivers | **done** (wave-1b-4 remainder; `keyringstore/` done — `docs/port/keyringstore.md`) |
 | `events*.go`, `tasks*.go`, `skills*.go`, `apps.go`, `sse_body.go` (experimental extensions) | — | deferred (off by default in Go) |
 | `session_remote.go`, `NewSessionToolsetCommand` (session-owned connections) | `mcp::session_remote`, `mcp::toolset::Toolset::new_session_remote` | **done** (session-remote: `sessionRemoteError` + `sessionRemoteHTTP` + body/wait, `SessionRemoteBackend` (rmcp `StreamableHttpClient`), `SessionRemoteClient`, `Toolset::new_session_remote`; `NewSessionToolsetCommand` (stdio session toolset) pending) |
 | legacy `sse` transport | — | deferred: rmcp 3 has no legacy SSE client |
@@ -118,7 +118,12 @@ client features; server feature only for in-process test servers).
 | OTel spans (`server.address`, `mcp.method.name`, …) not emitted | telemetry crate not ported; `server_address()` is kept for later wiring |
 | `OAuthTransport::round_trip` is an inherent method returning `anyhow::Result`, not an `upstream::Transport` impl | platform's trait is reqwest 0.12 while rmcp pins mcp to reqwest 0.13; `HttpResult::Other(String)` would also flatten the AuthorizationRequired/OAuthDeclined sentinels |
 | Per-server OAuth HTTP client rebuilt locally (`mcp::oauth_http`) on reqwest 0.13 | same version split; reuses platform's pure SSRF guards (`is_public_ip`, dial control, allowlist, bounded redirects) — Go `httpclient.NewSafeClient(30s, false)` parity |
-| Interactive OAuth flow drivers deferred behind a crate-private `OAuthFlowDriver` trait (tests inject `NoopDriver`) | the three Go drivers need `RequestAuthorizationCode` (oauthflow/server.go) — ported in wave-1b-4 (`oauthflow::server`); the drivers themselves land with the wave-1b-4 remainder |
+| Interactive OAuth flow drivers sit behind a crate-private `OAuthFlowDriver` trait; the transport itself stays driver-agnostic (wave-1b-3 tests inject `NoopDriver`, the driver tests inject `RuntimeFlowDriver`) | mirrors Go's `handleOAuthFlow` dispatch; the drivers need `RequestAuthorizationCode` (oauthflow/server.go) — ported in wave-1b-4, drivers landed with the wave-1b-4 remainder |
+| `OauthHttp::execute` is ctx-less and the header resolver (`OAuthHeaderResolver`) runs against a background context | reqwest requests carry no context; same seam `remote::PerRequestEnvClient` documents — wave-4 upstream wiring can widen it when per-request contexts arrive |
+| `HostScopedHeaderClient` keeps both Go checks (configured host AND pinned origin); Go's inner-transport HTTPS-downgrade refusal is unreachable | reqwest follows redirects inside `base.execute`, where the base client's bounded-redirect policy guards every hop |
+| Unmanaged-flow elicitation runs as a `tokio::spawn`ed task on `ctx.child()`, cancelled after the select returns | Go's `requestElicitation(elicCtx, …)` + `defer elicCancel()`; the child token + select arms reproduce the elicCtx bound and the parent-cancellation path (Go tests inject a `roundTripFunc`; reqwest has no transport seam) |
+| `oauth_login`: Go's package-level `oauthLoginHTTPClient` var + setter → process-wide `RwLock<reqwest::Client>` slot; `requestCode` param → generic `Fn` closure; `probeUnauthenticated`'s ctx accepted but unused | Rust has no package vars — the slot + restore-closure pattern is the house test seam (`test_lock`-serialized); reqwest carries no context |
+| `origin_with_port` (and the discovery-URL origin rebuilds) keep the url crate's default-port normalization: an explicit *default* port (`https://x:443`) is dropped from the origin | Go's `u.Host` keeps the spelled-out port; header matching normalizes both sides identically, only the wire form differs |
 | `oauthflow/server.go`: Go `http.Server`+`ServeMux` → hyper-util auto connection per accepted conn; `Server.Shutdown`/`Close` → watch shutdown signal + timeout-bounded join handles with `abort` as the force path | hyper has no Go-style server object; the hand-rolled graceful mechanism lets the accept loop stop subscribing before the signal (late `watch` subscribers miss the change); `ReadTimeout`/`WriteTimeout` and the `traceCallback` span have no Go test coverage and are skipped |
 | `session_remote` drives per-request cancel from the session context (reqwest requests carry no context); body also finishes on `Drop` and `close()` is infallible; invalid header name/value skipped | Go intercepts at `http.RoundTripper` with ctx on `*http.Request`; Go requires explicit `Body.Close` and `Header.Set` accepts any string — slice 1 deviations documented in `session_remote.rs` |
 
@@ -157,13 +162,13 @@ Legend: ✅ ported · 🔁 adapted · ⏳ pending (scope in progress) · ⏸ def
 | remote_test.go (33) | see per-test table below | ✅/🔁 16 Go accounted (15 Rust tests incl. `creator::tests::remote_toolset_from_config`) · ⏸ 17 (OAuth/backoff/enrich/unix/upstream) |
 | gateway_test.go (10) | see per-test table below | ✅/🔁 all 10 accounted |
 | tokenstore_factory_test.go (4), tokenstore_context_test.go (3) | see per-test table below | ✅ all 7 accounted (wave-1b-1) |
-| oauth_test.go (51 of 73), protected_resource_metadata_test.go (5 of 7) | see per-test tables below | ✅/🔁 56 accounted (wave-1b-2: 20 · wave-1b-3: 35 · :947 in `session_client::tests`) · ⏸ 22 oauth (wave-1b-4 drivers + header transport) + 2 PRM (wave-1b-4) |
+| oauth_test.go (73 of 73), protected_resource_metadata_test.go (7 of 7) | see per-test tables below | ✅/🔁 all 80 accounted (wave-1b-2: 20 · wave-1b-3: 35 · :947 in `session_client::tests` · wave-1b-4 remainder: 22 oauth + 2 PRM) |
 | oauthflow/authmethod_test.go (10) | see per-test table below | ✅/🔁 all 10 accounted (wave-1b-3 follow-up) |
 | keyringstore/tokenstore_test.go (30) | `keyringstore::tests` (32: 30 ported + 2 security additions) | ✅/🔁 all accounted (qw-c3; per-test table in `docs/port/keyringstore.md`) |
 | oauthflow/server_test.go (13), pending_oauth_test.go (6) | see per-test table below | ✅/🔁 all 19 accounted (wave-1b-4) |
-| oauth_login_test.go (22), rest of oauthflow (oauth_login.go + flow drivers) | — | ⏸ OAuth wave-1b-4 remainder |
+| oauth_login_test.go (22), rest of oauthflow (oauth_login.go + flow drivers) | `oauth_login::tests::*` (22) + `oauth::transport_tests::*` (drivers) | ✅/🔁 all 22 accounted (wave-1b-4 remainder; see per-test table below) |
 | events*_test.go, tasks_test.go, skills_test.go, sse_body_test.go, standalone_sse_test.go | — | ⏸ experimental extensions |
-| session_remote_test.go (10), session_stdio_test.go | see per-test table below | 🟡 slice 1: 1 Go test ported 1:1 + 2 Rust-only in `session_remote::tests`; 9 pending; session_stdio pending |
+| session_remote_test.go (10), session_stdio_test.go | see per-test table below | ✅/🔁 all 10 accounted (12 Rust in `session_remote::tests`, 2 Rust-only); session_stdio pending |
 
 #### remote_test.go (33 Go tests → 15 Rust: 14 in `remote::tests` + 1 in `creator::tests`)
 
@@ -328,25 +333,87 @@ parsed form/JSON body) stands in for Go's `httptest.NewServer` with capture vars
 | TestLegacyEmptyMethodStillPostsSecret (:269) | `legacy_empty_method_still_posts_secret` | 🔁 legacy fixture omits `token_type` — needed `#[serde(default)]` on `OAuthToken::access_token`/`token_type` for Go's lenient decode parity |
 | TestUnsupportedAuthMethodIsRejected (:300) | `unsupported_auth_method_is_rejected` | 🔁 anyhow `Debug` (full cause chain) ↔ Go's `err.Error()`; all 3 rejection paths |
 
-Deferred to wave-1b-4 (flow drivers + header transport): the 22 remaining
-oauth_test.go tests — `TestOAuthHTTPClientWithHeaders_StripsDefaultPort` (:1088),
-`TestHostScopedHeaderTransport_NormalizesRequestPort` (:1103),
-`TestInitialize_CustomHeadersReachOAuthDiscovery` (:1706) (header-transport);
-`TestOAuthTransportCoalescesConcurrentAuthorization` (:1158),
-`TestUnmanagedOAuthFlow_*` (:1634, :1742, :1789, :1851, :1886, :1925, :1965,
-:2000, :2086, :2156, :2227, :3137), `TestRoundTrip_FirstContact401Unchanged`
-(:2567), `TestRoundTrip_ConcurrentInvalidToken_NoRefresh_StickyDecline` (:2715),
-`TestManagedOAuthFlow_NoDCR_*` (:3234), `TestUnmanagedOAuthFlow_DriveFlow_DCRSuccess_*`
-(:3634), `TestHandleManagedOAuthFlow_DCRSuccess_*` (:3728, :3860) (driver-dependent);
-plus prm_test:347 and prm_test:379 (both drive the managed/unmanaged flow handlers).
-`tokenCoversConfiguredScopes` landed in wave-1b-3 (covered by the
-`get_valid_token_*` scope tests above); the `callbackRedirectURLFrom`/`callbackPortFrom`
-accessors have no direct Go tests (oauth_login consumers land 1b-4).
-
 Rust-only addition: `oauth::tests::consume_quoted_string_handles_backslash_escapes`
 (backslash-escape semantics have no direct Go test; Rust's char-wise handling keeps a
 backslash-escaped multi-byte rune intact where Go's byte-wise copy would split it —
 strictly safer, documented in the module header).
+
+#### oauth.go flow drivers + header transport → oauth_test.go remainder (22) + prm_test (2) → 22 Rust in `oauth::transport_tests` + 2 in `oauth_http::tests` (wave-1b-4 remainder)
+
+Driver tests stand axum servers up in place of Go's `roundTripFunc` fakes
+(the Rust base is a concrete `reqwest::Client` — no transport seam to
+inject); `RuntimeFlowDriver` replaces Go's real `handleOAuthFlow`
+dispatch, and `ElicitCaptured` mirrors Go's `elicitCaptured` (records the
+request, replies with a fixed payload or a test-supplied async `replyFn`).
+`newUnmanagedOAuthTestServer` (oauth_test.go:1536) becomes an axum fixture
+serving PRM + AS metadata + DCR + token + the 401-then-Bearer MCP endpoint.
+
+| Go test | Rust test | Status |
+|---|---|---|
+| TestOAuthTransportCoalescesConcurrentAuthorization (oauth_test.go:1158) | `oauth_transport_coalesces_concurrent_authorization` | 🔁 two axum servers (MCP endpoint + auth server); Go's entered/finish close-broadcasts → take-once oneshot slots |
+| TestUnmanagedOAuthFlow_DriveFlow_ExchangesCodeForToken (:1634) | `unmanaged_oauth_flow_drive_flow_exchanges_code_for_token` | 🔁 form/Basic-auth/PKCE capture asserted post-hoc from the axum server |
+| TestInitialize_CustomHeadersReachOAuthDiscovery (:1706) | `initialize_custom_headers_reach_oauth_discovery` | 🔁 production header wiring (creator.rs) still staged — drives `round_trip` against the host-scoped client the wiring will use |
+| TestUnmanagedOAuthFlow_ElicitationDeclineReturnsSentinel (:1742) | `unmanaged_oauth_flow_elicitation_decline_returns_sentinel` | 🔁 |
+| TestUnmanagedOAuthFlow_ElicitationDeclineLatchesAgainstConcurrentRoundTrips (:1789) | `unmanaged_oauth_flow_elicitation_decline_latches_against_concurrent_round_trips` | 🔁 |
+| TestUnmanagedOAuthFlow_DriveFlow_RejectsStateMismatch (:1851) | `unmanaged_oauth_flow_drive_flow_rejects_state_mismatch` | 🔁 |
+| TestUnmanagedOAuthFlow_DriveFlow_AcceptsLegacyAccessTokenReply (:1886) | `unmanaged_oauth_flow_drive_flow_accepts_legacy_access_token_reply` | 🔁 |
+| TestUnmanagedOAuthFlow_LegacyMode_NoAuthorizeURLInElicitation (:1925) | `unmanaged_oauth_flow_legacy_mode_no_authorize_url_in_elicitation` | 🔁 |
+| TestUnmanagedOAuthFlow_LegacyMode_RejectsCodeStateReply (:1965) | `unmanaged_oauth_flow_legacy_mode_rejects_code_state_reply` | 🔁 |
+| TestUnmanagedOAuthFlow_DriveFlow_AcceptsDirectCallback (:2000) | `unmanaged_oauth_flow_drive_flow_accepts_direct_callback` | 🔁 `deliver_pending_oauth_callback` stands in for the deeplink relay |
+| TestUnmanagedOAuthFlow_DriveFlow_DirectCallbackError (:2086) | `unmanaged_oauth_flow_drive_flow_direct_callback_error` | 🔁 |
+| TestUnmanagedOAuthFlow_DriveFlow_AbortsOnParentCtxCancellation (:2156) | `unmanaged_oauth_flow_drive_flow_aborts_on_parent_ctx_cancellation` | 🔁 `with_cancellable_parent` reproduces Connect's WithoutCancel split; `lifecycle::Error` ↔ `context.Canceled` |
+| TestUnmanagedOAuthFlow_DriveFlow_TimesOutWhenNoReplyArrives (:2227) | `unmanaged_oauth_flow_drive_flow_times_out_when_no_reply_arrives` | 🔁 per-transport 200ms `wait_timeout` (no global mutation); Go's `<-ctx.Done()` reply block → `pending()` (leaked task reaped at runtime shutdown) |
+| TestRoundTrip_FirstContact401Unchanged (:2567) | `round_trip_first_contact_401_unchanged` | 🔁 |
+| TestRoundTrip_ConcurrentInvalidToken_NoRefresh_StickyDecline (:2715) | `round_trip_concurrent_invalid_token_no_refresh_sticky_decline` | 🔁 |
+| TestUnmanagedOAuthFlow_DriveFlow_NoDCR_UsesPromptedCredentials (:3137) | `unmanaged_oauth_flow_drive_flow_no_dcr_uses_prompted_credentials` | 🔁 |
+| TestManagedOAuthFlow_NoDCR_PromptsForCredentialsThenHonorsConsentDecline (:3234) | `managed_oauth_flow_no_dcr_prompts_for_credentials_then_honors_consent_decline` | 🔁 drives `handle_managed_oauth_flow` directly (Go's consent decline lands before RequestAuthorizationCode — no browser) |
+| TestUnmanagedOAuthFlow_DriveFlow_DCRSuccess_ScopesPropagate (:3634) | `unmanaged_oauth_flow_drive_flow_dcr_success_scopes_propagate` | 🔁 |
+| TestHandleManagedOAuthFlow_DCRSuccess_ConfiguredScopesWinOverChallengeAndPRM (:3728) | `handle_managed_oauth_flow_dcr_success_configured_scopes_win_over_challenge_and_prm` | 🔁 |
+| TestHandleManagedOAuthFlow_DCRSuccess_EndToEndScopeEquality (:3860) | `handle_managed_oauth_flow_dcr_success_end_to_end_scope_equality` | 🔁 fake browser opener via `set_browser_opener_for_testing` under `test_lock` (process-wide slot); `deliver_fake_callback` hits the flow's real loopback server |
+| TestOAuthHTTPClientWithHeaders_StripsDefaultPort (:1088) | `oauth_http::tests::client_with_headers_strips_default_port` | 🔁 |
+| TestHostScopedHeaderTransport_NormalizesRequestPort (:1103) | `oauth_http::tests::host_scoped_headers_attach_only_on_matching_origin` | 🔁 Go's two `roundTripFunc` markers → two real loopback servers observing the wire header (off-origin requests never carry it); the :443-normalisation point is asserted on `host_matches` directly (no transport seam) |
+| TestHandleManagedOAuthFlow_ProtectedResourceMetadataHardErrorStopsFlow (prm_test.go:347) | `handle_managed_oauth_flow_protected_resource_metadata_hard_error_stops_flow` | 🔁 |
+| TestHandleUnmanagedOAuthFlow_ProtectedResourceMetadataHardErrorStopsFlow (prm_test.go:379) | `handle_unmanaged_oauth_flow_protected_resource_metadata_hard_error_stops_flow` | 🔁 |
+
+`tokenCoversConfiguredScopes` landed in wave-1b-3 (covered by the
+`get_valid_token_*` scope tests above); the `callbackRedirectURLFrom`/`callbackPortFrom`
+accessors have no direct Go tests (the oauth_login consumers below cover them).
+
+#### oauth_login.go → oauth_login_test.go (22 of 22) → 22 Rust (`oauth_login::tests`, wave-1b-4 remainder)
+
+Same names, snake_case. Fixtures: axum stand-ins for Go's httptest servers;
+the browser opener is swapped via `set_browser_opener_for_testing` and the
+login HTTP client via `set_oauth_login_http_client_for_testing`, both
+`test_lock`-serialized (process-wide slots — Go's fakeBrowserOpener is
+likewise not parallel-safe). `ruagent_config::latest::Remote` has no
+`Default`, so remotes are built through a local `test_remote(url, oauth)`
+helper. `origin_with_port` keeps the url crate's default-port normalization
+(deviation table above).
+
+| Go test | Rust test (`oauth_login::tests`) | Status |
+|---|---|---|
+| TestProbeUnauthenticated (oauth_login_test.go:29) | `probe_unauthenticated` | 🔁 ctx param accepted, unused (reqwest carries no context) |
+| TestProtectedResourceMetadataCandidates (:82) | `protected_resource_metadata_candidates_selector` | 🔁 |
+| TestProtectedResourceMetadataPathInsertionURL (:136) | `protected_resource_metadata_path_insertion_url` | 🔁 |
+| TestResolveStandaloneClientCredentials (:178) | `resolve_standalone_client_credentials` | 🔁 |
+| TestCallbackConfigAccessors (:306) | `callback_config_accessors` | 🔁 |
+| TestReserveCallbackListener (:339) | `reserve_callback_listener` | 🔁 |
+| TestPerformOAuthLogin_DefaultCallback_UsesLoopbackRedirect_EndToEnd (:373) | `perform_oauth_login_default_callback_uses_loopback_redirect_end_to_end` | 🔁 fake browser opener + `deliver_fake_callback` against the real loopback server |
+| TestPerformOAuthLogin_CallbackPort_UsesConfiguredPort_EndToEnd (:443) | `perform_oauth_login_callback_port_uses_configured_port_end_to_end` | 🔁 |
+| TestPerformOAuthLogin_CallbackPortAlreadyInUse_HardErrors (:515) | `perform_oauth_login_callback_port_already_in_use_hard_errors` | 🔁 |
+| TestPerformOAuthLogin_CallbackRedirectURL_SubstitutedPlaceholderReachesEverySurface_EndToEnd (:576) | `perform_oauth_login_callback_redirect_url_substituted_placeholder_reaches_every_surface_end_to_end` | 🔁 |
+| TestPerformOAuthLogin_CallbackPortWithExplicitClient_EndToEnd (:659) | `perform_oauth_login_callback_port_with_explicit_client_end_to_end` | 🔁 |
+| TestPerformOAuthLogin_ChallengeResourceMetadataAuthoritative_EndToEnd (:738) | `perform_oauth_login_challenge_resource_metadata_authoritative_end_to_end` | 🔁 |
+| TestPerformOAuthLogin_PathInsertionThenOriginRootFallback_EndToEnd (:821) | `perform_oauth_login_path_insertion_then_origin_root_fallback_end_to_end` | 🔁 |
+| TestPerformOAuthLogin_ProtectedResourceMetadataHardError_StopsFlow (:897) | `perform_oauth_login_protected_resource_metadata_hard_error_stops_flow` | 🔁 |
+| TestPerformOAuthLogin_ExplicitClientCredentials_NoDCR (:964) | `perform_oauth_login_explicit_client_credentials_no_dcr` | 🔁 |
+| TestPerformOAuthLogin_NoDCR_NoExplicitCredentials_HardErrorsWithoutPrompting (:1040) | `perform_oauth_login_no_dcr_no_explicit_credentials_hard_errors_without_prompting` | 🔁 |
+| TestPerformOAuthLogin_DCRFails_HardErrorsWithoutPrompting (:1088) | `perform_oauth_login_dcr_fails_hard_errors_without_prompting` | 🔁 |
+| TestPerformOAuthLogin_ChallengedResourceMetadata404_HardStopsFlow (:1145) | `perform_oauth_login_challenged_resource_metadata_404_hard_stops_flow` | 🔁 |
+| TestPerformOAuthLogin_ResourceOnlyChallenge_FallsBackToPathInsertion_EndToEnd (:1201) | `perform_oauth_login_resource_only_challenge_falls_back_to_path_insertion_end_to_end` | 🔁 |
+| TestPerformOAuthLogin_DCRSuccess_EndToEndScopeEquality (:1268) | `perform_oauth_login_dcr_success_end_to_end_scope_equality` | 🔁 |
+| TestPerformOAuthLogin_ChallengeScopePrecedenceOverDistinctPRMScopes_EndToEnd (:1369) | `perform_oauth_login_challenge_scope_precedence_over_distinct_prm_scopes_end_to_end` | 🔁 |
+| TestPerformOAuthLogin_PRMResourceDiffersFromRemoteURL_ResourceIsRemoteURLVerbatim (:1453) | `perform_oauth_login_prm_resource_differs_from_remote_url_resource_is_remote_url_verbatim` | 🔁 `resourceIndicator = serverURL` verbatim |
 
 #### oauthflow/server.go + pending_oauth.go → 19 Rust (wave-1b-4)
 

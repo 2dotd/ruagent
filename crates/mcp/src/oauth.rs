@@ -3,9 +3,8 @@
 //! WWW-Authenticate parsing, RFC 9728 protected-resource metadata, RFC 8414
 //! authorization-server discovery, scope selection, and the `oauthTransport`
 //! itself (RoundTrip, getValidToken, silent refresh, credential resolution)
-//! — wave-1b-3. The flow drivers (handleManaged/UnmanagedOAuthFlow) land in
-//! wave-1b-4 behind the crate-private `OAuthFlowDriver` seam, along with the
-//! `oauth_login.go` / `pending_oauth.go` config accessors.
+//! plus the three interactive flow drivers (`handleOAuthFlow` and its
+//! managed / unmanaged branches).
 //!
 //! Deviations from Go (docs/port/mcp.md):
 //! - Go threads `context.Context` through every helper for cancellation
@@ -24,17 +23,18 @@
 //! - The otel spans Go opens around refresh/flow work are skipped: this
 //!   port has no otel wiring (docs/port/mcp.md).
 
-// Staged port: the whole helper surface is only wired into production code
-// by wave-1b-3 (oauthTransport) / 1b-4 (login flows). Until then most items
-// are reachable only from tests, which trips dead_code on the non-test lib
-// build (house pattern: teamloader/src/loader.rs staged items).
+// Staged port: the transport is wired into the remote client
+// (`create_http_client`) and the standalone login (oauth_login.rs) reuses
+// its discovery helpers, so items are reachable from production code;
+// the crate-wide dead_code allowance is kept for the few accessors only
+// tests read (house pattern: teamloader/src/loader.rs staged items).
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context as _, Result};
 use async_trait::async_trait;
 use http_body_util::BodyExt as _;
 use ruagent_config::latest::RemoteOAuthConfig;
@@ -46,9 +46,17 @@ use ruagent_tools::elicitation::{
 use ruagent_tools::interactive::{
     interactive_prompts_allowed, AuthorizationRequiredError, OAuthDeclinedError,
 };
+use ruagent_tools::lifecycle;
+use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
+use crate::cancellable_parent::cancellable_parent_from_context;
+use crate::oauth_http::{OAuthHttpClient, OauthHttp};
+use crate::oauthflow::server::{
+    request_authorization_code, AuthorizationRequest, CallbackAddress, PrepareAuthorization,
+};
 use crate::oauthflow::{self, AuthorizationServerMetadata, OAuthToken};
+use crate::pending_oauth::{default_pending_oauth, PendingOAuthCallback};
 use crate::remote::sanitize_url_for_log;
 use crate::tokenstore::OAuthTokenStore;
 
@@ -256,7 +264,7 @@ pub(crate) struct ProtectedResourceMetadataOptions {
 /// candidate is tried and the caller must not proceed to
 /// authorization-server discovery, DCR, or token work.
 pub(crate) async fn fetch_protected_resource_metadata(
-    client: &reqwest::Client,
+    client: &impl OauthHttp,
     resource_url: &str,
     auth_server: &str,
     opts: &ProtectedResourceMetadataOptions,
@@ -266,7 +274,11 @@ pub(crate) async fn fetch_protected_resource_metadata(
 
     let mut metadata = ProtectedResourceMetadata::default();
     for candidate_url in &candidates {
-        let resp = client.get(candidate_url).send().await?;
+        let req =
+            client.raw().get(candidate_url).build().map_err(|e| {
+                anyhow!("failed to create protected resource metadata request: {e}")
+            })?;
+        let resp = client.execute(req).await?;
         let status = resp.status().as_u16();
 
         if status == 404 {
@@ -307,11 +319,10 @@ pub(crate) async fn fetch_protected_resource_metadata(
 
 /// Go `oauth` (oauth.go:62) — "a simple struct for compatibility with
 /// existing code": carries the HTTP client used for metadata discovery.
-/// Production constructs it per flow with the transport's OAuth client
-/// (oauth.go:1072,1266,1521; oauth_login.go:98); that client lands with
-/// wave-1b-3.
+/// Constructed per flow with the transport's OAuth client
+/// (oauth.go:1072,1266,1521; oauth_login.go:98).
 pub(crate) struct OAuth {
-    client: reqwest::Client,
+    client: OAuthHttpClient,
 }
 
 /// Go `fetchAuthorizationServerMetadata`'s `(metadata, status, err)` triple,
@@ -326,8 +337,10 @@ enum FetchAttempt {
 }
 
 impl OAuth {
-    pub(crate) fn new(client: reqwest::Client) -> Self {
-        Self { client }
+    pub(crate) fn new(client: impl Into<OAuthHttpClient>) -> Self {
+        Self {
+            client: client.into(),
+        }
     }
 
     /// Go `getAuthorizationServerMetadata` (oauth.go:77).
@@ -416,6 +429,7 @@ impl OAuth {
         let safe_url = sanitize_url_for_log(metadata_url);
         let req = match self
             .client
+            .raw()
             .get(metadata_url)
             .header("Accept", "application/json")
             .build()
@@ -704,7 +718,6 @@ pub(crate) fn extract_server_message(body: &[u8]) -> String {
 
 /// Go `unmanagedOAuthWaitTimeout` (oauth.go:60): the default bound on how
 /// long an unmanaged OAuth flow waits for a client reply.
-#[allow(dead_code)] // Read by the unmanaged flow driver (wave-1b-4).
 const UNMANAGED_OAUTH_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Go `interactiveOAuthMu` (oauth.go:639): serializes interactive OAuth
@@ -718,11 +731,11 @@ fn interactive_oauth_mu() -> &'static tokio::sync::Mutex<()> {
     MU.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-/// Go `handleOAuthFlow` (oauth.go:1204) dispatches to the managed /
-/// unmanaged flow drivers, which need the loopback callback server and
-/// browser opener (server.go) — ported in wave-1b-4. The seam stays a
-/// crate-private async trait so the transport compiles standalone and
-/// tests can inject a mock; production wiring lands with the drivers.
+/// The seam through which the transport launches an interactive flow.
+/// Go dispatches straight from `oauthTransport.handleOAuthFlow` on
+/// `t.managed`; the crate-private async trait exists only so tests can
+/// inject a no-op flow without a browser or a callback server, and
+/// production uses [`RuntimeFlowDriver`].
 #[async_trait]
 pub(crate) trait OAuthFlowDriver: Send + Sync {
     /// Go `t.handleOAuthFlow(ctx, authServer, wwwAuth)`. Takes the
@@ -733,9 +746,71 @@ pub(crate) trait OAuthFlowDriver: Send + Sync {
     async fn handle_oauth_flow(
         &self,
         transport: &OAuthTransport,
+        ctx: &Context,
         auth_server: &str,
         www_auth: &str,
     ) -> Result<()>;
+}
+
+/// Production driver: the transport's own managed / unmanaged flow.
+pub(crate) struct RuntimeFlowDriver;
+
+#[async_trait]
+impl OAuthFlowDriver for RuntimeFlowDriver {
+    async fn handle_oauth_flow(
+        &self,
+        transport: &OAuthTransport,
+        ctx: &Context,
+        auth_server: &str,
+        www_auth: &str,
+    ) -> Result<()> {
+        transport
+            .handle_oauth_flow(ctx, auth_server, www_auth)
+            .await
+    }
+}
+
+/// The owned pieces of the transport the flow drivers need inside
+/// `'static` closures (Go's `prepare` closures capture `t` by reference;
+/// a boxed `'static` future can't, so the flow clones these handles once
+/// per flow instead).
+#[derive(Clone)]
+struct FlowEnv {
+    base_url: String,
+    oauth_config: Option<RemoteOAuthConfig>,
+    oauth_client: OAuthHttpClient,
+    request_elicitation: Option<ElicitationHandler>,
+}
+
+/// The outer variables Go's managed-flow `prepare` closure assigns by
+/// reference (redirectURI, clientID, …, prepared). The boxed `'static`
+/// prepare future can't borrow them, so it reports them back through
+/// this shared cell instead.
+#[derive(Default)]
+struct ManagedFlowPrepared {
+    redirect_uri: String,
+    client_id: String,
+    client_secret: String,
+    scopes: Option<Vec<String>>,
+    auth_method: String,
+    state: String,
+    verifier: String,
+    /// Go `prepared`: set once the prepare closure ran to completion
+    /// (user accepted); drives the error wrap below.
+    prepared: bool,
+}
+
+/// Go `defer defaultPendingOAuth.unregister(expectedState)`
+/// (oauth.go:1596): removes the flow's registry waiter on every exit
+/// path (success, decline, timeout, cancellation).
+struct UnregisterOnDrop(Option<String>);
+
+impl Drop for UnregisterOnDrop {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.take() {
+            default_pending_oauth().unregister(&state);
+        }
+    }
 }
 
 /// The mutex-protected bookkeeping fields of [`OAuthTransport`] (Go's
@@ -785,21 +860,18 @@ pub(crate) struct OAuthTransport {
     on_oauth_success: Option<Arc<dyn Fn(Context) + Send + Sync>>,
     token_store: Arc<dyn OAuthTokenStore>,
     base_url: String,
-    /// Go `managed` (oauth.go:497): only read by the handleOAuthFlow
-    /// dispatch, which lands with the drivers in wave-1b-4.
-    #[allow(dead_code)]
+    /// Go `managed` (oauth.go:497): selects the managed (loopback callback
+    /// server + browser) or unmanaged (elicitation-driven) flow.
     managed: bool,
     unmanaged_oauth_redirect_uri: String,
     oauth_config: Option<RemoteOAuthConfig>,
-    oauth_http_client: Option<reqwest::Client>,
+    oauth_http_client: Option<OAuthHttpClient>,
     /// Go `oauthFlowMu` (oauth.go:500): serializes the recovery paths
     /// (first-contact authorize, server-rejected-token handling) for one
     /// server.
     oauth_flow_mu: tokio::sync::Mutex<()>,
     /// Go `waitTimeout` (oauth.go:505): overrides the unmanaged-OAuth
-    /// reply wait bound; None = UNMANAGED_OAUTH_WAIT_TIMEOUT. Only read
-    /// by the unmanaged driver (wave-1b-4).
-    #[allow(dead_code)]
+    /// reply wait bound; None = UNMANAGED_OAUTH_WAIT_TIMEOUT.
     wait_timeout: Option<Duration>,
     driver: Arc<dyn OAuthFlowDriver>,
     /// Go `mu sync.Mutex` (oauth.go:509).
@@ -817,7 +889,7 @@ impl OAuthTransport {
         managed: bool,
         unmanaged_oauth_redirect_uri: String,
         oauth_config: Option<RemoteOAuthConfig>,
-        oauth_http_client: Option<reqwest::Client>,
+        oauth_http_client: Option<OAuthHttpClient>,
         wait_timeout: Option<Duration>,
         driver: Arc<dyn OAuthFlowDriver>,
     ) -> Self {
@@ -843,39 +915,40 @@ impl OAuthTransport {
         &self.base_url
     }
 
-    /// Go `t.oauthConfig` accessor (wave-1b-4 drivers).
+    /// Go `t.oauthConfig` accessor (used by the flow drivers).
     pub(crate) fn oauth_config(&self) -> Option<&RemoteOAuthConfig> {
         self.oauth_config.as_ref()
     }
 
-    /// Go `t.managed` accessor (wave-1b-4 drivers).
-    #[allow(dead_code)]
+    /// Go `t.managed` accessor.
+    #[allow(dead_code)] // configuration parity; the flows read the field directly
     pub(crate) fn is_managed(&self) -> bool {
         self.managed
     }
 
-    /// Go `t.tokenStore` accessor (wave-1b-4 drivers).
+    /// Go `t.tokenStore` accessor (used by the flow drivers).
     pub(crate) fn token_store(&self) -> &Arc<dyn OAuthTokenStore> {
         &self.token_store
     }
 
-    /// Go `elicit` (oauth.go:545): sends an elicitation request through
-    /// the injected callback. When no callback is wired up, the flow is
-    /// deferred with the recognisable AuthorizationRequiredError
-    /// sentinel, exactly like sessionClient.requestElicitation does when
-    /// no handler is registered.
+    /// The owned handles the interactive flows capture into their
+    /// `'static` prepare closures.
+    fn flow_env(&self) -> FlowEnv {
+        FlowEnv {
+            base_url: self.base_url.clone(),
+            oauth_config: self.oauth_config.clone(),
+            oauth_client: self.oauth_client(),
+            request_elicitation: self.request_elicitation.clone(),
+        }
+    }
+
+    /// Go `elicit` (oauth.go:545), on the transport's own handles.
     async fn elicit(
         &self,
         ctx: Context,
         params: ElicitParams,
     ) -> ruagent_core::Result<ElicitationResult> {
-        match &self.request_elicitation {
-            Some(handler) => handler(ctx, params).await,
-            None => Err(AuthorizationRequiredError {
-                url: self.base_url.clone(),
-            }
-            .into()),
-        }
+        self.flow_env().elicit(ctx, params).await
     }
 
     /// Go `notifyOAuthSuccess` (oauth.go:553): invokes the injected
@@ -888,15 +961,14 @@ impl OAuthTransport {
 
     /// Go `oauthClient` (oauth.go:559): the per-server client when one was
     /// injected, else the shared SSRF-safe default.
-    pub(crate) fn oauth_client(&self) -> reqwest::Client {
+    pub(crate) fn oauth_client(&self) -> OAuthHttpClient {
         match &self.oauth_http_client {
             Some(c) => c.clone(),
-            None => oauthflow::default_http_client(),
+            None => oauthflow::default_http_client().into(),
         }
     }
 
     /// Go `waitTimeoutOrDefault` (oauth.go:561).
-    #[allow(dead_code)] // Read by the unmanaged driver (wave-1b-4).
     pub(crate) fn wait_timeout_or_default(&self) -> Duration {
         self.wait_timeout.unwrap_or(UNMANAGED_OAUTH_WAIT_TIMEOUT)
     }
@@ -911,6 +983,453 @@ impl OAuthTransport {
             Some(c) if !c.callback_redirect_url.is_empty() => c.callback_redirect_url.clone(),
             _ => self.unmanaged_oauth_redirect_uri.clone(),
         }
+    }
+
+    /// Go `handleOAuthFlow` (oauth.go:1218): dispatches to the managed
+    /// (loopback callback server + browser) or unmanaged
+    /// (elicitation-driven) flow. The otel `oauth.flow` span Go opens
+    /// around the flow is skipped (no otel wiring in this port).
+    async fn handle_oauth_flow(
+        &self,
+        ctx: &Context,
+        auth_server: &str,
+        www_auth: &str,
+    ) -> Result<()> {
+        if self.managed {
+            self.handle_managed_oauth_flow(ctx, auth_server, www_auth)
+                .await
+        } else {
+            self.handle_unmanaged_oauth_flow(ctx, auth_server, www_auth)
+                .await
+        }
+    }
+
+    /// Go `handleManagedOAuthFlow` (oauth.go:1254): the runtime-managed
+    /// flow. Binds the loopback callback server, resolves credentials,
+    /// asks the user to proceed (elicitation), opens the browser and
+    /// exchanges the authorization code (PKCE) for a token.
+    async fn handle_managed_oauth_flow(
+        &self,
+        ctx: &Context,
+        auth_server: &str,
+        www_auth: &str,
+    ) -> Result<()> {
+        debug!(url = %sanitize_url_for_log(&self.base_url), "Starting OAuth flow for server");
+
+        let resource_url = or_default(&resource_metadata_from_www_auth(www_auth), || {
+            format!("{auth_server}/.well-known/oauth-protected-resource")
+        });
+        let resource_metadata = fetch_protected_resource_metadata(
+            &self.oauth_client(),
+            &resource_url,
+            auth_server,
+            &ProtectedResourceMetadataOptions::default(),
+        )
+        .await?;
+
+        let oauth = OAuth::new(self.oauth_client());
+        let auth_server_url = resource_metadata.authorization_servers[0].clone();
+        let auth_server_metadata = oauth
+            .get_authorization_server_metadata(&auth_server_url)
+            .await
+            .context("failed to fetch authorization server metadata")?;
+
+        let resource_indicator = or_default(&resource_metadata.resource, || self.base_url.clone());
+
+        // Go's prepare closure assigns the outer variables (redirectURI,
+        // clientID, …, prepared) by reference; the boxed `'static` future
+        // reports them back through this shared cell instead.
+        let prepared = Arc::new(Mutex::new(ManagedFlowPrepared::default()));
+        let prepare: PrepareAuthorization = {
+            let env = self.flow_env();
+            let prepared = prepared.clone();
+            let auth_server_metadata = auth_server_metadata.clone();
+            let www_auth = www_auth.to_string();
+            let resource_indicator = resource_indicator.clone();
+            let scopes_supported = resource_metadata.scopes_supported.clone();
+            Arc::new(move |ctx: Context, address: CallbackAddress| {
+                let env = env.clone();
+                let prepared = prepared.clone();
+                let auth_server_metadata = auth_server_metadata.clone();
+                let www_auth = www_auth.clone();
+                let resource_indicator = resource_indicator.clone();
+                let scopes_supported = scopes_supported.clone();
+                Box::pin(async move {
+                    let redirect_uri = address.resolve_redirect_uri(&callback_redirect_url_from(
+                        env.oauth_config.as_ref(),
+                    ));
+                    debug!("Using redirect URI {redirect_uri}");
+
+                    let (client_id, client_secret, scopes, auth_method) = env
+                        .resolve_client_credentials(
+                            &ctx,
+                            &auth_server_metadata,
+                            &redirect_uri,
+                            challenge_scopes_from_www_auth(&www_auth).as_deref(),
+                            &scopes_supported,
+                        )
+                        .await?;
+
+                    let state = oauthflow::generate_state().context("failed to generate state")?;
+                    let verifier = oauthflow::generate_pkce_verifier();
+                    let auth_url = oauthflow::build_authorization_url(
+                        &auth_server_metadata.authorization_endpoint,
+                        &client_id,
+                        &redirect_uri,
+                        &state,
+                        &oauthflow::s256_challenge_from_verifier(&verifier),
+                        &resource_indicator,
+                        scopes.as_deref().unwrap_or(&[]),
+                    );
+
+                    let result = env
+                        .elicit(
+                            ctx.clone(),
+                            ElicitParams {
+                                message: format!(
+                                    "The MCP server at {} requires OAuth authorization. Do you want to proceed?",
+                                    env.base_url
+                                ),
+                                requested_schema: None,
+                                meta: Some(serde_json::json!({
+                                    "docker-agent/type": "oauth_flow",
+                                    "docker-agent/server_url": env.base_url,
+                                })),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .map_err(|e| -> anyhow::Error {
+                            anyhow::Error::new(e).context("failed to send elicitation request")
+                        })?;
+
+                    if result.action != ElicitationAction::Accept {
+                        return Err(anyhow!("user declined OAuth authorization"));
+                    }
+
+                    debug!(url = %sanitize_url_for_log(&auth_url), "Requesting authorization code");
+                    *prepared.lock().unwrap() = ManagedFlowPrepared {
+                        redirect_uri,
+                        client_id,
+                        client_secret,
+                        scopes,
+                        auth_method,
+                        state: state.clone(),
+                        verifier: verifier.clone(),
+                        prepared: true,
+                    };
+                    Ok(AuthorizationRequest {
+                        url: auth_url,
+                        state,
+                    })
+                })
+            })
+        };
+
+        let code_result = request_authorization_code(
+            ctx.clone(),
+            callback_port_from(self.oauth_config.as_ref()),
+            prepare,
+        )
+        .await;
+        let prepared = Arc::try_unwrap(prepared)
+            .map(|m| m.into_inner().unwrap())
+            .unwrap_or_default();
+        let (code, received_state) = match code_result {
+            Ok(result) => result,
+            Err(e) => {
+                if !prepared.prepared {
+                    return Err(e);
+                }
+                return Err(e.context("failed to get authorization code"));
+            }
+        };
+        if received_state != prepared.state {
+            return Err(anyhow!("state mismatch in authorization response"));
+        }
+
+        debug!("Exchanging authorization code for token");
+        let mut token = self
+            .exchange_authorization_code(
+                ctx,
+                &code,
+                &auth_server_metadata,
+                &prepared.verifier,
+                &prepared.client_id,
+                &prepared.client_secret,
+                &prepared.redirect_uri,
+                &resource_indicator,
+                &prepared.auth_method,
+            )
+            .await?;
+
+        token.client_id = prepared.client_id;
+        token.client_secret = prepared.client_secret;
+        token.token_endpoint_auth_method = prepared.auth_method;
+        token.auth_server = auth_server_url;
+        token.requested_scopes = prepared.scopes.unwrap_or_default();
+
+        if let Err(e) = self.token_store.store_token(&self.base_url, &token) {
+            return Err(anyhow!("failed to store token: {e}"));
+        }
+
+        // Notify the runtime that the OAuth flow was successful.
+        self.notify_oauth_success(ctx.clone());
+        debug!("OAuth flow completed successfully");
+        Ok(())
+    }
+
+    /// Go `handleUnmanagedOAuthFlow` (oauth.go:1508): runs the flow when
+    /// the runtime is not managing the browser/callback machinery itself.
+    /// Two sub-behaviors:
+    ///
+    /// - If a redirect URI is configured (per-toolset CallbackRedirectURL
+    ///   or the runtime-wide default), docker-agent drives the flow:
+    ///   state + PKCE, DCR if needed, the authorize URL, and an
+    ///   elicitation carrying authorize_url + state; the client returns
+    ///   {code, state} and docker-agent exchanges the code.
+    /// - Otherwise the client drives the flow end to end and returns
+    ///   {access_token, refresh_token, …}.
+    ///
+    /// Both reply shapes are accepted regardless of which sub-behavior
+    /// emitted the request. On the driven path an embedder can also POST
+    /// the deeplink payload to the pending-OAuth registry; both delivery
+    /// paths race and the first to arrive wins.
+    ///
+    /// Deviation: Go runs the elicitation in a goroutine scoped to
+    /// `elicCtx` (a context.WithTimeout of the wait bound) and cancels
+    /// that context when another arm wins. Here the elicitation runs in
+    /// a spawned task fed a cancellable child context, and the timeout
+    /// arm is a bare `sleep` (Rust Context has no WithTimeout); the
+    /// winner cancels the child so the handler dismisses its dialog.
+    #[allow(clippy::too_many_lines)]
+    async fn handle_unmanaged_oauth_flow(
+        &self,
+        ctx: &Context,
+        auth_server: &str,
+        www_auth: &str,
+    ) -> Result<()> {
+        debug!(url = %sanitize_url_for_log(&self.base_url), "Starting unmanaged OAuth flow for server");
+
+        let resource_url = or_default(&resource_metadata_from_www_auth(www_auth), || {
+            format!("{auth_server}/.well-known/oauth-protected-resource")
+        });
+        let resource_metadata = fetch_protected_resource_metadata(
+            &self.oauth_client(),
+            &resource_url,
+            auth_server,
+            &ProtectedResourceMetadataOptions::default(),
+        )
+        .await?;
+
+        let oauth = OAuth::new(self.oauth_client());
+        let auth_server_url = resource_metadata.authorization_servers[0].clone();
+        let auth_server_metadata = oauth
+            .get_authorization_server_metadata(&auth_server_url)
+            .await
+            .context("failed to fetch authorization server metadata")?;
+
+        // Decide which sub-behavior to run based on whether a redirect URI
+        // is configured. When set, docker-agent does the OAuth dance
+        // itself and emits authorize_url + state in the elicitation;
+        // otherwise it emits only metadata and waits for the client to
+        // return a ready token.
+        let redirect_uri = self.unmanaged_redirect_uri();
+        let drive_flow = !redirect_uri.is_empty();
+
+        let mut meta = serde_json::json!({
+            "docker-agent/type": "oauth_flow",
+            "docker-agent/server_url": self.base_url,
+            "auth_server": auth_server_url,
+            "auth_server_metadata": serde_json::to_value(&auth_server_metadata)?,
+            "resource_metadata": serde_json::to_value(&resource_metadata)?,
+        });
+
+        // Populated only on the docker-agent-driven path; needed after the
+        // elicitation if the client returns {code, state}.
+        let mut client_id = String::new();
+        let mut client_secret = String::new();
+        let mut scopes = None;
+        let mut auth_method = String::new();
+        let mut expected_state = String::new();
+        let mut pkce_verifier = String::new();
+        let mut resource_indicator = String::new();
+
+        if drive_flow {
+            let (id, secret, requested, method) = self
+                .resolve_client_credentials(
+                    ctx,
+                    &auth_server_metadata,
+                    &redirect_uri,
+                    challenge_scopes_from_www_auth(www_auth).as_deref(),
+                    &resource_metadata.scopes_supported,
+                )
+                .await?;
+            client_id = id;
+            client_secret = secret;
+            scopes = requested;
+            auth_method = method;
+
+            expected_state = oauthflow::generate_state().context("failed to generate state")?;
+            pkce_verifier = oauthflow::generate_pkce_verifier();
+            resource_indicator = or_default(&resource_metadata.resource, || self.base_url.clone());
+
+            let auth_url = oauthflow::build_authorization_url(
+                &auth_server_metadata.authorization_endpoint,
+                &client_id,
+                &redirect_uri,
+                &expected_state,
+                &oauthflow::s256_challenge_from_verifier(&pkce_verifier),
+                &resource_indicator,
+                scopes.as_deref().unwrap_or(&[]),
+            );
+            // Forward the values the client needs to open the browser and
+            // later correlate the deeplink callback back to this flow.
+            meta["docker-agent/authorize_url"] = serde_json::Value::String(auth_url);
+            meta["docker-agent/state"] = serde_json::Value::String(expected_state.clone());
+        }
+
+        // Waiter for an out-of-band callback (Go `callbackCh`), registered
+        // before the elicitation goes out; unregistered on every exit
+        // path.
+        let mut callback_rx = if drive_flow {
+            let (tx, rx) = mpsc::channel(1);
+            default_pending_oauth()
+                .register(&expected_state, tx)
+                .map_err(|e| anyhow!("failed to register pending oauth callback: {e}"))?;
+            Some(rx)
+        } else {
+            None
+        };
+        let _unregister = UnregisterOnDrop(drive_flow.then(|| expected_state.clone()));
+
+        debug!(drive_flow, "Sending OAuth elicitation request to client");
+
+        // The elicitation runs in a task scoped to `elicitation_ctx`, an
+        // upper bound on how long the flow waits: `ctx` is the detached
+        // context the connector set up, whose cancellation never fires on
+        // its own, so a silently disconnected client would otherwise hold
+        // the flow forever. User-initiated cancellation still wins through
+        // the cancellable parent attached to ctx.
+        let wait_timeout = self.wait_timeout_or_default();
+        let elicitation_ctx = ctx.child();
+        let elicit_env = self.flow_env();
+        let elicitation_params = ElicitParams {
+            message: format!("OAuth authorization required for {}", self.base_url),
+            requested_schema: None,
+            meta: Some(meta),
+            ..Default::default()
+        };
+        let mut elicitation_task = tokio::spawn({
+            let elicitation_ctx = elicitation_ctx.clone();
+            async move {
+                elicit_env
+                    .elicit(elicitation_ctx, elicitation_params)
+                    .await
+                    .map_err(|e| -> anyhow::Error {
+                        anyhow::Error::new(e).context("failed to send elicitation request")
+                    })
+            }
+        });
+        let user_parent = cancellable_parent_from_context(ctx);
+
+        let token = tokio::select! {
+            _ = ctx.cancelled() => Err(anyhow::Error::new(lifecycle::Error::canceled())),
+            // The host aborted the in-progress run: surface the parent's
+            // cancellation so the agent loop sees a cancellable error.
+            _ = user_cancellation(user_parent.as_ref()) => {
+                Err(anyhow::Error::new(lifecycle::Error::canceled()))
+            }
+            _ = tokio::time::sleep(wait_timeout) => Err(anyhow!(
+                "OAuth flow timed out waiting for a reply after {}",
+                go_duration_string(wait_timeout)
+            )),
+            cb = pending_callback(&mut callback_rx) => match cb {
+                // State was validated by the registry lookup: only flows
+                // the runtime itself started are registered.
+                Some(PendingOAuthCallback { code, error, err_desc: _ }) if error.is_empty() => {
+                    debug!("OAuth callback received via deeplink, exchanging code for token");
+                    self.exchange_authorization_code(
+                        ctx,
+                        &code,
+                        &auth_server_metadata,
+                        &pkce_verifier,
+                        &client_id,
+                        &client_secret,
+                        &redirect_uri,
+                        &resource_indicator,
+                        &auth_method,
+                    )
+                    .await
+                }
+                Some(PendingOAuthCallback { error, err_desc, .. }) => {
+                    // Go: msg = Error + ": " + ErrDesc when ErrDesc is set.
+                    let msg = if err_desc.is_empty() {
+                        error
+                    } else {
+                        format!("{error}: {err_desc}")
+                    };
+                    Err(anyhow!("OAuth flow declined by provider: {msg}"))
+                }
+                None => Err(anyhow!("pending oauth callback channel closed")),
+            },
+            result = &mut elicitation_task => {
+                let result = result
+                    .map_err(|e| anyhow!("failed to send elicitation request: {e}"))??;
+                debug!(action = ?result.action, "Received elicitation response from client");
+                if result.action != ElicitationAction::Accept {
+                    // A recognisable sentinel so callers can distinguish
+                    // "user dismissed the dialog" from a transport failure.
+                    return Err(anyhow::Error::new(OAuthDeclinedError {
+                        url: self.base_url.clone(),
+                    }));
+                }
+                // Go: `Content == nil` — an accept with no content map.
+                if result.content.is_empty() {
+                    return Err(anyhow!("no payload received from client"));
+                }
+                // On this path the state arrives from the client and MUST
+                // be validated against expected_state.
+                self.consume_unmanaged_elicitation_reply(
+                    ctx,
+                    &result.content,
+                    &auth_server_metadata,
+                    drive_flow,
+                    &expected_state,
+                    &pkce_verifier,
+                    &client_id,
+                    &client_secret,
+                    &redirect_uri,
+                    &resource_indicator,
+                    &auth_method,
+                )
+                .await
+            }
+        };
+        // Release the in-flight elicitation (Go `defer elicCancel()`).
+        elicitation_ctx.cancel.cancel();
+
+        let mut token = token?;
+        if drive_flow {
+            // docker-agent generated the credentials: stamp them onto the
+            // token for silent refresh later.
+            token.client_id = client_id;
+            token.client_secret = client_secret;
+            token.token_endpoint_auth_method = auth_method;
+            token.requested_scopes = scopes.unwrap_or_default();
+        } else if let Some(c) = &self.oauth_config {
+            token.requested_scopes = c.scopes.clone();
+        }
+        token.auth_server = auth_server_url;
+
+        if let Err(e) = self.token_store.store_token(&self.base_url, &token) {
+            return Err(anyhow!("failed to store token: {e}"));
+        }
+
+        // Notify the runtime that the OAuth flow was successful.
+        self.notify_oauth_success(ctx.clone());
+        debug!("Unmanaged OAuth flow completed successfully");
+        Ok(())
     }
 
     /// Go `RoundTrip` (oauth.go:540).
@@ -1089,7 +1608,11 @@ impl OAuthTransport {
                             self.state.lock().unwrap().last_oauth_declined = true;
                             return Err(anyhow::Error::new(OAuthDeclinedError { url }));
                         }
-                        return Err(anyhow!("OAuth flow failed: {e}"));
+                        // Go: fmt.Errorf("OAuth flow failed: %w", err) — the
+                        // wrapped error stays in the chain so lifecycle
+                        // cancellation sentinels survive this wrap.
+                        let msg = format!("OAuth flow failed: {e}");
+                        return Err(e.context(msg));
                     }
 
                     is_retry = true;
@@ -1200,7 +1723,7 @@ impl OAuthTransport {
     /// the same decline-guard logic without double-locking oauthFlowMu.
     async fn start_interactive_flow_locked(
         &self,
-        _ctx: &Context,
+        ctx: &Context,
         auth_server: &str,
         www_auth: &str,
     ) -> Result<()> {
@@ -1224,7 +1747,7 @@ impl OAuthTransport {
 
         let result = self
             .driver
-            .handle_oauth_flow(self, auth_server, www_auth)
+            .handle_oauth_flow(self, ctx, auth_server, www_auth)
             .await;
         if let Err(e) = &result {
             // Latch the decline state BEFORE releasing oauthFlowMu so any
@@ -1398,6 +1921,50 @@ impl OAuthTransport {
             .all(|s| stored_scopes.iter().any(|stored| stored == s))
     }
 
+    /// Go `resolveClientCredentials` (oauth.go:1381) on the transport's own
+    /// handles; the logic lives on [`FlowEnv`] so the `'static` prepare
+    /// closures can run it too.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn resolve_client_credentials(
+        &self,
+        ctx: &Context,
+        auth_server_metadata: &AuthorizationServerMetadata,
+        redirect_uri: &str,
+        challenge_scopes: Option<&[String]>,
+        prm_scopes_supported: &[String],
+    ) -> Result<(String, String, Option<Vec<String>>, String)> {
+        self.flow_env()
+            .resolve_client_credentials(
+                ctx,
+                auth_server_metadata,
+                redirect_uri,
+                challenge_scopes,
+                prm_scopes_supported,
+            )
+            .await
+    }
+}
+
+impl FlowEnv {
+    /// Go `elicit` (oauth.go:545): sends an elicitation request through
+    /// the injected callback. When no callback is wired up, the flow is
+    /// deferred with the recognisable AuthorizationRequiredError
+    /// sentinel, exactly like sessionClient.requestElicitation does when
+    /// no handler is registered.
+    async fn elicit(
+        &self,
+        ctx: Context,
+        params: ElicitParams,
+    ) -> ruagent_core::Result<ElicitationResult> {
+        match &self.request_elicitation {
+            Some(handler) => handler(ctx, params).await,
+            None => Err(AuthorizationRequiredError {
+                url: self.base_url.clone(),
+            }
+            .into()),
+        }
+    }
+
     /// Go `resolveClientCredentials` (oauth.go:1381): picks the OAuth
     /// client_id (and optional secret + scopes) used for both the authorize
     /// URL and the token exchange. Explicit credentials from the
@@ -1415,7 +1982,7 @@ impl OAuthTransport {
     /// via discovery: they always return only the configured scopes (None
     /// when none are configured).
     #[allow(clippy::type_complexity)]
-    pub(crate) async fn resolve_client_credentials(
+    async fn resolve_client_credentials(
         &self,
         ctx: &Context,
         auth_server_metadata: &AuthorizationServerMetadata,
@@ -1446,7 +2013,7 @@ impl OAuthTransport {
                 prm_scopes_supported,
             );
             match oauthflow::register_client_with_client(
-                &self.oauth_client(),
+                &self.oauth_client.clone(),
                 auth_server_metadata,
                 redirect_uri,
                 requested_scopes.as_deref().unwrap_or(&[]),
@@ -1589,7 +2156,9 @@ impl OAuthTransport {
             .to_string();
         Ok((client_id, client_secret))
     }
+}
 
+impl OAuthTransport {
     /// Go `exchangeAuthorizationCode` (oauth.go:1806): posts to the auth
     /// server's token endpoint and returns the resulting token. Shared
     /// between the elicitation-reply path (after state validation against
@@ -1855,6 +2424,117 @@ fn go_rounded_duration(d: Duration) -> String {
         format!("{}m{}s", secs / 60, secs % 60)
     } else {
         format!("{}h{}m{}s", secs / 3600, (secs % 3600) / 60, secs % 60)
+    }
+}
+
+/// Go `cmp.Or` (go stdlib): the first non-zero-value argument, else the
+/// fallback's result. For strings the zero value is "".
+fn or_default(value: &str, fallback: impl FnOnce() -> String) -> String {
+    if value.is_empty() {
+        fallback()
+    } else {
+        value.to_string()
+    }
+}
+
+/// Go `time.Duration.String()` (go/src/time/time.go:947): "72h3m0.5s"
+/// with leading zero units omitted; sub-second durations switch to a
+/// smaller unit (ns / µs / ms) so the leading digit is non-zero, with
+/// trailing-zero-trimmed fractions. Used verbatim in the unmanaged
+/// flow's timeout message; [`go_rounded_duration`] above is the separate
+/// refresh-backoff renderer (Go rounds to whole seconds there).
+/// Deviation: Rust durations are never negative, so Go's sign handling
+/// has no counterpart.
+fn go_duration_string(d: Duration) -> String {
+    let u = d.as_nanos();
+    if u < 1_000_000_000 {
+        // Sub-second: special-case the smaller units, e.g. "1.5µs".
+        if u == 0 {
+            return "0s".to_string();
+        }
+        let (unit, prec) = if u < 1_000 {
+            ("ns", 0)
+        } else if u < 1_000_000 {
+            ("\u{b5}s", 3)
+        } else {
+            ("ms", 6)
+        };
+        let (frac, whole) = fmt_frac(u, prec);
+        format!("{whole}{frac}{unit}")
+    } else {
+        let (frac, secs_total) = fmt_frac(u, 9);
+        let mut out = format!("{}{frac}s", secs_total % 60);
+        let mut mins = secs_total / 60;
+        if mins > 0 {
+            out.insert_str(0, &format!("{}m", mins % 60));
+            mins /= 60;
+            if mins > 0 {
+                out.insert_str(0, &format!("{mins}h"));
+            }
+        }
+        out
+    }
+}
+
+/// Go `fmtFrac` (go/src/time/time.go:1033): formats the fraction of
+/// v/10**prec, omitting trailing zeros (and the decimal point when the
+/// fraction is zero). Returns (fraction, v / 10**prec).
+fn fmt_frac(v: u128, prec: u32) -> (String, u128) {
+    let mut digits: Vec<char> = Vec::new();
+    let mut v = v;
+    let mut print = false;
+    for _ in 0..prec {
+        let digit = v % 10;
+        print |= digit != 0;
+        if print {
+            digits.push(char::from(b'0' + digit as u8));
+        }
+        v /= 10;
+    }
+    if print {
+        digits.push('.');
+    }
+    digits.reverse();
+    (digits.into_iter().collect(), v)
+}
+
+/// Go `callbackRedirectURLFrom` (oauth.go:451): nil-safe accessor for
+/// the optional CallbackRedirectURL field on a RemoteOAuthConfig.
+pub(crate) fn callback_redirect_url_from(c: Option<&RemoteOAuthConfig>) -> String {
+    c.map(|c| c.callback_redirect_url.clone())
+        .unwrap_or_default()
+}
+
+/// Go `callbackPortFrom` (oauth.go:461): nil-safe accessor for the
+/// optional CallbackPort; zero means "let the OS pick a free port".
+/// Deviation: Go hands the raw int to net.Listen, so a negative port
+/// fails the bind; out-of-range values here fall back to 0.
+pub(crate) fn callback_port_from(c: Option<&RemoteOAuthConfig>) -> u16 {
+    match c {
+        Some(c) => u16::try_from(c.callback_port).unwrap_or(0),
+        None => 0,
+    }
+}
+
+/// Go's `userCancelCh` select arm (oauth.go:1655): the Done channel of
+/// the caller context stashed at the Connect boundary. Go's nil channel
+/// is never selected; `None` parks here forever.
+async fn user_cancellation(parent: Option<&Context>) {
+    match parent {
+        Some(parent) => parent.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Go's `callbackCh` select arm: receives the out-of-band deeplink
+/// callback. `None` (the non-driven path) has no channel in Go, so the
+/// case never fires — park here.
+async fn pending_callback(
+    rx: &mut Option<mpsc::Receiver<PendingOAuthCallback>>,
+) -> Option<PendingOAuthCallback> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -2979,11 +3659,16 @@ mod transport_tests {
     use axum::response::Redirect;
     use axum::routing::{any, get, post};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use futures::future::BoxFuture;
     use ruagent_tools::interactive::without_interactive_prompts;
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::sync::Mutex;
 
+    use crate::cancellable_parent::with_cancellable_parent;
+    use crate::oauth_http::{client_with_headers, OAuthHeaderResolver};
+    use crate::oauthflow::server::set_browser_opener_for_testing;
+    use crate::pending_oauth::deliver_pending_oauth_callback;
     use crate::tokenstore::new_in_memory_token_store;
 
     // ---- helpers ----
@@ -3002,9 +3687,9 @@ mod transport_tests {
         oauthflow::http_client_for_allow_private_ips(true)
     }
 
-    /// Driver stub for wave-1b-3: none of these tests reach the interactive
-    /// flow (they short-circuit non-interactively or recover silently); the
-    /// flow-driver tests land in wave-1b-4 with the real drivers.
+    /// Driver stub for the non-flow tests: none of these tests reach the
+    /// interactive flow (they short-circuit non-interactively or recover
+    /// silently). The flow-driver tests below inject this same stub.
     struct NoopDriver;
 
     #[async_trait]
@@ -3012,6 +3697,7 @@ mod transport_tests {
         async fn handle_oauth_flow(
             &self,
             _transport: &OAuthTransport,
+            _ctx: &Context,
             _auth_server: &str,
             _www_auth: &str,
         ) -> Result<()> {
@@ -3037,7 +3723,7 @@ mod transport_tests {
             false,
             String::new(),
             oauth_config,
-            oauth_http_client,
+            oauth_http_client.map(OAuthHttpClient::from),
             None,
             Arc::new(NoopDriver),
         )
@@ -4952,7 +5638,7 @@ mod transport_tests {
             false,
             String::new(),
             None,
-            Some(allow_private()),
+            Some(OAuthHttpClient::from(allow_private())),
             None,
             Arc::new(NoopDriver),
         );
@@ -5039,7 +5725,7 @@ mod transport_tests {
                     scopes: configured.clone(),
                     ..Default::default()
                 }),
-                Some(allow_private()),
+                Some(OAuthHttpClient::from(allow_private())),
                 None,
                 Arc::new(NoopDriver),
             );
@@ -5274,7 +5960,7 @@ mod transport_tests {
                 false,
                 String::new(),
                 oauth_config,
-                Some(allow_private()),
+                Some(OAuthHttpClient::from(allow_private())),
                 None,
                 Arc::new(NoopDriver),
             );
@@ -5320,5 +6006,2302 @@ mod transport_tests {
                 }
             }
         }
+    }
+
+    // ---- Interactive flow driver tests (Go oauth_test.go + prm_test wave-2) ----
+
+    /// Go `elicitCaptured`'s optional `replyFn` (oauth_test.go:1592): a
+    /// test-supplied async responder, so handlers can block on channels,
+    /// echo the elicited state, or record what they saw.
+    type ElicitReplyFn = Box<
+        dyn Fn(ElicitParams) -> BoxFuture<'static, ruagent_core::Result<ElicitationResult>>
+            + Send
+            + Sync,
+    >;
+
+    /// Go `elicitCaptured` (oauth_test.go:1585): records the elicitation
+    /// request that the OAuth transport sent and lets the test reply with
+    /// a chosen payload, mirroring what a real client would do.
+    struct ElicitCaptured {
+        req: Arc<Mutex<Option<ElicitParams>>>,
+        reply: Arc<Mutex<Option<ElicitationResult>>>,
+        reply_fn: Arc<Mutex<Option<ElicitReplyFn>>>,
+    }
+
+    impl ElicitCaptured {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                req: Arc::new(Mutex::new(None)),
+                reply: Arc::new(Mutex::new(None)),
+                reply_fn: Arc::new(Mutex::new(None)),
+            })
+        }
+
+        /// The Go `capture.reply = ...` form (no `replyFn`).
+        fn with_reply(reply: ElicitationResult) -> Arc<Self> {
+            let c = Self::new();
+            *c.reply.lock().unwrap() = Some(reply);
+            c
+        }
+
+        /// Go `capture.handler`: records the request, then defers to
+        /// `replyFn` when set, else answers with the fixed `reply`.
+        fn handler(&self) -> ElicitationHandler {
+            let req = self.req.clone();
+            let reply = self.reply.clone();
+            let reply_fn = self.reply_fn.clone();
+            Arc::new(move |_ctx: Context, params: ElicitParams| {
+                *req.lock().unwrap() = Some(params.clone());
+                let custom = reply_fn.lock().unwrap().as_ref().map(|f| f(params));
+                match custom {
+                    Some(fut) => fut,
+                    None => {
+                        let result =
+                            reply
+                                .lock()
+                                .unwrap()
+                                .clone()
+                                .unwrap_or_else(|| ElicitationResult {
+                                    action: ElicitationAction::Decline,
+                                    content: BTreeMap::new(),
+                                });
+                        Box::pin(async move { Ok(result) })
+                    }
+                }
+            })
+        }
+    }
+
+    /// `tools.ElicitationResult{Action: Accept, Content: ...}`.
+    fn accept(content: serde_json::Value) -> ElicitationResult {
+        ElicitationResult {
+            action: ElicitationAction::Accept,
+            content: serde_json::from_value(content).expect("content must be an object"),
+        }
+    }
+
+    /// `tools.ElicitationResult{Action: Decline}`.
+    fn decline() -> ElicitationResult {
+        ElicitationResult {
+            action: ElicitationAction::Decline,
+            content: BTreeMap::new(),
+        }
+    }
+
+    /// A `docker-agent/...` meta key from the elicitation payload.
+    fn meta_str(params: &ElicitParams, key: &str) -> String {
+        params
+            .meta
+            .as_ref()
+            .and_then(|m| m.get(key))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn query_param(u: &url::Url, key: &str) -> String {
+        u.query_pairs()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Go `newUnmanagedTestTransport` (oauth_test.go:1607): builds an
+    /// oauthTransport configured for the unmanaged flow and wires the
+    /// supplied elicitation handler. Deviation: Go returns the paired
+    /// *remoteMCPClient too and reads its tokenStore; here the flow driver
+    /// is the production [`RuntimeFlowDriver`] (these tests exercise the
+    /// drivers end-to-end) and the store is returned directly.
+    fn new_unmanaged_test_transport(
+        base_url: &str,
+        redirect_uri: &str,
+        capture: &Arc<ElicitCaptured>,
+    ) -> (OAuthTransport, Arc<dyn OAuthTokenStore>) {
+        let store = new_in_memory_token_store();
+        let transport = OAuthTransport::new(
+            test_client(),
+            Some(capture.handler()),
+            None,
+            store.clone(),
+            base_url.to_string(),
+            false,
+            redirect_uri.to_string(),
+            None,
+            Some(allow_private().into()),
+            None,
+            Arc::new(RuntimeFlowDriver),
+        );
+        (transport, store)
+    }
+
+    /// Go `unmanagedOAuthTestServer` (oauth_test.go:1526): stands up a test
+    /// server that emulates both the MCP server (returns 401 +
+    /// WWW-Authenticate) and the authorization server (metadata + DCR +
+    /// token endpoint) at known paths.
+    struct UnmanagedOAuthTestServer {
+        origin: String,
+        token_calls: Arc<AtomicI32>,
+        last_form: Arc<Mutex<Option<BTreeMap<String, String>>>>,
+        last_auth: Arc<Mutex<Option<String>>>,
+        prm_headers: Arc<Mutex<Option<HeaderMap>>>,
+    }
+
+    async fn new_unmanaged_oauth_test_server() -> UnmanagedOAuthTestServer {
+        let token_calls = Arc::new(AtomicI32::new(0));
+        let last_form = Arc::new(Mutex::new(None));
+        let last_auth = Arc::new(Mutex::new(None));
+        let prm_headers = Arc::new(Mutex::new(None));
+        let (tc, lf, la, ph) = (
+            token_calls.clone(),
+            last_form.clone(),
+            last_auth.clone(),
+            prm_headers.clone(),
+        );
+
+        let origin = spawn_router_with_origin(move |origin| {
+            let tc = tc.clone();
+            let lf = lf.clone();
+            let la = la.clone();
+            let ph = ph.clone();
+            let prm_origin = origin.clone();
+            let as_origin = origin.clone();
+            let mcp_origin = origin.clone();
+            axum::Router::new()
+                .route(
+                    "/.well-known/oauth-protected-resource",
+                    get(move |headers: HeaderMap| {
+                        let prm_origin = prm_origin.clone();
+                        let ph = ph.clone();
+                        async move {
+                            *ph.lock().unwrap() = Some(headers);
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "resource": prm_origin,
+                                    "authorization_servers": [prm_origin],
+                                })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/.well-known/oauth-authorization-server",
+                    get(move || {
+                        let as_origin = as_origin.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "issuer": as_origin,
+                                    "authorization_endpoint": format!("{as_origin}/authorize"),
+                                    "token_endpoint": format!("{as_origin}/token"),
+                                    "registration_endpoint": format!("{as_origin}/register"),
+                                })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/.well-known/openid-configuration",
+                    get(|| async { StatusCode::NOT_FOUND }),
+                )
+                .route("/register", post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "client_id": "registered-client-id",
+                            "client_secret": "registered-secret",
+                        })),
+                    )
+                }))
+                .route("/token", post(move |headers: HeaderMap, body: Bytes| {
+                    let tc = tc.clone();
+                    let lf = lf.clone();
+                    let la = la.clone();
+                    async move {
+                        tc.fetch_add(1, Ordering::SeqCst);
+                        *lf.lock().unwrap() = Some(parse_form(&String::from_utf8_lossy(&body)));
+                        *la.lock().unwrap() = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "access_token": "exchanged-at",
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                                "refresh_token": "refresh-tok",
+                            })),
+                        )
+                    }
+                }))
+                // The MCP endpoint at "/" returns 401 until a Bearer header
+                // is present.
+                .fallback(any(move |headers: HeaderMap| {
+                    let mcp_origin = mcp_origin.clone();
+                    async move {
+                        if headers
+                            .get(header::AUTHORIZATION)
+                            .is_some_and(|v| !v.as_bytes().is_empty())
+                        {
+                            return StatusCode::OK.into_response();
+                        }
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            [
+                                (
+                                    header::WWW_AUTHENTICATE,
+                                    format!(
+                                        r#"Bearer resource="{mcp_origin}/.well-known/oauth-protected-resource""#
+                                    ),
+                                ),
+                            ],
+                            "",
+                        )
+                            .into_response()
+                    }
+                }))
+        })
+        .await;
+
+        UnmanagedOAuthTestServer {
+            origin,
+            token_calls,
+            last_form,
+            last_auth,
+            prm_headers,
+        }
+    }
+
+    /// Go `deliverFakeCallback` (oauth_test.go:3829): simulates the browser
+    /// completing the authorization consent screen and being redirected back
+    /// to the local loopback callback server: it extracts redirect_uri and
+    /// state from authURL and issues the callback request itself, standing
+    /// in for the human + IdP round trip.
+    async fn deliver_fake_callback(auth_url: &str, code: &str) {
+        let parsed = url::Url::parse(auth_url).unwrap();
+        let redirect_uri = query_param(&parsed, "redirect_uri");
+        assert!(
+            !redirect_uri.is_empty(),
+            "authorize URL must carry redirect_uri"
+        );
+        let state = query_param(&parsed, "state");
+        assert!(!state.is_empty(), "authorize URL must carry state");
+
+        let mut cb = url::Url::parse(&redirect_uri).unwrap();
+        {
+            let mut q = cb.query_pairs_mut();
+            q.append_pair("code", code);
+            q.append_pair("state", &state);
+        }
+
+        let resp = reqwest::get(cb.as_str()).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "fake OAuth callback must be accepted"
+        );
+    }
+
+    /// Go `TestOAuthTransportCoalescesConcurrentAuthorization`
+    /// (oauth_test.go:1158): concurrent first-contact round-trips must
+    /// coalesce into ONE elicitation; the second request queues behind the
+    /// first flow and rides the stored token.
+    ///
+    /// Deviation: Go's fake `roundTripFunc` base becomes a real axum
+    /// stand-in for the MCP endpoint (the Rust base is a concrete
+    /// reqwest::Client — house deviation), serving the same
+    /// 401-then-200-on-`Bearer token` contract.
+    #[tokio::test]
+    async fn oauth_transport_coalesces_concurrent_authorization() {
+        // The authorization server: PRM at /resource and AS metadata.
+        let auth_srv = spawn_router_with_origin(|origin| {
+            let prm = origin.clone();
+            let as_origin = origin.clone();
+            axum::Router::new()
+                .route(
+                    "/resource",
+                    get(move || {
+                        let prm = prm.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "resource": "http://mcp.example.test/mcp",
+                                    "authorization_servers": [prm],
+                                })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/.well-known/oauth-authorization-server",
+                    get(move || {
+                        let as_origin = as_origin.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "issuer": as_origin,
+                                    "authorization_endpoint": format!("{as_origin}/authorize"),
+                                    "token_endpoint": format!("{as_origin}/token"),
+                                })),
+                            )
+                        }
+                    }),
+                )
+        })
+        .await;
+
+        let elicitation_calls = Arc::new(AtomicI32::new(0));
+        let unauthenticated_requests = Arc::new(AtomicI32::new(0));
+        let authenticated_requests = Arc::new(AtomicI32::new(0));
+
+        // Go's enteredElicitation/finishElicitation close-broadcasts as
+        // take-once oneshot slots (each is signalled by exactly one
+        // handler call / test action).
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered = Arc::new(Mutex::new(Some(entered_tx)));
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
+        let finish = Arc::new(Mutex::new(Some(finish_rx)));
+
+        let elicitation: ElicitationHandler = {
+            let ec = elicitation_calls.clone();
+            let entered = entered.clone();
+            let finish = finish.clone();
+            Arc::new(move |_ctx: Context, _params: ElicitParams| {
+                let ec = ec.clone();
+                let entered = entered.clone();
+                let finish = finish.clone();
+                Box::pin(async move {
+                    if ec.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let tx = entered.lock().unwrap().take();
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                    }
+                    // Go: <-finishElicitation — the test releases the
+                    // handler by sending on the slot.
+                    let rx = finish.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    Ok(accept(json!({
+                        "access_token": "token",
+                        "token_type": "Bearer",
+                    })))
+                })
+            })
+        };
+
+        let ur = unauthenticated_requests.clone();
+        let ar = authenticated_requests.clone();
+        let mcp_app = axum::Router::new().fallback(any(move |headers: HeaderMap| {
+            let ur = ur.clone();
+            let ar = ar.clone();
+            let auth_srv = auth_srv.clone();
+            async move {
+                if headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    == Some("Bearer token")
+                {
+                    ar.fetch_add(1, Ordering::SeqCst);
+                    return (StatusCode::OK, "ok").into_response();
+                }
+                ur.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::UNAUTHORIZED,
+                    [(
+                        header::WWW_AUTHENTICATE,
+                        format!(r#"Bearer resource="{auth_srv}/resource""#),
+                    )],
+                    "unauthorized",
+                )
+                    .into_response()
+            }
+        }));
+        let mcp_origin = spawn_router(mcp_app).await;
+
+        let store = new_in_memory_token_store();
+        let transport = Arc::new(OAuthTransport::new(
+            allow_private(),
+            Some(elicitation),
+            None,
+            store,
+            mcp_origin.clone(),
+            false,
+            String::new(),
+            None,
+            Some(allow_private().into()),
+            None,
+            Arc::new(RuntimeFlowDriver),
+        ));
+
+        let t1 = {
+            let transport = transport.clone();
+            let url = mcp_origin.clone();
+            tokio::spawn(async move {
+                let req = mcp_request(&url);
+                transport
+                    .round_trip(&Context::default(), req)
+                    .await
+                    .map(|r| r.status())
+            })
+        };
+
+        tokio::time::timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("first request did not enter OAuth elicitation")
+            .expect("entered channel closed unexpectedly");
+
+        let t2 = {
+            let transport = transport.clone();
+            let url = mcp_origin.clone();
+            tokio::spawn(async move {
+                let req = mcp_request(&url);
+                transport
+                    .round_trip(&Context::default(), req)
+                    .await
+                    .map(|r| r.status())
+            })
+        };
+
+        // Go require.Eventually: the second request must reach the 401 path
+        // (and queue behind the first flow) before the elicitation is
+        // released.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while unauthenticated_requests.load(Ordering::SeqCst) < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "second request did not reach 401 path"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let _ = finish_tx.send(());
+
+        for t in [t1, t2] {
+            let status = tokio::time::timeout(Duration::from_secs(10), t)
+                .await
+                .expect("round-trip did not complete")
+                .expect("join failed")
+                .expect("RoundTrip returned an error");
+            assert_eq!(status, reqwest::StatusCode::OK);
+        }
+
+        assert_eq!(
+            elicitation_calls.load(Ordering::SeqCst),
+            1,
+            "elicitation calls = 1, want 1"
+        );
+        assert_eq!(
+            authenticated_requests.load(Ordering::SeqCst),
+            2,
+            "authenticated retry requests = 2, want 2"
+        );
+    }
+
+    /// Go `TestUnmanagedOAuthFlow_DriveFlow_ExchangesCodeForToken`
+    /// (oauth_test.go:1634): the docker-agent-driven branch end-to-end —
+    /// the elicitation carries authorize_url + state, the client replies
+    /// {code, state}, and docker-agent exchanges the code at the token
+    /// endpoint with the DCR-issued credentials (client_secret_basic).
+    #[tokio::test]
+    async fn unmanaged_oauth_flow_drive_flow_exchanges_code_for_token() {
+        let srv = new_unmanaged_oauth_test_server().await;
+
+        const REDIRECT_URI: &str = "https://example.test/oauth/cb";
+        let capture = ElicitCaptured::new();
+        *capture.reply_fn.lock().unwrap() = Some(Box::new(|params: ElicitParams| {
+            // Echo the state docker-agent sent us, simulating a real OAuth
+            // callback round-trip.
+            let state = meta_str(&params, "docker-agent/state");
+            Box::pin(async move { Ok(accept(json!({"code": "abc", "state": state}))) })
+        }));
+        let (transport, store) = new_unmanaged_test_transport(&srv.origin, REDIRECT_URI, &capture);
+
+        let req = mcp_request(&srv.origin);
+        let resp = transport
+            .round_trip(&Context::default(), req)
+            .await
+            .expect("round_trip");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        // Verify the elicitation carried the new fields.
+        let elicitation_req = capture
+            .req
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("elicitation recorded");
+        let meta = elicitation_req.meta.expect("elicitation must carry meta");
+        assert_eq!(
+            meta.get("docker-agent/type").and_then(|v| v.as_str()),
+            Some("oauth_flow")
+        );
+        assert_eq!(
+            meta.get("docker-agent/server_url").and_then(|v| v.as_str()),
+            Some(srv.origin.as_str())
+        );
+        let authorize_url = meta
+            .get("docker-agent/authorize_url")
+            .and_then(|v| v.as_str())
+            .expect("drive-flow elicitation must include docker-agent/authorize_url");
+        assert!(
+            !authorize_url.is_empty(),
+            "drive-flow elicitation must include docker-agent/authorize_url"
+        );
+        let authorize = url::Url::parse(authorize_url).unwrap();
+        assert_eq!(
+            query_param(&authorize, "redirect_uri"),
+            REDIRECT_URI,
+            "the authorize URL must carry the configured redirect URI"
+        );
+        let state = meta
+            .get("docker-agent/state")
+            .and_then(|v| v.as_str())
+            .expect("drive-flow elicitation must include docker-agent/state");
+        assert!(
+            !state.is_empty(),
+            "drive-flow elicitation must include docker-agent/state"
+        );
+
+        // Verify docker-agent exchanged the code (not the client).
+        assert_eq!(
+            srv.token_calls.load(Ordering::SeqCst),
+            1,
+            "token endpoint must be hit exactly once"
+        );
+        let form = srv
+            .last_form
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("token form recorded");
+        assert_eq!(
+            form.get("grant_type").map(String::as_str),
+            Some("authorization_code")
+        );
+        assert_eq!(form.get("code").map(String::as_str), Some("abc"));
+        assert_eq!(
+            form.get("redirect_uri").map(String::as_str),
+            Some(REDIRECT_URI),
+            "redirect_uri sent at /token must match the one used at /authorize per RFC 6749 §4.1.3"
+        );
+        assert!(
+            form.get("client_id").is_none_or(String::is_empty),
+            "client credentials must go in the Basic auth header, not the form"
+        );
+        assert!(
+            form.get("client_secret").is_none_or(String::is_empty),
+            "client credentials must go in the Basic auth header, not the form"
+        );
+        assert_eq!(
+            srv.last_auth.lock().unwrap().clone(),
+            Some(format!(
+                "Basic {}",
+                STANDARD.encode("registered-client-id:registered-secret")
+            )),
+            "client_secret_basic: credentials ride in the Authorization header"
+        );
+        assert!(
+            form.get("code_verifier").is_some_and(|v| !v.is_empty()),
+            "PKCE verifier must be sent at exchange"
+        );
+
+        // Verify the token landed in the store with the credentials stamped
+        // on (for silent refresh later).
+        let tok = store.get_token(&srv.origin).expect("stored token");
+        assert_eq!(tok.access_token, "exchanged-at");
+        assert_eq!(tok.refresh_token, "refresh-tok");
+        assert_eq!(tok.client_id, "registered-client-id");
+        assert_eq!(tok.client_secret, "registered-secret");
+        assert_eq!(tok.token_endpoint_auth_method, "client_secret_basic");
+        assert_eq!(tok.auth_server, srv.origin);
+    }
+
+    /// Go `TestInitialize_CustomHeadersReachOAuthDiscovery`
+    /// (oauth_test.go:1706): configured custom headers must reach the
+    /// protected-resource-metadata discovery request (Grafana Cloud scopes
+    /// the OAuth flow to the right instance via X-Grafana-URL; issue #3148).
+    ///
+    /// Deviation: Go drives the real Initialize → createHTTPClient path;
+    /// the Rust production wiring for custom headers on the OAuth channel
+    /// (creator.rs) is still staged, so this drives round_trip against a
+    /// transport whose oauth_http_client is the host-scoped header client
+    /// the production wiring will use.
+    #[tokio::test]
+    async fn initialize_custom_headers_reach_oauth_discovery() {
+        let srv = new_unmanaged_oauth_test_server().await;
+
+        let headers: BTreeMap<String, String> = [(
+            "X-Grafana-URL".to_string(),
+            "https://instance.grafana.net/".to_string(),
+        )]
+        .into();
+        let resolver: OAuthHeaderResolver = Arc::new({
+            let headers = headers.clone();
+            move || {
+                let headers = headers.clone();
+                Box::pin(async move { headers })
+            }
+        });
+        let oauth_http = client_with_headers(&srv.origin, &headers, true, resolver);
+
+        // Decline the OAuth elicitation: the unmanaged flow reaches the
+        // protected-resource-metadata discovery request (which carries the
+        // header) before the elicitation, so declining lets the round-trip
+        // fail promptly while still exercising the discovery request.
+        let capture = ElicitCaptured::with_reply(decline());
+        let store = new_in_memory_token_store();
+        let transport = OAuthTransport::new(
+            test_client(),
+            Some(capture.handler()),
+            None,
+            store,
+            srv.origin.clone(),
+            false,
+            String::new(),
+            None,
+            Some(oauth_http),
+            None,
+            Arc::new(RuntimeFlowDriver),
+        );
+
+        let req = mcp_request(&srv.origin);
+        let err = transport
+            .round_trip(&Context::default(), req)
+            .await
+            .expect_err("the round-trip should fail after the OAuth elicitation is declined");
+        assert!(
+            chain_has::<OAuthDeclinedError>(&err),
+            "declined elicitation must surface as OAuthDeclinedError; got: {err:#}"
+        );
+
+        let prm_headers = srv
+            .prm_headers
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("protected-resource-metadata endpoint was never hit during the OAuth flow");
+        assert_eq!(
+            prm_headers
+                .get("X-Grafana-URL")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://instance.grafana.net/"),
+            "the configured header must reach the protected-resource-metadata discovery request (issue #3148)"
+        );
+    }
+
+    /// Go `TestUnmanagedOAuthFlow_ElicitationDeclineReturnsSentinel`
+    /// (oauth_test.go:1742): when the user dismisses the host's
+    /// Authentication Request dialog (action=decline), the OAuth
+    /// round-trip surfaces a recognisable OAuthDeclinedError carrying the
+    /// server URL, NOT a generic error.
+    #[tokio::test]
+    async fn unmanaged_oauth_flow_elicitation_decline_returns_sentinel() {
+        let srv = new_unmanaged_oauth_test_server().await;
+
+        const REDIRECT_URI: &str = "https://example.test/oauth/cb";
+        let capture = ElicitCaptured::with_reply(decline());
+        let (transport, _store) = new_unmanaged_test_transport(&srv.origin, REDIRECT_URI, &capture);
+
+        let req = mcp_request(&srv.origin);
+        let rt_err = transport
+            .round_trip(&Context::default(), req)
+            .await
+            .expect_err("a declined flow must fail the round-trip");
+        assert!(
+            chain_has::<OAuthDeclinedError>(&rt_err),
+            "declined elicitation must surface as IsOAuthDeclined so the catalog can short-circuit the retry loop; got: {rt_err:#}"
+        );
+        let declined =
+            chain_find::<OAuthDeclinedError>(&rt_err).expect("OAuthDeclinedError in chain");
+        assert_eq!(
+            declined.url, srv.origin,
+            "the sentinel must carry the server URL so callers can correlate it back to a catalog entry"
+        );
+        assert_eq!(
+            srv.token_calls.load(Ordering::SeqCst),
+            0,
+            "token endpoint must NOT be hit when the user declined the authorization"
+        );
+    }
+
+    /// Go `TestUnmanagedOAuthFlow_ElicitationDeclineLatchesAgainstConcurrentRoundTrips`
+    /// (oauth_test.go:1789): concurrent round-trips must all surface the
+    /// decline, with exactly ONE elicitation dialog — the queued requests
+    /// observe the latched decline and short-circuit.
+    #[tokio::test]
+    async fn unmanaged_oauth_flow_elicitation_decline_latches_against_concurrent_round_trips() {
+        let srv = new_unmanaged_oauth_test_server().await;
+
+        const REDIRECT_URI: &str = "https://example.test/oauth/cb";
+        const CONCURRENT_ROUND_TRIPS: i32 = 4;
+
+        let elicitation_count = Arc::new(AtomicI32::new(0));
+        let capture = ElicitCaptured::new();
+        {
+            let ec = elicitation_count.clone();
+            *capture.reply_fn.lock().unwrap() = Some(Box::new(move |_params: ElicitParams| {
+                ec.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move { Ok(decline()) })
+            }));
+        }
+        let (transport, _store) = new_unmanaged_test_transport(&srv.origin, REDIRECT_URI, &capture);
+        let transport = Arc::new(transport);
+
+        let mut handles = Vec::new();
+        for _ in 0..CONCURRENT_ROUND_TRIPS {
+            let transport = transport.clone();
+            let url = srv.origin.clone();
+            handles.push(tokio::spawn(async move {
+                let req = mcp_request(&url);
+                transport
+                    .round_trip(&Context::default(), req)
+                    .await
+                    .map(|r| r.status())
+            }));
+        }
+
+        for handle in handles {
+            let out = tokio::time::timeout(Duration::from_secs(10), handle)
+                .await
+                .expect("timeout waiting for concurrent OAuth round-trips to complete");
+            let rt_err = out
+                .expect("join failed")
+                .expect_err("every concurrent roundtrip must fail after the user declined");
+            assert!(
+                chain_has::<OAuthDeclinedError>(&rt_err),
+                "every concurrent roundtrip must surface IsOAuthDeclined after the user declined; got: {rt_err:#}"
+            );
+        }
+
+        assert_eq!(
+            elicitation_count.load(Ordering::SeqCst),
+            1,
+            "exactly one elicitation must be sent: subsequent queued roundtrips must observe the latched decline state and short-circuit before opening a new dialog"
+        );
+        assert_eq!(
+            srv.token_calls.load(Ordering::SeqCst),
+            0,
+            "token endpoint must NOT be hit when the user declined"
+        );
+    }
+
+    /// Go `TestUnmanagedOAuthFlow_DriveFlow_RejectsStateMismatch`
+    /// (oauth_test.go:1851): the CSRF check — a reply whose `state` doesn't
+    /// match the generated one aborts WITHOUT calling the token endpoint.
+    #[tokio::test]
+    async fn unmanaged_oauth_flow_drive_flow_rejects_state_mismatch() {
+        let srv = new_unmanaged_oauth_test_server().await;
+
+        let capture = ElicitCaptured::with_reply(accept(json!({
+            "code": "abc",
+            "state": "i-made-this-up",
+        })));
+        let (transport, _store) =
+            new_unmanaged_test_transport(&srv.origin, "https://example.test/oauth/cb", &capture);
+
+        let req = mcp_request(&srv.origin);
+        let rt_err = transport
+            .round_trip(&Context::default(), req)
+            .await
+            .expect_err("state mismatch must fail the round-trip");
+        assert!(
+            rt_err.to_string().contains("state mismatch"),
+            "expected a state-mismatch error, got: {rt_err:#}"
+        );
+        assert_eq!(
+            srv.token_calls.load(Ordering::SeqCst),
+            0,
+            "token endpoint must not be hit on state mismatch"
+        );
+    }
+
+    /// Go `TestUnmanagedOAuthFlow_DriveFlow_AcceptsLegacyAccessTokenReply`
+    /// (oauth_test.go:1886): a client that does the exchange itself anyway
+    /// (returning {access_token, …}) on the driven path — the legacy reply
+    /// shape is still honored; no /token request from docker-agent.
+    #[tokio::test]
+    async fn unmanaged_oauth_flow_drive_flow_accepts_legacy_access_token_reply() {
+        let srv = new_unmanaged_oauth_test_server().await;
+
+        let capture = ElicitCaptured::with_reply(accept(json!({
+            "access_token": "client-provided-at",
+            "token_type": "Bearer",
+            "refresh_token": "client-provided-refresh",
+        })));
+        let (transport, store) =
+            new_unmanaged_test_transport(&srv.origin, "https://example.test/oauth/cb", &capture);
+
+        let req = mcp_request(&srv.origin);
+        let resp = transport
+            .round_trip(&Context::default(), req)
+            .await
+            .expect("round_trip");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            srv.token_calls.load(Ordering::SeqCst),
+            0,
+            "docker-agent must not exchange when the client supplied a ready token"
+        );
+
+        let tok = store.get_token(&srv.origin).expect("stored token");
+        assert_eq!(tok.access_token, "client-provided-at");
+        assert_eq!(tok.refresh_token, "client-provided-refresh");
+    }
+
+    /// Go `TestUnmanagedOAuthFlow_LegacyMode_NoAuthorizeURLInElicitation`
+    /// (oauth_test.go:1925): with no redirect URI configured, the
+    /// elicitation does NOT include authorize_url/state; the client returns
+    /// an access token and docker-agent stores it directly.
+    #[tokio::test]
+    async fn unmanaged_oauth_flow_legacy_mode_no_authorize_url_in_elicitation() {
+        let srv = new_unmanaged_oauth_test_server().await;
+
+        let capture = ElicitCaptured::with_reply(accept(json!({
+            "access_token": "legacy-at",
+            "token_type": "Bearer",
+        })));
+        // Empty redirect URI → legacy client-driven mode.
+        let (transport, _store) = new_unmanaged_test_transport(&srv.origin, "", &capture);
+
+        let req = mcp_request(&srv.origin);
+        let resp = transport
+            .round_trip(&Context::default(), req)
+            .await
+            .expect("round_trip");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let elicitation_req = capture
+            .req
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("elicitation recorded");
+        let meta = elicitation_req.meta.expect("elicitation must carry meta");
+        assert!(
+            meta.get("docker-agent/authorize_url").is_none(),
+            "legacy unmanaged flow must not include docker-agent/authorize_url"
+        );
+        assert!(
+            meta.get("docker-agent/state").is_none(),
+            "legacy unmanaged flow must not include docker-agent/state"
+        );
+        // resource_metadata is still surfaced so the client can do its own
+        // DCR if desired.
+        assert!(meta.get("resource_metadata").is_some());
+    }
+
+    /// Go `TestUnmanagedOAuthFlow_LegacyMode_RejectsCodeStateReply`
+    /// (oauth_test.go:1965): a client sending {code, state} despite no
+    /// authorize URL having been emitted is rejected — there is no PKCE
+    /// verifier or credentials to exchange with.
+    #[tokio::test]
+    async fn unmanaged_oauth_flow_legacy_mode_rejects_code_state_reply() {
+        let srv = new_unmanaged_oauth_test_server().await;
+
+        let capture = ElicitCaptured::with_reply(accept(json!({
+            "code": "abc",
+            "state": "xyz",
+        })));
+        let (transport, _store) = new_unmanaged_test_transport(&srv.origin, "", &capture);
+
+        let req = mcp_request(&srv.origin);
+        let rt_err = transport
+            .round_trip(&Context::default(), req)
+            .await
+            .expect_err("legacy mode must reject a {code, state} reply");
+        assert!(
+            rt_err
+                .to_string()
+                .contains("no redirect URI was configured"),
+            "expected the no-redirect-URI error, got: {rt_err:#}"
+        );
+    }
+
+    /// Go `TestUnmanagedOAuthFlow_DriveFlow_AcceptsDirectCallback`
+    /// (oauth_test.go:2000): the out-of-band path — the elicitation never
+    /// replies (the client is a thin courier); the pending-OAuth registry
+    /// delivers {code, state} directly into the waiting flow, which then
+    /// exchanges the code at the token endpoint.
+    #[tokio::test]
+    async fn unmanaged_oauth_flow_drive_flow_accepts_direct_callback() {
+        let srv = new_unmanaged_oauth_test_server().await;
+
+        const REDIRECT_URI: &str = "https://example.test/oauth/cb";
+        // Block the elicitation handler indefinitely (until the test drops
+        // the sender below). This simulates an embedder that never sends a
+        // ResumeElicitation -- the deeplink relay goes straight to
+        // /api/mcp-oauth/callback instead.
+        let (can_return_tx, can_return_rx) = tokio::sync::oneshot::channel::<()>();
+        let can_return = Arc::new(Mutex::new(Some(can_return_rx)));
+        let (state_tx, mut state_rx) = mpsc::channel::<String>(1);
+        let capture = ElicitCaptured::new();
+        {
+            let state_tx = state_tx.clone();
+            let can_return = can_return.clone();
+            *capture.reply_fn.lock().unwrap() = Some(Box::new(move |params: ElicitParams| {
+                let state_tx = state_tx.clone();
+                let can_return = can_return.clone();
+                Box::pin(async move {
+                    let state = meta_str(&params, "docker-agent/state");
+                    let _ = state_tx.send(state).await;
+                    // Go: <-elicitationCanReturn — dropping the sender at
+                    // test teardown releases the handler, mirroring Go's
+                    // `defer close(elicitationCanReturn)`.
+                    let rx = can_return.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    // This return value should be unreachable because the
+                    // direct callback wins first and cancels the
+                    // elicitation context. The real-world client's
+                    // elicitation request returns ctx.Err() in that case;
+                    // we mirror that with a decline so a bug that would
+                    // otherwise consume this reply path is obvious in
+                    // tests.
+                    Ok(decline())
+                })
+            }));
+        }
+        let _can_return_tx = can_return_tx;
+        let (transport, store) = new_unmanaged_test_transport(&srv.origin, REDIRECT_URI, &capture);
+
+        // Run the OAuth flow on a separate task; the main test task will
+        // deliver the callback once the elicitation has been observed.
+        let transport = Arc::new(transport);
+        let rt_ch = {
+            let transport = transport.clone();
+            let url = srv.origin.clone();
+            tokio::spawn(async move {
+                let req = mcp_request(&url);
+                transport
+                    .round_trip(&Context::default(), req)
+                    .await
+                    .map(|r| r.status())
+            })
+        };
+
+        // Wait for the elicitation to be sent (so we know the registry has
+        // a waiter), then deliver the callback out of band.
+        let state = tokio::time::timeout(Duration::from_secs(5), state_rx.recv())
+            .await
+            .expect("timeout waiting for elicitation to be sent")
+            .expect("state channel closed unexpectedly");
+        assert!(!state.is_empty());
+        deliver_pending_oauth_callback(
+            &state,
+            PendingOAuthCallback {
+                code: "abc".to_string(),
+                error: String::new(),
+                err_desc: String::new(),
+            },
+        )
+        .expect("delivering the callback to the waiting flow");
+
+        let status = tokio::time::timeout(Duration::from_secs(5), rt_ch)
+            .await
+            .expect("timeout waiting for OAuth flow to complete after direct callback")
+            .expect("join failed")
+            .expect("round_trip returned an error");
+        assert_eq!(status, reqwest::StatusCode::OK);
+
+        // Verify the same token-endpoint contract as the regular drive-flow.
+        assert_eq!(
+            srv.token_calls.load(Ordering::SeqCst),
+            1,
+            "token endpoint must be hit exactly once"
+        );
+        let form = srv
+            .last_form
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("token form recorded");
+        assert_eq!(form.get("code").map(String::as_str), Some("abc"));
+        assert_eq!(
+            form.get("redirect_uri").map(String::as_str),
+            Some(REDIRECT_URI)
+        );
+        assert!(
+            form.get("code_verifier").is_some_and(|v| !v.is_empty()),
+            "PKCE verifier must be sent at exchange"
+        );
+
+        let tok = store.get_token(&srv.origin).expect("stored token");
+        assert_eq!(tok.access_token, "exchanged-at");
+    }
+
+    /// Go `TestUnmanagedOAuthFlow_DriveFlow_DirectCallbackError`
+    /// (oauth_test.go:2086): an OAuth error (user denied consent) relayed
+    /// via the direct-callback path aborts the flow cleanly without hitting
+    /// the token endpoint.
+    #[tokio::test]
+    async fn unmanaged_oauth_flow_drive_flow_direct_callback_error() {
+        let srv = new_unmanaged_oauth_test_server().await;
+
+        const REDIRECT_URI: &str = "https://example.test/oauth/cb";
+        let (can_return_tx, can_return_rx) = tokio::sync::oneshot::channel::<()>();
+        let can_return = Arc::new(Mutex::new(Some(can_return_rx)));
+        let (state_tx, mut state_rx) = mpsc::channel::<String>(1);
+        let capture = ElicitCaptured::new();
+        {
+            let state_tx = state_tx.clone();
+            let can_return = can_return.clone();
+            *capture.reply_fn.lock().unwrap() = Some(Box::new(move |params: ElicitParams| {
+                let state_tx = state_tx.clone();
+                let can_return = can_return.clone();
+                Box::pin(async move {
+                    let state = meta_str(&params, "docker-agent/state");
+                    let _ = state_tx.send(state).await;
+                    let rx = can_return.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    Ok(decline())
+                })
+            }));
+        }
+        let _can_return_tx = can_return_tx;
+        let (transport, _store) = new_unmanaged_test_transport(&srv.origin, REDIRECT_URI, &capture);
+
+        let transport = Arc::new(transport);
+        let rt_ch = {
+            let transport = transport.clone();
+            let url = srv.origin.clone();
+            tokio::spawn(async move {
+                let req = mcp_request(&url);
+                transport
+                    .round_trip(&Context::default(), req)
+                    .await
+                    .map(|r| r.status())
+            })
+        };
+
+        let state = tokio::time::timeout(Duration::from_secs(5), state_rx.recv())
+            .await
+            .expect("timeout waiting for elicitation to be sent")
+            .expect("state channel closed unexpectedly");
+        deliver_pending_oauth_callback(
+            &state,
+            PendingOAuthCallback {
+                code: String::new(),
+                error: "access_denied".to_string(),
+                err_desc: "user declined".to_string(),
+            },
+        )
+        .expect("delivering the callback to the waiting flow");
+
+        let rt_err = tokio::time::timeout(Duration::from_secs(5), rt_ch)
+            .await
+            .expect("timeout waiting for OAuth flow to abort after direct callback error")
+            .expect("join failed")
+            .expect_err("a callback-carried error must fail the round-trip");
+        let msg = rt_err.to_string();
+        assert!(
+            msg.contains("access_denied"),
+            "expected access_denied, got: {msg}"
+        );
+        assert!(
+            msg.contains("user declined"),
+            "expected user declined, got: {msg}"
+        );
+        assert_eq!(
+            srv.token_calls.load(Ordering::SeqCst),
+            0,
+            "token endpoint must NOT be hit when the callback carries an error"
+        );
+    }
+
+    /// Go `TestUnmanagedOAuthFlow_DriveFlow_AbortsOnParentCtxCancellation`
+    /// (oauth_test.go:2156): user-initiated cancellation of the in-progress
+    /// agent run propagates through the OAuth select even though the local
+    /// ctx has been detached from its parent by clientConnector.Connect's
+    /// context.WithoutCancel — the flow returns the parent's cancellation
+    /// error so the agent loop can complete cleanly.
+    #[tokio::test]
+    async fn unmanaged_oauth_flow_drive_flow_aborts_on_parent_ctx_cancellation() {
+        let srv = new_unmanaged_oauth_test_server().await;
+
+        const REDIRECT_URI: &str = "https://example.test/oauth/cb";
+        let (can_return_tx, can_return_rx) = tokio::sync::oneshot::channel::<()>();
+        let can_return = Arc::new(Mutex::new(Some(can_return_rx)));
+        let capture = ElicitCaptured::new();
+        {
+            let can_return = can_return.clone();
+            *capture.reply_fn.lock().unwrap() = Some(Box::new(move |_params: ElicitParams| {
+                let can_return = can_return.clone();
+                Box::pin(async move {
+                    // Go: <-elicitationCanReturn — released when the test
+                    // drops the sender at teardown.
+                    let rx = can_return.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    Ok(decline())
+                })
+            }));
+        }
+        let _can_return_tx = can_return_tx;
+        let (transport, _store) = new_unmanaged_test_transport(&srv.origin, REDIRECT_URI, &capture);
+
+        // Mirror what clientConnector.Connect sets up: a cancellable parent
+        // ctx, then a detached ctx that carries the parent as a value.
+        let parent = Context::background();
+        let request_ctx = with_cancellable_parent(&parent.without_cancel(), &parent);
+
+        let transport = Arc::new(transport);
+        let rt_ch = {
+            let transport = transport.clone();
+            let url = srv.origin.clone();
+            tokio::spawn(async move {
+                let req = mcp_request(&url);
+                transport
+                    .round_trip(&request_ctx, req)
+                    .await
+                    .map(|r| r.status())
+            })
+        };
+
+        // Wait for the OAuth flow to enter its blocking select (i.e. the
+        // elicitation is out), then cancel the parent.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while capture.req.lock().unwrap().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for elicitation to be sent"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        parent.cancel.cancel();
+
+        let rt_err = tokio::time::timeout(Duration::from_secs(5), rt_ch)
+            .await
+            .expect("OAuth flow did not abort after parent ctx cancellation")
+            .expect("join failed")
+            .expect_err("the flow must fail after parent cancellation");
+        // Go: require.ErrorIs(rtErr, context.Canceled).
+        assert!(
+            rt_err.chain().any(|l| l.is::<lifecycle::Error>()),
+            "OAuth flow must return the parent's ctx error so the agent loop sees a cancellable error; got: {rt_err:#}"
+        );
+        assert_eq!(
+            srv.token_calls.load(Ordering::SeqCst),
+            0,
+            "token endpoint must NOT be hit when the parent ctx is cancelled before any callback"
+        );
+    }
+
+    /// Go `TestUnmanagedOAuthFlow_DriveFlow_TimesOutWhenNoReplyArrives`
+    /// (oauth_test.go:2227): the per-flow deadline releases the streaming
+    /// lock even when the MCP client disconnects silently and never
+    /// produces an elicitation reply.
+    #[tokio::test]
+    async fn unmanaged_oauth_flow_drive_flow_times_out_when_no_reply_arrives() {
+        let srv = new_unmanaged_oauth_test_server().await;
+
+        const REDIRECT_URI: &str = "https://example.test/oauth/cb";
+        let capture = ElicitCaptured::new();
+        // Block until the test's ctx is cancelled (after the roundtrip has
+        // returned). This emulates a silent client disconnect:
+        // requestElicitation honors its ctx and returns when elicCtx hits
+        // its deadline.
+        *capture.reply_fn.lock().unwrap() = Some(Box::new(|_params: ElicitParams| {
+            Box::pin(async {
+                std::future::pending::<()>().await;
+                Ok(decline())
+            })
+        }));
+        let (mut transport, _store) =
+            new_unmanaged_test_transport(&srv.origin, REDIRECT_URI, &capture);
+        // Short per-transport wait so the timeout fires quickly; no global
+        // mutation, so this test stays parallel-safe.
+        transport.wait_timeout = Some(Duration::from_millis(200));
+
+        let req = mcp_request(&srv.origin);
+        let rt_err = transport
+            .round_trip(&Context::default(), req)
+            .await
+            .expect_err("the flow must time out");
+        let msg = rt_err.to_string();
+        assert!(
+            msg.contains("timed out") || msg.contains("context deadline exceeded"),
+            "expected timeout error, got: {msg}"
+        );
+        assert_eq!(
+            srv.token_calls.load(Ordering::SeqCst),
+            0,
+            "token endpoint must NOT be hit on timeout"
+        );
+    }
+
+    /// Go `TestRoundTrip_FirstContact401Unchanged` (oauth_test.go:2567):
+    /// regression guard — when no token is stored (first-contact), the
+    /// transport must take the existing interactive OAuth flow unchanged;
+    /// it must NOT treat the first-contact 401 as an invalid_token
+    /// rejection.
+    #[tokio::test]
+    async fn round_trip_first_contact_401_unchanged() {
+        let srv = new_unmanaged_oauth_test_server().await;
+
+        let elicitation_calls = Arc::new(AtomicI32::new(0));
+        let capture = ElicitCaptured::new();
+        {
+            let ec = elicitation_calls.clone();
+            *capture.reply_fn.lock().unwrap() = Some(Box::new(move |_params: ElicitParams| {
+                ec.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(accept(json!({
+                        "access_token": "first-at",
+                        "token_type": "Bearer",
+                    })))
+                })
+            }));
+        }
+        let (transport, _store) = new_unmanaged_test_transport(&srv.origin, "", &capture);
+        // No pre-stored token → first-contact path.
+
+        let req = mcp_request(&srv.origin);
+        let resp = transport
+            .round_trip(&Context::default(), req)
+            .await
+            .expect("round_trip");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            elicitation_calls.load(Ordering::SeqCst),
+            1,
+            "first-contact must go through the interactive OAuth flow"
+        );
+        // Token endpoint was NOT hit for first-contact (client supplied the
+        // token directly).
+        assert_eq!(srv.token_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Go `TestRoundTrip_ConcurrentInvalidToken_NoRefresh_StickyDecline`
+    /// (oauth_test.go:2715): a stored token WITHOUT a refresh token, a
+    /// server that always answers invalid_token, and a user who declines —
+    /// all N concurrent round-trips must surface OAuthDeclinedError with
+    /// exactly one elicitation dialog and zero token-endpoint calls.
+    #[tokio::test]
+    async fn round_trip_concurrent_invalid_token_no_refresh_sticky_decline() {
+        let token_calls = Arc::new(AtomicI32::new(0));
+        let tc = token_calls.clone();
+        let origin = spawn_router_with_origin(move |origin| {
+            let tc = tc.clone();
+            let prm_origin = origin.clone();
+            let as_origin = origin.clone();
+            axum::Router::new()
+                .route(
+                    "/.well-known/oauth-protected-resource",
+                    get(move || {
+                        let prm_origin = prm_origin.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "resource": prm_origin,
+                                    "authorization_servers": [prm_origin],
+                                })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/.well-known/oauth-authorization-server",
+                    get(move || {
+                        let as_origin = as_origin.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "issuer": as_origin,
+                                    "authorization_endpoint": format!("{as_origin}/authorize"),
+                                    "token_endpoint": format!("{as_origin}/token"),
+                                })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/token",
+                    post(move || {
+                        let tc = tc.clone();
+                        async move {
+                            tc.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::BAD_REQUEST
+                        }
+                    }),
+                )
+                .fallback(any(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        [
+                            (
+                                header::WWW_AUTHENTICATE,
+                                r#"Bearer realm="test", error="invalid_token""#,
+                            ),
+                            (header::CONTENT_TYPE, "application/json"),
+                        ],
+                        r#"{"error":"invalid_token"}"#,
+                    )
+                }))
+        })
+        .await;
+
+        // Token without a refresh_token: no silent refresh, must fall back
+        // to interactive OAuth.
+        let store = new_in_memory_token_store();
+        store
+            .store_token(
+                &origin,
+                &OAuthToken {
+                    access_token: "old-at".to_string(),
+                    token_type: "Bearer".to_string(),
+                    // No RefreshToken.
+                    expires_at: Some(oauthflow::now_epoch_secs() + 3600.0),
+                    auth_server: origin.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let elicitation_count = Arc::new(AtomicI32::new(0));
+        let capture = ElicitCaptured::new();
+        {
+            let ec = elicitation_count.clone();
+            *capture.reply_fn.lock().unwrap() = Some(Box::new(move |_params: ElicitParams| {
+                ec.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move { Ok(decline()) })
+            }));
+        }
+
+        let transport = Arc::new(OAuthTransport::new(
+            test_client(),
+            Some(capture.handler()),
+            None,
+            store,
+            origin.clone(),
+            false,
+            String::new(),
+            None,
+            Some(allow_private().into()),
+            None,
+            Arc::new(RuntimeFlowDriver),
+        ));
+
+        const N: i32 = 5;
+        let mut handles = Vec::new();
+        for _ in 0..N {
+            let transport = transport.clone();
+            let url = origin.clone();
+            handles.push(tokio::spawn(async move {
+                let req = mcp_request(&url);
+                transport
+                    .round_trip(&Context::default(), req)
+                    .await
+                    .map(|r| r.status())
+            }));
+        }
+
+        for handle in handles {
+            let out = tokio::time::timeout(Duration::from_secs(10), handle)
+                .await
+                .expect("timeout waiting for concurrent round-trips to complete");
+            let rt_err = out
+                .expect("join failed")
+                .expect_err("concurrent request must fail after the decline");
+            assert!(
+                chain_has::<OAuthDeclinedError>(&rt_err),
+                "all concurrent requests must surface OAuthDeclinedError after the user declined; got: {rt_err:#}"
+            );
+        }
+
+        assert_eq!(
+            elicitation_count.load(Ordering::SeqCst),
+            1,
+            "sticky-decline must ensure exactly one elicitation dialog is shown"
+        );
+        assert_eq!(
+            token_calls.load(Ordering::SeqCst),
+            0,
+            "token endpoint must NOT be hit: no refresh token exists"
+        );
+    }
+
+    /// Go `TestUnmanagedOAuthFlow_DriveFlow_NoDCR_UsesPromptedCredentials`
+    /// (oauth_test.go:3137): with no registration endpoint advertised, the
+    /// driven unmanaged flow falls back to prompting for client credentials,
+    /// then completes the OAuth dance with them (form-encoded exchange).
+    #[tokio::test]
+    async fn unmanaged_oauth_flow_drive_flow_no_dcr_uses_prompted_credentials() {
+        let token_form = Arc::new(Mutex::new(None::<BTreeMap<String, String>>));
+        let tf = token_form.clone();
+        let origin = spawn_router_with_origin(move |origin| {
+            let tf = tf.clone();
+            let prm_origin = origin.clone();
+            let as_origin = origin.clone();
+            let mcp_origin = origin.clone();
+            axum::Router::new()
+                .route(
+                    "/.well-known/oauth-protected-resource",
+                    get(move || {
+                        let prm_origin = prm_origin.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "resource": prm_origin,
+                                    "authorization_servers": [prm_origin],
+                                })),
+                            )
+                        }
+                    }),
+                )
+                // Metadata WITHOUT a registration endpoint: DCR is
+                // unsupported.
+                .route(
+                    "/.well-known/oauth-authorization-server",
+                    get(move || {
+                        let as_origin = as_origin.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "issuer": as_origin,
+                                    "authorization_endpoint": format!("{as_origin}/authorize"),
+                                    "token_endpoint": format!("{as_origin}/token"),
+                                })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/.well-known/openid-configuration",
+                    get(|| async { StatusCode::NOT_FOUND }),
+                )
+                .route("/token", post(move |body: Bytes| {
+                    let tf = tf.clone();
+                    async move {
+                        *tf.lock().unwrap() = Some(parse_form(&String::from_utf8_lossy(&body)));
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "access_token": "exchanged-at",
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                            })),
+                        )
+                    }
+                }))
+                .fallback(any(move |headers: HeaderMap| {
+                    let mcp_origin = mcp_origin.clone();
+                    async move {
+                        if headers
+                            .get(header::AUTHORIZATION)
+                            .is_some_and(|v| !v.as_bytes().is_empty())
+                        {
+                            return StatusCode::OK.into_response();
+                        }
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            [
+                                (
+                                    header::WWW_AUTHENTICATE,
+                                    format!(
+                                        r#"Bearer resource="{mcp_origin}/.well-known/oauth-protected-resource""#
+                                    ),
+                                ),
+                            ],
+                            "",
+                        )
+                            .into_response()
+                    }
+                }))
+        })
+        .await;
+
+        const REDIRECT_URI: &str = "https://example.test/oauth/cb";
+        let capture = ElicitCaptured::new();
+        let creds_prompted = Arc::new(AtomicI32::new(0));
+        {
+            let creds_prompted = creds_prompted.clone();
+            *capture.reply_fn.lock().unwrap() = Some(Box::new(move |params: ElicitParams| {
+                let creds_prompted = creds_prompted.clone();
+                Box::pin(async move {
+                    // First elicitation asks for client credentials, second
+                    // runs the OAuth flow itself.
+                    if meta_str(&params, "docker-agent/type") == "oauth_client_credentials" {
+                        creds_prompted.fetch_add(1, Ordering::SeqCst);
+                        return Ok(accept(json!({
+                            "client_id": "user-client-id",
+                            "client_secret": "user-secret",
+                        })));
+                    }
+                    let state = meta_str(&params, "docker-agent/state");
+                    let authorize_url = meta_str(&params, "docker-agent/authorize_url");
+                    assert!(
+                        authorize_url.contains("client_id=user-client-id"),
+                        "the authorize URL must be built with the prompted client_id"
+                    );
+                    Ok(accept(json!({"code": "abc", "state": state})))
+                })
+            }));
+        }
+        let (transport, store) = new_unmanaged_test_transport(&origin, REDIRECT_URI, &capture);
+
+        let req = mcp_request(&origin);
+        let resp = transport
+            .round_trip(&Context::default(), req)
+            .await
+            .expect("round_trip");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        assert_eq!(
+            creds_prompted.load(Ordering::SeqCst),
+            1,
+            "the client-credentials form must be shown exactly once"
+        );
+        let form = token_form
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the token endpoint must have been hit");
+        assert_eq!(
+            form.get("client_id").map(String::as_str),
+            Some("user-client-id"),
+            "the token exchange must use the prompted client_id"
+        );
+        assert_eq!(
+            form.get("client_secret").map(String::as_str),
+            Some("user-secret"),
+            "the token exchange must use the prompted client_secret"
+        );
+
+        let tok = store.get_token(&origin).expect("stored token");
+        assert_eq!(
+            tok.client_id, "user-client-id",
+            "credentials must be stamped on the token for later refresh"
+        );
+        assert_eq!(tok.client_secret, "user-secret");
+    }
+
+    /// Go `TestManagedOAuthFlow_NoDCR_PromptsForCredentialsThenHonorsConsentDecline`
+    /// (oauth_test.go:3234): the managed flow with no registration endpoint
+    /// must reach the client-credentials prompt fallback, then stop with
+    /// the user's decline of the subsequent authorization consent. The
+    /// decline lands before RequestAuthorizationCode, so no browser is ever
+    /// launched.
+    #[tokio::test]
+    async fn managed_oauth_flow_no_dcr_prompts_for_credentials_then_honors_consent_decline() {
+        let token_calls = Arc::new(AtomicI32::new(0));
+        let tc = token_calls.clone();
+        let origin = spawn_router_with_origin(move |origin| {
+            let tc = tc.clone();
+            let prm_origin = origin.clone();
+            let as_origin = origin.clone();
+            axum::Router::new()
+                .route(
+                    "/.well-known/oauth-protected-resource",
+                    get(move || {
+                        let prm_origin = prm_origin.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "resource": prm_origin,
+                                    "authorization_servers": [prm_origin],
+                                })),
+                            )
+                        }
+                    }),
+                )
+                // Metadata WITHOUT a registration endpoint: DCR is
+                // unsupported, so the flow must fall back to prompting for
+                // client credentials.
+                .route(
+                    "/.well-known/oauth-authorization-server",
+                    get(move || {
+                        let as_origin = as_origin.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "issuer": as_origin,
+                                    "authorization_endpoint": format!("{as_origin}/authorize"),
+                                    "token_endpoint": format!("{as_origin}/token"),
+                                })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/.well-known/openid-configuration",
+                    get(|| async { StatusCode::NOT_FOUND }),
+                )
+                .route(
+                    "/token",
+                    post(move || {
+                        let tc = tc.clone();
+                        async move {
+                            tc.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::BAD_REQUEST
+                        }
+                    }),
+                )
+        })
+        .await;
+
+        // The flow is single-task, so plain vec appends are safe here.
+        let elicit_types: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let et = elicit_types.clone();
+        let capture = ElicitCaptured::new();
+        {
+            let et = et.clone();
+            *capture.reply_fn.lock().unwrap() = Some(Box::new(move |params: ElicitParams| {
+                let et = et.clone();
+                Box::pin(async move {
+                    let etype = meta_str(&params, "docker-agent/type");
+                    et.lock().unwrap().push(etype.clone());
+                    if etype == "oauth_client_credentials" {
+                        return Ok(accept(json!({
+                            "client_id": "user-client-id",
+                            "client_secret": "user-secret",
+                        })));
+                    }
+                    // The authorization consent that would otherwise open
+                    // the browser.
+                    Ok(decline())
+                })
+            }));
+        }
+
+        let store = new_in_memory_token_store();
+        let transport = OAuthTransport::new(
+            test_client(),
+            Some(capture.handler()),
+            None,
+            store.clone(),
+            origin.clone(),
+            true,
+            String::new(),
+            None,
+            Some(allow_private().into()),
+            None,
+            Arc::new(RuntimeFlowDriver),
+        );
+
+        let err = transport
+            .handle_managed_oauth_flow(&Context::default(), &origin, "")
+            .await
+            .expect_err("the consent decline must stop the flow");
+        assert_eq!(err.to_string(), "user declined OAuth authorization");
+
+        assert_eq!(
+            *elicit_types.lock().unwrap(),
+            vec![
+                "oauth_client_credentials".to_string(),
+                "oauth_flow".to_string()
+            ],
+            "the credentials fallback must run first, then the authorization consent"
+        );
+        assert_eq!(
+            token_calls.load(Ordering::SeqCst),
+            0,
+            "token endpoint must NOT be hit after the consent decline"
+        );
+        assert!(
+            store.get_token(&origin).is_err(),
+            "no token must be stored after a declined consent"
+        );
+    }
+
+    /// Go `TestUnmanagedOAuthFlow_DriveFlow_DCRSuccess_ScopesPropagate`
+    /// (oauth_test.go:3634): the PRM scopes_supported fallback (401 challenge
+    /// carries no scope) reaches every downstream consumer: the DCR request,
+    /// the /authorize URL sent to the client, and the stored token's
+    /// RequestedScopes.
+    #[tokio::test]
+    async fn unmanaged_oauth_flow_drive_flow_dcr_success_scopes_propagate() {
+        let register_scope: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let rs = register_scope.clone();
+        let authorize_url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let au = authorize_url.clone();
+        let origin = spawn_router_with_origin(move |origin| {
+            let rs = rs.clone();
+            let prm_origin = origin.clone();
+            let as_origin = origin.clone();
+            let mcp_origin = origin.clone();
+            axum::Router::new()
+                .route(
+                    "/.well-known/oauth-protected-resource",
+                    get(move || {
+                        let prm_origin = prm_origin.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "resource": prm_origin,
+                                    "authorization_servers": [prm_origin],
+                                    "scopes_supported": ["repo", "profile"],
+                                })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/.well-known/oauth-authorization-server",
+                    get(move || {
+                        let as_origin = as_origin.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "issuer": as_origin,
+                                    "authorization_endpoint": format!("{as_origin}/authorize"),
+                                    "token_endpoint": format!("{as_origin}/token"),
+                                    "registration_endpoint": format!("{as_origin}/register"),
+                                })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/.well-known/openid-configuration",
+                    get(|| async { StatusCode::NOT_FOUND }),
+                )
+                .route("/register", post(move |body: Bytes| {
+                    let rs = rs.clone();
+                    async move {
+                        let parsed: serde_json::Value =
+                            serde_json::from_slice(&body).unwrap_or_default();
+                        if let Some(scope) = parsed.get("scope").and_then(|v| v.as_str()) {
+                            *rs.lock().unwrap() = Some(scope.to_string());
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "client_id": "registered-client-id",
+                                "client_secret": "registered-secret",
+                            })),
+                        )
+                    }
+                }))
+                .route("/token", post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "access_token": "exchanged-at",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                        })),
+                    )
+                }))
+                // The 401 challenge carries no scope parameter: the flow
+                // must fall through to PRM scopes_supported rather than skip
+                // scope selection.
+                .fallback(any(move |headers: HeaderMap| {
+                    let mcp_origin = mcp_origin.clone();
+                    async move {
+                        if headers
+                            .get(header::AUTHORIZATION)
+                            .is_some_and(|v| !v.as_bytes().is_empty())
+                        {
+                            return StatusCode::OK.into_response();
+                        }
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            [
+                                (
+                                    header::WWW_AUTHENTICATE,
+                                    format!(
+                                        r#"Bearer resource="{mcp_origin}/.well-known/oauth-protected-resource""#
+                                    ),
+                                ),
+                            ],
+                            "",
+                        )
+                            .into_response()
+                    }
+                }))
+        })
+        .await;
+
+        const REDIRECT_URI: &str = "https://example.test/oauth/cb";
+        let capture = ElicitCaptured::new();
+        {
+            let au = au.clone();
+            *capture.reply_fn.lock().unwrap() = Some(Box::new(move |params: ElicitParams| {
+                let au = au.clone();
+                Box::pin(async move {
+                    *au.lock().unwrap() = Some(meta_str(&params, "docker-agent/authorize_url"));
+                    let state = meta_str(&params, "docker-agent/state");
+                    Ok(accept(json!({"code": "abc", "state": state})))
+                })
+            }));
+        }
+        let (transport, store) = new_unmanaged_test_transport(&origin, REDIRECT_URI, &capture);
+
+        let req = mcp_request(&origin);
+        let resp = transport
+            .round_trip(&Context::default(), req)
+            .await
+            .expect("round_trip");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let register_scope = register_scope.lock().unwrap().clone();
+        assert!(
+            register_scope.is_some(),
+            "DCR request must carry a scope field"
+        );
+        assert_eq!(
+            register_scope.as_deref(),
+            Some("repo profile"),
+            "DCR must request the PRM scopes_supported fallback"
+        );
+
+        let authorize_url = authorize_url
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("authorize URL captured");
+        let auth = url::Url::parse(&authorize_url).unwrap();
+        assert_eq!(
+            query_param(&auth, "scope"),
+            "repo profile",
+            "the /authorize request must carry the exact same scopes sent to DCR"
+        );
+
+        let tok = store.get_token(&origin).expect("stored token");
+        assert_eq!(
+            tok.requested_scopes,
+            vec!["repo".to_string(), "profile".to_string()],
+            "the stored token's RequestedScopes must match the scopes sent to DCR and /authorize"
+        );
+    }
+
+    /// Go `TestHandleManagedOAuthFlow_DCRSuccess_ConfiguredScopesWinOverChallengeAndPRM`
+    /// (oauth_test.go:3728): the browser-driven managed flow wires the
+    /// challenge scope and PRM scopes_supported through correctly too, and
+    /// configured scopes win the priority order. The consent dialog is
+    /// declined so the flow stops right after DCR.
+    #[tokio::test]
+    async fn handle_managed_oauth_flow_dcr_success_configured_scopes_win_over_challenge_and_prm() {
+        let register_scope: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let rs = register_scope.clone();
+        let origin = spawn_router_with_origin(move |origin| {
+            let rs = rs.clone();
+            let prm_origin = origin.clone();
+            let as_origin = origin.clone();
+            axum::Router::new()
+                .route(
+                    "/.well-known/oauth-protected-resource",
+                    get(move || {
+                        let prm_origin = prm_origin.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "resource": prm_origin,
+                                    "authorization_servers": [prm_origin],
+                                    "scopes_supported": ["prm-scope"],
+                                })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/.well-known/oauth-authorization-server",
+                    get(move || {
+                        let as_origin = as_origin.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "issuer": as_origin,
+                                    "authorization_endpoint": format!("{as_origin}/authorize"),
+                                    "token_endpoint": format!("{as_origin}/token"),
+                                    "registration_endpoint": format!("{as_origin}/register"),
+                                })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/.well-known/openid-configuration",
+                    get(|| async { StatusCode::NOT_FOUND }),
+                )
+                .route(
+                    "/register",
+                    post(move |body: Bytes| {
+                        let rs = rs.clone();
+                        async move {
+                            let parsed: serde_json::Value =
+                                serde_json::from_slice(&body).unwrap_or_default();
+                            if let Some(scope) = parsed.get("scope").and_then(|v| v.as_str()) {
+                                *rs.lock().unwrap() = Some(scope.to_string());
+                            }
+                            (
+                                StatusCode::OK,
+                                Json(json!({"client_id": "registered-client-id"})),
+                            )
+                        }
+                    }),
+                )
+        })
+        .await;
+
+        let capture = ElicitCaptured::with_reply(decline());
+        let store = new_in_memory_token_store();
+        let transport = OAuthTransport::new(
+            test_client(),
+            Some(capture.handler()),
+            None,
+            store,
+            origin.clone(),
+            true,
+            String::new(),
+            Some(RemoteOAuthConfig {
+                scopes: vec!["configured-scope".to_string()],
+                ..Default::default()
+            }),
+            Some(allow_private().into()),
+            None,
+            Arc::new(RuntimeFlowDriver),
+        );
+
+        // The challenge advertises a different scope than configured; it
+        // must lose to the configured scope per the deterministic selection
+        // order.
+        let err = transport
+            .handle_managed_oauth_flow(
+                &Context::default(),
+                &origin,
+                r#"Bearer scope="challenge-scope""#,
+            )
+            .await
+            .expect_err("the consent decline must stop the flow");
+        assert_eq!(err.to_string(), "user declined OAuth authorization");
+
+        let register_scope = register_scope.lock().unwrap().clone();
+        assert!(
+            register_scope.is_some(),
+            "DCR request must carry a scope field"
+        );
+        assert_eq!(
+            register_scope.as_deref(),
+            Some("configured-scope"),
+            "configured scopes must win over both the challenge scope and PRM scopes_supported"
+        );
+    }
+
+    /// Go `TestHandleManagedOAuthFlow_DCRSuccess_EndToEndScopeEquality`
+    /// (oauth_test.go:3860): the managed flow all the way to completion —
+    /// consent accept, the (faked) browser hand-off, the loopback callback,
+    /// code exchange, and token storage — with the exact same selected scope
+    /// set reaching the DCR request body, the /authorize URL's scope
+    /// parameter, and the stored token's RequestedScopes.
+    #[tokio::test]
+    async fn handle_managed_oauth_flow_dcr_success_end_to_end_scope_equality() {
+        // The browser opener is process-wide (Go's fakeBrowserOpener is
+        // explicitly incompatible with t.Parallel); hold crate::test_lock
+        // so these swaps never interleave with another test's.
+        let _lock = crate::test_lock::lock().await;
+
+        // Go `fakeBrowserOpener` (oauth_test.go:3791): captures the
+        // authorization URL instead of launching a real browser; restored
+        // on drop.
+        let (url_tx, mut url_rx) = mpsc::channel::<String>(1);
+        let restore_opener =
+            set_browser_opener_for_testing(Arc::new(move |_ctx: &Context, url: &str| {
+                let url_tx = url_tx.clone();
+                let url = url.to_string();
+                Box::pin(async move {
+                    let _ = url_tx.send(url).await;
+                    Ok(())
+                })
+            }));
+        struct RestoreOnDrop(Option<Box<dyn FnOnce()>>);
+        impl Drop for RestoreOnDrop {
+            fn drop(&mut self) {
+                if let Some(f) = self.0.take() {
+                    f();
+                }
+            }
+        }
+        let _restore = RestoreOnDrop(Some(Box::new(restore_opener)));
+
+        let register_scope: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let rs = register_scope.clone();
+        let origin = spawn_router_with_origin(move |origin| {
+            let rs = rs.clone();
+            let prm_origin = origin.clone();
+            let as_origin = origin.clone();
+            axum::Router::new()
+                .route(
+                    "/.well-known/oauth-protected-resource",
+                    get(move || {
+                        let prm_origin = prm_origin.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "resource": prm_origin,
+                                    "authorization_servers": [prm_origin],
+                                    "scopes_supported": ["prm-scope"],
+                                })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/.well-known/oauth-authorization-server",
+                    get(move || {
+                        let as_origin = as_origin.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "issuer": as_origin,
+                                    "authorization_endpoint": format!("{as_origin}/authorize"),
+                                    "token_endpoint": format!("{as_origin}/token"),
+                                    "registration_endpoint": format!("{as_origin}/register"),
+                                })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/.well-known/openid-configuration",
+                    get(|| async { StatusCode::NOT_FOUND }),
+                )
+                .route(
+                    "/register",
+                    post(move |body: Bytes| {
+                        let rs = rs.clone();
+                        async move {
+                            let parsed: serde_json::Value =
+                                serde_json::from_slice(&body).unwrap_or_default();
+                            if let Some(scope) = parsed.get("scope").and_then(|v| v.as_str()) {
+                                *rs.lock().unwrap() = Some(scope.to_string());
+                            }
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "client_id": "registered-client-id",
+                                    "client_secret": "registered-secret",
+                                })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/token",
+                    post(|| async {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "access_token": "exchanged-at",
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                            })),
+                        )
+                    }),
+                )
+        })
+        .await;
+
+        let capture = ElicitCaptured::with_reply(accept(json!({})));
+        let store = new_in_memory_token_store();
+        let transport = Arc::new(OAuthTransport::new(
+            test_client(),
+            Some(capture.handler()),
+            None,
+            store.clone(),
+            origin.clone(),
+            true,
+            String::new(),
+            Some(RemoteOAuthConfig {
+                scopes: vec!["configured-scope".to_string()],
+                ..Default::default()
+            }),
+            Some(allow_private().into()),
+            None,
+            Arc::new(RuntimeFlowDriver),
+        ));
+
+        let err_ch = {
+            let transport = transport.clone();
+            let url = origin.clone();
+            tokio::spawn(async move {
+                // The challenge advertises a different scope than
+                // configured, and PRM scopes_supported advertises a third:
+                // configured scopes must still win the priority order all
+                // the way through to a stored token.
+                transport
+                    .handle_managed_oauth_flow(
+                        &Context::default(),
+                        &url,
+                        r#"Bearer scope="challenge-scope""#,
+                    )
+                    .await
+            })
+        };
+
+        // Go `requireCapturedAuthorizeURL` (oauth_test.go:3807).
+        let auth_url = tokio::time::timeout(Duration::from_secs(15), url_rx.recv())
+            .await
+            .expect("timed out waiting for the fake browser opener to receive the authorize URL")
+            .expect("authorize URL channel closed");
+
+        deliver_fake_callback(&auth_url, "test-authorization-code").await;
+
+        err_ch
+            .await
+            .expect("join failed")
+            .expect("handle_managed_oauth_flow");
+
+        let register_scope = register_scope.lock().unwrap().clone();
+        assert!(
+            register_scope.is_some(),
+            "DCR registration request must carry the selected scope"
+        );
+        assert_eq!(
+            register_scope.as_deref(),
+            Some("configured-scope"),
+            "DCR registration request must carry the selected scope"
+        );
+
+        let parsed_auth_url = url::Url::parse(&auth_url).unwrap();
+        assert_eq!(
+            query_param(&parsed_auth_url, "scope"),
+            "configured-scope",
+            "the /authorize URL must carry the exact same scope sent to DCR"
+        );
+
+        let tok = store.get_token(&origin).expect("stored token");
+        assert_eq!(
+            tok.requested_scopes,
+            vec!["configured-scope".to_string()],
+            "the stored token's RequestedScopes must match the scope sent to DCR and /authorize"
+        );
+    }
+
+    /// Go `TestHandleManagedOAuthFlow_ProtectedResourceMetadataHardErrorStopsFlow`
+    /// (protected_resource_metadata_test.go:347): a hard PRM error (non-404/
+    /// non-200, or a decode failure) stops the managed OAuth flow
+    /// immediately: no authorization-server discovery, DCR, browser,
+    /// elicitation, or token request follows.
+    #[tokio::test]
+    async fn handle_managed_oauth_flow_protected_resource_metadata_hard_error_stops_flow() {
+        let auth_server_calls = Arc::new(AtomicI32::new(0));
+        let asc = auth_server_calls.clone();
+        let origin = spawn_router_with_origin(move |_| {
+            let asc = asc.clone();
+            axum::Router::new()
+                .route(
+                    "/.well-known/oauth-protected-resource",
+                    get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+                )
+                .route(
+                    "/.well-known/oauth-authorization-server",
+                    get(move || {
+                        let asc = asc.clone();
+                        async move {
+                            asc.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::NOT_FOUND
+                        }
+                    }),
+                )
+        })
+        .await;
+
+        let capture = ElicitCaptured::new();
+        let store = new_in_memory_token_store();
+        let transport = OAuthTransport::new(
+            test_client(),
+            Some(capture.handler()),
+            None,
+            store,
+            origin.clone(),
+            true,
+            String::new(),
+            None,
+            Some(allow_private().into()),
+            None,
+            Arc::new(RuntimeFlowDriver),
+        );
+
+        let err = transport
+            .handle_managed_oauth_flow(&Context::default(), &origin, "")
+            .await
+            .expect_err("a hard PRM error must stop the flow");
+        assert!(
+            err.to_string()
+                .contains("failed to fetch protected resource metadata"),
+            "{err:#}"
+        );
+        assert_eq!(
+            auth_server_calls.load(Ordering::SeqCst),
+            0,
+            "a hard PRM error must stop before authorization-server discovery"
+        );
+        assert!(
+            capture.req.lock().unwrap().is_none(),
+            "no elicitation must be sent after a hard PRM error"
+        );
+    }
+
+    /// Go `TestHandleUnmanagedOAuthFlow_ProtectedResourceMetadataHardErrorStopsFlow`
+    /// (protected_resource_metadata_test.go:379): the unmanaged counterpart
+    /// of the hard-PRM-error guard above.
+    #[tokio::test]
+    async fn handle_unmanaged_oauth_flow_protected_resource_metadata_hard_error_stops_flow() {
+        let auth_server_calls = Arc::new(AtomicI32::new(0));
+        let asc = auth_server_calls.clone();
+        let origin = spawn_router_with_origin(move |_| {
+            let asc = asc.clone();
+            axum::Router::new()
+                .route(
+                    "/.well-known/oauth-protected-resource",
+                    get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+                )
+                .route(
+                    "/.well-known/oauth-authorization-server",
+                    get(move || {
+                        let asc = asc.clone();
+                        async move {
+                            asc.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::NOT_FOUND
+                        }
+                    }),
+                )
+        })
+        .await;
+
+        let capture = ElicitCaptured::new();
+        let (transport, _store) = new_unmanaged_test_transport(&origin, "", &capture);
+
+        let err = transport
+            .handle_unmanaged_oauth_flow(&Context::default(), &origin, "")
+            .await
+            .expect_err("a hard PRM error must stop the flow");
+        assert!(
+            err.to_string()
+                .contains("failed to fetch protected resource metadata"),
+            "{err:#}"
+        );
+        assert_eq!(
+            auth_server_calls.load(Ordering::SeqCst),
+            0,
+            "a hard PRM error must stop before authorization-server discovery"
+        );
+        assert!(
+            capture.req.lock().unwrap().is_none(),
+            "no elicitation must be sent after a hard PRM error"
+        );
     }
 }

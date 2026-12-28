@@ -35,10 +35,8 @@ pub struct PendingOAuthCallback {
 #[derive(Debug, thiserror::Error)]
 pub enum PendingOAuthError {
     #[error("pending oauth: empty state")]
-    #[allow(dead_code)] // driver lands with the wave-1b-4 flow drivers
     EmptyState,
     #[error("pending oauth: state already registered")]
-    #[allow(dead_code)] // driver lands with the wave-1b-4 flow drivers
     StateRegistered,
     #[error("pending oauth: no waiter for state")]
     NoWaiter,
@@ -68,7 +66,6 @@ impl PendingOAuthRegistry {
 
     /// Go `register` (pending_oauth.go:36): registers the callback channel
     /// for `state`; exactly one registration per state may succeed.
-    #[allow(dead_code)] // driver lands with the wave-1b-4 flow drivers
     pub(crate) fn register(
         &self,
         state: &str,
@@ -87,7 +84,6 @@ impl PendingOAuthRegistry {
 
     /// Go `unregister` (pending_oauth.go:46): removes the entry; missing
     /// entries are a no-op (Go map delete).
-    #[allow(dead_code)] // driver lands with the wave-1b-4 flow drivers
     pub(crate) fn unregister(&self, state: &str) {
         self.mu.lock().unwrap().remove(state);
     }
@@ -124,8 +120,10 @@ impl Default for PendingOAuthRegistry {
     }
 }
 
-/// Go `defaultPendingOAuth` (pending_oauth.go:77).
-fn default_registry() -> &'static PendingOAuthRegistry {
+/// Go `defaultPendingOAuth` (pending_oauth.go:77): the process-wide
+/// registry the flows register with and the deeplink HTTP route delivers
+/// into.
+pub(crate) fn default_pending_oauth() -> &'static PendingOAuthRegistry {
     static REGISTRY: OnceLock<PendingOAuthRegistry> = OnceLock::new();
     REGISTRY.get_or_init(PendingOAuthRegistry::new)
 }
@@ -143,7 +141,7 @@ pub fn deliver_pending_oauth_callback(
     state: &str,
     cb: PendingOAuthCallback,
 ) -> Result<(), PendingOAuthError> {
-    default_registry().deliver(state, cb)
+    default_pending_oauth().deliver(state, cb)
 }
 
 #[cfg(test)]

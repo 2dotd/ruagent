@@ -9,6 +9,7 @@ pub mod gateway;
 pub mod keyringstore;
 pub mod oauth;
 pub(crate) mod oauth_http;
+pub mod oauth_login;
 pub mod oauthflow;
 pub mod pending_oauth;
 pub mod prompts;

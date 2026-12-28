@@ -25,10 +25,9 @@
 //!   crypto/rand failure; `thread_rng().fill_bytes` is infallible, so the
 //!   panic branch has no Rust counterpart.
 
-// Staged port: the flows core is only wired into production code by
-// wave-1b-4 (the flow drivers); until then most items are reachable only
-// from tests or the transport, which trips dead_code (house pattern:
-// oauth.rs).
+// Staged port: the flows core is wired into production by the wave-1b-4
+// flow drivers and the standalone login (oauth_login.rs); a few items stay
+// test-only, which trips dead_code (house pattern: oauth.rs).
 #![allow(dead_code)]
 
 pub(crate) mod server;
@@ -148,6 +147,8 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use rand::RngCore as _;
 use sha2::{Digest as _, Sha256};
+
+use crate::oauth_http::OauthHttp;
 
 /// Go `maxErrorBodyBytes` (oauthflow.go:37): caps how much of a non-200
 /// response body is read for error messages. The body comes from a server
@@ -554,7 +555,7 @@ pub(crate) async fn exchange_code_for_token_with_resource(
 /// default client.
 #[allow(clippy::too_many_arguments)] // mirrors Go's 9-positional-param signature
 pub(crate) async fn exchange_code_for_token_with_client(
-    client: &reqwest::Client,
+    client: &impl OauthHttp,
     token_endpoint: &str,
     code: &str,
     code_verifier: &str,
@@ -577,6 +578,7 @@ pub(crate) async fn exchange_code_for_token_with_client(
         arrange_client_auth(&mut data, client_id, client_secret, auth_method)?;
 
     let mut req = client
+        .raw()
         .post(token_endpoint)
         .header(
             reqwest::header::CONTENT_TYPE,
@@ -636,7 +638,7 @@ pub(crate) async fn refresh_access_token(
 
 /// Go `RefreshAccessTokenWithClient` (oauthflow.go:446).
 pub(crate) async fn refresh_access_token_with_client(
-    client: &reqwest::Client,
+    client: &impl OauthHttp,
     token_endpoint: &str,
     refresh_token: &str,
     client_id: &str,
@@ -652,6 +654,7 @@ pub(crate) async fn refresh_access_token_with_client(
         arrange_client_auth(&mut data, client_id, client_secret, auth_method)?;
 
     let mut req = client
+        .raw()
         .post(token_endpoint)
         .header(
             reqwest::header::CONTENT_TYPE,
@@ -720,7 +723,7 @@ pub(crate) async fn register_client(
 /// token_endpoint_auth_method is client_secret_basic (RFC 7591), not
 /// confirmation of the method we asked for.
 pub(crate) async fn register_client_with_client(
-    client: &reqwest::Client,
+    client: &impl OauthHttp,
     auth_metadata: &AuthorizationServerMetadata,
     redirect_uri: &str,
     scopes: &[String],
@@ -755,6 +758,7 @@ pub(crate) async fn register_client_with_client(
         .map_err(|e| anyhow!("failed to marshal registration request: {e}"))?;
 
     let req = client
+        .raw()
         .post(&auth_metadata.registration_endpoint)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body_bytes)
