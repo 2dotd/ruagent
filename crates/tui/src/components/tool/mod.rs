@@ -24,6 +24,7 @@ pub mod defaulttool;
 // Increment 2 builtin components (the `defaults` bundle that registers
 // them lands once every component is ported).
 pub mod codemode;
+pub mod defaults;
 pub mod directorytree;
 pub mod editfile;
 pub mod handoff;
@@ -35,6 +36,7 @@ pub mod searchfilescontent;
 pub mod shell;
 pub mod todotool;
 pub mod transfertask;
+pub mod userprompt;
 pub mod writefile;
 
 #[cfg(test)]
