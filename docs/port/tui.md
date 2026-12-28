@@ -78,6 +78,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/components/message` | `tui::components::message` (`mod.rs` = `message.go`, `styled_lines.rs` = `styled_lines.go`, `tests.rs` = `*_test.go`; also `tui::markdowntransform`, `tui::image` markdown helpers) |
 | `pkg/tui/components/tool/userprompt` | `tui::components::tool::userprompt` (`userprompt.rs` = `userprompt.go`) |
 | `pkg/tui/components/tool/defaults` | `tui::components::tool::defaults` (`defaults.rs` = `defaults.go` + `defaults_test.go`; `editfile` excluded until `editfile::new` lands) |
+| `pkg/tui/components/reasoningblock` | `tui::components::reasoningblock` (`mod.rs` = `reasoningblock.go`, `tests.rs` = `reasoningblock_test.go`; also `layout::Model` optional-view/stop hooks, `image::from_tool_result`, `TickMsg: Default`) |
 
 ## Patterns and mapping
 

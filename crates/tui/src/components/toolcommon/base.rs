@@ -165,6 +165,18 @@ impl Model for Base {
         let renderer = Arc::clone(&self.render);
         self.render_with_cache(&renderer, false)
     }
+
+    fn collapsed_view(&mut self) -> String {
+        Base::collapsed_view(self)
+    }
+
+    fn expanded_view(&mut self) -> String {
+        Base::expanded_view(self)
+    }
+
+    fn stop_animation(&mut self) {
+        Base::stop_animation(self)
+    }
 }
 
 impl Base {

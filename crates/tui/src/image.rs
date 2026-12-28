@@ -450,3 +450,20 @@ pub fn load_markdown_reference(reference: &MarkdownReference) -> Option<Inline> 
     let decoded = ruagent_core::chat::decode_base64_bounded(payload, MAX_MARKDOWN_IMAGE_BYTES).ok()?;
     from_bytes(&name, mime, &decoded)
 }
+
+/// `FromToolResult`: converts decoded images attached to a `ToolCallResult`.
+pub fn from_tool_result(result: Option<&ruagent_core::tools::ToolCallResult>) -> Vec<Inline> {
+    let Some(res) = result else {
+        return Vec::new();
+    };
+    res.images
+        .iter()
+        .enumerate()
+        .filter_map(|(i, img)| {
+            let bytes =
+                ruagent_core::chat::decode_base64_bounded(&img.data, MAX_MARKDOWN_IMAGE_BYTES)
+                    .ok()?;
+            from_bytes(&format!("image-{}", i + 1), &img.mime_type, &bytes)
+        })
+        .collect()
+}

@@ -14,7 +14,7 @@ use crate::tea::{msg, tick as tea_tick, Cmd, Msg};
 
 /// `TickMsg`: broadcast to all animated components on each animation
 /// frame. Components handle it to update their animation state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TickMsg {
     /// `TickMsg.Frame`: retained for compatibility with components that
     /// have not yet adopted elapsed-time animation. Program runtimes use

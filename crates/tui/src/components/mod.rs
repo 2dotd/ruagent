@@ -8,6 +8,7 @@ pub mod markdown;
 pub mod mermaid;
 pub mod message;
 pub mod notification;
+pub mod reasoningblock;
 pub mod scrollbar;
 pub mod scrollview;
 pub mod sidebar;

@@ -31,6 +31,62 @@ pub trait Model: Sizeable + Send {
     fn init(&mut self) -> Cmd;
     fn update(&mut self, msg: Msg) -> Cmd;
     fn view(&mut self) -> String;
+
+    fn collapsed_view(&mut self) -> String {
+        self.view()
+    }
+
+    fn expanded_view(&mut self) -> String {
+        self.view()
+    }
+
+    fn stop_animation(&mut self) {}
+
+    fn is_toggle_at(&self, _line: usize, _col: usize) -> bool {
+        false
+    }
+
+    fn toggle_at(&mut self, _line: usize, _col: usize) {}
+
+    fn take_animation_cmd(&mut self) -> Cmd {
+        Cmd::none()
+    }
+
+    fn preview_lines(&mut self) -> Option<(Vec<String>, bool)> {
+        None
+    }
+
+    fn reasoning_active(&self) -> bool {
+        false
+    }
+
+    fn adopt_work_owner(&mut self, _owner: u64) {}
+
+    fn release_work_owner(&mut self, _owner: u64) {}
+
+    fn set_hovered(&mut self, _hovered: bool) {}
+
+    fn set_selected(&mut self, _selected: bool) {}
+
+    fn set_hovered_at(&mut self, _line: isize, _hovered: bool) -> bool {
+        false
+    }
+
+    fn set_hovered_position_at(&mut self, line: isize, _col: isize, hovered: bool) -> bool {
+        self.set_hovered_at(line, hovered)
+    }
+
+    fn wheel_at(&mut self, _line: usize, _col: usize, _delta: isize) -> bool {
+        false
+    }
+
+    fn mouse_at(&mut self, _line: usize, _col: usize, _msg: Msg) -> (bool, Cmd) {
+        (false, Cmd::none())
+    }
+
+    fn is_body_dragging(&self) -> bool {
+        false
+    }
 }
 
 /// Components with a simplified view for collapsed reasoning blocks.

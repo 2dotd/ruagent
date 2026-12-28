@@ -54,6 +54,18 @@ impl Model for InlineImagesModel {
         let content = self.model.view();
         self.render(content)
     }
+
+    fn collapsed_view(&mut self) -> String {
+        InlineImagesModel::collapsed_view(self)
+    }
+
+    fn expanded_view(&mut self) -> String {
+        InlineImagesModel::expanded_view(self)
+    }
+
+    fn stop_animation(&mut self) {
+        self.model.stop_animation();
+    }
 }
 
 impl Sizeable for InlineImagesModel {

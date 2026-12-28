@@ -838,6 +838,14 @@ impl LayoutModel for MessageView {
     fn view(&mut self) -> String {
         self.render(self.width)
     }
+
+    fn set_hovered(&mut self, hovered: bool) {
+        MessageView::set_hovered(self, hovered);
+    }
+
+    fn set_selected(&mut self, selected: bool) {
+        MessageView::set_selected(self, selected);
+    }
 }
 
 fn next_unresolved_image_opener(
