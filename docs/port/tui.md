@@ -57,6 +57,9 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/components/spinner` | `tui::components::spinner` (`mod.rs` = `spinner.go`, `tests.rs` = `spinner_test.go` + `theme_refresh_test.go`) |
 | `pkg/tui/components/toolcommon` | `tui::components::toolcommon` (`mod.rs`, `base.rs` = `base.go`, `common.rs` = `common.go`, `effort_gauge.rs` = `effort_gauge.go`, `hyperlink.rs` = `hyperlink.go`, `pluralize.rs`, `runewidth.rs`, `thinking.rs`, `tokencount.rs`, `truncate.rs` = `truncate.go`) |
 | `pkg/tui/components/toolconfirm` | `tui::components::toolconfirm` (`mod.rs` = `toolconfirm.go`, `tests.rs` = `toolconfirm_test.go`) |
+| `pkg/tui/dialog/common` | `tui::dialog::common` (`base.rs` = `base.go`, `dialog.rs` = `dialog.go`, `multi_choice.rs` = `multi_choice.go`; tests in `multi_choice_test.rs`, `theme_refresh_test.rs`, `transitions_test.rs`) |
+| `pkg/tui/dialog/internal/testutil` | `tui::dialog::internal::testutil` (`commands.go`, test-only) |
+| `pkg/tui/dialog/toolconfirmation` | `tui::dialog::toolconfirmation` (`tool_confirmation.rs` = `tool_confirmation.go`, `tool_rejection_reason.rs` = `tool_rejection_reason.go`, `scroll_view.rs` = scrollable tool-call slice of `components/messages/messages.go`; tests in `tool_confirmation_test.rs`, `transitions_test.rs`, `scrollbar_test.rs`) |
 | `pkg/tui/service` | `tui::service` (`sessionstate.rs` = `SessionState`/`SessionStateReader`/`PauseState`/`SessionTitleEvent`, `staticsessionstate.rs`, `embeddedsessionstate.rs`; `supervisor`/`tabstate`/`tuistate` land with later waves) |
 | `pkg/tui/streamcontent` | `tui::streamcontent` (`Identity`/`Tracker`/`Streams`) |
 | `pkg/tui/image` (partial) | `tui::image` (`Inline` + `RenderMarkers`/`cellSize`/`rowsFor`/FNV marker registry/`SetRenderingEnabled`; PNG loading and the terminal writer land with the image wave) |
@@ -413,6 +416,41 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     (`tests/helpers.rs`); Go's
     `BenchmarkCollapsedThousandChildrenHeaderFoldAndExpandedCachedHover`
     is skipped (no Rust benchmark counterpart).
+
+51. **Toolconfirm and `dialog/common` adaptation**: `Decision::resume` returns
+    `ruagent_runtime::runtime::ResumeRequest` values instead of Go's runtime
+    event types; permission helpers delegate to `ruagent-tools`; dialogs are
+    boxed `Box<dyn Dialog>` trait objects and the trait adds `as_any_mut` for
+    test downcasts (Go type assertions); `OpenDialogMsg.originating_event`
+    stores `Option<Msg>` because the Rust `tea::Msg` is a non-cloneable boxed
+    value; `Broadcastable` is a marker trait; `BaseDialog` implements
+    `Sizeable` by converting `usize`/`i32`; `MultiChoiceDialog` reuses
+    `core::input::Text` for the custom field. Go's `TestMain` lifecycle hook
+    is unnecessary because Rust tests restore themes under
+    `styles::test_lock()`.
+
+52. **`dialog/toolconfirmation` adaptation details**: the runtime event is a
+    local `ToolCallConfirmationEvent` snapshot with `from_runtime_event`
+    extracting `Event::ToolCallConfirmation` (Go passes a runtime event
+    struct); `ConfirmationSessionState` is a trait implemented for
+    `SessionState` and `EmbeddedSessionState`, bridged to
+    `SessionStateReader` through `ReaderAdapter` because Rust has no
+    trait-object upcasting; `ScrollableMessages` wraps `Transcript` directly
+    instead of the full `messages.Model` (Go deferred tails, sticky work,
+    selection and group layout are not needed by the dialog; `pending_init`
+    keeps the command that issuing the tool call returns because `Transcript`
+    has no init hook), and `update` returns
+    `(Option<Box<dyn ScrollableMessages>>, Cmd)` because `tea::Msg` is
+    consumed and Go may replace the model; the replacement test uses a
+    shared `Arc<Mutex<Vec<String>>>` log and `cfg(test)` `as_any` instead of
+    Go's `tea.Msg` equality/`assert.Same`; geometry uses explicit `i32`
+    conversions; all 22 tests hold `styles::test_lock()` and the scrollbar
+    test uses a deterministic `Scheduler` clock.
+
+53. **`dialog/internal::testutil`**: the test-only helpers mirror Go's
+    `commands.go`; `run_cmd` drives a current-thread tokio runtime to run the
+    command, `find_msg` clones a downcast value, and `sequence_commands`
+    unpacks `SequenceMsg` into its un-run children.
 
 ## Verification against Go
 
@@ -916,6 +954,44 @@ here), marked not-Go-ports: `attachment_default_is_empty`,
 | TestKeyMapDecisionFor | test_key_map_decision_for | P |
 | TestDecisionForAction | test_decision_for_action | P |
 
+### dialog/common (`dialog/common/*_test.rs`, 52 tests)
+
+| Go test | Rust | Status |
+|---|---|---|
+| `multi_choice_test.go` (49 tests) | `multi_choice_test::*` (49 tests, 1:1 snake_case names) | P |
+| TestMultiChoiceResultSequence | transitions_test::test_multi_choice_result_sequence | P |
+| TestMultiChoiceQuitDoesNotSendResult | transitions_test::test_multi_choice_quit_does_not_send_result | P |
+| TestMultiChoiceCustomInputRefreshesOnThemeChange | theme_refresh_test::test_multi_choice_custom_input_refreshes_on_theme_change | P |
+| TestMain | — | S (no package init; theme restored per test under `styles::test_lock()`) |
+
+### dialog/toolconfirmation (`dialog/toolconfirmation/*_test.rs`, 22 tests)
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestToolConfirmationDialog_RendersMetadata | tool_confirmation_test::test_tool_confirmation_dialog_renders_metadata | P |
+| TestToolConfirmationDialog_NoMetadataSection_WhenEmpty | tool_confirmation_test::test_tool_confirmation_dialog_no_metadata_section_when_empty | P |
+| TestToolConfirmationDialog_MetadataKeysSorted | tool_confirmation_test::test_tool_confirmation_dialog_metadata_keys_sorted | P |
+| TestToolConfirmationDialog_RendersSafetyWarning | tool_confirmation_test::test_tool_confirmation_dialog_renders_safety_warning | P |
+| TestToolConfirmationDialog_SafetyLabelNeverRendersRaw | tool_confirmation_test::test_tool_confirmation_dialog_safety_label_never_renders_raw | P |
+| TestToolConfirmationDialog_UnknownRadiusIsNotDestructive | tool_confirmation_test::test_tool_confirmation_dialog_unknown_radius_is_not_destructive | P |
+| TestToolConfirmationDialog_RendersSafetyWarningPlusExtraMetadata | tool_confirmation_test::test_tool_confirmation_dialog_renders_safety_warning_plus_extra_metadata | P |
+| TestToolConfirmationDialog_ReasonOutsideSafetyVerdictRendersPlain | tool_confirmation_test::test_tool_confirmation_dialog_reason_outside_safety_verdict_renders_plain | P |
+| TestToolConfirmationDialog_EmbeddedSessionState | tool_confirmation_test::test_tool_confirmation_dialog_embedded_session_state | P |
+| TestToolConfirmationDialog_ClickOnYFiresAtEveryWidth | tool_confirmation_test::test_tool_confirmation_dialog_click_on_y_fires_at_every_width | P |
+| TestToolConfirmationDialog_WrappedLayoutClicksDispatch | tool_confirmation_test::test_tool_confirmation_dialog_wrapped_layout_clicks_dispatch | P |
+| TestToolConfirmationDialog_MiddleRowClickInNarrowSplitPane | tool_confirmation_test::test_tool_confirmation_dialog_middle_row_click_in_narrow_split_pane | P |
+| TestToolConfirmationDialog_TinyWidthsKeepRowsAlignedAndClickable | tool_confirmation_test::test_tool_confirmation_dialog_tiny_widths_keep_rows_aligned_and_clickable | P |
+| TestToolConfirmationDialog_OversizeSegmentTruncatesLabel | tool_confirmation_test::test_tool_confirmation_dialog_oversize_segment_truncates_label | P |
+| TestToolConfirmationDialog_GapClicksAreDeadZones | tool_confirmation_test::test_tool_confirmation_dialog_gap_clicks_are_dead_zones | P |
+| TestToolConfirmationDialog_BalancedClearsYoloMode | tool_confirmation_test::test_tool_confirmation_dialog_balanced_clears_yolo_mode | P |
+| TestApprovalSequenceAndSessionTiming | transitions_test::test_approval_sequence_and_session_timing | P |
+| TestRejectionResult | transitions_test::test_rejection_result | P |
+| TestConfirmationScrollForwarding | transitions_test::test_confirmation_scroll_forwarding | P |
+| TestConfirmationIgnoresNonActionsAndQuits | transitions_test::test_confirmation_ignores_non_actions_and_quits | P |
+| TestConfirmationScrollbarHitTestFollowsWrappedTitle | scrollbar_test::test_confirmation_scrollbar_hit_test_follows_wrapped_title | P |
+| TestConfirmationOwnsScrollbarTicksHoverAndTeardown | scrollbar_test::test_confirmation_owns_scrollbar_ticks_hover_and_teardown | P |
+| TestMain | — | S (no package init) |
+
 ## Deferred (next round / later waves)
 
 `scrollbar`, `scrollview`, `statusbar`,
@@ -966,5 +1042,5 @@ Ordered by what is needed to reach the first interactive chat screen (~49k Go LO
 | 6 | `service/{tuistate,tabstate,supervisor}` | 913 | `tui.go` session/tab lifecycle & persisted UI state |
 | 7 | `page/chat` (10 files) | 3,991 | `tui.go` primary interactive chat page |
 | 8 | `commands` + `commands/defaults` (950) + root `pkg/tui` (`tui.go` + 22 files, 8,655) | 9,605 | `crates/cli` `runFullTUI` (`ruagent run`) |
-| 9 | `components/toolconfirm` (207), `dialog/toolconfirmation` (642), `dialog/common` (1,154), `dialog` (14,714), `components/tour` (367) (`elicitform`: **in progress: agy-ui**) | 17,084 | Interactive tool confirmation, model/session/settings/elicitation dialogs |
+| 9 | `components/toolconfirm` (**done** 6/6), `dialog/toolconfirmation` (**done** 22/22), `dialog/common` (**done** 52/52), `dialog` (14,714), `components/tour` (367) (`elicitform`: **in progress: agy-ui**) | 17,084 | Interactive tool confirmation, model/session/settings/elicitation dialogs |
 | 10 | `image` (remaining ~700), `recorder` (548), `tuitest` (remaining ~678) | ~1,926 | Kitty image loading/output, SVG/video recording, full-TUI driver tests |
