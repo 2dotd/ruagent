@@ -19,3 +19,4 @@ pub mod tabbar;
 pub mod tool;
 pub mod toolcommon;
 pub mod transcript;
+pub mod workblock;

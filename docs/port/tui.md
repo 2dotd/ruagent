@@ -80,6 +80,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/components/tool/defaults` | `tui::components::tool::defaults` (`defaults.rs` = `defaults.go` + `defaults_test.go`; `editfile` excluded until `editfile::new` lands) |
 | `pkg/tui/components/reasoningblock` | `tui::components::reasoningblock` (`mod.rs` = `reasoningblock.go`, `tests.rs` = `reasoningblock_test.go`; also `layout::Model` optional-view/stop hooks, `image::from_tool_result`, `TickMsg: Default`) |
 | `pkg/tui/components/transcript` | `tui::components::transcript` (`mod.rs` = `transcript.go`, `tests.rs` = `transcript_test.go`) |
+| `pkg/tui/components/workblock` | `tui::components::workblock` (`mod.rs` = `workblock.go`, `disclosure.rs` = `disclosure.go`, `tests/*` = `workblock_test.go` + `compact_preview*_test.go` + `child_body_width_test.go` + `nested_thinking_width_test.go` + `preview_lifecycle_regression_test.go` + `preview_retirement_test.go`) |
 
 ## Patterns and mapping
 
@@ -396,6 +397,21 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     `WindowSizeMsg`, `MarkdownImagesLoadedMsg`) per view and drops unknown
     non-cloneable payloads (Go forwards every `tea.Msg` value to all views).
     `with_tool_renderers` takes `Arc<Registry>` (Go shares a pointer).
+
+50. **WorkBlock adaptation details**: child reuse detects the same view with
+    `Arc::ptr_eq` on `ChildView` (Go's interface pointer identity);
+    `mouse_at`/`wheel_at`/`source_at`/`source_column_at` take non-negative
+    `usize` coordinates per `layout::Model` (Go's `int` can be negative;
+    captured forwards clamp with `saturating_sub`, while hover keeps Go's
+    `-1` sentinel via `isize`); `fade_preview` encodes the blended color
+    through `styles::rgb_to_color`, which rounds channels (Go's conversion
+    truncates); the child `is_toggle_at` fallback lives in the trait default
+    (Deviation 42 precedent); `bounded_excerpt` takes a lossy UTF-8 prefix
+    at 4096 bytes instead of slicing Go's byte-oriented string; tests hold
+    `styles::test_lock()` and use an in-memory scheduler/child harness
+    (`tests/helpers.rs`); Go's
+    `BenchmarkCollapsedThousandChildrenHeaderFoldAndExpandedCachedHover`
+    is skipped (no Rust benchmark counterpart).
 
 ## Verification against Go
 
@@ -851,6 +867,42 @@ Attachment Step-2 edge tests — Go has **no** Attachment tests in
 `pkg/tui/targeted_editor_routing_test.go:66-72` (editor tests, not ported
 here), marked not-Go-ports: `attachment_default_is_empty`,
 `attachment_shapes_stay_distinguishable`.
+
+### components/workblock (`components/workblock/tests/*.rs`, 30 tests + 1 benchmark skipped)
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestDefaultCollapsedAndExpansionRevealsAndMapsVisibleChildRows | workblock_test::test_default_collapsed_and_expansion_reveals_and_maps_visible_child_rows | P |
+| TestInvalidationAndStatusDoNotDoubleUpdateOrStaleHeader | workblock_test::test_invalidation_and_status_do_not_double_update_or_stale_header | P |
+| TestHeaderSpinnerPrecedesWorkingAndCountsTools | workblock_test::test_header_spinner_precedes_working_and_counts_tools | P |
+| TestExpandedBodyResizesChildrenForBothMarginsAndNarrowWidths | workblock_test::test_expanded_body_resizes_children_for_both_margins_and_narrow_widths | P |
+| TestWorkHeaderThemeUsesAccentAndRemainsBoldItalicAfterThemeSwitch | workblock_test::test_work_header_theme_uses_accent_and_remains_bold_italic_after_theme_switch | P (RAII theme restore, Deviation 50) |
+| TestThinkingStyleDisclosureTogglesAtIndicator | workblock_test::test_thinking_style_disclosure_toggles_at_indicator | P |
+| TestSectionSpacingPreservesChildRowMappings | workblock_test::test_section_spacing_preserves_child_row_mappings | P |
+| TestChildToggleUsesSourceOwnedColumnAndDoesNotHitMargins | workblock_test::test_child_toggle_uses_source_owned_column_and_does_not_hit_margins | P |
+| TestFoldCandidateIsBoundedInertAndUsesCanonicalDuration | workblock_test::test_fold_candidate_is_bounded_inert_and_uses_canonical_duration | P |
+| TestWidthChangeSettlesDisclosureAndBoundsHeader | workblock_test::test_width_change_settles_disclosure_and_bounds_header | P |
+| TestInvalidateSourceAndSetItemsReuseUnchangedRenderedChildren | workblock_test::test_invalidate_source_and_set_items_reuse_unchanged_rendered_children | P |
+| TestSetItemsGrowingLongLoopListRemainsCollapsedAndLazy | workblock_test::test_set_items_growing_long_loop_list_remains_collapsed_and_lazy | P |
+| TestStopAnimationClearsCancelledFoldPreview | workblock_test::test_stop_animation_clears_cancelled_fold_preview | P |
+| TestWrappedReasoningInsideExpandedWorkHasNoDisclosure | workblock_test::test_wrapped_reasoning_inside_expanded_work_has_no_disclosure | P |
+| TestCollapsedWorkShowsThreeMostRecentReasoningLines | compact_preview::test_collapsed_work_shows_three_most_recent_reasoning_lines | P |
+| TestExpandedWorkShowsNestedReasoningWithoutDisclosure | compact_preview::test_expanded_work_shows_nested_reasoning_without_disclosure | P |
+| TestExpandedWorkNeverHidesNestedReasoning | compact_preview::test_expanded_work_never_hides_nested_reasoning | P |
+| TestReleasedReasoningRendersStandaloneWithHeader | compact_preview::test_released_reasoning_renders_standalone_with_header | P |
+| TestCollapsedWorkPreviewDimsFirstLineIffTruncated | compact_preview_fade::test_collapsed_work_preview_dims_first_line_iff_truncated | P |
+| TestWorkChildReRenderKeepsBodyInsetAfterExternalFullWidthReset | child_body_width::test_work_child_re_render_keeps_body_inset_after_external_full_width_reset | P |
+| TestWorkChildSameWidthRebuildDoesNotRerenderChild | child_body_width::test_work_child_same_width_rebuild_does_not_rerender_child | P |
+| TestExpandedThinkingShellMatchesWorkSideMargins | nested_thinking_width::test_expanded_thinking_shell_matches_work_side_margins | P |
+| TestLivePreviewRevealKeepsDeadlineGeometryAndShiftedRows | preview_lifecycle_regression::test_live_preview_reveal_keeps_deadline_geometry_and_shifted_rows | P |
+| TestPreviewLifecycleSnapsOnResizeHideExpandAndReplay | preview_lifecycle_regression::test_preview_lifecycle_snaps_on_resize_hide_expand_and_replay | P |
+| TestLivePreviewDoesNotShrinkBetweenChunksOrRestartOnUnchangedInvalidation | preview_lifecycle_regression::test_live_preview_does_not_shrink_between_chunks_or_restart_on_unchanged_invalidation | P |
+| TestEmptyAndDeletedPreviewSourcesRetireWithoutLosingPaint | preview_lifecycle_regression::test_empty_and_deleted_preview_sources_retire_without_losing_paint | P |
+| TestClearingOnlyActiveChildFallsBackToSettledHistoryPreview | preview_lifecycle_regression::test_clearing_only_active_child_falls_back_to_settled_history_preview | P |
+| TestLatePreviewRowRevealsOverItsOwnDuration | preview_lifecycle_regression::test_late_preview_row_reveals_over_its_own_duration | P |
+| TestReasoningPreviewPersistsAfterReasoningAndWorkSettle | preview_retirement::test_reasoning_preview_persists_after_reasoning_and_work_settle | P |
+| TestRetainedReasoningSurvivesResizeExpandAndHide | preview_retirement::test_retained_reasoning_survives_resize_expand_and_hide | P |
+| BenchmarkCollapsedThousandChildrenHeaderFoldAndExpandedCachedHover | — | S (benchmark) |
 
 ## Deferred (next round / later waves)
 
