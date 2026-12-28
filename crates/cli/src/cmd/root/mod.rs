@@ -20,6 +20,7 @@ mod run_config_propagation_test;
 mod run_event_hooks;
 mod run_exec;
 pub mod run_listen;
+mod run_remote;
 mod run_state;
 #[cfg(test)]
 mod run_user_config_test;

@@ -6,8 +6,9 @@
 //! and the session-ref resolution of `pkg/session/store.go`.
 //!
 //! Staged: the TUI is not ported, so an interactive `run` uses the CLI
-//! runner's prompt loop. Remote runtimes, sandboxes and `--record` fail with
-//! a clear error. Global-permissions merging and the keep-awake/snapshot
+//! runner's prompt loop. The `--remote` path dispatches to `run_remote`
+//! (the remote runtime); sandboxes and `--record` fail with a clear error.
+//! Global-permissions merging and the keep-awake/snapshot
 //! builtin opts are not ported, and `applyStoredModelOverrides` is a no-op
 //! (model switching is not wired) — see docs/port/cli.md. The `--worktree`
 //! family is ported (see `run_worktree`); `--listen` exposes the control
@@ -73,7 +74,6 @@ impl RunCmd {
         }
 
         for (set, name) in [
-            (!f.remote.is_empty(), "--remote"),
             (f.sandbox || f.cloud, "--sandbox/--cloud"),
             (!f.record.is_empty(), "--record"),
         ] {
@@ -119,6 +119,13 @@ impl RunCmd {
         agent_file: &str,
         messages: &[String],
     ) -> Result<()> {
+        // Go run.go:529 (`selectBackend`): --remote swaps the local backend
+        // for the remote one — the server owns the team, so none of the
+        // local load (fake proxy, team load, session store, worktree) runs.
+        if !self.flags.remote.is_empty() {
+            return self.exec_remote(ctx, rc, flags, agent_file, messages).await;
+        }
+
         // Go runOrExec (run.go:502-512): --fake replays AI responses from a
         // cassette through a local proxy; making it the models gateway routes
         // model traffic through it. Deviation: Go's evaluator transport
@@ -365,7 +372,7 @@ impl RunCmd {
             run_lean_tui(
                 &gctx,
                 f,
-                Arc::clone(&rt),
+                rt.clone(),
                 sess.clone(),
                 &sess_wd,
                 messages,
@@ -548,7 +555,7 @@ fn build_session_opts(agt: &Agent, team: &Team, req: &CreateSessionRequest) -> S
 /// when a legacy yolo boolean and a typed safety default coexist
 /// (settings/alias), the typed mode wins for the session, and
 /// max-iteration auto-extension must match that resolved mode.
-fn exec_cli_config(f: &RunExecFlags, sess: &Session) -> runner::Config {
+pub(super) fn exec_cli_config(f: &RunExecFlags, sess: &Session) -> runner::Config {
     runner::Config {
         app_name: APP_NAME.into(),
         attachment_path: f.attach.clone(),
@@ -579,12 +586,13 @@ fn read_initial_message(
 }
 
 /// Go `cmd/root/run.go` `runLeanTUI` (`run.go:1257-1295`): builds `App` and
-/// drives `ruagent_leantui::run`.
+/// drives `ruagent_leantui::run`. Takes any [`Runtime`] so the `--remote`
+/// path ([`super::run_remote`]) shares the dispatch.
 #[allow(clippy::too_many_arguments)]
-async fn run_lean_tui(
+pub(super) async fn run_lean_tui(
     ctx: &Context,
     f: &RunExecFlags,
-    rt: Arc<LocalRuntime>,
+    rt: Arc<dyn Runtime>,
     sess: ruagent_runtime::session::SharedSession,
     sess_working_dir: &str,
     messages: &[String],

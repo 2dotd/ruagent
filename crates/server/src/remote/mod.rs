@@ -4,10 +4,9 @@
 //! [`RemoteRuntime`] (remote_runtime.go), and the package defaults
 //! (Go `defaults.go`).
 
-// Go `client.go` slice. `allow(dead_code)`: `Client` is constructed by the
-// server wiring (a later slice); until then nothing builds one, so the
-// crate-internal chain behind it reads as dead.
-#[allow(dead_code)]
+// Go `client.go` slice. `Client` is constructed by the CLI's `--remote`
+// wiring (cmd/root/backend.go remoteBackend → `new_client` +
+// [`RemoteRuntime::new`]), so the crate-internal chain behind it is live.
 pub mod client;
 mod remote_client;
 pub mod remote_runtime;

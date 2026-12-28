@@ -473,7 +473,7 @@ fn go_query_encode(pairs: &[(String, String)]) -> String {
 
 /// Go's `Client` (client.go:27). `Clone` so the stream tasks can hold it.
 #[derive(Clone)]
-pub(crate) struct Client {
+pub struct Client {
     base_url: Url,
     http: reqwest::Client,
     auth_token: String,
@@ -484,27 +484,27 @@ pub(crate) struct Client {
 }
 
 /// Go's `ClientOption` (client.go:34).
-pub(crate) type ClientOption = Box<dyn FnOnce(&mut Client) + Send>;
+pub type ClientOption = Box<dyn FnOnce(&mut Client) + Send>;
 
 /// Go's `WithHTTPClient` (client.go:37).
-pub(crate) fn with_http_client(http: reqwest::Client) -> ClientOption {
+pub fn with_http_client(http: reqwest::Client) -> ClientOption {
     Box::new(move |client: &mut Client| client.http = http)
 }
 
 /// Go's `WithAuthToken` (client.go:44).
-pub(crate) fn with_auth_token(token: impl Into<String> + Send + 'static) -> ClientOption {
+pub fn with_auth_token(token: impl Into<String> + Send + 'static) -> ClientOption {
     Box::new(move |client: &mut Client| client.auth_token = token.into())
 }
 
 /// Go's `WithTimeout` (client.go:51). Deviation: Go mutates the shared
 /// `httpClient.Timeout` (visible to other holders of that client); Rust sets
 /// the client's own field, leaving the supplied `reqwest::Client` untouched.
-pub(crate) fn with_timeout(timeout: Duration) -> ClientOption {
+pub fn with_timeout(timeout: Duration) -> ClientOption {
     Box::new(move |client: &mut Client| client.timeout = timeout)
 }
 
 /// Go's `NewClient` (client.go:71): default `http.Client{Timeout: 30s}`.
-pub(crate) fn new_client(
+pub fn new_client(
     base_url: &str,
     options: impl IntoIterator<Item = ClientOption>,
 ) -> anyhow::Result<Client> {
@@ -696,7 +696,10 @@ impl Client {
 /// Go's exported `Client` API (client.go:165-878). These inherent methods
 /// shadow the [`Backend`] trait methods of the same name (the trait impl
 /// below delegates to them); the extra methods are the client surface the
-/// later `remote_runtime` slice consumes.
+/// `remote_runtime` slice consumes. `allow(dead_code)`: Go exports the whole
+/// surface, the port consumes it slice by slice — the not-yet-consumed
+/// methods stay for parity instead of landing piecemeal.
+#[allow(dead_code)]
 impl Client {
     /// Go `GetAgents` (client.go:166).
     pub(crate) async fn get_agents(&self, ctx: &Context) -> anyhow::Result<Vec<Agent>> {
@@ -1087,6 +1090,10 @@ struct McpPromptResult {
     result: String,
 }
 
+/// Go's exported `Client` API, second block (client.go:448+). `allow(dead_code)`:
+/// `get_all_sessions` backs `RemoteSessionStore`; the health/ready/batch/queue
+/// methods are the not-yet-consumed parity surface (see the first impl block).
+#[allow(dead_code)]
 impl Client {
     /// Go `GetAllSessions` (client.go:448).
     pub(crate) async fn get_all_sessions(&self, ctx: &Context) -> anyhow::Result<Vec<Session>> {

@@ -1629,6 +1629,13 @@ impl ruagent_runtime::runtime::Runtime for RemoteRuntime {
     }
 }
 
+/// The coordinator seam ([`crate::seams::ServerRuntime`]): every method
+/// beyond [`Runtime`] has a default, reproducing Go's remote runtime failing
+/// the optional interface assertions `startSessionCoordinator` makes (no
+/// recall handler, no MCP apps) — the CLI's `--remote` path attaches it to a
+/// session manager like the local runtime (cmd/root/run.go).
+impl crate::seams::ServerRuntime for RemoteRuntime {}
+
 // ---------------------------------------------------------------------------
 // SessionStore
 // ---------------------------------------------------------------------------

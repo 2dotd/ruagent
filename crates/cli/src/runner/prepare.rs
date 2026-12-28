@@ -60,6 +60,16 @@ impl SessionCommandLookup for LocalRuntime {
     }
 }
 
+/// Go `LookupSessionCommand` (commands.go:216): the remote runtime does not
+/// implement `sessionCommandLookup` (its agents live on the server), so the
+/// command table falls back to `CurrentAgentInfo(ctx).Commands` — which
+/// `RemoteRuntime` fills from the server's agent config.
+impl SessionCommandLookup for ruagent_server::remote::RemoteRuntime {
+    fn session_agent_commands(&self, ctx: &Context, _sess: Option<&SharedSession>) -> Commands {
+        self.current_agent_info(ctx).commands
+    }
+}
+
 /// Go `PrepareSessionUserMessage` (runner.go:407): resolves any `/command`
 /// to its prompt text BEFORE switching agents (so the lookup sees the
 /// original agent's command table), switches the active agent when the
@@ -364,7 +374,10 @@ pub fn create_user_message_with_attachment(
 
     let Some(abs_path) = absolute_path(attachment_path) else {
         // Go filepath.Abs failure (Getwd).
-        tracing::warn!(path = attachment_path, "Failed to get absolute path for attachment");
+        tracing::warn!(
+            path = attachment_path,
+            "Failed to get absolute path for attachment"
+        );
         return (no_attachment(), String::new());
     };
 
@@ -464,5 +477,9 @@ fn absolute_path(path: &str) -> Option<String> {
     } else {
         std::env::current_dir().ok()?.join(p)
     };
-    Some(ruagent_support::paths::clean(joined).to_string_lossy().into_owned())
+    Some(
+        ruagent_support::paths::clean(joined)
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
