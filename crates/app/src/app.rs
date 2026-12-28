@@ -425,6 +425,7 @@ impl App {
                 .spawn(move || {
                     let Some(app) = weak.upgrade() else { return };
                     let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
                         .build()
                         .expect("app startup runtime");
                     rt.block_on(async move {
@@ -1413,6 +1414,7 @@ impl App {
             .name("title-job".into())
             .spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
                     .build()
                     .expect("title job runtime");
                 rt.block_on(async move {
@@ -1564,6 +1566,7 @@ impl App {
             .name("title-regen".into())
             .spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
                     .build()
                     .expect("title regeneration runtime");
                 rt.block_on(async move {
@@ -2219,6 +2222,7 @@ impl App {
             .name("app-run".into())
             .spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
                     .build()
                     .expect("app run runtime");
                 rt.block_on(async move {
@@ -2270,6 +2274,7 @@ impl App {
             .name("app-run-message".into())
             .spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
                     .build()
                     .expect("app run runtime");
                 rt.block_on(async move {
@@ -2311,6 +2316,7 @@ impl App {
             .name("app-retry".into())
             .spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
                     .build()
                     .expect("app run runtime");
                 rt.block_on(async move {
