@@ -28,6 +28,7 @@ use ruagent_tools::builtin::api::{ApiExpander, ApiToolSet};
 use ruagent_tools::builtin::calculator::CalculatorToolSet;
 use ruagent_tools::builtin::environment::EnvironmentToolSet;
 use ruagent_tools::builtin::fetch::{FetchToolSet, HeaderExpander as FetchHeaderExpander};
+use ruagent_tools::builtin::file::FileToolSet;
 use ruagent_tools::builtin::filesystem::FilesystemToolSet;
 use ruagent_tools::builtin::memory;
 use ruagent_tools::builtin::modelpicker::ModelPickerToolSet;
@@ -292,6 +293,24 @@ pub fn api_creator() -> ToolsetCreator {
     })
 }
 
+/// Go `file.CreateToolSet` (registered as `file`, toolsets.go:56): builds
+/// the filesystem set from the declaration rooted at the runtime config's
+/// working directory, then wraps it in the single-file view.
+pub fn file_creator() -> ToolsetCreator {
+    Arc::new(|_ctx, toolset, _parent_dir, run_config, _agent_name| {
+        // The boxed future is 'static, so it owns clones of the borrowed
+        // inputs instead of referencing them.
+        let toolset = toolset.clone();
+        let working_dir = run_config.working_dir.clone();
+        Box::pin(async move {
+            match FileToolSet::create_tool_set(&toolset, &working_dir) {
+                Ok(ts) => Ok(ts as Arc<dyn ToolSet>),
+                Err(e) => Err(Error::Other(anyhow::anyhow!(e))),
+            }
+        })
+    })
+}
+
 /// Go `tasks.Creator` (builtin/tasks/creator.go:16): resolves the store
 /// path from the YAML declaration (default `tasks.json`) through
 /// `toolsetpath::resolve` and creates the storage directory, mirroring
@@ -321,6 +340,7 @@ pub fn default_toolset_creators() -> HashMap<String, ToolsetCreator> {
         ("environment".to_string(), environment_creator()),
         // Go `teamloader.Creator(fetch.CreateToolSet)`.
         ("fetch".to_string(), fetch_creator()),
+        ("file".to_string(), file_creator()),
         ("filesystem".to_string(), filesystem_creator()),
         ("memory".to_string(), memory_creator()),
         ("plan".to_string(), plan_creator()),
@@ -745,6 +765,57 @@ mod tests {
                 .get("Authorization")
                 .and_then(|v| v.to_str().ok()),
             Some("Bearer refreshed")
+        );
+    }
+
+    /// Port addition (Go has no `file`-specific registry case): the
+    /// creator yields exactly the three file tools and unwraps to the
+    /// inner filesystem set rooted at the working directory.
+    #[tokio::test]
+    async fn file_creator_yields_single_file_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let rc = run_config(dir.path().to_str().unwrap());
+
+        let registry = new_default_toolset_registry();
+        assert!(registry.has("file"));
+        let ts = registry
+            .create_tool(
+                &Context::background(),
+                &Toolset {
+                    r#type: "file".into(),
+                    ..Default::default()
+                },
+                ".",
+                &rc,
+                "test-agent",
+            )
+            .await
+            .expect("file toolset creates with the default registry");
+
+        let mut names: Vec<String> = ts
+            .tools(&Context::background())
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "edit_file".to_string(),
+                "read_file".to_string(),
+                "write_file".to_string()
+            ]
+        );
+
+        // Unwraps to the filesystem set (Go `tools.Unwrapper`); the inner
+        // set carries the filesystem's own instructions (Go's
+        // `filesystem.ToolSet.Instructions`), unlike the file view's.
+        let unwrapped = ts.unwrap_toolset().expect("file unwraps");
+        assert!(
+            ruagent_tools::graph::as_::<dyn ruagent_tools::capabilities::Instructable>(&unwrapped)
+                .is_some()
         );
     }
 

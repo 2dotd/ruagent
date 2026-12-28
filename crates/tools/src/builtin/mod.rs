@@ -8,6 +8,7 @@ pub mod datetime;
 pub mod deferred;
 pub mod environment;
 pub mod fetch;
+pub mod file;
 pub mod filesystem;
 pub mod git;
 pub mod handoff;
