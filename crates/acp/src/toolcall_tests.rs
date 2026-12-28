@@ -46,7 +46,10 @@ fn parse_arguments_object_null_and_fallbacks() {
     assert_eq!(parse_tool_call_arguments("null"), None);
     // Truncated document → the raw fallback.
     let raw = parse_tool_call_arguments(r#"{"secret":"partial"#).expect("fallback");
-    assert_eq!(raw.get("raw").and_then(Value::as_str), Some(r#"{"secret":"partial"#));
+    assert_eq!(
+        raw.get("raw").and_then(Value::as_str),
+        Some(r#"{"secret":"partial"#)
+    );
     // Valid JSON that is not an object → Go's unmarshal type error → fallback.
     let raw = parse_tool_call_arguments("[1,2]").expect("fallback");
     assert_eq!(raw.get("raw").and_then(Value::as_str), Some("[1,2]"));
@@ -66,7 +69,10 @@ fn title_appends_detail_and_prefers_annotation() {
     // No annotation: base is the tool name.
     assert_eq!(tool_call_title("shell", "", Some(args)), "shell: ls -la");
     // Annotation wins over the name (cmp.Or).
-    assert_eq!(tool_call_title("shell", "Terminal", Some(args)), "Terminal: ls -la");
+    assert_eq!(
+        tool_call_title("shell", "Terminal", Some(args)),
+        "Terminal: ls -la"
+    );
     // Detail-less tools fall back to the bare base.
     assert_eq!(tool_call_title("think", "", Some(args)), "think");
     // nil args (JSON null document): no detail, no panic.
@@ -75,22 +81,37 @@ fn title_appends_detail_and_prefers_annotation() {
 
 #[test]
 fn detail_picks_first_string_key_and_collapses_whitespace() {
-    let args = json!({ "command": "  ls    -la\n" }).as_object().unwrap().clone();
+    let args = json!({ "command": "  ls    -la\n" })
+        .as_object()
+        .unwrap()
+        .clone();
     assert_eq!(tool_call_detail("shell", Some(&args)), "ls -la");
     // Key order: cmd first when present.
-    let args = json!({ "cmd": "a", "command": "b" }).as_object().unwrap().clone();
+    let args = json!({ "cmd": "a", "command": "b" })
+        .as_object()
+        .unwrap()
+        .clone();
     assert_eq!(tool_call_detail("shell", Some(&args)), "a");
     // Non-string first hit is skipped in favor of the next key.
-    let args = json!({ "cmd": 5, "command": "b" }).as_object().unwrap().clone();
+    let args = json!({ "cmd": 5, "command": "b" })
+        .as_object()
+        .unwrap()
+        .clone();
     assert_eq!(tool_call_detail("shell", Some(&args)), "b");
     // Blank values are skipped.
-    let args = json!({ "cmd": "   ", "command": "b" }).as_object().unwrap().clone();
+    let args = json!({ "cmd": "   ", "command": "b" })
+        .as_object()
+        .unwrap()
+        .clone();
     assert_eq!(tool_call_detail("shell", Some(&args)), "b");
     // Path-key family for read_/write_/edit_/delete_/create_ + directory_tree.
     let args = json!({ "file": "x.txt" }).as_object().unwrap().clone();
     assert_eq!(tool_call_detail("edit_file", Some(&args)), "x.txt");
     // URL family for fetch/http_.
-    let args = json!({ "url": "https://x.dev" }).as_object().unwrap().clone();
+    let args = json!({ "url": "https://x.dev" })
+        .as_object()
+        .unwrap()
+        .clone();
     assert_eq!(tool_call_detail("http_get", Some(&args)), "https://x.dev");
     // Other tools have no detail.
     let args = json!({ "cmd": "a" }).as_object().unwrap().clone();
@@ -169,22 +190,34 @@ fn kind_falls_back_to_read_only_hint() {
         },
         ..Default::default()
     };
-    assert_eq!(determine_tool_kind("mystery", &not_read_only), ToolKind::other());
-    assert_eq!(determine_tool_kind("mystery", &shell_tool()), ToolKind::other());
+    assert_eq!(
+        determine_tool_kind("mystery", &not_read_only),
+        ToolKind::other()
+    );
+    assert_eq!(
+        determine_tool_kind("mystery", &shell_tool()),
+        ToolKind::other()
+    );
 }
 
 // --- extractLocations / toolLocationPath ---
 
 #[test]
 fn locations_join_relative_and_clean_absolute() {
-    let args = json!({ "file": "sub/../before.txt" }).as_object().unwrap().clone();
+    let args = json!({ "file": "sub/../before.txt" })
+        .as_object()
+        .unwrap()
+        .clone();
     let locs = extract_locations(Some(&args), "/work");
     assert_eq!(locs.len(), 1);
     assert_eq!(locs[0].path, "/work/before.txt");
     assert_eq!(locs[0].line, None);
 
     // Absolute paths bypass the working dir but are cleaned.
-    let args = json!({ "path": "/abs/./x.txt" }).as_object().unwrap().clone();
+    let args = json!({ "path": "/abs/./x.txt" })
+        .as_object()
+        .unwrap()
+        .clone();
     let locs = extract_locations(Some(&args), "/work");
     assert_eq!(locs[0].path, "/abs/x.txt");
 }
@@ -193,7 +226,10 @@ fn locations_join_relative_and_clean_absolute() {
 fn locations_use_first_path_key_then_break() {
     // Key priority: path, file, filepath, filename, file_path.
     let args = json!({ "file_path": "f.txt" }).as_object().unwrap().clone();
-    assert_eq!(extract_locations(Some(&args), "/work")[0].path, "/work/f.txt");
+    assert_eq!(
+        extract_locations(Some(&args), "/work")[0].path,
+        "/work/f.txt"
+    );
     // A rejected first key breaks the loop (Go: toolcall.go:190-192):
     // "path" is rejected as a URL scheme → break → no single-path
     // location, but the paths array is still processed.
@@ -205,8 +241,14 @@ fn locations_use_first_path_key_then_break() {
     assert_eq!(locs.len(), 1);
     assert_eq!(locs[0].path, "/work/a.txt");
     // Empty values fall through to the next key.
-    let args = json!({ "path": "", "file": "f.txt" }).as_object().unwrap().clone();
-    assert_eq!(extract_locations(Some(&args), "/work")[0].path, "/work/f.txt");
+    let args = json!({ "path": "", "file": "f.txt" })
+        .as_object()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        extract_locations(Some(&args), "/work")[0].path,
+        "/work/f.txt"
+    );
 }
 
 #[test]
@@ -229,11 +271,23 @@ fn locations_line_number_guards() {
     let loc = extract_locations(Some(&mk(json!(5))), "/work");
     assert_eq!(loc[0].line, Some(5));
     // Below 1, fractional, and negative values are dropped (Go guards).
-    assert_eq!(extract_locations(Some(&mk(json!(0))), "/work")[0].line, None);
-    assert_eq!(extract_locations(Some(&mk(json!(-1))), "/work")[0].line, None);
-    assert_eq!(extract_locations(Some(&mk(json!(2.5))), "/work")[0].line, None);
+    assert_eq!(
+        extract_locations(Some(&mk(json!(0))), "/work")[0].line,
+        None
+    );
+    assert_eq!(
+        extract_locations(Some(&mk(json!(-1))), "/work")[0].line,
+        None
+    );
+    assert_eq!(
+        extract_locations(Some(&mk(json!(2.5))), "/work")[0].line,
+        None
+    );
     // Non-numbers never satisfy Go's float64 type assertion.
-    assert_eq!(extract_locations(Some(&mk(json!("5"))), "/work")[0].line, None);
+    assert_eq!(
+        extract_locations(Some(&mk(json!("5"))), "/work")[0].line,
+        None
+    );
     // Integers beyond the float64 MaxInt guard are dropped.
     assert_eq!(
         extract_locations(Some(&mk(json!(9_223_372_036_854_775_807_i64))), "/work")[0].line,
@@ -325,7 +379,11 @@ fn start_null_arguments_omit_raw_input() {
     let v = tool_call_variant(&update);
     assert!(v.get("rawInput").is_none(), "null arguments omit rawInput");
     // A truncated document still carries the raw fallback.
-    let update = build_tool_call_start(&call("c", "shell", r#"{"secret":"partial"#), &shell_tool(), "/work");
+    let update = build_tool_call_start(
+        &call("c", "shell", r#"{"secret":"partial"#),
+        &shell_tool(),
+        "/work",
+    );
     let v = tool_call_variant(&update);
     assert_eq!(v["rawInput"], json!({ "raw": r#"{"secret":"partial"# }));
 }
@@ -334,21 +392,30 @@ fn start_null_arguments_omit_raw_input() {
 
 #[test]
 fn complete_success_and_failure_shapes() {
-    let update = build_tool_call_complete("tid", "shell", "transformed result", Some(&ToolCallResult::success("private result")));
+    let update = build_tool_call_complete(
+        "tid",
+        "shell",
+        "transformed result",
+        Some(&ToolCallResult::success("private result")),
+    );
     let v = serde_json::to_value(&update).unwrap();
     assert_eq!(v["sessionUpdate"], "tool_call_update");
     assert_eq!(v["toolCallId"], "tid");
     assert_eq!(v["status"], "completed");
     assert_eq!(v["rawOutput"], json!({ "content": "transformed result" }));
-    assert_eq!(v["content"], json!([{
-        "type": "content",
-        "content": { "type": "text", "text": "transformed result" }
-    }]));
+    assert_eq!(
+        v["content"],
+        json!([{
+            "type": "content",
+            "content": { "type": "text", "text": "transformed result" }
+        }])
+    );
     assert_eq!(v["_meta"][TOOL_NAME_KEY], "shell");
 
     // An error result flips the status to failed; the payload still comes
     // from the response, never from result.output.
-    let update = build_tool_call_complete("tid", "shell", "boom", Some(&ToolCallResult::error("boom")));
+    let update =
+        build_tool_call_complete("tid", "shell", "boom", Some(&ToolCallResult::error("boom")));
     let v = serde_json::to_value(&update).unwrap();
     assert_eq!(v["status"], "failed");
     assert_eq!(v["rawOutput"], json!({ "content": "boom" }));
@@ -375,7 +442,10 @@ fn update_carries_permission_request_fields() {
     assert_eq!(fields.status, Some(ToolCallStatus::pending()));
     assert_eq!(fields.raw_input, Some(json!({ "file": "x.txt" })));
     assert_eq!(fields.locations.len(), 1);
-    assert_eq!(fields.meta.as_ref().unwrap()[TOOL_NAME_KEY], json!("edit_file"));
+    assert_eq!(
+        fields.meta.as_ref().unwrap()[TOOL_NAME_KEY],
+        json!("edit_file")
+    );
     // JSON null arguments leave raw_input unset (Go's nil map).
     let fields = build_tool_call_update(
         &call("rid", "shell", "null"),
@@ -396,9 +466,18 @@ fn todo_tool_names_and_status_mapping() {
     assert!(!is_todo_tool("todo"));
     assert!(!is_todo_tool(""));
 
-    assert_eq!(map_todo_status_to_acp("pending"), PlanEntryStatus::pending());
-    assert_eq!(map_todo_status_to_acp("in-progress"), PlanEntryStatus::in_progress());
-    assert_eq!(map_todo_status_to_acp("completed"), PlanEntryStatus::completed());
+    assert_eq!(
+        map_todo_status_to_acp("pending"),
+        PlanEntryStatus::pending()
+    );
+    assert_eq!(
+        map_todo_status_to_acp("in-progress"),
+        PlanEntryStatus::in_progress()
+    );
+    assert_eq!(
+        map_todo_status_to_acp("completed"),
+        PlanEntryStatus::completed()
+    );
     // Unknown statuses default to pending.
     assert_eq!(map_todo_status_to_acp("weird"), PlanEntryStatus::pending());
 }
@@ -414,12 +493,15 @@ fn plan_update_from_todo_metadata() {
     let update = build_plan_update_from_todos(&meta).expect("decodes");
     let v = wire(&update);
     assert_eq!(v["sessionUpdate"], "plan");
-    assert_eq!(v["entries"], json!([
-        { "content": "first", "status": "completed", "priority": "medium" },
-        { "content": "second", "status": "in_progress", "priority": "medium" },
-        { "content": "third", "status": "pending", "priority": "medium" },
-        { "content": "fourth", "status": "pending", "priority": "medium" }
-    ]));
+    assert_eq!(
+        v["entries"],
+        json!([
+            { "content": "first", "status": "completed", "priority": "medium" },
+            { "content": "second", "status": "in_progress", "priority": "medium" },
+            { "content": "third", "status": "pending", "priority": "medium" },
+            { "content": "fourth", "status": "pending", "priority": "medium" }
+        ])
+    );
 
     // Go's DecodeResultMeta rejects nil and undecodable metadata.
     assert!(build_plan_update_from_todos(&Value::Null).is_none());

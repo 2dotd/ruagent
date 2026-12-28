@@ -150,6 +150,7 @@ impl Runtime for PrepareMockRuntime {
         CurrentAgentInfo {
             name: "test".into(),
             description: "test description".into(),
+            commands: Default::default(),
         }
     }
 

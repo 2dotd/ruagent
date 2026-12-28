@@ -1,9 +1,13 @@
 //! Tests for the prompt/turn layer (prompt.rs).
 //!
 //! Go counterparts (pkg/acp/runagent_test.go, pkg/acp/authentication_test.go):
+//! - `TestRunAgent_EmitsAvailableCommandsFirst` (:656)
 //! - `TestRunAgent_StreamsAssistantAndDiagnosticEvents` (:670)
 //! - `TestRunAgent_SessionTitleUpdate` (:703)
 //! - `TestRunAgent_TokenUsageUpdates` with/without cost and nil usage (:722)
+//! - `TestRunAgent_SendUpdateFailureStopsRun` (:1316)
+//! - `TestRunAgent_AvailableCommandsFailureIsNonFatal` (:1341)
+//! - `TestRunAgent_ContextCancellationStopsEventLoop` (:1364)
 //! - `TestPromptReplacementCancelsQueuedTurnWithoutSideEffects` (:272)
 //! - `TestPromptRejectsCanceledContextBeforeAdmission` (:321)
 //! - `TestACPAuthenticationWire` (authentication_test.go:337)
@@ -12,10 +16,6 @@
 //!   connection tests; this pins the acp wiring end to end).
 //!
 //! Deviations:
-//! - The Rust runAgent emits one fewer update than Go: Go's updates[0] is
-//!   the `availableCommands` update (emitAvailableCommands needs the
-//!   unported `Runtime::current_agent_commands`), so every count below is
-//!   Go's minus one and the indexed assertions shift by one.
 //! - Go's `fakeRuntime`/`blockingPromptRuntime` channels become unbounded
 //!   mpsc channels (the test side owns the receivers); the pre-filled
 //!   closed-channel trick becomes `drop(tx)` after enqueue, keeping the
@@ -47,7 +47,9 @@ use ruagent_runtime::team::Team;
 use ruagent_runtime::testutil::{FakeProvider, StreamBuilder};
 use ruagent_teamloader::loader::LoadResult;
 use serde_json::{json, Value};
-use tokio::io::{duplex, AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter, DuplexStream};
+use tokio::io::{
+    duplex, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter, DuplexStream,
+};
 use tokio::sync::mpsc;
 
 use crate::sdk::agent::Agent as SdkAgent;
@@ -369,6 +371,7 @@ fn build_session(runtime: Option<Arc<dyn Runtime>>) -> Arc<Session> {
         turn_lock: Mutex::new(()),
         usage: Mutex::new(UsageTracker::new(TEST_SESSION_ID)),
         title_order: Mutex::new(TitleOrder::default()),
+        command_lock: tokio::sync::Mutex::new(()),
     })
 }
 
@@ -385,8 +388,71 @@ struct RunAgentFixture {
     _conn: Arc<AgentSideConnection>,
 }
 
+/// Go `captureWriter.failOn` (runagent_test.go:408-431): a writer wrapper
+/// that fails the writes `fail_on` selects, by 1-based call count. Go's
+/// `captureWriter.Write` counts one Write per outbound message; here the
+/// count is `poll_write` calls — a duplex buffer absorbs a whole
+/// notification per call, so the counts match. The connection boxes its
+/// writer (`Box<dyn AsyncWrite>`), so only the fixture's construction
+/// side changes.
+struct FailOnWrite<W> {
+    inner: W,
+    writes: AtomicU64,
+    fail_on: Arc<dyn Fn(u64) -> Option<std::io::Error> + Send + Sync>,
+}
+
+impl<W> FailOnWrite<W> {
+    fn new(inner: W, fail_on: Arc<dyn Fn(u64) -> Option<std::io::Error> + Send + Sync>) -> Self {
+        Self {
+            inner,
+            writes: AtomicU64::new(0),
+            fail_on,
+        }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for FailOnWrite<W> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let n = this.writes.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(err) = (this.fail_on)(n) {
+            return std::task::Poll::Ready(Err(err));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 impl RunAgentFixture {
     fn new(rt: Arc<dyn Runtime>) -> Self {
+        Self::with_write_failures(rt, None)
+    }
+
+    /// Go `newRunAgentFixture(t, rt, out)` with a `captureWriter.failOn`
+    /// (runagent_test.go:563-611): `fail_on` receives the 1-based outbound
+    /// write count and answers `Some(err)` to fail that write; `None`
+    /// keeps the plain duplex writer.
+    fn with_write_failures(
+        rt: Arc<dyn Runtime>,
+        fail_on: Option<Arc<dyn Fn(u64) -> Option<std::io::Error> + Send + Sync>>,
+    ) -> Self {
         let agent = Arc::new(Agent::new(None, Default::default(), mem_store()));
         let sess = build_session(Some(rt));
 
@@ -395,11 +461,18 @@ impl RunAgentFixture {
         // the agent's write side (peer output) and read side (peer input).
         let (agent_write, peer_read) = duplex(1 << 20);
         let (peer_write, agent_read) = duplex(1 << 20);
-        let conn = Arc::new(AgentSideConnection::new(
-            agent.clone(),
-            agent_write,
-            agent_read,
-        ));
+        let conn = match fail_on {
+            None => Arc::new(AgentSideConnection::new(
+                agent.clone(),
+                agent_write,
+                agent_read,
+            )),
+            Some(fail_on) => Arc::new(AgentSideConnection::new(
+                agent.clone(),
+                FailOnWrite::new(agent_write, fail_on),
+                agent_read,
+            )),
+        };
         agent.set_agent_connection(&conn);
 
         let (tx, lines) = mpsc::unbounded_channel();
@@ -595,9 +668,44 @@ async fn next_response(reader: &mut BufReader<DuplexStream>, id: i64) -> Value {
 // Go runagent_test.go ports
 // ---------------------------------------------------------------------------
 
+/// Go `requireAvailableCommands` (runagent_test.go:637-646): the update is
+/// an `available_commands_update` carrying exactly the two builtins (the
+/// fakes' `CurrentAgentInfo` declares no configured commands).
+fn assert_available_commands(update: &Value) {
+    assert_eq!(update["sessionUpdate"], "available_commands_update");
+    let names: Vec<&str> = update["availableCommands"]
+        .as_array()
+        .expect("availableCommands array")
+        .iter()
+        .map(|cmd| cmd["name"].as_str().expect("command name"))
+        .collect();
+    assert_eq!(names, ["compact", "usage"]);
+}
+
+/// Go `TestRunAgent_EmitsAvailableCommandsFirst` (runagent_test.go:656-668):
+/// an empty event stream still emits the `availableCommands` update first.
+#[tokio::test]
+async fn run_agent_emits_available_commands_first() {
+    let rt = Arc::new(FakeRuntime {
+        events: Vec::new(),
+        on_run_stream: None,
+        resume_calls: Mutex::new(Vec::new()),
+    });
+    let mut fixture = RunAgentFixture::new(Arc::clone(&rt) as Arc<dyn Runtime>);
+
+    let result = fixture
+        .agent
+        .run_agent(&Context::background(), &fixture.sess)
+        .await;
+    assert!(result.is_ok(), "runAgent: {result:?}");
+
+    let updates = fixture.session_updates(1).await;
+    fixture.expect_quiet().await;
+    assert_available_commands(&updates[0]);
+}
+
 /// Go `TestRunAgent_StreamsAssistantAndDiagnosticEvents`
-/// (runagent_test.go:670-701). Deviation: five updates instead of Go's six
-/// — Go's updates[0] is the staged `availableCommands`.
+/// (runagent_test.go:670-701): six updates, `availableCommands` first.
 #[tokio::test]
 async fn run_agent_streams_assistant_and_diagnostic_events() {
     let rt = Arc::new(FakeRuntime {
@@ -619,32 +727,35 @@ async fn run_agent_streams_assistant_and_diagnostic_events() {
         .await;
     assert!(result.is_ok(), "runAgent: {result:?}");
 
-    let updates = fixture.session_updates(5).await;
+    let updates = fixture.session_updates(6).await;
     fixture.expect_quiet().await;
 
-    assert_eq!(updates[0]["sessionUpdate"], "agent_message_chunk");
-    assert_eq!(updates[0]["content"]["text"], "Hello");
+    assert_available_commands(&updates[0]);
 
-    assert_eq!(updates[1]["sessionUpdate"], "agent_thought_chunk");
-    assert_eq!(updates[1]["content"]["text"], "pondering");
+    assert_eq!(updates[1]["sessionUpdate"], "agent_message_chunk");
+    assert_eq!(updates[1]["content"]["text"], "Hello");
 
-    assert_eq!(updates[2]["sessionUpdate"], "agent_message_chunk");
-    assert_eq!(updates[2]["content"]["text"], "\n\nError: boom\n");
+    assert_eq!(updates[2]["sessionUpdate"], "agent_thought_chunk");
+    assert_eq!(updates[2]["content"]["text"], "pondering");
 
     assert_eq!(updates[3]["sessionUpdate"], "agent_message_chunk");
-    assert_eq!(updates[3]["content"]["text"], "\nWarning: careful\n");
+    assert_eq!(updates[3]["content"]["text"], "\n\nError: boom\n");
 
     assert_eq!(updates[4]["sessionUpdate"], "agent_message_chunk");
+    assert_eq!(updates[4]["content"]["text"], "\nWarning: careful\n");
+
+    assert_eq!(updates[5]["sessionUpdate"], "agent_message_chunk");
     assert_eq!(
-        updates[4]["content"]["text"],
+        updates[5]["content"]["text"],
         "\nModel gpt-5 failed, falling back to gpt-4o (rate limited)\n"
     );
 
     assert!(rt.resume_requests().is_empty());
 }
 
-/// Go `TestRunAgent_SessionTitleUpdate` (runagent_test.go:703-720).
-/// Deviation: one update instead of Go's two (no `availableCommands`).
+/// Go `TestRunAgent_SessionTitleUpdate` (runagent_test.go:703-720): two
+/// updates, the title at updates[1] (Go asserts the length and the title;
+/// updates[0] is the `availableCommands` update).
 #[tokio::test]
 async fn run_agent_session_title_update() {
     let rt = Arc::new(FakeRuntime {
@@ -660,15 +771,15 @@ async fn run_agent_session_title_update() {
         .await;
     assert!(result.is_ok(), "runAgent: {result:?}");
 
-    let updates = fixture.session_updates(1).await;
+    let updates = fixture.session_updates(2).await;
     fixture.expect_quiet().await;
 
-    assert_eq!(updates[0]["sessionUpdate"], "session_info_update");
-    assert_eq!(updates[0]["title"], "Refactor plan");
+    assert_eq!(updates[1]["sessionUpdate"], "session_info_update");
+    assert_eq!(updates[1]["title"], "Refactor plan");
 }
 
-/// Go `TestRunAgent_TokenUsageUpdates/with_cost` (runagent_test.go:725-748).
-/// Deviation: the usage update is updates[0] (Go's updates[1]).
+/// Go `TestRunAgent_TokenUsageUpdates/with_cost` (runagent_test.go:725-748):
+/// two updates, the usage at updates[1].
 #[tokio::test]
 async fn run_agent_token_usage_with_cost() {
     let rt = Arc::new(FakeRuntime {
@@ -693,20 +804,20 @@ async fn run_agent_token_usage_with_cost() {
         .await;
     assert!(result.is_ok(), "runAgent: {result:?}");
 
-    let updates = fixture.session_updates(1).await;
+    let updates = fixture.session_updates(2).await;
     fixture.expect_quiet().await;
 
-    assert_eq!(updates[0]["sessionUpdate"], "usage_update");
-    assert_eq!(updates[0]["size"], 200000);
-    assert_eq!(updates[0]["used"], 1234);
+    assert_eq!(updates[1]["sessionUpdate"], "usage_update");
+    assert_eq!(updates[1]["size"], 200000);
+    assert_eq!(updates[1]["used"], 1234);
     assert_eq!(
-        updates[0]["cost"],
+        updates[1]["cost"],
         json!({"amount": 0.75, "currency": "USD"})
     );
 }
 
-/// Go `TestRunAgent_TokenUsageUpdates/without_cost` (runagent_test.go:750-771).
-/// Deviation: the usage update is updates[0] (Go's updates[1]).
+/// Go `TestRunAgent_TokenUsageUpdates/without_cost` (runagent_test.go:750-771):
+/// two updates, the usage at updates[1].
 #[tokio::test]
 async fn run_agent_token_usage_without_cost() {
     let rt = Arc::new(FakeRuntime {
@@ -730,20 +841,21 @@ async fn run_agent_token_usage_without_cost() {
         .await;
     assert!(result.is_ok(), "runAgent: {result:?}");
 
-    let updates = fixture.session_updates(1).await;
+    let updates = fixture.session_updates(2).await;
     fixture.expect_quiet().await;
 
-    assert_eq!(updates[0]["sessionUpdate"], "usage_update");
-    assert_eq!(updates[0]["size"], 1000);
-    assert_eq!(updates[0]["used"], 42);
-    assert!(updates[0].get("cost").is_none());
+    assert_eq!(updates[1]["sessionUpdate"], "usage_update");
+    assert_eq!(updates[1]["size"], 1000);
+    assert_eq!(updates[1]["used"], 42);
+    assert!(updates[1].get("cost").is_none());
 }
 
 /// Go `TestRunAgent_TokenUsageUpdates/nil usage emits nothing`
-/// (runagent_test.go:773-788). Deviation: zero updates instead of Go's one
-/// — Go's single update is the staged `availableCommands`, and Go's nil
-/// `*Usage` is the default-`Usage` event here (usage.rs module docs):
-/// `emit_usage` skips a non-positive context limit, so nothing is emitted.
+/// (runagent_test.go:773-788): exactly one update — the
+/// `availableCommands`; the usage event emits nothing. Deviation (internal
+/// only): Go's nil `*Usage` is the default-`Usage` event here (usage.rs
+/// module docs) — `emit_usage` skips a non-positive context limit, so the
+/// wire result is identical.
 #[tokio::test]
 async fn run_agent_nil_usage_emits_nothing() {
     let rt = Arc::new(FakeRuntime {
@@ -763,7 +875,117 @@ async fn run_agent_nil_usage_emits_nothing() {
         .await;
     assert!(result.is_ok(), "runAgent: {result:?}");
 
+    let updates = fixture.session_updates(1).await;
     fixture.expect_quiet().await;
+    assert_available_commands(&updates[0]);
+}
+
+/// Go `TestRunAgent_SendUpdateFailureStopsRun` (runagent_test.go:1316-1339):
+/// the second outbound write fails ("peer gone") — the run aborts with the
+/// writer's error; the first update (availableCommands) already reached the
+/// client, the second event never does.
+#[tokio::test]
+async fn run_agent_send_update_failure_stops_run() {
+    let rt = Arc::new(FakeRuntime {
+        events: vec![
+            Event::agent_choice("root", TEST_SESSION_ID, "one", ""),
+            Event::agent_choice("root", TEST_SESSION_ID, "two", ""),
+        ],
+        on_run_stream: None,
+        resume_calls: Mutex::new(Vec::new()),
+    });
+    let mut fixture = RunAgentFixture::with_write_failures(
+        Arc::clone(&rt) as Arc<dyn Runtime>,
+        Some(Arc::new(|n| {
+            (n >= 2).then(|| std::io::Error::other("peer gone"))
+        })),
+    );
+
+    let result = fixture
+        .agent
+        .run_agent(&Context::background(), &fixture.sess)
+        .await;
+    let err = result.expect_err("a failed send stops the run");
+    // Go: `ErrorContains(err, "peer gone")` — the writer's error rides the
+    // internal error's `{"error": ...}` data.
+    assert_eq!(
+        err.data
+            .as_ref()
+            .and_then(|data| data.get("error"))
+            .and_then(Value::as_str),
+        Some("peer gone"),
+        "send failure propagates: {err:?}"
+    );
+
+    let updates = fixture.session_updates(1).await;
+    fixture.expect_quiet().await;
+    assert_available_commands(&updates[0]);
+}
+
+/// Go `TestRunAgent_AvailableCommandsFailureIsNonFatal`
+/// (runagent_test.go:1341-1362): the first write (the available-commands
+/// emission) fails transiently — the run continues and the agent text still
+/// reaches the client as the only update.
+#[tokio::test]
+async fn run_agent_available_commands_failure_is_non_fatal() {
+    let rt = Arc::new(FakeRuntime {
+        events: vec![Event::agent_choice("root", TEST_SESSION_ID, "hello", "")],
+        on_run_stream: None,
+        resume_calls: Mutex::new(Vec::new()),
+    });
+    let mut fixture = RunAgentFixture::with_write_failures(
+        Arc::clone(&rt) as Arc<dyn Runtime>,
+        Some(Arc::new(|n| {
+            (n == 1).then(|| std::io::Error::other("transient failure"))
+        })),
+    );
+
+    let result = fixture
+        .agent
+        .run_agent(&Context::background(), &fixture.sess)
+        .await;
+    assert!(result.is_ok(), "runAgent: {result:?}");
+
+    let updates = fixture.session_updates(1).await;
+    fixture.expect_quiet().await;
+    assert_eq!(updates[0]["sessionUpdate"], "agent_message_chunk");
+    assert_eq!(updates[0]["content"]["text"], "hello");
+}
+
+/// Go `TestRunAgent_ContextCancellationStopsEventLoop`
+/// (runagent_test.go:1364-1389): cancelling after the available-commands
+/// emission but before the first event is consumed stops the loop with the
+/// cancellation error; only the commands update reached the client and
+/// nothing was resumed.
+#[tokio::test]
+async fn run_agent_context_cancellation_stops_event_loop() {
+    let ctx = Context::background();
+    let cancel_token = ctx.cancel.clone();
+    let rt = Arc::new(FakeRuntime {
+        events: vec![Event::agent_choice(
+            "root",
+            TEST_SESSION_ID,
+            "never emitted",
+            "",
+        )],
+        // Go: `rt.onRunStream = cancel` — cancel the turn after available
+        // commands were emitted but before the first event is consumed.
+        on_run_stream: Some(Arc::new(move || {
+            cancel_token.cancel();
+        })),
+        resume_calls: Mutex::new(Vec::new()),
+    });
+    let mut fixture = RunAgentFixture::new(Arc::clone(&rt) as Arc<dyn Runtime>);
+
+    let result = fixture.agent.run_agent(&ctx, &fixture.sess).await;
+    let err = result.expect_err("cancellation stops the event loop");
+    // Go: `ErrorIs(err, context.Canceled)` — the SDK's cancelled shape.
+    assert_eq!(err.code, -32800, "cancellation error: {err:?}");
+
+    let updates = fixture.session_updates(1).await;
+    fixture.expect_quiet().await;
+    assert_available_commands(&updates[0]);
+    assert!(rt.resume_requests().is_empty());
 }
 
 /// Go `TestPromptReplacementCancelsQueuedTurnWithoutSideEffects`
@@ -805,6 +1027,11 @@ async fn prompt_replacement_cancels_queued_turn_without_side_effects() {
 
     // Go: the replacement ran nothing and touched nothing.
     assert_eq!(rt.calls(), 1);
+    // Run 1's available-commands emission (runAgent sends it before
+    // run_stream blocks). Go's test never inspects the captured stream
+    // here; the Rust quiet-check must consume the line first.
+    let updates = fixture.session_updates(1).await;
+    assert_available_commands(&updates[0]);
     fixture.expect_quiet().await;
     assert_eq!(user_messages(&sess), vec!["first"]);
 

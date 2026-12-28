@@ -531,6 +531,8 @@ impl Runtime for LocalRuntime {
         CurrentAgentInfo {
             name: a.name().into(),
             description: a.description().into(),
+            // Go runtime.go:959: `Commands: currentAgent.Commands()`.
+            commands: a.commands().clone(),
         }
     }
 

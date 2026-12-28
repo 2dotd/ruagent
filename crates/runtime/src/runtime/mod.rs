@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use ruagent_config::types::Commands;
 use ruagent_core::tools::Tool;
 use ruagent_core::{Context, Error, Result};
 use ruagent_support::effort::Level;
@@ -54,11 +55,14 @@ pub fn unsupported() -> Error {
     Error::Other(anyhow::anyhow!(ERR_UNSUPPORTED))
 }
 
-/// Go `runtime.CurrentAgentInfo` (`Commands` deferred until config types land).
+/// Go `runtime.CurrentAgentInfo` (pkg/runtime/runtime.go:231-235).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CurrentAgentInfo {
     pub name: String,
     pub description: String,
+    /// Go `CurrentAgentInfo.Commands` (`types.Commands`): the current
+    /// agent's configured slash commands (ACP `availableCommands`).
+    pub commands: Commands,
 }
 
 /// Go `runtime.PermissionsInfo`.

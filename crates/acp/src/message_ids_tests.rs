@@ -5,8 +5,9 @@
 //! parity against the real Go implementation plus unit tests of the caching
 //! semantics exercised by `TestMessageIDsCacheHitsAreVisibleAndDistinct`.
 
-use crate::sdk::helpers::{update_agent_message_text, update_agent_thought_text, update_plan,
-    update_user_message_text};
+use crate::sdk::helpers::{
+    update_agent_message_text, update_agent_thought_text, update_plan, update_user_message_text,
+};
 use crate::sdk::types_gen::{ContentBlock, SessionUpdate};
 
 use super::*;
@@ -169,7 +170,10 @@ fn live_messages_cache_anonymous_ids() {
 
     // An explicit logical ID is used directly (no caching involved).
     let explicit = m.id("owner", "agent", "logical-1", "content");
-    assert_eq!(explicit, message_display_id("owner", "logical-1", "content"));
+    assert_eq!(
+        explicit,
+        message_display_id("owner", "logical-1", "content")
+    );
 
     // A channel other than content/thought survives finish.
     let custom = m.id("owner", "agent", "", "custom");

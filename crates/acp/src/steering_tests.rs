@@ -36,7 +36,10 @@ fn steer_outcome_wire_strings() {
         (SteerOutcome::StartedNewTurn, "startedNewTurn"),
         (SteerOutcome::PromptRequired, "promptRequired"),
     ] {
-        assert_eq!(serde_json::to_string(&outcome).unwrap(), format!("\"{wire}\""));
+        assert_eq!(
+            serde_json::to_string(&outcome).unwrap(),
+            format!("\"{wire}\"")
+        );
         assert_eq!(
             serde_json::from_str::<SteerOutcome>(&format!("\"{wire}\"")).unwrap(),
             outcome
@@ -137,7 +140,10 @@ fn parse_steer_request_rejects_unsupported_idle_behavior() {
         });
         let err = parse_steer_request(params.to_string().as_bytes()).unwrap_err();
         assert_eq!(err.code, -32602, "{raw}");
-        assert_eq!(err.data, Some(json!({"error": "unsupported steering idleBehavior"})));
+        assert_eq!(
+            err.data,
+            Some(json!({"error": "unsupported steering idleBehavior"}))
+        );
     }
 }
 
@@ -229,10 +235,7 @@ fn steer_holds_until_live() {
     // prompt is in history.
     let mut steering = TurnSteering::new();
     steering.start(1);
-    assert_eq!(
-        steering.steer(qmsg("m1"), true),
-        SteerDecision::Injected
-    );
+    assert_eq!(steering.steer(qmsg("m1"), true), SteerDecision::Injected);
     steering.drain(|_| true);
     assert_eq!(ids(steering.held()), ["m1"]);
     assert!(steering.queued().is_empty());

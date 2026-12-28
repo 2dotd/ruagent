@@ -79,7 +79,9 @@ impl<W: io::Write> io::Write for ToolNameWriter<W> {
         let mut params: BTreeMap<String, Box<RawValue>> = message
             .get("params")
             .and_then(|raw| serde_json::from_str(raw.get()).ok())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing or invalid params"))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "missing or invalid params")
+            })?;
         // Go tool_name.go:49-56.
         let key = if method == "session/update" {
             "update"
@@ -89,7 +91,9 @@ impl<W: io::Write> io::Write for ToolNameWriter<W> {
         let mut call: BTreeMap<String, Box<RawValue>> = params
             .get(key)
             .and_then(|raw| serde_json::from_str(raw.get()).ok())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing or invalid tool call"))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "missing or invalid tool call")
+            })?;
         // Go tool_name.go:57-62: only tool-call updates carry the carrier.
         if method == "session/update" {
             let kind: String = match call
@@ -126,13 +130,9 @@ impl<W: io::Write> io::Write for ToolNameWriter<W> {
         }
         // Go tool_name.go:77-82: an existing `name` must agree with the carrier.
         if let Some(existing) = call.get("name") {
-            let value: String = serde_json::from_str(existing.get())
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "conflicting ACP tool name",
-                    )
-                })?;
+            let value: String = serde_json::from_str(existing.get()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "conflicting ACP tool name")
+            })?;
             if value != name {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

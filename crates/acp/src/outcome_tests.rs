@@ -15,7 +15,7 @@ use ruagent_runtime::runtime::loop_steps::{
 };
 use ruagent_runtime::session;
 
-use super::{PromptOutcome, session_not_found};
+use super::{session_not_found, PromptOutcome};
 use crate::sdk::types_gen::StopReason;
 
 /// Go `runtime.MessageAdded("root", &session.Message{Message: chat.Message{Role: assistant, FinishReason: fr}}, "root")`.
@@ -71,7 +71,11 @@ fn fatal_codes_stay_fatal_after_recoverable_diagnostic() {
     ] {
         let mut o = PromptOutcome::new("root");
         o.observe(&Event::error_for_session("root", code, "fatal"));
-        o.observe(&Event::error_for_session("root", "", "later recoverable diagnostic"));
+        o.observe(&Event::error_for_session(
+            "root",
+            "",
+            "later recoverable diagnostic",
+        ));
         let err = o.result().unwrap_err();
         assert_eq!(err.code, -32603);
         assert_eq!(err.message, "Internal error");
@@ -116,14 +120,23 @@ fn budget_exceeded_root_fatal_child_ignored() {
 #[test]
 fn stream_stop_reason_normal_falls_through() {
     let mut o = PromptOutcome::new("root");
-    o.observe(&Event::stream_stopped("root", "root", TURN_END_REASON_NORMAL, None));
+    o.observe(&Event::stream_stopped(
+        "root",
+        "root",
+        TURN_END_REASON_NORMAL,
+        None,
+    ));
     assert_eq!(o.result().unwrap(), StopReason::end_turn());
 }
 
 #[test]
 fn cancellation_wins_over_fatal() {
     let mut o = PromptOutcome::new("root");
-    o.observe(&Event::error_for_session("root", ERROR_CODE_MODEL_ERROR, "fatal"));
+    o.observe(&Event::error_for_session(
+        "root",
+        ERROR_CODE_MODEL_ERROR,
+        "fatal",
+    ));
     o.observe(&Event::stream_stopped("root", "root", "canceled", None));
     assert_eq!(o.result().unwrap(), StopReason::cancelled());
 }
@@ -159,13 +172,21 @@ fn stream_stop_error_reasons_are_fatal() {
 fn fatal_beats_finish_reason_regardless_of_order() {
     // Fatal observed before the partial assistant message.
     let mut o = PromptOutcome::new("root");
-    o.observe(&Event::error_for_session("root", ERROR_CODE_MODEL_ERROR, "fatal"));
+    o.observe(&Event::error_for_session(
+        "root",
+        ERROR_CODE_MODEL_ERROR,
+        "fatal",
+    ));
     o.observe(&assistant_message_event("root", Some(FinishReason::Length)));
     assert!(o.result().is_err());
     // Partial assistant message observed before the fatal.
     let mut o = PromptOutcome::new("root");
     o.observe(&assistant_message_event("root", Some(FinishReason::Length)));
-    o.observe(&Event::error_for_session("root", ERROR_CODE_MODEL_ERROR, "fatal"));
+    o.observe(&Event::error_for_session(
+        "root",
+        ERROR_CODE_MODEL_ERROR,
+        "fatal",
+    ));
     assert!(o.result().is_err());
 }
 
@@ -220,7 +241,11 @@ fn error_other_session_and_unscoped_ignored() {
         "other session",
     ));
     // Unscoped runtime.Error (SessionID "") never matches a real session.
-    o.observe(&Event::error_for_session("", ERROR_CODE_MODEL_ERROR, "unscoped"));
+    o.observe(&Event::error_for_session(
+        "",
+        ERROR_CODE_MODEL_ERROR,
+        "unscoped",
+    ));
     assert!(o.fatal.is_none());
     assert_eq!(o.result().unwrap(), StopReason::end_turn());
 }

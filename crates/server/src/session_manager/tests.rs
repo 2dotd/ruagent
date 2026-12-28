@@ -1081,8 +1081,9 @@ impl CommandFakeRuntime {
 impl Runtime for CommandFakeRuntime {
     fn current_agent_info(&self, ctx: &Context) -> CurrentAgentInfo {
         // Go fake returns CurrentAgentInfo{Name: currentAgent, Commands: …};
-        // the Commands field does not exist in Rust yet — the resolver fake
-        // carries the tables.
+        // `CurrentAgentInfo.commands` exists now, but the server's seam still
+        // routes command tables through the injected resolver
+        // (docs/port/server.md).
         CurrentAgentInfo {
             name: self.current_agent_name(ctx),
             ..CurrentAgentInfo::default()

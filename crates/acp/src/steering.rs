@@ -95,9 +95,7 @@ pub fn parse_steer_request(params: &[u8]) -> Result<(SteerRequest, String), Requ
     let req: SteerRequest = serde_json::from_slice(params)
         .map_err(|err| RequestError::invalid_params(Some(json!({"error": err.to_string()}))))?;
     if req.session_id.is_empty() {
-        return Err(invalid_params(
-            "steer params require a non-empty sessionId",
-        ));
+        return Err(invalid_params("steer params require a non-empty sessionId"));
     }
     if req.prompt.is_empty() {
         return Err(invalid_params(

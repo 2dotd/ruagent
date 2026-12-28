@@ -21,9 +21,7 @@ use std::sync::Arc;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Duration, Utc};
-use ruagent_runtime::session::store::{
-    InMemorySessionStore, SqliteSessionStore, Store, Summary,
-};
+use ruagent_runtime::session::store::{InMemorySessionStore, SqliteSessionStore, Store, Summary};
 use ruagent_runtime::session::Session;
 use serde_json::json;
 
@@ -141,7 +139,10 @@ fn workspace_metadata() {
     };
     let response = list_sessions_page(&summaries, None, None, snapshot).unwrap();
     assert_eq!(list_ids(&response), ["active", "clean", "deleted", "other"]);
-    assert_eq!(response.sessions[0].additional_directories, [extra_str.as_str()]);
+    assert_eq!(
+        response.sessions[0].additional_directories,
+        [extra_str.as_str()]
+    );
     assert!(response.sessions[0].updated_at.is_none());
     assert!(response.next_cursor.is_none());
     for info in &response.sessions {
@@ -220,13 +221,20 @@ fn pagination() {
             let result =
                 list_sessions_page(&summaries, Some(&wd_str), cursor.as_deref(), fallback_paths)
                     .unwrap();
-            assert!(result.sessions.len() <= SESSION_LIST_PAGE_SIZE, "count {count}");
+            assert!(
+                result.sessions.len() <= SESSION_LIST_PAGE_SIZE,
+                "count {count}"
+            );
             got.extend(list_ids(&result));
             pages += 1;
             assert!(pages <= 3, "count {count}");
             match result.next_cursor {
                 Some(next) => {
-                    assert_eq!(result.sessions.len(), SESSION_LIST_PAGE_SIZE, "count {count}");
+                    assert_eq!(
+                        result.sessions.len(),
+                        SESSION_LIST_PAGE_SIZE,
+                        "count {count}"
+                    );
                     cursor = Some(next);
                 }
                 None => break,
@@ -265,8 +273,7 @@ fn cursor_survives_deleted_anchor() {
         &wd_str,
         timestamp + Duration::hours(1),
     ));
-    let second =
-        list_sessions_page(&summaries, None, Some(&next), fallback_paths).unwrap();
+    let second = list_sessions_page(&summaries, None, Some(&next), fallback_paths).unwrap();
     assert_eq!(list_ids(&second), ["id-050", "id-051", "zero"]);
     assert!(second.next_cursor.is_none());
 }
@@ -360,7 +367,11 @@ async fn store_summaries_exclude_children() {
         let summaries = store.get_session_summaries().await.unwrap();
         let result = list_sessions_page(&summaries, None, None, fallback_paths).unwrap();
         assert_eq!(list_ids(&result), [root.id.as_str()], "{name}");
-        assert_eq!(result.sessions[0].title.as_deref(), Some("root title"), "{name}");
+        assert_eq!(
+            result.sessions[0].title.as_deref(),
+            Some("root title"),
+            "{name}"
+        );
         assert!(result.sessions[0].updated_at.is_none(), "{name}");
         store.close().await.unwrap();
     }

@@ -29,8 +29,8 @@ pub fn validate_resume_working_dir(saved: &str, requested: &str) -> Result<(), S
         }
         return Ok(());
     }
-    let saved_info =
-        fs::metadata(saved).map_err(|err| format!("session working directory is unavailable: {err}"))?;
+    let saved_info = fs::metadata(saved)
+        .map_err(|err| format!("session working directory is unavailable: {err}"))?;
     if !saved_info.is_dir() {
         return Err("session working directory must be a directory".to_string());
     }
@@ -44,7 +44,9 @@ pub fn validate_resume_working_dir(saved: &str, requested: &str) -> Result<(), S
     #[cfg(not(unix))]
     let matched = same_file(saved, requested);
     if !requested_info.is_dir() || !matched {
-        return Err("resume working directory must match the session's working directory".to_string());
+        return Err(
+            "resume working directory must match the session's working directory".to_string(),
+        );
     }
     Ok(())
 }

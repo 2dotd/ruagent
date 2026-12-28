@@ -3,9 +3,9 @@
 //! `availableCommands`, `slashCommand`/`parseSlashCommand`.
 //!
 //! The dispatch layer (`dispatchCommand`, `isCommand`, `showUsage`,
-//! `emitUsage`, `compactSession`) and the session wiring
-//! (`emitAvailableCommands`, `refreshCommands`) stay pending on the
-//! Agent/Session/runtime layer.
+//! `compactSession`) and the session wiring (`refreshCommands`) stay
+//! pending on the Agent/Session/runtime layer. (`emitUsage` and
+//! `emitAvailableCommands` landed as `Agent` methods in prompt.rs.)
 //!
 //! Deviations:
 //! - Go's `executableCommand` regexp `!([a-zA-Z0-9_]+\(|`)` is a
@@ -27,8 +27,7 @@ use std::collections::BTreeMap;
 use ruagent_config::types::Command;
 
 use crate::sdk::types_gen::{
-    AvailableCommand, AvailableCommandInput, ContentBlock,
-    UnstructuredCommandInput,
+    AvailableCommand, AvailableCommandInput, ContentBlock, UnstructuredCommandInput,
 };
 
 /// Go `executableCommand` (commands.go:20): `!([a-zA-Z0-9_]+\(|`)` —
@@ -56,9 +55,7 @@ fn executable_command(instruction: &str) -> bool {
 
 /// Go `supportedCommand` (commands.go:22).
 pub fn supported_command(cmd: &Command) -> bool {
-    cmd.url.is_empty()
-        && !cmd.instruction.contains("${")
-        && !executable_command(&cmd.instruction)
+    cmd.url.is_empty() && !cmd.instruction.contains("${") && !executable_command(&cmd.instruction)
 }
 
 /// Go `commandInput` (commands.go:26): the unstructured-hint input form.

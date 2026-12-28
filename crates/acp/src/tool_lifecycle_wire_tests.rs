@@ -58,11 +58,11 @@ use crate::sdk::types_gen::{
     PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
     SessionToolCallUpdate, SessionUpdate, SessionUpdateToolCall, ToolKind,
 };
+use crate::tool_name::tool_name_meta;
 use crate::toolcall::{
     build_plan_update_from_todos, build_tool_call_complete, build_tool_call_start,
     build_tool_call_update, determine_tool_kind, is_todo_tool,
 };
-use crate::tool_name::tool_name_meta;
 
 /// Go `testSessionID` (the fixture sessions' ACP id).
 const SESSION_ID: &str = "test-session";
@@ -94,9 +94,7 @@ impl CaptureWriter {
         })
     }
 
-    fn failing(
-        fail_on: impl Fn(usize) -> io::Result<()> + Send + Sync + 'static,
-    ) -> Arc<Self> {
+    fn failing(fail_on: impl Fn(usize) -> io::Result<()> + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             fail_on: Some(Box::new(fail_on)),
             inner: Mutex::new(Inner {
@@ -282,8 +280,7 @@ impl WireHarness {
         let update = if is_update {
             // Go tool_lifecycle.go:50-56: rebuild via UpdateToolCall opts
             // from the buildToolCallUpdate fields.
-            let fields =
-                build_tool_call_update(&wire_call, definition, status, &self.working_dir);
+            let fields = build_tool_call_update(&wire_call, definition, status, &self.working_dir);
             let title = fields.title.expect("builder sets title");
             let kind = fields.kind.expect("builder sets kind");
             let mut opts: Vec<ToolCallUpdateOpt> = vec![
@@ -328,8 +325,12 @@ impl WireHarness {
         let state = self.report(agent_name, call, definition, &ToolCallStatus::pending())?;
         // Go: buildToolCallUpdate(e.ToolCall, e.ToolDefinition, Pending,
         // workingDir), then .ToolCallId = the tracker-issued id.
-        let mut tool_call =
-            build_tool_call_update(call, definition, &ToolCallStatus::pending(), &self.working_dir);
+        let mut tool_call = build_tool_call_update(
+            call,
+            definition,
+            &ToolCallStatus::pending(),
+            &self.working_dir,
+        );
         tool_call.tool_call_id = state.id.clone();
         let request = RequestPermissionRequest {
             // Go sets Meta: traceMeta(ctx, nil) — tracing is pending.
@@ -375,28 +376,24 @@ impl WireHarness {
             }
             // Go's `Selected == nil` error ("unexpected permission outcome")
             // is unrepresentable: the Rust enum always carries one variant.
-            RequestPermissionOutcome::Selected(selected) => {
-                match selected.option_id.as_str() {
-                    "allow" => {
-                        self.record_resume(ResumeRequest::approve());
-                        false
-                    }
-                    "allow-always" => {
-                        self.record_resume(ResumeRequest::approve_tool(
-                            call.function.name.clone(),
-                        ));
-                        false
-                    }
-                    "reject" => {
-                        self.record_resume(ResumeRequest::reject(""));
-                        true
-                    }
-                    other => {
-                        self.tracker.mark_rejected(agent_name, &call.id, false);
-                        return Err(format!("unexpected permission option: {other}"));
-                    }
+            RequestPermissionOutcome::Selected(selected) => match selected.option_id.as_str() {
+                "allow" => {
+                    self.record_resume(ResumeRequest::approve());
+                    false
                 }
-            }
+                "allow-always" => {
+                    self.record_resume(ResumeRequest::approve_tool(call.function.name.clone()));
+                    false
+                }
+                "reject" => {
+                    self.record_resume(ResumeRequest::reject(""));
+                    true
+                }
+                other => {
+                    self.tracker.mark_rejected(agent_name, &call.id, false);
+                    return Err(format!("unexpected permission option: {other}"));
+                }
+            },
         };
         // Go: state.rejected = rejected (agent.go:945) — by key; the state
         // is tracked here (report committed it after the successful send).
@@ -432,8 +429,12 @@ impl WireHarness {
             &definition.name,
             &definition.annotations.title,
         )?;
-        let fields =
-            build_tool_call_complete(&complete.tool_call_id, &complete.tool_name, &response, result.as_ref());
+        let fields = build_tool_call_complete(
+            &complete.tool_call_id,
+            &complete.tool_name,
+            &response,
+            result.as_ref(),
+        );
         let update = match complete.start {
             None => fields,
             // Go tool_lifecycle.go:83-97: an untracked completion wraps the
@@ -462,7 +463,8 @@ impl WireHarness {
             }
         };
         // Go: sendCtx = WithoutCancel(ctx) + 2s (tool_lifecycle.go:100-102).
-        match tokio::time::timeout(Duration::from_secs(2), async { self.send_update(&update) }).await
+        match tokio::time::timeout(Duration::from_secs(2), async { self.send_update(&update) })
+            .await
         {
             Ok(result) => result.map_err(|err| err.to_string()),
             Err(_) => Err("context deadline exceeded".to_string()),
@@ -585,7 +587,9 @@ async fn run_agent(
                 }
             }
             Event::ToolCallResponse {
-                tool_definition, result, ..
+                tool_definition,
+                result,
+                ..
             } => {
                 if let Err(err) = harness.complete(&event).await {
                     ret_err = Some(RunError::Wire(err));
@@ -729,7 +733,7 @@ impl LateToolResultRuntime {
             let _ = events_tx.send(response).await;
             let _ = result_sent_tx.send(());
             let _ = finish_rx.await; // Go: <-r.finish
-            // Go's `defer close(events)` drops events_tx here.
+                                     // Go's `defer close(events)` drops events_tx here.
         });
         (
             Self {
@@ -778,7 +782,7 @@ fn spawn_interrupted_runtime(
         }
         let _ = run_token.cancelled().await; // Go: <-ctx.Done()
         let _ = release_rx.await; // Go: <-r.release
-        // Go's `defer close(events)` drops events_tx here.
+                                  // Go's `defer close(events)` drops events_tx here.
     });
     (
         InterruptedToolRuntime {
@@ -995,8 +999,11 @@ async fn tool_lifecycle_repeated_start_updates_existing_call() {
     // transformed response (never the private result), and the runtime
     // events keep their original IDs.
     let tool = shell_tool();
-    let start_event =
-        Event::tool_call(ToolCall::function("call", "shell", "{}"), tool.clone(), "root");
+    let start_event = Event::tool_call(
+        ToolCall::function("call", "shell", "{}"),
+        tool.clone(),
+        "root",
+    );
     let response_event = Event::tool_call_response(
         "call",
         tool,
@@ -1026,7 +1033,10 @@ async fn tool_lifecycle_repeated_start_updates_existing_call() {
     assert_eq!(updates[0]["toolCallId"], updates[1]["toolCallId"]);
     assert_eq!(updates[0]["toolCallId"], updates[2]["toolCallId"]);
     assert_eq!(updates[1]["status"], "in_progress");
-    assert_eq!(updates[2]["rawOutput"], json!({ "content": "transformed result" }));
+    assert_eq!(
+        updates[2]["rawOutput"],
+        json!({ "content": "transformed result" })
+    );
     assert!(!out.joined().contains("private result"));
     let Event::ToolCall { tool_call, .. } = &start_event else {
         panic!("tool call event");
@@ -1133,7 +1143,10 @@ async fn tool_lifecycle_pending_running_completion() {
     assert_eq!(request.tool_call.kind, Some(ToolKind::edit()));
     assert_eq!(updates[1]["kind"], "edit");
     assert_eq!(updates[0]["rawInput"], json!({ "file": "before.txt" }));
-    assert_eq!(request.tool_call.raw_input, Some(json!({ "file": "before.txt" })));
+    assert_eq!(
+        request.tool_call.raw_input,
+        Some(json!({ "file": "before.txt" }))
+    );
     assert_eq!(updates[1]["rawInput"], json!({ "file": "after.txt" }));
     // Go: filepath.Join(wd, "after.txt")
     assert_eq!(
@@ -1241,9 +1254,14 @@ async fn tool_lifecycle_scopes_and_reuses_runtime_ids() {
     let mut second = WireHarness::new(out.clone());
     let turn_token = CancellationToken::new();
     let run_token = CancellationToken::new();
-    run_agent(spawn_fake_runtime(events), &mut second, &turn_token, run_token)
-        .await
-        .expect("second runAgent succeeds");
+    run_agent(
+        spawn_fake_runtime(events),
+        &mut second,
+        &turn_token,
+        run_token,
+    )
+    .await
+    .expect("second runAgent succeeds");
 
     let all = tool_updates(&out);
     assert_eq!(all.len(), 12);

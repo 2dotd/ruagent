@@ -50,7 +50,12 @@ fn pending_running_completion_share_one_id() {
     // permission request, locations joining the workspace dir.
     let mut tracker = ToolCallTracker::new();
     let Report::Start(state) = tracker
-        .report("root", "runtime-id", "edit_file", &ToolCallStatus::pending())
+        .report(
+            "root",
+            "runtime-id",
+            "edit_file",
+            &ToolCallStatus::pending(),
+        )
         .unwrap()
     else {
         panic!("fresh tracker reports Start");
@@ -60,14 +65,21 @@ fn pending_running_completion_share_one_id() {
     tracker.commit("root", "runtime-id", state.clone());
 
     let Report::Update(again) = tracker
-        .report("root", "runtime-id", "edit_file", &ToolCallStatus::in_progress())
+        .report(
+            "root",
+            "runtime-id",
+            "edit_file",
+            &ToolCallStatus::in_progress(),
+        )
         .unwrap()
     else {
         panic!("tracked key reports Update");
     };
     assert_eq!(again.id, state.id);
 
-    let complete = tracker.complete("root", "runtime-id", "edit_file", "Edit").unwrap();
+    let complete = tracker
+        .complete("root", "runtime-id", "edit_file", "Edit")
+        .unwrap();
     assert_eq!(complete.tool_call_id, state.id);
     assert_eq!(complete.tool_name, "edit_file");
     assert!(complete.start.is_none());
@@ -232,18 +244,33 @@ fn complete_unknown_key_title_fallback_chain() {
     // never reaches the wire. Pending wire: kind + status/content/raw-output
     // from buildToolCallComplete.
     let mut tracker = ToolCallTracker::new();
-    let done = tracker.complete("root", "untracked", "shell", "Edit").unwrap();
-    assert_eq!(done.start, Some(CompleteStart { title: "Edit".into() }));
+    let done = tracker
+        .complete("root", "untracked", "shell", "Edit")
+        .unwrap();
+    assert_eq!(
+        done.start,
+        Some(CompleteStart {
+            title: "Edit".into()
+        })
+    );
     assert!(!done.tool_call_id.is_empty());
     assert_ne!(done.tool_call_id, "untracked");
 
     let done = tracker.complete("root", "untracked", "shell", "").unwrap();
-    assert_eq!(done.start, Some(CompleteStart { title: "shell".into() }));
+    assert_eq!(
+        done.start,
+        Some(CompleteStart {
+            title: "shell".into()
+        })
+    );
 
     let done = tracker.complete("root", "untracked", "", "").unwrap();
-    assert_eq!(done.start, Some(CompleteStart {
-        title: FALLBACK_TOOL_CALL_TITLE.into()
-    }));
+    assert_eq!(
+        done.start,
+        Some(CompleteStart {
+            title: FALLBACK_TOOL_CALL_TITLE.into()
+        })
+    );
     assert_eq!(done.tool_name, "");
 }
 

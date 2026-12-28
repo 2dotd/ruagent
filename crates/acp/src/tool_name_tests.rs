@@ -107,7 +107,10 @@ fn tool_name_writer_boundaries() {
 #[test]
 fn tool_name_meta_boundaries() {
     assert!(tool_name_meta("").is_none(), "empty name");
-    assert!(tool_name_meta(&"a".repeat(1025)).is_none(), "over 1024 bytes");
+    assert!(
+        tool_name_meta(&"a".repeat(1025)).is_none(),
+        "over 1024 bytes"
+    );
     assert!(tool_name_meta("bad\nname").is_none(), "control character");
     // Go's invalid-UTF-8 case (string([]byte{255})) is unrepresentable:
     // Rust `str` is always valid UTF-8.
@@ -145,8 +148,9 @@ fn tool_name_writer_error_paths() {
         .unwrap_err();
 
     // Missing tool call under `update` -> hard error.
-    let input =
-        format!(r#"{{"method":"session/update","params":{{"update":7}},"note":"{TOOL_NAME_KEY}"}}"#);
+    let input = format!(
+        r#"{{"method":"session/update","params":{{"update":7}},"note":"{TOOL_NAME_KEY}"}}"#
+    );
     ToolNameWriter::new(Vec::new())
         .write(input.as_bytes())
         .unwrap_err();

@@ -98,10 +98,7 @@ fn command_unicode_whitespace() {
 
         let mut configured: BTreeMap<String, Command> = BTreeMap::new();
         configured.insert("explain".into(), command("Explain"));
-        configured.insert(
-            format!("bad{separator}name"),
-            command("hidden"),
-        );
+        configured.insert(format!("bad{separator}name"), command("hidden"));
         // Builtins compact+usage survive; "bad<sep>name" is filtered.
         assert_eq!(available_commands(&configured).len(), 3);
     }
@@ -153,8 +150,7 @@ fn slash_parse_leading_text_blocks_only() {
 #[test]
 fn slash_parse_attachments_preserved() {
     // Blocks after the leading text become attachments, in order.
-    let parsed =
-        parse_slash_command(&[text_block("/cmd"), image_block(), image_block()]).unwrap();
+    let parsed = parse_slash_command(&[text_block("/cmd"), image_block(), image_block()]).unwrap();
     assert_eq!(parsed.name, "cmd");
     assert_eq!(parsed.args, "");
     assert_eq!(parsed.attachments.len(), 2);

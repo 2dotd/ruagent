@@ -319,6 +319,12 @@ pub struct Session {
     /// Go `titleOrder` (agent.go:96): monotonic session-title updates
     /// seeded from the runtime session's title state (prompt.rs).
     pub title_order: Mutex<ruagent_runtime::session::TitleOrder>,
+    /// Go `s.commandMu` (agent.go:90): serializes `available_commands`
+    /// emission against the configuration refresh and resume replay that
+    /// join it in later chunks; this chunk only `runAgent`'s initial
+    /// emission takes it. A tokio mutex because Go holds the lock across
+    /// the (awaited) send — a std guard would make the future !Send.
+    pub command_lock: tokio::sync::Mutex<()>,
 }
 
 impl Session {
@@ -630,30 +636,33 @@ impl Agent {
                     "session already exists".to_string(),
                 ));
             }
-            sessions.insert(
-                session_id.clone(),
-                Arc::new(Session {
-                    id: session_id.clone(),
-                    shared_session: shared,
-                    runtime: Some(runtime),
-                    team: Some(team),
-                    working_dir: cwd,
-                    additional_dirs: Vec::new(),
-                    closed: false,
-                    turns: Arc::new(tokio::sync::Semaphore::new(1)),
-                    turn_cancel: Mutex::new(None),
-                    generation: AtomicU64::new(0),
-                    steering: Mutex::new(TurnSteering::new()),
-                    loading: AtomicBool::new(false),
-                    failed: Mutex::new(None),
-                    turn_lock: Mutex::new(()),
-                    usage: Mutex::new(crate::usage::UsageTracker::new(session_id.clone())),
-                    title_order: Mutex::new(ruagent_runtime::session::TitleOrder::default()),
-                }),
-            );
+            let acp_sess = Arc::new(Session {
+                id: session_id.clone(),
+                shared_session: shared,
+                runtime: Some(runtime),
+                team: Some(team),
+                working_dir: cwd,
+                additional_dirs: Vec::new(),
+                closed: false,
+                turns: Arc::new(tokio::sync::Semaphore::new(1)),
+                turn_cancel: Mutex::new(None),
+                generation: AtomicU64::new(0),
+                steering: Mutex::new(TurnSteering::new()),
+                loading: AtomicBool::new(false),
+                failed: Mutex::new(None),
+                turn_lock: Mutex::new(()),
+                usage: Mutex::new(crate::usage::UsageTracker::new(session_id.clone())),
+                title_order: Mutex::new(ruagent_runtime::session::TitleOrder::default()),
+                command_lock: tokio::sync::Mutex::new(()),
+            });
+            sessions.insert(session_id.clone(), acp_sess);
         }
 
-        // TODO: refreshCommands (agent.go:592) — pending.
+        // Go agent.go:597: refreshCommands — the initial available-commands
+        // emission for the new session (a no-op without a connection).
+        if let Some(acp_sess) = self.get_session(&session_id) {
+            self.refresh_commands(ctx, &acp_sess).await;
+        }
 
         // Go returns `acp.NewSessionResponse{SessionId, ConfigOptions,
         // Modes}`; the configuration snapshot (agent.go:585) lands with the

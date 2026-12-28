@@ -118,5 +118,8 @@ fn symlink_alias_accepted() {
 #[test]
 fn saved_directory_with_empty_requested_ok() {
     let saved = tempfile::tempdir().unwrap();
-    assert_eq!(validate_resume_working_dir(as_str(saved.path()), ""), Ok(()));
+    assert_eq!(
+        validate_resume_working_dir(as_str(saved.path()), ""),
+        Ok(())
+    );
 }

@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use tokio::io::{duplex, AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
+use tokio::io::{
+    duplex, AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf,
+};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
@@ -72,7 +74,11 @@ async fn request_round_trip<T: serde::de::DeserializeOwned + Send + 'static>(
 ) -> T {
     let handle = tokio::spawn(fut);
     let req = peer.next().await;
-    assert_eq!(req["method"], json!(method), "unexpected method on the wire");
+    assert_eq!(
+        req["method"],
+        json!(method),
+        "unexpected method on the wire"
+    );
     let id = req["id"].clone();
     peer.send(
         &serde_json::to_string(&json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap(),
@@ -93,7 +99,11 @@ async fn notification_round_trip(
 ) {
     let handle = tokio::spawn(fut);
     let req = peer.next().await;
-    assert_eq!(req["method"], json!(method), "unexpected method on the wire");
+    assert_eq!(
+        req["method"],
+        json!(method),
+        "unexpected method on the wire"
+    );
     assert!(req.get("id").is_none(), "notification must not carry an id");
     tokio::time::timeout(WAIT, handle)
         .await
@@ -197,45 +207,49 @@ async fn typed_client_calls_emit_expected_methods() {
 
     // --- document lifecycle notifications ---
     let c = client.clone();
-    notification_round_trip(
-        &mut peer,
-        AGENT_METHOD_DOCUMENT_DID_CHANGE,
-        async move {
-            c.unstable_did_change_document(
-                &Context::background(),
-                UnstableDidChangeDocumentNotification::default(),
-            )
-            .await
-        },
-    )
+    notification_round_trip(&mut peer, AGENT_METHOD_DOCUMENT_DID_CHANGE, async move {
+        c.unstable_did_change_document(
+            &Context::background(),
+            UnstableDidChangeDocumentNotification::default(),
+        )
+        .await
+    })
     .await;
     let c = client.clone();
-    notification_round_trip(
-        &mut peer,
-        AGENT_METHOD_DOCUMENT_DID_CLOSE,
-        async move { c.unstable_did_close_document(&Context::background(), UnstableDidCloseDocumentNotification::default()).await },
-    )
+    notification_round_trip(&mut peer, AGENT_METHOD_DOCUMENT_DID_CLOSE, async move {
+        c.unstable_did_close_document(
+            &Context::background(),
+            UnstableDidCloseDocumentNotification::default(),
+        )
+        .await
+    })
     .await;
     let c = client.clone();
-    notification_round_trip(
-        &mut peer,
-        AGENT_METHOD_DOCUMENT_DID_FOCUS,
-        async move { c.unstable_did_focus_document(&Context::background(), UnstableDidFocusDocumentNotification::default()).await },
-    )
+    notification_round_trip(&mut peer, AGENT_METHOD_DOCUMENT_DID_FOCUS, async move {
+        c.unstable_did_focus_document(
+            &Context::background(),
+            UnstableDidFocusDocumentNotification::default(),
+        )
+        .await
+    })
     .await;
     let c = client.clone();
-    notification_round_trip(
-        &mut peer,
-        AGENT_METHOD_DOCUMENT_DID_OPEN,
-        async move { c.unstable_did_open_document(&Context::background(), UnstableDidOpenDocumentNotification::default()).await },
-    )
+    notification_round_trip(&mut peer, AGENT_METHOD_DOCUMENT_DID_OPEN, async move {
+        c.unstable_did_open_document(
+            &Context::background(),
+            UnstableDidOpenDocumentNotification::default(),
+        )
+        .await
+    })
     .await;
     let c = client.clone();
-    notification_round_trip(
-        &mut peer,
-        AGENT_METHOD_DOCUMENT_DID_SAVE,
-        async move { c.unstable_did_save_document(&Context::background(), UnstableDidSaveDocumentNotification::default()).await },
-    )
+    notification_round_trip(&mut peer, AGENT_METHOD_DOCUMENT_DID_SAVE, async move {
+        c.unstable_did_save_document(
+            &Context::background(),
+            UnstableDidSaveDocumentNotification::default(),
+        )
+        .await
+    })
     .await;
 
     // --- initialize ---
@@ -266,39 +280,52 @@ async fn typed_client_calls_emit_expected_methods() {
         &mut peer,
         AGENT_METHOD_LOGOUT,
         jv(&LogoutResponse::default()),
-        async move { c.logout(&Context::background(), LogoutRequest::default()).await },
+        async move {
+            c.logout(&Context::background(), LogoutRequest::default())
+                .await
+        },
     )
     .await;
 
     // --- NES methods ---
     let c = client.clone();
-    notification_round_trip(
-        &mut peer,
-        AGENT_METHOD_NES_ACCEPT,
-        async move { c.unstable_accept_nes(&Context::background(), UnstableAcceptNesNotification::default()).await },
-    )
+    notification_round_trip(&mut peer, AGENT_METHOD_NES_ACCEPT, async move {
+        c.unstable_accept_nes(
+            &Context::background(),
+            UnstableAcceptNesNotification::default(),
+        )
+        .await
+    })
     .await;
     let c = client.clone();
     request_round_trip(
         &mut peer,
         AGENT_METHOD_NES_CLOSE,
         jv(&UnstableCloseNesResponse::default()),
-        async move { c.unstable_close_nes(&Context::background(), UnstableCloseNesRequest::default()).await },
+        async move {
+            c.unstable_close_nes(&Context::background(), UnstableCloseNesRequest::default())
+                .await
+        },
     )
     .await;
     let c = client.clone();
-    notification_round_trip(
-        &mut peer,
-        AGENT_METHOD_NES_REJECT,
-        async move { c.unstable_reject_nes(&Context::background(), UnstableRejectNesNotification::default()).await },
-    )
+    notification_round_trip(&mut peer, AGENT_METHOD_NES_REJECT, async move {
+        c.unstable_reject_nes(
+            &Context::background(),
+            UnstableRejectNesNotification::default(),
+        )
+        .await
+    })
     .await;
     let c = client.clone();
     request_round_trip(
         &mut peer,
         AGENT_METHOD_NES_START,
         jv(&UnstableStartNesResponse::default()),
-        async move { c.unstable_start_nes(&Context::background(), UnstableStartNesRequest::default()).await },
+        async move {
+            c.unstable_start_nes(&Context::background(), UnstableStartNesRequest::default())
+                .await
+        },
     )
     .await;
     let c = client.clone();
@@ -306,7 +333,10 @@ async fn typed_client_calls_emit_expected_methods() {
         &mut peer,
         AGENT_METHOD_NES_SUGGEST,
         jv(&UnstableSuggestNesResponse::default()),
-        async move { c.unstable_suggest_nes(&Context::background(), UnstableSuggestNesRequest::default()).await },
+        async move {
+            c.unstable_suggest_nes(&Context::background(), UnstableSuggestNesRequest::default())
+                .await
+        },
     )
     .await;
 
@@ -316,7 +346,13 @@ async fn typed_client_calls_emit_expected_methods() {
         &mut peer,
         AGENT_METHOD_PROVIDERS_DISABLE,
         jv(&UnstableDisableProviderResponse::default()),
-        async move { c.unstable_disable_provider(&Context::background(), UnstableDisableProviderRequest::default()).await },
+        async move {
+            c.unstable_disable_provider(
+                &Context::background(),
+                UnstableDisableProviderRequest::default(),
+            )
+            .await
+        },
     )
     .await;
     let c = client.clone();
@@ -324,7 +360,13 @@ async fn typed_client_calls_emit_expected_methods() {
         &mut peer,
         AGENT_METHOD_PROVIDERS_LIST,
         jv(&UnstableListProvidersResponse::default()),
-        async move { c.unstable_list_providers(&Context::background(), UnstableListProvidersRequest::default()).await },
+        async move {
+            c.unstable_list_providers(
+                &Context::background(),
+                UnstableListProvidersRequest::default(),
+            )
+            .await
+        },
     )
     .await;
     let c = client.clone();
@@ -332,26 +374,28 @@ async fn typed_client_calls_emit_expected_methods() {
         &mut peer,
         AGENT_METHOD_PROVIDERS_SET,
         jv(&UnstableSetProviderResponse::default()),
-        async move { c.unstable_set_provider(&Context::background(), UnstableSetProviderRequest::default()).await },
+        async move {
+            c.unstable_set_provider(
+                &Context::background(),
+                UnstableSetProviderRequest::default(),
+            )
+            .await
+        },
     )
     .await;
 
     // --- session/cancel notification ---
     let c = client.clone();
-    notification_round_trip(
-        &mut peer,
-        AGENT_METHOD_SESSION_CANCEL,
-        async move {
-            c.cancel(
-                &Context::background(),
-                CancelNotification {
-                    session_id: "s-1".into(),
-                    ..Default::default()
-                },
-            )
-            .await
-        },
-    )
+    notification_round_trip(&mut peer, AGENT_METHOD_SESSION_CANCEL, async move {
+        c.cancel(
+            &Context::background(),
+            CancelNotification {
+                session_id: "s-1".into(),
+                ..Default::default()
+            },
+        )
+        .await
+    })
     .await;
 
     // --- session lifecycle ---
@@ -360,7 +404,10 @@ async fn typed_client_calls_emit_expected_methods() {
         &mut peer,
         AGENT_METHOD_SESSION_CLOSE,
         jv(&CloseSessionResponse::default()),
-        async move { c.close_session(&Context::background(), CloseSessionRequest::default()).await },
+        async move {
+            c.close_session(&Context::background(), CloseSessionRequest::default())
+                .await
+        },
     )
     .await;
     let c = client.clone();
@@ -368,7 +415,13 @@ async fn typed_client_calls_emit_expected_methods() {
         &mut peer,
         AGENT_METHOD_SESSION_DELETE,
         jv(&UnstableDeleteSessionResponse::default()),
-        async move { c.unstable_delete_session(&Context::background(), UnstableDeleteSessionRequest::default()).await },
+        async move {
+            c.unstable_delete_session(
+                &Context::background(),
+                UnstableDeleteSessionRequest::default(),
+            )
+            .await
+        },
     )
     .await;
     let c = client.clone();
@@ -379,7 +432,13 @@ async fn typed_client_calls_emit_expected_methods() {
             session_id: "forked".into(),
             ..Default::default()
         }),
-        async move { c.unstable_fork_session(&Context::background(), UnstableForkSessionRequest::default()).await },
+        async move {
+            c.unstable_fork_session(
+                &Context::background(),
+                UnstableForkSessionRequest::default(),
+            )
+            .await
+        },
     )
     .await;
     let c = client.clone();
@@ -387,7 +446,10 @@ async fn typed_client_calls_emit_expected_methods() {
         &mut peer,
         AGENT_METHOD_SESSION_LIST,
         jv(&ListSessionsResponse::default()),
-        async move { c.list_sessions(&Context::background(), ListSessionsRequest::default()).await },
+        async move {
+            c.list_sessions(&Context::background(), ListSessionsRequest::default())
+                .await
+        },
     )
     .await;
     let c = client.clone();
@@ -395,7 +457,10 @@ async fn typed_client_calls_emit_expected_methods() {
         &mut peer,
         AGENT_METHOD_SESSION_LOAD,
         jv(&LoadSessionResponse::default()),
-        async move { c.load_session(&Context::background(), LoadSessionRequest::default()).await },
+        async move {
+            c.load_session(&Context::background(), LoadSessionRequest::default())
+                .await
+        },
     )
     .await;
     let c = client.clone();
@@ -406,7 +471,10 @@ async fn typed_client_calls_emit_expected_methods() {
             session_id: "s-1".into(),
             ..Default::default()
         }),
-        async move { c.new_session(&Context::background(), NewSessionRequest::default()).await },
+        async move {
+            c.new_session(&Context::background(), NewSessionRequest::default())
+                .await
+        },
     )
     .await;
     assert_eq!(new.session_id, "s-1");
@@ -441,7 +509,10 @@ async fn typed_client_calls_emit_expected_methods() {
         &mut peer,
         AGENT_METHOD_SESSION_RESUME,
         jv(&ResumeSessionResponse::default()),
-        async move { c.resume_session(&Context::background(), ResumeSessionRequest::default()).await },
+        async move {
+            c.resume_session(&Context::background(), ResumeSessionRequest::default())
+                .await
+        },
     )
     .await;
     let c = client.clone();
@@ -449,7 +520,13 @@ async fn typed_client_calls_emit_expected_methods() {
         &mut peer,
         AGENT_METHOD_SESSION_SET_CONFIG_OPTION,
         jv(&SetSessionConfigOptionResponse::default()),
-        async move { c.set_session_config_option(&Context::background(), SetSessionConfigOptionRequest::default()).await },
+        async move {
+            c.set_session_config_option(
+                &Context::background(),
+                SetSessionConfigOptionRequest::default(),
+            )
+            .await
+        },
     )
     .await;
     let c = client.clone();
@@ -457,7 +534,10 @@ async fn typed_client_calls_emit_expected_methods() {
         &mut peer,
         AGENT_METHOD_SESSION_SET_MODE,
         jv(&SetSessionModeResponse::default()),
-        async move { c.set_session_mode(&Context::background(), SetSessionModeRequest::default()).await },
+        async move {
+            c.set_session_mode(&Context::background(), SetSessionModeRequest::default())
+                .await
+        },
     )
     .await;
 }

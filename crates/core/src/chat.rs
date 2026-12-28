@@ -15,6 +15,7 @@ pub use provider_message::{
 mod attach;
 mod base64_bounded;
 mod data_uri;
+mod display_name;
 mod image;
 mod image_metadata;
 mod mime;
@@ -22,6 +23,7 @@ mod mime;
 pub use attach::{process_attachment_with_metadata, AttachError};
 pub use base64_bounded::{decode_base64_bounded, Base64BoundedError};
 pub use data_uri::DataUriError;
+pub use display_name::{sanitize_display_name, truncate_utf8_bytes, MAX_SANITIZED_FIELD_BYTES};
 pub use image::{resize_image, validate_image_dimensions, ImageConfig, ResizeImageError};
 pub use image_metadata::{
     detect_mime_type_by_content, format_dimension_note, ImageResizeResult, MAX_IMAGE_BYTES,
@@ -666,7 +668,10 @@ mod tests {
     fn message_recall_follows_go_omitempty() {
         // Go: Recall bool `json:"recall,omitempty"` (pkg/chat/chat.go:65).
         let plain = Message::user("hi");
-        assert!(serde_json::to_value(&plain).unwrap().get("recall").is_none());
+        assert!(serde_json::to_value(&plain)
+            .unwrap()
+            .get("recall")
+            .is_none());
 
         let m = Message {
             role: MessageRole::User,

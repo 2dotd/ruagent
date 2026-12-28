@@ -51,8 +51,11 @@ pub trait Client: Send + Sync {
         params: RequestPermissionRequest,
     ) -> Result<RequestPermissionResponse, RequestError>;
     /// Go `Client.SessionUpdate` — `session/update` (notification).
-    async fn session_update(&self, ctx: Context, params: SessionNotification)
-    -> Result<(), RequestError>;
+    async fn session_update(
+        &self,
+        ctx: Context,
+        params: SessionNotification,
+    ) -> Result<(), RequestError>;
     /// Go `Client.CreateTerminal` — `terminal/create`.
     async fn create_terminal(
         &self,
@@ -95,7 +98,9 @@ pub trait Client: Send + Sync {
         params: UnstableCompleteElicitationNotification,
     ) -> Result<(), RequestError> {
         let _ = (ctx, params);
-        Err(RequestError::method_not_found(CLIENT_METHOD_ELICITATION_COMPLETE))
+        Err(RequestError::method_not_found(
+            CLIENT_METHOD_ELICITATION_COMPLETE,
+        ))
     }
     /// Go `ClientExperimental.UnstableCreateElicitation` —
     /// `elicitation/create`.
@@ -105,7 +110,9 @@ pub trait Client: Send + Sync {
         params: UnstableCreateElicitationRequest,
     ) -> Result<UnstableCreateElicitationResponse, RequestError> {
         let _ = (ctx, params);
-        Err(RequestError::method_not_found(CLIENT_METHOD_ELICITATION_CREATE))
+        Err(RequestError::method_not_found(
+            CLIENT_METHOD_ELICITATION_CREATE,
+        ))
     }
     /// Go `ClientExperimental.UnstableConnectMcp` — `mcp/connect`.
     async fn unstable_connect_mcp(

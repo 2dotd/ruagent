@@ -305,6 +305,7 @@ impl Runtime for DefaultsRuntime {
         CurrentAgentInfo {
             name: String::new(),
             description: String::new(),
+            commands: Default::default(),
         }
     }
     fn current_agent_name(&self, _ctx: &Context) -> String {

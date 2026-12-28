@@ -70,12 +70,7 @@ fn assert_exact(want: f64, got: f64) {
 /// item list instead.
 fn live_sub_session_mut<'a>(sess: &'a mut Session, sid: &str) -> &'a mut Session {
     for item in sess.messages.iter_mut().rev() {
-        if item
-            .sub_session
-            .as_ref()
-            .is_some_and(|s| s.id == sid)
-            && item.live_attached
-        {
+        if item.sub_session.as_ref().is_some_and(|s| s.id == sid) && item.live_attached {
             return item.sub_session.as_mut().expect("checked above");
         }
     }
@@ -110,7 +105,10 @@ fn record_usage_aggregates_children_without_replacing_root_context() {
     // A child before any root event: the cost accumulates, the gauge does
     // not exist yet (Go returns nil).
     assert!(tracker
-        .record_usage(&usage_event("child-first", "worker", 800, 900, 0.1), Some(&sess))
+        .record_usage(
+            &usage_event("child-first", "worker", 800, 900, 0.1),
+            Some(&sess)
+        )
         .is_none());
     assert_close(0.1, tracker.total_usage_cost());
 
@@ -125,7 +123,10 @@ fn record_usage_aggregates_children_without_replacing_root_context() {
     // replace the root context gauge.
     for _ in 0..2 {
         let got = tracker
-            .record_usage(&usage_event("child-first", "worker", 810, 900, 0.15), Some(&sess))
+            .record_usage(
+                &usage_event("child-first", "worker", 810, 900, 0.15),
+                Some(&sess),
+            )
             .expect("root gauge survives child events");
         assert_close(0.35, got.cost);
         assert_eq!(got.context_length, 100);
@@ -133,7 +134,10 @@ fn record_usage_aggregates_children_without_replacing_root_context() {
     }
 
     let got = tracker
-        .record_usage(&usage_event("child-two", "worker", 30, 50, 0.3), Some(&sess))
+        .record_usage(
+            &usage_event("child-two", "worker", 30, 50, 0.3),
+            Some(&sess),
+        )
         .expect("root gauge");
     assert_close(0.65, got.cost);
 
@@ -194,7 +198,11 @@ fn record_cost_rejects_invalid_values() {
     assert!(tracker.usage_costs.is_empty());
     tracker.record_cost("child", 0.0);
     tracker.record_cost("child", 0.25);
-    assert_eq!(tracker.usage_costs.len(), 1, "replacement, not accumulation");
+    assert_eq!(
+        tracker.usage_costs.len(),
+        1,
+        "replacement, not accumulation"
+    );
     assert_close(0.25, tracker.total_usage_cost());
 }
 
@@ -225,10 +233,20 @@ fn restored_live_children_and_compaction() {
 
     // Live children report their own costs; with no root gauge yet the
     // calls return nil, like Go.
-    tracker.record_usage(&usage_event(&nested_id, "worker", 999, 9999, 0.02), Some(&root));
-    tracker.record_usage(&usage_event(&child_id, "worker", 555, 5555, 0.05), Some(&root));
     tracker.record_usage(
-        &Event::token_usage(&root.id, "root", LocalRuntime::session_usage(&root, 1000, 0.0)),
+        &usage_event(&nested_id, "worker", 999, 9999, 0.02),
+        Some(&root),
+    );
+    tracker.record_usage(
+        &usage_event(&child_id, "worker", 555, 5555, 0.05),
+        Some(&root),
+    );
+    tracker.record_usage(
+        &Event::token_usage(
+            &root.id,
+            "root",
+            LocalRuntime::session_usage(&root, 1000, 0.0),
+        ),
         Some(&root),
     );
 
@@ -253,10 +271,16 @@ fn restored_live_children_and_compaction() {
         );
         let child_usage =
             LocalRuntime::session_usage(live_sub_session_mut(&mut root, &child_id), 500, 0.0);
-        tracker.record_usage(&Event::token_usage(&child_id, "worker", child_usage), Some(&root));
+        tracker.record_usage(
+            &Event::token_usage(&child_id, "worker", child_usage),
+            Some(&root),
+        );
         let root_usage = LocalRuntime::session_usage(&root, 1000, 0.0);
         let got = tracker
-            .record_usage(&Event::token_usage(&root.id, "root", root_usage), Some(&root))
+            .record_usage(
+                &Event::token_usage(&root.id, "root", root_usage),
+                Some(&root),
+            )
             .expect("root gauge");
         assert_close(root.total_cost(), got.cost);
         assert_eq!(got.context_length, 12);
@@ -293,13 +317,10 @@ fn concurrent_snapshots() {
         for sid in ["a", "b", "c"] {
             scope.spawn(move || {
                 for i in 0..100i64 {
-                    tracker_ref
-                        .lock()
-                        .expect("tracker lock")
-                        .record_usage(
-                            &usage_event(sid, "worker", i, 5000, i as f64),
-                            Some(sess_ref),
-                        );
+                    tracker_ref.lock().expect("tracker lock").record_usage(
+                        &usage_event(sid, "worker", i, 5000, i as f64),
+                        Some(sess_ref),
+                    );
                 }
             });
         }
@@ -312,7 +333,10 @@ fn concurrent_snapshots() {
             }
         });
     });
-    let got = tracker.lock().expect("tracker lock").current_usage(&sess, "root");
+    let got = tracker
+        .lock()
+        .expect("tracker lock")
+        .current_usage(&sess, "root");
     assert_exact(297.0, got.cost);
 }
 

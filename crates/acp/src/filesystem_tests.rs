@@ -172,10 +172,7 @@ fn resolve_path_table() {
 
     // (userPath, expected resolved path or None for "must escape-error").
     let cases: Vec<(String, Option<String>)> = vec![
-        (
-            "file.txt".to_string(),
-            Some(format!("{abs_wd_s}/file.txt")),
-        ),
+        ("file.txt".to_string(), Some(format!("{abs_wd_s}/file.txt"))),
         (
             "subdir/file.txt".to_string(),
             Some(format!("{abs_wd_s}/subdir/file.txt")),
@@ -191,10 +188,7 @@ fn resolve_path_table() {
             format!("{abs_wd_s}/file.txt"),
             Some(format!("{abs_wd_s}/file.txt")),
         ),
-        (
-            format!("{abs_outside_s}/file.txt"),
-            None,
-        ),
+        (format!("{abs_outside_s}/file.txt"), None),
     ];
 
     for (user_path, want) in &cases {
@@ -302,10 +296,7 @@ fn resolve_path_symlink_within_working_dir() {
 
     // Symlink within working dir should be allowed.
     let resolved = super::resolve_path("link/file.txt", &wd).unwrap();
-    assert!(
-        resolved.contains("real/file.txt"),
-        "resolved = {resolved}"
-    );
+    assert!(resolved.contains("real/file.txt"), "resolved = {resolved}");
 }
 
 /// Go `TestResolvePath_NonExistentPathWithSymlinkAncestor`
@@ -439,7 +430,10 @@ fn eval_symlinks_not_directory() {
     // Through resolve_path the error surfaces wrapped.
     let err = super::resolve_path("file.txt/sub", &d).unwrap_err();
     assert!(
-        matches!(err, super::FsPathError::EvalSymlinks(super::FsSymlinkError::NotDirectory)),
+        matches!(
+            err,
+            super::FsPathError::EvalSymlinks(super::FsSymlinkError::NotDirectory)
+        ),
         "error = {err:?}"
     );
     assert!(err.to_string().contains("not a directory"), "error = {err}");

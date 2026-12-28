@@ -8,9 +8,9 @@
 //! implements (the crate's seam convention — see docs/port/acp.md).
 //!
 //! The display-name sanitizer (`chat.SanitizeDisplayName`,
-//! `pkg/chat/display_name.go`) is not exposed by `crates/core`'s chat module
-//! yet, so it is ported here as a private local helper — deviation: move it
-//! to the core chat module once that ports its sanitizers.
+//! `pkg/chat/display_name.go`) lives in `crates/core`'s chat module
+//! ([`ruagent_core::chat::sanitize_display_name`]) and is imported from
+//! there.
 //!
 //! URL parsing is a focused replica of Go `net/url` (`url.go` `Parse`,
 //! `parse`, `getScheme`, `setPath`, `unescape`) covering exactly the fields
@@ -34,58 +34,9 @@ use ruagent_core::Context;
 use ruagent_platform::promptattach::{self, mediatype};
 use ruagent_runtime::session::Message;
 
-use crate::sdk::types_gen::{
-    ContentBlock, ContentBlockResourceLink, EmbeddedResourceResource,
-};
+use crate::sdk::types_gen::{ContentBlock, ContentBlockResourceLink, EmbeddedResourceResource};
 
-// ---------------------------------------------------------------------------
-// Display-name sanitizer (local copy of pkg/chat/display_name.go)
-// ---------------------------------------------------------------------------
-
-/// Go `chat.MaxSanitizedFieldBytes` (display_name.go:14): the canonical
-/// UTF-8-safe bound on sanitized display-name fields.
-const MAX_SANITIZED_FIELD_BYTES: usize = 128;
-
-/// Go `chat.TruncateUTF8Bytes` (display_name.go:21): the longest prefix of
-/// `s` that is at most `max_bytes` and still valid UTF-8 — never splits a
-/// multi-byte rune (Go's `utf8.RuneStart` check == "not a continuation
-/// byte", i.e. `b & 0xC0 != 0x80`).
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && s.as_bytes()[end] & 0xC0 == 0x80 {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-/// Go `chat.SanitizeDisplayName` (display_name.go:49). Private local copy —
-/// see module docs. Control characters, path separators, and '<'/'>' are
-/// rewritten to '_'; residual ".." sequences are rewritten too (ReplaceAll
-/// loop until absent); the result is capped at [`MAX_SANITIZED_FIELD_BYTES`]
-/// (UTF-8-safe) and trimmed of surrounding whitespace (Go `strings.TrimSpace`
-/// and Rust `str::trim` agree on the Unicode White_Space property).
-fn sanitize_display_name(name: &str) -> String {
-    let name = name.trim();
-    let mut out = String::with_capacity(name.len());
-    for c in name.chars() {
-        match c {
-            '/' | '\\' | '<' | '>' => out.push('_'),
-            c if c < '\u{20}' || c == '\u{7f}' => out.push('_'),
-            c => out.push(c),
-        }
-    }
-    let mut sanitized = out;
-    // str::replace replaces every non-overlapping occurrence, matching
-    // Go's strings.ReplaceAll; the loop reaches the same fixed point.
-    while sanitized.contains("..") {
-        sanitized = sanitized.replace("..", "_");
-    }
-    let sanitized = truncate_utf8_bytes(sanitized.trim(), MAX_SANITIZED_FIELD_BYTES);
-    sanitized.trim().to_string()
-}
+use ruagent_core::chat::sanitize_display_name;
 
 // ---------------------------------------------------------------------------
 // Platform path helpers (filepath / path)
@@ -446,7 +397,10 @@ pub fn resource_link_path(raw_uri: &str) -> Option<String> {
     #[cfg(windows)]
     {
         let bytes = path.as_bytes();
-        if bytes.len() < 4 || bytes[0] != b'/' || !is_drive_letter(bytes[1]) || &bytes[2..4] != b":/"
+        if bytes.len() < 4
+            || bytes[0] != b'/'
+            || !is_drive_letter(bytes[1])
+            || &bytes[2..4] != b":/"
         {
             return None;
         }
@@ -470,7 +424,9 @@ pub fn resource_link_name(rl: &ContentBlockResourceLink) -> String {
     }
     // Display names do not require a URI to resolve on the agent's host OS.
     if let Ok(uri) = content_url_parse(&rl.uri) {
-        if uri.scheme == "file" && !uri.has_userinfo && (uri.host.is_empty() || uri.host == "localhost")
+        if uri.scheme == "file"
+            && !uri.has_userinfo
+            && (uri.host.is_empty() || uri.host == "localhost")
         {
             let base = sanitize_display_name(&path_base(&uri.path));
             if !base.is_empty() && base != "." && base != "/" {

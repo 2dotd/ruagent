@@ -14,7 +14,10 @@ fn normalize_path_for_comparison() {
     #[cfg(any(windows, target_os = "macos"))]
     assert_eq!(result, "/some/path", "case-insensitive platforms lowercase");
     #[cfg(not(any(windows, target_os = "macos")))]
-    assert_eq!(result, "/Some/Path", "case-sensitive platforms keep the path");
+    assert_eq!(
+        result, "/Some/Path",
+        "case-sensitive platforms keep the path"
+    );
 }
 
 /// The traversal-check property the function exists for
@@ -45,7 +48,10 @@ fn case_variants_converge() {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        assert_eq!(super::normalize_path_for_comparison("/Work/DIR"), "/Work/DIR");
+        assert_eq!(
+            super::normalize_path_for_comparison("/Work/DIR"),
+            "/Work/DIR"
+        );
         assert_ne!(
             super::normalize_path_for_comparison("/Work"),
             super::normalize_path_for_comparison("/work")

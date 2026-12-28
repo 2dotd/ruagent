@@ -21,7 +21,6 @@
 //! - Go error-code constants missing from the runtime port
 //!   (`structured_output_failed`, `routing_failed`) are local constants.
 
-use serde_json::json;
 use ruagent_core::chat::{FinishReason, MessageRole};
 use ruagent_runtime::runtime::event::{
     Event, ERROR_CODE_CONTEXT_EXCEEDED, ERROR_CODE_HOOK_BLOCKED, ERROR_CODE_LOOP_DETECTED,
@@ -31,6 +30,7 @@ use ruagent_runtime::runtime::loop_steps::{
     ERROR_CODE_MEDIA_TOO_LARGE, ERROR_CODE_REQUEST_TOO_LARGE, STREAM_STOP_REASON_MAX_ITERATIONS,
     TURN_END_REASON_CANCELED,
 };
+use serde_json::json;
 
 use crate::sdk::errors::RequestError;
 use crate::sdk::types_gen::StopReason;

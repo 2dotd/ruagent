@@ -6,17 +6,19 @@
 //! - `agent.go:773-1122` — `Prompt`, `promptSession`, `turnStartResponse`,
 //!   `promptInput`, `runTurn`, `sendUpdate`, `runAgent`,
 //!   `handleToolCallConfirmation`, `handleMaxIterationsReached`.
+//! - `commands.go:50-65` — `emitAvailableCommands` (the `availableCommands`
+//!   update every `runAgent` emits first) and `refreshCommands` (the
+//!   NewSession/LoadSession/AgentInfo re-emission).
 //! - `commands.go:175-184` — `emitUsage`.
 //! - `content.go:95-115` — the `Agent` methods backing `buildUserMessage`'s
 //!   resource reads ([`ResourceLinkClient`]).
 //!
 //! Staged (docs/port/acp.md): `dispatchCommand` (commands.go — the slash
-//! path of `promptInput`), `emitAvailableCommands`/`refreshCommands`
-//! (needs `Runtime::current_agent_commands`, unported),
-//! `refreshConfiguration` (configuration.go), and `runSteeredTurn` +
-//! `Agent.Steer` (steering.go RPC) — until the Steer chunk lands, no code
-//! path writes steering `queued`/`held`, so [`FinishDecision::StartNewTurn`]
-//! is unreachable and [`Session::settle_steering`] only withdraws.
+//! path of `promptInput`), `refreshConfiguration` (configuration.go), and
+//! `runSteeredTurn` + `Agent.Steer` (steering.go RPC) — until the Steer
+//! chunk lands, no code path writes steering `queued`/`held`, so
+//! [`FinishDecision::StartNewTurn`] is unreachable and
+//! [`Session::settle_steering`] only withdraws.
 //!
 //! Deviations:
 //! - Go's `Session.mu` covers all session state; the Rust port splits state
@@ -66,6 +68,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{default_working_dir, path_roots, workspace_snapshot, Agent, Session};
+use crate::commands::available_commands;
 use crate::content::{build_user_message, ResourceLinkClient};
 use crate::filesystem::resolve_path_in_roots;
 use crate::message_ids::{with_message_id, LiveMessages};
@@ -81,9 +84,10 @@ use crate::sdk::helpers::{
 };
 use crate::sdk::types_gen::{
     ContentBlock, Cost, PermissionOption, PermissionOptionKind, PromptResponse,
-    ReadTextFileRequest, RequestPermissionOutcome, RequestPermissionRequest, SessionNotification,
-    SessionSessionInfoUpdate, SessionToolCallUpdate, SessionUpdate, SessionUpdateToolCall,
-    SessionUsageUpdate, StopReason, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolKind,
+    ReadTextFileRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    SessionAvailableCommandsUpdate, SessionNotification, SessionSessionInfoUpdate,
+    SessionToolCallUpdate, SessionUpdate, SessionUpdateToolCall, SessionUsageUpdate, StopReason,
+    ToolCallId, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use crate::steering::FinishDecision;
 use crate::tool_lifecycle::{
@@ -437,8 +441,12 @@ impl Agent {
     /// Go `runAgent` (agent.go:876-1029): run a single agent loop and
     /// stream updates to the ACP client.
     async fn run_agent(&self, ctx: &Context, sess: &Session) -> Result<StopReason, RequestError> {
-        // Go's emitAvailableCommands (agent.go:882-884), refreshCommands
-        // and refreshConfiguration are staged (docs/port/acp.md).
+        // Go agent.go:882-884: the available-commands emission failure is
+        // debug-logged, never fatal; refreshConfiguration stays staged
+        // (docs/port/acp.md).
+        if let Err(err) = self.emit_available_commands(ctx, sess).await {
+            tracing::debug!(%err, "ACP available commands emission failed");
+        }
         let run_ctx = ctx.child();
         let Some(rt) = sess.runtime.as_ref() else {
             return Err(wire_error("session has no runtime"));
@@ -705,8 +713,9 @@ impl Agent {
                 .await
             }
             Event::AgentInfo { .. } => {
-                // Go: refreshCommands — emitAvailableCommands needs
-                // `rt.CurrentAgentCommands` (unported); staged.
+                // Go agent.go:1003-1004: the agent info changed, so the
+                // available commands may have too — refreshCommands.
+                self.refresh_commands(ctx, sess).await;
                 Ok(())
             }
             Event::TokenUsage { .. } => match usage {
@@ -791,6 +800,55 @@ impl Agent {
         };
         self.send_update(ctx, sid, SessionUpdate::UsageUpdate(update))
             .await
+    }
+
+    /// Go `emitAvailableCommands` (commands.go:50-59): under `s.commandMu`,
+    /// sends the session's `available_commands_update`. A missing
+    /// connection or runtime is a silent no-op (Go's `a.conn == nil ||
+    /// s.rt == nil` check); the dead-`Weak` connection counts as missing,
+    /// like Go's nil. Go's `availableCommands(ctx, rt)` reads
+    /// `rt.CurrentAgentInfo(ctx).Commands` — here the pure
+    /// [`available_commands`] helper takes the map directly.
+    async fn emit_available_commands(
+        &self,
+        ctx: &Context,
+        sess: &Session,
+    ) -> Result<(), RequestError> {
+        let has_conn = self
+            .conn
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some();
+        if !has_conn {
+            return Ok(());
+        }
+        let Some(rt) = sess.runtime.as_ref() else {
+            return Ok(());
+        };
+        let _guard = sess.command_lock.lock().await;
+        let info = rt.current_agent_info(ctx);
+        let update = SessionAvailableCommandsUpdate {
+            meta: None,
+            available_commands: available_commands(&info.commands.0),
+            session_update: "available_commands_update".to_string(),
+        };
+        self.send_update(
+            ctx,
+            &sess.id,
+            SessionUpdate::AvailableCommandsUpdate(update),
+        )
+        .await
+    }
+
+    /// Go `refreshCommands` (commands.go:61-65): re-emit the available
+    /// commands after a session event (NewSession, LoadSession, the
+    /// `AgentInfo` run event), logging the failure — never fatal.
+    pub(crate) async fn refresh_commands(&self, ctx: &Context, sess: &Session) {
+        if let Err(err) = self.emit_available_commands(ctx, sess).await {
+            tracing::debug!(%err, "Failed to emit available commands");
+        }
     }
 
     /// Go `a.conn` under `a.mu`: the production wiring always sets it

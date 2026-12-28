@@ -332,9 +332,8 @@ fn tool_location_path(path: &str, working_dir: &str) -> Option<String> {
 /// Deviation: Go's `os.UserHomeDir` Windows fallback also consults
 /// `%HOMEDRIVE%``%HOMEPATH%`; only `%USERPROFILE%` is mirrored here.
 fn expand_home_dir(path: &str) -> Option<String> {
-    let is_home_ref = path == "~"
-        || path.starts_with("~/")
-        || (cfg!(windows) && path.starts_with("~\\"));
+    let is_home_ref =
+        path == "~" || path.starts_with("~/") || (cfg!(windows) && path.starts_with("~\\"));
     if !is_home_ref {
         return Some(path.to_string());
     }

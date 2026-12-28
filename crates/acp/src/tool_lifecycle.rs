@@ -195,13 +195,10 @@ impl ToolCallTracker {
     /// (Go's pointer always addresses the tracked entry when the caller
     /// sets it).
     pub fn mark_rejected(&mut self, agent_name: &str, call_id: &str, rejected: bool) {
-        if let Some(state) = self
-            .active
-            .get_mut(&ToolCallKey {
-                agent: agent_name.to_string(),
-                id: call_id.to_string(),
-            })
-        {
+        if let Some(state) = self.active.get_mut(&ToolCallKey {
+            agent: agent_name.to_string(),
+            id: call_id.to_string(),
+        }) {
             state.rejected = rejected;
         }
     }
@@ -268,9 +265,7 @@ impl ToolCallTracker {
     /// other events (and unmatched keys) are ignored.
     pub fn retain_result(&mut self, event: &Event) {
         if let Event::ToolCallResponse {
-            ctx,
-            tool_call_id,
-            ..
+            ctx, tool_call_id, ..
         } = event
         {
             if let Some(state) = self.active.get_mut(&ToolCallKey {

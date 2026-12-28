@@ -259,8 +259,7 @@ pub fn clean(path: &str) -> String {
         } else if b[r] == b'.' && (r + 1 == n || is_path_separator(b[r + 1])) {
             // "." element: skip.
             r += 1;
-        } else if b[r] == b'.' && b[r + 1] == b'.' && (r + 2 == n || is_path_separator(b[r + 2]))
-        {
+        } else if b[r] == b'.' && b[r + 1] == b'.' && (r + 2 == n || is_path_separator(b[r + 2])) {
             // ".." element: remove to last separator.
             r += 2;
             if out.len() > dotdot {
@@ -418,7 +417,9 @@ pub fn rel(base_path: &str, targ_path: &str) -> Result<String, String> {
     let base_slashed = base.as_bytes().first() == Some(&sep);
     let targ_slashed = targ.as_bytes().first() == Some(&sep);
     if base_slashed != targ_slashed || !same_word(&base_vol, &targ_vol) {
-        return Err(format!("Rel: can't make {targ_path} relative to {base_path}"));
+        return Err(format!(
+            "Rel: can't make {targ_path} relative to {base_path}"
+        ));
     }
     // Position base[b0..bi] and targ[t0..ti] at the first differing elements.
     let bl = base.len();
@@ -444,7 +445,9 @@ pub fn rel(base_path: &str, targ_path: &str) -> Result<String, String> {
         t0 = ti;
     }
     if &base[b0..bi] == ".." {
-        return Err(format!("Rel: can't make {targ_path} relative to {base_path}"));
+        return Err(format!(
+            "Rel: can't make {targ_path} relative to {base_path}"
+        ));
     }
     if b0 != bl {
         // Base elements left: go up before going down.
@@ -618,8 +621,7 @@ pub fn eval_symlinks(path: &str) -> Result<String, FsSymlinkError> {
         }
         dest.push_str(comp);
 
-        let md = std::fs::symlink_metadata(&dest)
-            .map_err(|e| io_to_symlink_err(e, &dest))?;
+        let md = std::fs::symlink_metadata(&dest).map_err(|e| io_to_symlink_err(e, &dest))?;
         if !md.file_type().is_symlink() {
             if !md.is_dir() && end < path.len() {
                 return Err(FsSymlinkError::NotDirectory);
@@ -633,8 +635,7 @@ pub fn eval_symlinks(path: &str) -> Result<String, FsSymlinkError> {
         if links_walked > 255 {
             return Err(FsSymlinkError::TooManyLinks);
         }
-        let link = std::fs::read_link(&dest)
-            .map_err(|e| io_to_symlink_err(e, &dest))?;
+        let link = std::fs::read_link(&dest).map_err(|e| io_to_symlink_err(e, &dest))?;
         // Deviation: Go's readlink handles arbitrary bytes; lossy conversion
         // is used here (non-UTF-8 link targets are exotic).
         let link = link.to_string_lossy().into_owned();
@@ -732,9 +733,7 @@ pub fn path_within_root(path: &str, root: &str) -> bool {
         Ok(r) => r,
         Err(_) => return false,
     };
-    rel != ".."
-        && !rel.starts_with(&format!("..{}", separator()))
-        && !is_abs(&rel)
+    rel != ".." && !rel.starts_with(&format!("..{}", separator())) && !is_abs(&rel)
 }
 
 /// Errors of [`resolve_path_in_roots`] / [`resolve_path`]; `Display` mirrors

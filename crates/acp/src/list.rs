@@ -138,10 +138,9 @@ pub fn list_sessions_page(
         cwd_filter = clean(cwd);
     }
     let cursor = match cursor {
-        Some(raw) => Some(
-            parse_session_list_cursor(raw, &cwd_filter)
-                .map_err(|err| invalid_params(&err))?,
-        ),
+        Some(raw) => {
+            Some(parse_session_list_cursor(raw, &cwd_filter).map_err(|err| invalid_params(&err))?)
+        }
         None => None,
     };
 
@@ -150,7 +149,11 @@ pub fn list_sessions_page(
     // listing must not reorder it. Here the input is borrowed; the sorted
     // clone carries the reordering.
     let mut sorted: Vec<Summary> = summaries.to_vec();
-    sorted.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    sorted.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     let mut result = ListSessionsResponse {
         meta: None,
