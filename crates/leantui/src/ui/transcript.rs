@@ -458,6 +458,10 @@ impl Transcript {
         self.toolz.get(id)
     }
 
+    pub fn tool_mut(&mut self, id: &str) -> Option<&mut ToolView> {
+        self.toolz.get_mut(id)
+    }
+
     pub fn remove_tool(&mut self, id: &str) {
         self.toolz.remove(id);
     }

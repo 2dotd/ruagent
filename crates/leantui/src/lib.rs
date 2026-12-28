@@ -5,6 +5,7 @@
 pub mod banner;
 pub mod commands;
 pub mod elicitation;
+pub mod events;
 pub mod leantui;
 pub mod program_status;
 pub mod settings;

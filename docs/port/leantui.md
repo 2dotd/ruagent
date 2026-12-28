@@ -40,6 +40,7 @@ will replace them; no real network or real TTY in tests.
 | `ui/screen.go` | `ui/screen.rs` | ported (no Go test file) |
 | `commands.go` (root) | `src/commands.rs` | ported (micro-batch 6; no Go test file, 1 sanity test) |
 | `elicitation.go` (root) | `src/elicitation.rs` | ported (7/7 tests from `elicitation_test.go`) |
+| `events.go` (root) | `src/events.rs` | ported (31 tests: 5/5 `stream_test.go`, 8/8 `assistant_content_test.go`, 6/6 `tool_test.go`, 1/1 `retract_test.go`, 3/5 `title_test.go`, 1/1 `serving_model_test.go`, 7/7 `status_test.go`) |
 | `banner.go` (root) | `src/banner.rs` | ported (4/4 tests: `render_banner` + 3 `commit_welcome` tests) |
 | `program_status.go` (root) | `src/program_status.rs` | ported (1 sanity test; controller loop tests wait on `events.rs`) |
 | `settings.go` (root) | `src/settings.rs` | ported (12/15 Go tests; `BusySendModeQueuesMessages` + `CompletionSound` + `FailureSound` wait on `events.rs` / `App`) |
@@ -49,7 +50,6 @@ will replace them; no real network or real TTY in tests.
 | `update.go` (root) | `src/update.rs` | ported (`handle_key`, `handle_slash`, `submit`, `load_session_transcript`, `handle_sessions_command`, `handle_model_command`, `handle_confirm_key`, `reset_conversation`, etc.; `handle_key` elicitation branch awaits `elicitation.rs`; 5 `App` methods marked `TODO(app)`) |
 | `leantui.go` (root) | `src/leantui.rs` | staged (`Config`, `Model`, `format_window_title`, `render`, `resize`, `commit_welcome`; `run` loop awaits `events.rs` + `elicitation.rs`) |
 | `doc.go` (root + ui) | crate/module docs | covered by `lib.rs` docs |
-| `events.go` | — | in progress by `agy-ui` |
 
 Shims (`src/shims/`, all `pub(crate)`, each naming its Go replacement):
 
