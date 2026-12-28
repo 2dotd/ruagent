@@ -33,6 +33,7 @@ use ruagent_tools::builtin::plan;
 use ruagent_tools::builtin::random::RandomToolSet;
 use ruagent_tools::builtin::scheduler::SchedulerToolSet;
 use ruagent_tools::builtin::shell::ShellToolSet;
+use ruagent_tools::builtin::tasks::TasksToolSet;
 use ruagent_tools::builtin::think::ThinkToolSet;
 use ruagent_tools::builtin::todo::TodoToolSet;
 use ruagent_tools::builtin::userprompt::UserPromptToolSet;
@@ -230,6 +231,25 @@ pub fn fetch_creator() -> ToolsetCreator {
     })
 }
 
+/// Go `tasks.Creator` (builtin/tasks/creator.go:16): resolves the store
+/// path from the YAML declaration (default `tasks.json`) through
+/// `toolsetpath::resolve` and creates the storage directory, mirroring
+/// [`memory_creator`]'s path handling.
+pub fn tasks_creator() -> ToolsetCreator {
+    Arc::new(|_ctx, toolset, parent_dir, run_config, _agent_name| {
+        // The boxed future is 'static, so it owns clones of the borrowed
+        // inputs instead of referencing them.
+        let toolset = toolset.clone();
+        let parent_dir = parent_dir.to_string();
+        let working_dir = run_config.working_dir.clone();
+        Box::pin(async move {
+            TasksToolSet::create_tool_set(&toolset, &parent_dir, &working_dir)
+                .map(|ts| ts as Arc<dyn ToolSet>)
+                .map_err(|e| Error::Other(anyhow::anyhow!(e)))
+        })
+    })
+}
+
 /// Go `DefaultToolsetCreators`: maps every built-in toolset type to its
 /// creator. Callers may copy and trim it before building a registry. See the
 /// module docs for the staged subset.
@@ -245,6 +265,8 @@ pub fn default_toolset_creators() -> HashMap<String, ToolsetCreator> {
         ("random".to_string(), random_creator()),
         ("shell".to_string(), shell_creator()),
         ("scheduler".to_string(), scheduler_creator()),
+        // Go `teamloader.Creator(tasks.Creator)`.
+        ("tasks".to_string(), tasks_creator()),
         // Go `teamloader.Creator(userprompt.CreateToolSet)`: the elicitation
         // handler is injected by the UI layer (Go: the TUI, unported), so an
         // unwired set answers with the availability error until then.
@@ -431,6 +453,54 @@ mod tests {
         let all_tools = ts.tools(&Context::background()).await.unwrap();
         let names: Vec<&str> = all_tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["fetch"]);
+    }
+
+    /// Port addition (Go's `registry_test.go` has no tasks-specific case):
+    /// the creator yields the eight task tools in Go's `Tools()` order and
+    /// the set is Instructable but not Startable. Go's tasks `ToolSet` has
+    /// no `Name` method, so no name assertion here. The store file is only
+    /// written on the first mutation, so nothing appears in the working dir
+    /// yet.
+    #[tokio::test]
+    async fn tasks_creator_yields_instructable_toolset() {
+        let registry = new_default_toolset_registry();
+        assert!(registry.has("tasks"));
+        let dir = tempfile::tempdir().unwrap();
+        let working_dir = dir.path().to_string_lossy().into_owned();
+        let ts = registry
+            .create_tool(
+                &Context::background(),
+                &toolset("tasks"),
+                ".",
+                &run_config(&working_dir),
+                "test-agent",
+            )
+            .await
+            .expect("tasks toolset creates with the default registry");
+        assert!(
+            ruagent_tools::graph::as_::<dyn ruagent_tools::capabilities::Instructable>(&ts)
+                .is_some()
+        );
+        assert!(
+            ruagent_tools::graph::as_::<dyn ruagent_tools::capabilities::Startable>(&ts).is_none()
+        );
+
+        let all_tools = ts.tools(&Context::background()).await.unwrap();
+        let names: Vec<&str> = all_tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "create_task",
+                "get_task",
+                "update_task",
+                "delete_task",
+                "list_tasks",
+                "next_task",
+                "add_dependency",
+                "remove_dependency",
+            ]
+        );
+        assert!(!dir.path().join("tasks.json").exists());
     }
 
     /// Go `toolsets/random_test.go` `TestRandomToolsetFromConfig`: an agent

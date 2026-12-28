@@ -37,9 +37,7 @@ use serde_json::{json, Map, Value};
 use crate::capabilities::{Instructable, Named};
 use crate::errors;
 use crate::handler::new_runtime_handler;
-use crate::skills::expand::{
-    expand_commands_with_borrowed, shell_runner, ExpansionAbortError,
-};
+use crate::skills::expand::{expand_commands_with_borrowed, shell_runner, ExpansionAbortError};
 use crate::skills::Skill;
 
 /// Go `ToolNameReadSkill`.
@@ -141,10 +139,7 @@ impl SkillsToolSet {
     /// Go `SetForkToolSets`: records the additional toolsets each fork skill
     /// exposes while running in its sub-session, keyed by skill name. Called
     /// by the loader after resolving the skills' declared toolset names.
-    pub fn set_fork_tool_sets(
-        &self,
-        tool_sets: BTreeMap<String, Vec<Arc<dyn CoreToolSet>>>,
-    ) {
+    pub fn set_fork_tool_sets(&self, tool_sets: BTreeMap<String, Vec<Arc<dyn CoreToolSet>>>) {
         *self
             .fork_tool_sets
             .write()
@@ -207,49 +202,45 @@ impl SkillsToolSet {
         // argument.
         let working_dir = self.working_dir.clone();
         let skill_name = skill.name.clone();
-        expand_commands_with_borrowed(
-            ctx,
-            &content,
-            &move |ctx: &Context, command: String| {
-                let rt = rt;
-                let working_dir = working_dir.clone();
-                let skill_name = skill_name.clone();
-                let ctx = ctx.clone();
-                Box::pin(async move {
-                    let run = ConfirmedRun {
-                        tool_name: SHELL_TOOL_NAME.to_string(),
-                        args: HashMap::from([
-                            ("cmd".to_string(), Value::from(command)),
-                            ("cwd".to_string(), Value::from(working_dir.clone())),
-                        ]),
-                        metadata: HashMap::from([(META_SKILL.to_string(), skill_name)]),
-                    };
-                    let exec: ConfirmedExec =
-                        Box::new(move |exec_ctx: Context, approved: ConfirmedRun| {
-                            Box::pin(async move {
-                                // Go: command, ok := safety.CommandArg(approved.Args)
-                                let args = Map::from_iter(approved.args);
-                                let (command, ok) = command_arg(&args);
-                                if !ok || command.trim().is_empty() {
-                                    return Err(Error::from(anyhow::anyhow!(
-                                        "pre_tool_use hook removed the shell command"
-                                    )));
-                                }
-                                let mut work_dir = args
-                                    .get("cwd")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string();
-                                if work_dir.is_empty() {
-                                    work_dir = working_dir;
-                                }
-                                shell_runner(work_dir)(&exec_ctx, command).await
-                            })
-                        });
-                    rt.confirm_and_run(&ctx, run, exec).await
-                })
-            },
-        )
+        expand_commands_with_borrowed(ctx, &content, &move |ctx: &Context, command: String| {
+            let rt = rt;
+            let working_dir = working_dir.clone();
+            let skill_name = skill_name.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let run = ConfirmedRun {
+                    tool_name: SHELL_TOOL_NAME.to_string(),
+                    args: HashMap::from([
+                        ("cmd".to_string(), Value::from(command)),
+                        ("cwd".to_string(), Value::from(working_dir.clone())),
+                    ]),
+                    metadata: HashMap::from([(META_SKILL.to_string(), skill_name)]),
+                };
+                let exec: ConfirmedExec =
+                    Box::new(move |exec_ctx: Context, approved: ConfirmedRun| {
+                        Box::pin(async move {
+                            // Go: command, ok := safety.CommandArg(approved.Args)
+                            let args = Map::from_iter(approved.args);
+                            let (command, ok) = command_arg(&args);
+                            if !ok || command.trim().is_empty() {
+                                return Err(Error::from(anyhow::anyhow!(
+                                    "pre_tool_use hook removed the shell command"
+                                )));
+                            }
+                            let mut work_dir = args
+                                .get("cwd")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            if work_dir.is_empty() {
+                                work_dir = working_dir;
+                            }
+                            shell_runner(work_dir)(&exec_ctx, command).await
+                        })
+                    });
+                rt.confirm_and_run(&ctx, run, exec).await
+            })
+        })
         .await
     }
 
@@ -414,7 +405,9 @@ impl Instructable for SkillsToolSet {
 
         if self.has_files() {
             sb.push_str("Some skills have supporting files. ");
-            sb.push_str("Use read_skill_file to load referenced files on demand — do not preload them.\n\n");
+            sb.push_str(
+                "Use read_skill_file to load referenced files on demand — do not preload them.\n\n",
+            );
         }
 
         sb.push_str("<available_skills>\n");
@@ -469,7 +462,10 @@ impl CoreToolSet for SkillsToolSet {
             return Ok(Vec::new());
         }
 
-        let me = self.me.upgrade().expect("SkillsToolSet is always held in an Arc");
+        let me = self
+            .me
+            .upgrade()
+            .expect("SkillsToolSet is always held in an Arc");
 
         let mut result = vec![Tool {
             name: TOOL_NAME_READ_SKILL.into(),
@@ -618,7 +614,11 @@ const MAX_SYMLINK_HOPS: usize = 40;
 /// the root (Go's openat rejects those), and so is a resolution that
 /// canonicalizes outside `base`. `rel` is pre-validated (no `..`, not
 /// absolute), so only normal and cur-dir components can appear.
-fn rooted_read(base: &Path, rel: &str) -> std::io::Result<String> {
+///
+/// `pub(crate)`: the tasks toolset's `resolveDescription` (Go
+/// `os.OpenRoot` + `ReadFile` there too) reuses it after its own
+/// `..`/absolute pre-validation.
+pub(crate) fn rooted_read(base: &Path, rel: &str) -> std::io::Result<String> {
     let root = std::fs::canonicalize(base)?;
     let mut current = root.clone();
     for comp in Path::new(rel).components() {

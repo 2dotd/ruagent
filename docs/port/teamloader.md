@@ -640,4 +640,30 @@ tools 818, runtime 541, model 472, cli 421+50 e2e all pass; clippy clean
   cargo only). tools 732 tests (+95 vs the slice-4 ledger count; the fetch
   port itself adds 67), teamloader 304 (+1 fetch creator test), clippy
   clean `--all-targets -- -D warnings`.
+- Re-audit 2026-12-28 (qw-f3 builtin-toolset-registry slice 6, tasks): the
+  registry grows from thirteen to fourteen types — `tasks` joins the set.
+  New `ruagent-tools` port (Go `pkg/tools/builtin/tasks` 1:1, tests
+  included): `tasks` (`tasks.go` 711 LOC: persistent JSON task store with
+  priorities/statuses/dependencies, cycle detection, blocked-last stable
+  sort, `next_task`, file-guarded mutations via the shared advisory
+  `FileLock`, rooted description-file reads; tasks_test.go 34/34 → 34 Rust
+  tests + 2 port additions: the seven `MustSchemaFor` ground-truth byte
+  comparison and Go's nil-slice `null` list output). Tasks deviations
+  (module docs in `builtin/tasks/mod.rs`): Go's always-nil-error handler
+  seam → `ToolCallResult`-returning public handlers; `sync.Mutex` →
+  `tokio::sync::Mutex<()>`; `os.OpenRoot`+`ReadFile` in
+  `resolveDescription` reuses the skills port's symlink-safe `rooted_read`
+  (made `pub(crate)`) after the same `..`/absolute pre-validation Go's
+  `os.Root` does implicitly; `filepath.Rel` ported component-wise;
+  `time.Now().UTC().Format(time.RFC3339)` → chrono second-precision RFC3339;
+  `uuid.NewV4` → `uuid::Uuid::new_v4`; Go's random-iteration map →
+  `BTreeMap` (deterministic tie order where Go is arbitrary); Go's
+  nil-vs-empty `dependencies` distinction collapses (`[]` vs `null` in the
+  re-serialized store only); `next_task` keeps Go's schemaless raw-handler
+  registration (`parameters: Value::Null`); store writes use
+  `serde_json::to_string_pretty` (no HTML escaping — parses back
+  identically). New dependency: `uuid` 1 (`v4` feature; already in
+  Cargo.lock, offline-safe). tools 768 tests (+36), teamloader 316 (+1
+  tasks creator test; the slice-5 ledger's 304 predated the rebase onto
+  main), clippy clean `--all-targets -- -D warnings`.
 
