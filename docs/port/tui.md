@@ -64,6 +64,9 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `github.com/docker/go-units` (`HumanSize`) | `tui::human_size` (decimal base-1000 sizes; every consumer — tool/api, dialog/file_picker, editor — lives in `crates/tui`) |
 | `pkg/tui/elicitform` | `tui::elicitform` (`mod.rs` = `field.go` + `schema.go` + `validation.go`, `tests.rs` = `field_test.go` + `schema_test.go` + `validation_test.go`) |
 | `pkg/tui/components/completion` | `tui::components::completion` (`mod.rs` = `completion.go`, `tests.rs` = `completion_test.go` + `circular_navigation_test.go` + `disabled_test.go`) |
+| `pkg/tui/components/notification` | `tui::components::notification` (`mod.rs` = `notification.go`, `avoidance.rs` = `avoidance.go`, `tests.rs` = `notification_test.go`) |
+| `pkg/tui/components/statusbar` | `tui::components::statusbar` (`mod.rs` = `statusbar.go`, `tests.rs` = `statusbar_test.go`) |
+| `pkg/tui/components/tab` | `tui::components::tab` (`mod.rs` = `tab.go`) |
 
 ## Patterns and mapping
 

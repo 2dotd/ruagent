@@ -61,6 +61,106 @@ pub fn height(s: &str) -> usize {
     s.split('\n').count()
 }
 
+/// `lipgloss.Size`: `(width(s), height(s))`.
+pub fn size(s: &str) -> (usize, usize) {
+    (width(s), height(s))
+}
+
+/// Axis-aligned integer rectangle matching Go's `image.Rectangle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rect {
+    pub min_x: i32,
+    pub min_y: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+}
+
+impl Rect {
+    pub fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
+        Self {
+            min_x: x0.min(x1),
+            min_y: y0.min(y1),
+            max_x: x0.max(x1),
+            max_y: y0.max(y1),
+        }
+    }
+
+    pub fn dx(&self) -> i32 {
+        self.max_x - self.min_x
+    }
+
+    pub fn dy(&self) -> i32 {
+        self.max_y - self.min_y
+    }
+
+    pub fn empty(&self) -> bool {
+        self.min_x >= self.max_x || self.min_y >= self.max_y
+    }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        self.min_x <= x && x < self.max_x && self.min_y <= y && y < self.max_y
+    }
+
+    pub fn overlaps(&self, other: Self) -> bool {
+        !self.empty()
+            && !other.empty()
+            && self.min_x < other.max_x
+            && other.min_x < self.max_x
+            && self.min_y < other.max_y
+            && other.min_y < self.max_y
+    }
+
+    pub fn intersect(&self, other: Self) -> Self {
+        let r = Self {
+            min_x: self.min_x.max(other.min_x),
+            min_y: self.min_y.max(other.min_y),
+            max_x: self.max_x.min(other.max_x),
+            max_y: self.max_y.min(other.max_y),
+        };
+        if r.empty() {
+            Self::default()
+        } else {
+            r
+        }
+    }
+}
+
+/// Minimal `lipgloss.Compositor` for computing layer bounds.
+#[derive(Debug, Clone, Default)]
+pub struct Compositor {
+    bounds: Rect,
+}
+
+impl Compositor {
+    pub fn bounds(&self) -> Rect {
+        self.bounds
+    }
+}
+
+/// `lipgloss.NewCompositor`.
+pub fn new_compositor(layers: &[Layer]) -> Compositor {
+    let mut bounds: Option<Rect> = None;
+    for l in layers {
+        let (w, h) = size(&l.content);
+        let r = Rect::new(l.x, l.y, l.x + w as i32, l.y + h as i32);
+        if r.empty() {
+            continue;
+        }
+        bounds = Some(match bounds {
+            None => r,
+            Some(b) => Rect {
+                min_x: b.min_x.min(r.min_x),
+                min_y: b.min_y.min(r.min_y),
+                max_x: b.max_x.max(r.max_x),
+                max_y: b.max_y.max(r.max_y),
+            },
+        });
+    }
+    Compositor {
+        bounds: bounds.unwrap_or_default(),
+    }
+}
+
 /// `lipgloss.JoinHorizontal`: joins multi-line blocks side by side, aligning
 /// shorter blocks vertically according to `pos` (`TOP`, `Center`, `BOTTOM`).
 pub fn join_horizontal(pos: Position, strs: &[&str]) -> String {
@@ -184,6 +284,50 @@ pub fn new_layer(content: impl Into<String>) -> Layer {
         x: 0,
         y: 0,
     }
+}
+
+/// `lipgloss.PlaceHorizontal`: places `s` horizontally within `width` cells,
+/// filling remaining space with `ws_char` styled by `ws_style` (if provided).
+pub fn place_horizontal(
+    width: usize,
+    pos: Position,
+    s: &str,
+    ws_char: &str,
+    ws_style: Option<&Style>,
+) -> String {
+    let ws_unit = if ws_char.is_empty() { " " } else { ws_char };
+    let unit_w = crate::ansi::string_width(ws_unit).max(1);
+    let render_ws = |cells: usize| -> String {
+        if cells == 0 {
+            return String::new();
+        }
+        let reps = cells.div_ceil(unit_w);
+        let raw = crate::ansi::truncate(&ws_unit.repeat(reps), cells, "");
+        match ws_style {
+            Some(st) => st.render(&raw),
+            None => raw,
+        }
+    };
+
+    s.split('\n')
+        .map(|line| {
+            let lw = crate::ansi::string_width(line);
+            if lw >= width {
+                return line.to_string();
+            }
+            let gap = width - lw;
+            match pos {
+                Position::Left => format!("{line}{}", render_ws(gap)),
+                Position::Center => {
+                    let left = gap / 2;
+                    let right = gap - left;
+                    format!("{}{line}{}", render_ws(left), render_ws(right))
+                }
+                Position::Right => format!("{}{line}", render_ws(gap)),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]

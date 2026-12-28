@@ -331,6 +331,9 @@ impl Style {
     pub fn get_border_foreground(&self) -> Color {
         self.border_fg[0].unwrap_or_default()
     }
+    pub fn get_border_top_foreground(&self) -> Color {
+        self.border_fg[0].unwrap_or_default()
+    }
     pub fn border_background(mut self, c: &[Color]) -> Self {
         if let Some(s) = sides(c) {
             self.border_bg = s.map(Some);
@@ -394,6 +397,9 @@ impl Style {
     }
     pub fn get_vertical_border_size(&self) -> usize {
         self.get_border_top_size() + self.get_border_bottom_size()
+    }
+    pub fn get_padding_right(&self) -> usize {
+        self.padding[1].unwrap_or(0)
     }
     /// Padding + borders + margins on the left and right.
     pub fn get_horizontal_frame_size(&self) -> usize {
