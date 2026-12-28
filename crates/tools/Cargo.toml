@@ -43,6 +43,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # tasks toolset: task IDs (Go uuid.NewV4, github.com/google/uuid). Version
 # already in Cargo.lock (offline-safe).
 uuid = { version = "1", features = ["v4"] }
+# openapi toolset: spec parsing (Go goccy/go-yaml ordered maps) and URL
+# query/path escaping (Go url.Values.Encode / url.PathEscape). All three
+# versions already resolve in Cargo.lock (offline-safe, no new packages).
+serde_yaml.workspace = true
+form_urlencoded = "1"
+percent-encoding = "2"
 # structuredoutput: JSON Schema compilation + validation (Go
 # github.com/google/jsonschema-go). 0.33 is the newest release whose MSRV
 # (1.71) fits the workspace's 1.80 and is already in Cargo.lock via

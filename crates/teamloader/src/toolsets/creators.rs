@@ -10,6 +10,13 @@
 //! (see `docs/port/teamloader.md`), so this registry registers those
 //! fourteen plus `mcp_catalog`. An agent YAML declaring any other type
 //! still gets the loader's skip-with-warning, as before this port.
+//! `scheduler`, `webhook`, `fetch`, `api`, `file`, `tasks`, `model_picker`
+//! and `openapi` (later slices) — the rest of the catalog is
+//! name-constants only
+//! or blocked on unported infrastructure (see `docs/port/teamloader.md`),
+//! so this registry registers exactly those eighteen. An agent YAML declaring
+//! any other type still gets the loader's skip-with-warning, as before this
+//! port.
 //!
 //! `mcp` is deliberately absent even though `ruagent-mcp` has a real
 //! creator: that creator needs app-layer `CreateOpts` (working dir, env
@@ -32,6 +39,7 @@ use ruagent_tools::builtin::file::FileToolSet;
 use ruagent_tools::builtin::filesystem::FilesystemToolSet;
 use ruagent_tools::builtin::memory;
 use ruagent_tools::builtin::modelpicker::ModelPickerToolSet;
+use ruagent_tools::builtin::openapi::{HeaderExpander, OpenApiToolSet};
 use ruagent_tools::builtin::plan;
 use ruagent_tools::builtin::random::RandomToolSet;
 use ruagent_tools::builtin::scheduler::SchedulerToolSet;
@@ -293,6 +301,68 @@ pub fn api_creator() -> ToolsetCreator {
     })
 }
 
+/// Go `openapi.CreateToolSet` builds a `js.NewJsExpander(runConfig.EnvProvider)`
+/// inside the constructor and expands the spec URL plus header templates
+/// through it; the JavaScript engine is not ported, so the openapi creator
+/// adapts the engine-less [`EnvExpander`] to the toolset's [`HeaderExpander`]
+/// — the same deviation the fetch creator documents.
+struct OpenApiExpanderAdapter(EnvExpander);
+
+#[async_trait]
+impl HeaderExpander for OpenApiExpanderAdapter {
+    /// Go `js.Expander.Expand`.
+    async fn expand(
+        &self,
+        ctx: &Context,
+        text: &str,
+        values: &std::collections::HashMap<String, String>,
+    ) -> String {
+        self.0.expand(ctx, text, values).await
+    }
+
+    /// Go `js.Expander.ExpandMap` binds env (and tools) to a VM and expands
+    /// every value; [`Expander`] has no map form, so the adapter expands
+    /// value-by-value with no bound names — the same resolution result for
+    /// `${env.NAME}` references.
+    async fn expand_map(
+        &self,
+        ctx: &Context,
+        values: &std::collections::HashMap<String, String>,
+    ) -> std::collections::HashMap<String, String> {
+        let mut out = std::collections::HashMap::with_capacity(values.len());
+        for (k, v) in values {
+            out.insert(
+                k.clone(),
+                self.0
+                    .expand(ctx, v, &std::collections::HashMap::new())
+                    .await,
+            );
+        }
+        out
+    }
+}
+
+/// Go `openapi.Creator` (registered as `openapi`, toolsets.go:65): the
+/// declaration's `url`/`headers` plus the runtime config's env provider
+/// build the set; the spec fetch itself happens lazily at `tools()` time,
+/// so creation never touches the network.
+pub fn openapi_creator() -> ToolsetCreator {
+    Arc::new(|ctx, toolset, _parent_dir, run_config, _agent_name| {
+        // The boxed future is 'static, so it owns clones of the borrowed
+        // inputs instead of referencing them.
+        let ctx = ctx.clone();
+        let toolset = toolset.clone();
+        let env = run_config.env_provider();
+        Box::pin(async move {
+            let expander = Arc::new(OpenApiExpanderAdapter(EnvExpander::new(env)));
+            OpenApiToolSet::create_tool_set(&ctx, &toolset, expander)
+                .await
+                .map(|ts| ts as Arc<dyn ToolSet>)
+                .map_err(|e| Error::Other(anyhow::anyhow!(e)))
+        })
+    })
+}
+
 /// Go `file.CreateToolSet` (registered as `file`, toolsets.go:56): builds
 /// the filesystem set from the declaration rooted at the runtime config's
 /// working directory, then wraps it in the single-file view.
@@ -358,6 +428,8 @@ pub fn default_toolset_creators() -> HashMap<String, ToolsetCreator> {
         // Go `teamloader.CreatorFromToolset(mcpcatalog.CreateToolSet)`.
         ("mcp_catalog".to_string(), mcp_catalog_creator()),
         ("memory".to_string(), memory_creator()),
+        // Go `openapi.Creator` (toolsets.go:65).
+        ("openapi".to_string(), openapi_creator()),
         ("plan".to_string(), plan_creator()),
         ("random".to_string(), random_creator()),
         ("shell".to_string(), shell_creator()),
@@ -815,6 +887,126 @@ mod tests {
         assert_eq!(req.url.query(), Some("q=hello"));
         assert_eq!(
             req.headers
+                .get("Authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer refreshed")
+        );
+    }
+
+    /// Port addition (Go has no registry-level openapi case; the creator is
+    /// `openapi.Creator` at toolsets.go:65): the default registry resolves
+    /// `openapi` through the real creator, the spec URL and header templates
+    /// expand through `EnvExpander`, and both the spec fetch (at `tools()`
+    /// time) and the API call hit wiremock. Mirrors
+    /// `api_creator_resolves_env_at_request_time`'s mutable-env shape.
+    #[tokio::test]
+    async fn openapi_creator_yields_tools_and_resolves_env_at_request_time() {
+        use ruagent_core::tools::{FunctionCall, NoopRuntime, ToolCall};
+        use ruagent_platform::environment::{DynProvider, Provider};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        /// Mutable env stand-in, same as the api creator test.
+        struct MutableEnv(std::sync::Mutex<std::collections::HashMap<String, String>>);
+
+        #[async_trait]
+        impl Provider for MutableEnv {
+            async fn get(&self, _ctx: &Context, name: &str) -> Option<String> {
+                self.0.lock().unwrap().get(name).cloned()
+            }
+        }
+
+        let srv = MockServer::start().await;
+        let spec = format!(
+            r##"{{"openapi":"3.0.0","info":{{"title":"t","version":"1"}},"servers":[{{"url":"{srv}"}}],"paths":{{"/pets":{{"get":{{"responses":{{"200":{{"description":"ok"}}}}}}}}}}}}"##,
+            srv = srv.uri()
+        );
+        // Specific mocks first: wiremock serves the first match.
+        Mock::given(method("GET"))
+            .and(path("/openapi.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(spec))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pets"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"ok":true}"#))
+            .mount(&srv)
+            .await;
+
+        let env = Arc::new(MutableEnv(std::sync::Mutex::new(
+            [("TOKEN".to_string(), "initial".to_string())]
+                .into_iter()
+                .collect(),
+        )));
+        let mut rc = run_config(".");
+        let provider: DynProvider = env.clone();
+        rc.env_provider_for_tests = Some(provider);
+
+        let registry = new_default_toolset_registry();
+        assert!(registry.has("openapi"));
+        let ts = registry
+            .create_tool(
+                &Context::background(),
+                &Toolset {
+                    r#type: "openapi".into(),
+                    url: format!("{}/openapi.json", srv.uri()),
+                    headers: [(
+                        "Authorization".to_string(),
+                        "Bearer ${env.TOKEN}".to_string(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                    allow_private_ips: Some(true),
+                    timeout: 5,
+                    ..Default::default()
+                },
+                ".",
+                &rc,
+                "test-agent",
+            )
+            .await
+            .expect("openapi toolset creates with the default registry");
+
+        // Refresh the TOKEN after tool creation; headers expand per call.
+        env.0
+            .lock()
+            .unwrap()
+            .insert("TOKEN".into(), "refreshed".into());
+
+        let definitions = ts.tools(&Context::background()).await.unwrap();
+        assert_eq!(definitions.len(), 1);
+        let result = definitions[0]
+            .handler
+            .as_ref()
+            .expect("handler")
+            .call(
+                &Context::background(),
+                &ToolCall {
+                    id: "1".into(),
+                    function: FunctionCall {
+                        name: definitions[0].name.clone(),
+                        arguments: "{}".into(),
+                    },
+                    ..Default::default()
+                },
+                &NoopRuntime,
+            )
+            .await
+            .expect("call");
+        assert!(!result.is_error, "{}", result.output);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&result.output).unwrap(),
+            serde_json::json!({"ok":true})
+        );
+
+        let reqs = srv.received_requests().await.expect("recording enabled");
+        let pet_req = reqs
+            .iter()
+            .find(|r| r.url.path() == "/pets")
+            .expect("pets request recorded");
+        assert_eq!(
+            pet_req
+                .headers
                 .get("Authorization")
                 .and_then(|v| v.to_str().ok()),
             Some("Bearer refreshed")

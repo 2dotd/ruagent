@@ -15,6 +15,7 @@ pub mod handoff;
 pub mod lsp;
 pub mod memory;
 pub mod modelpicker;
+pub mod openapi;
 pub mod openurl;
 pub mod plan;
 pub mod random;
