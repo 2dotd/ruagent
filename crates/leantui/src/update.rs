@@ -123,6 +123,7 @@ impl Model {
                     self.handle_interrupt();
                 } else {
                     self.screen.autocomplete.dismiss();
+                    return;
                 }
             }
             KeyType::CtrlL => self.clear_screen(),
@@ -791,6 +792,7 @@ impl Model {
                     let msg = QueuedMessage {
                         id: id.clone(),
                         content: content.to_string(),
+                        recall: is_recall(ctx),
                         ..Default::default()
                     };
                     if let Err(err) = app.steer(ctx, msg) {
@@ -809,6 +811,7 @@ impl Model {
                     let msg = QueuedMessage {
                         id: id.clone(),
                         content: content.to_string(),
+                        recall: is_recall(ctx),
                         ..Default::default()
                     };
                     if let Err(err) = app.follow_up(ctx, msg) {
@@ -1252,5 +1255,1502 @@ pub(crate) fn split_command(text: &str) -> (&str, &str) {
     match trimmed.split_once(' ') {
         Some((name, rest)) => (name, rest.trim()),
         None => (trimmed, ""),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use ruagent_app::app::{App, Opt};
+    use ruagent_core::chat::{Message, MessageRole};
+    use ruagent_core::context::Context;
+    use ruagent_core::tools::{FunctionCall, Tool, ToolCall};
+    use ruagent_core::{Error, Result};
+    use ruagent_runtime::runtime::{
+        CurrentAgentInfo, ElicitationAction, Event, EventSink, QueuedMessage, ResumeRequest,
+        Runtime, ERR_UNSUPPORTED,
+    };
+    use ruagent_runtime::runtime::modelcatalog::ModelChoice;
+    use ruagent_runtime::session::store::{InMemorySessionStore, Store};
+    use ruagent_runtime::session::{Message as SessionMessage, Session, SharedSession};
+    use ruagent_support::effort::Level;
+    use ruagent_support::programstatus::Session as StatusSession;
+    use ruagent_tui::ansi::strip;
+    use ruagent_tui::service::{SessionState, SessionStateReader};
+    use ruagent_tui::streamcontent::{Streams, Tracker};
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::leantui::{Model, DEFAULT_APP_NAME};
+    use crate::ui::renderer::Renderer;
+    use crate::ui::screen::Screen;
+    use crate::ui::status::StatusModel;
+    use crate::ui::usage::UsageTracker;
+
+    struct CycleThinkingRuntime {
+        supports: bool,
+        level: Level,
+        err_kind: Option<MockErr>,
+        cycle_calls: AtomicUsize,
+        set_calls: AtomicUsize,
+        set_level: Mutex<Option<Level>>,
+        run_calls: AtomicUsize,
+        follow_ups: Mutex<Vec<QueuedMessage>>,
+        steered: Mutex<Vec<QueuedMessage>>,
+        models: Vec<ModelChoice>,
+        model_ref: Mutex<String>,
+        store: Arc<dyn Store>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockErr {
+        DiscoveryPending,
+        Unsupported,
+    }
+
+    impl Default for CycleThinkingRuntime {
+        fn default() -> Self {
+            Self {
+                supports: false,
+                level: Level::Medium,
+                err_kind: None,
+                cycle_calls: AtomicUsize::new(0),
+                set_calls: AtomicUsize::new(0),
+                set_level: Mutex::new(None),
+                run_calls: AtomicUsize::new(0),
+                follow_ups: Mutex::new(Vec::new()),
+                steered: Mutex::new(Vec::new()),
+                models: Vec::new(),
+                model_ref: Mutex::new(String::new()),
+                store: Arc::new(InMemorySessionStore::new()),
+            }
+        }
+    }
+
+    impl CycleThinkingRuntime {
+        fn make_err(&self) -> Option<Error> {
+            match self.err_kind? {
+                MockErr::DiscoveryPending => Some(Error::Other(anyhow::anyhow!("discovery pending"))),
+                MockErr::Unsupported => Some(Error::Other(anyhow::anyhow!("{ERR_UNSUPPORTED}"))),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Runtime for CycleThinkingRuntime {
+        fn current_agent_info(&self, _ctx: &Context) -> CurrentAgentInfo {
+            CurrentAgentInfo::default()
+        }
+        fn current_agent_name(&self, _ctx: &Context) -> String {
+            "coder".to_string()
+        }
+        fn set_current_agent(&self, _ctx: &Context, _agent_name: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn current_agent_tools(&self, _ctx: &Context) -> Result<Vec<Tool>> {
+            Ok(Vec::new())
+        }
+        async fn restart_toolset(&self, _ctx: &Context, _name: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn emit_startup_info(
+            &self,
+            _ctx: &Context,
+            _sess: &SharedSession,
+            _events: &EventSink,
+        ) {
+        }
+        fn emit_agent_info(&self, _ctx: &Context, _events: &EventSink) {}
+        fn reset_startup_info(&self) {}
+        fn run_stream(
+            &self,
+            _ctx: &Context,
+            _sess: SharedSession,
+        ) -> mpsc::UnboundedReceiver<Event> {
+            self.run_calls.fetch_add(1, Ordering::SeqCst);
+            let (_tx, rx) = mpsc::unbounded_channel();
+            rx
+        }
+        async fn run(&self, _ctx: &Context, _sess: SharedSession) -> Result<Vec<SessionMessage>> {
+            Ok(Vec::new())
+        }
+        fn resume(&self, _ctx: &Context, _req: ResumeRequest) {}
+        fn resume_elicitation(
+            &self,
+            _ctx: &Context,
+            _action: ElicitationAction,
+            _content: serde_json::Map<String, serde_json::Value>,
+            _elicitation_id: Option<&str>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn session_store(&self) -> Arc<dyn Store> {
+            Arc::clone(&self.store)
+        }
+        async fn summarize(
+            &self,
+            _ctx: &Context,
+            _sess: &SharedSession,
+            _additional_prompt: &str,
+            _events: &EventSink,
+        ) {
+        }
+        async fn update_session_title(
+            &self,
+            _ctx: &Context,
+            sess: &SharedSession,
+            title: &str,
+        ) -> Result<()> {
+            sess.write().unwrap().title = title.to_string();
+            Ok(())
+        }
+        fn steer(&self, _ctx: &Context, msg: QueuedMessage) -> Result<()> {
+            self.steered.lock().unwrap().push(msg);
+            Ok(())
+        }
+        fn follow_up(&self, _ctx: &Context, msg: QueuedMessage) -> Result<()> {
+            self.follow_ups.lock().unwrap().push(msg);
+            Ok(())
+        }
+        fn cancel_steer(&self, id: &str) -> bool {
+            let mut s = self.steered.lock().unwrap();
+            if let Some(pos) = s.iter().position(|m| m.id == id) {
+                s.remove(pos);
+                true
+            } else {
+                false
+            }
+        }
+        fn cancel_follow_up(&self, id: &str) -> bool {
+            let mut f = self.follow_ups.lock().unwrap();
+            if let Some(pos) = f.iter().position(|m| m.id == id) {
+                f.remove(pos);
+                true
+            } else {
+                false
+            }
+        }
+        fn set_agent_model(
+            &self,
+            _ctx: &Context,
+            _agent_name: &str,
+            model_ref: &str,
+        ) -> Result<()> {
+            *self.model_ref.lock().unwrap() = model_ref.to_string();
+            Ok(())
+        }
+        fn cycle_agent_thinking_level(&self, _ctx: &Context, _agent_name: &str) -> Result<Level> {
+            self.cycle_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(err) = self.make_err() {
+                return Err(err);
+            }
+            Ok(self.level)
+        }
+        fn set_agent_thinking_level(
+            &self,
+            _ctx: &Context,
+            _agent_name: &str,
+            level: Level,
+        ) -> Result<Level> {
+            self.set_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(err) = self.make_err() {
+                return Err(err);
+            }
+            *self.set_level.lock().unwrap() = Some(level);
+            Ok(level)
+        }
+        fn available_models(&self, _ctx: &Context) -> Vec<ModelChoice> {
+            self.models.clone()
+        }
+        fn supports_model_switching(&self) -> bool {
+            self.supports
+        }
+    }
+
+    fn bare_model(height: usize) -> Model {
+        const WIDTH: usize = 80;
+        Model {
+            program_status: None,
+            program_status_probe: false,
+            program_status_supported: false,
+            program_status_unsupported: false,
+            program_status_writer: None,
+            status_session: StatusSession::new(),
+            confirmation_event: None,
+            elicitations: Vec::new(),
+            event_generation: Default::default(),
+            app: None,
+            term: None,
+            r: Renderer::new(Box::new(Vec::new()), WIDTH, height),
+            width: WIDTH,
+            height,
+            screen: Screen::new("/tmp/project", "", "type here", None),
+            markdown: None,
+            status: StatusModel {
+                working_dir: "/tmp/project".to_string(),
+                ..Default::default()
+            },
+            session_state: Some(Arc::new(SessionState::new(None))),
+            usage: UsageTracker::new(),
+            content_identity: Tracker::default(),
+            session_streams: Streams::default(),
+            stream_depth: 0,
+            stream_start_time: None,
+            play_sound: None,
+            busy: false,
+            spinner_elapsed: Duration::ZERO,
+            spinner_sampled_at: None,
+            spinner_active: false,
+            run_cancel: None,
+            cancel_marker_pending: false,
+            queue: Vec::new(),
+            pending_users: Vec::new(),
+            ignored_users: Vec::new(),
+            quitting: false,
+            app_name: DEFAULT_APP_NAME.to_string(),
+            window_title_set: false,
+            last_window_title: String::new(),
+            set_window_title: None,
+            banner: None,
+            disabled_commands: HashSet::new(),
+            render_images: false,
+            image_support: false,
+            send_mode: SendMode::Steer,
+            settings: None,
+            hide_banner: false,
+            post: None,
+        }
+    }
+
+    fn transcript_text(m: &mut Model, width: usize) -> String {
+        let ss = m
+            .session_state
+            .clone()
+            .map(|s| s as Arc<dyn SessionStateReader>);
+        strip(
+            &m.screen
+                .transcript
+                .lines(width, Duration::ZERO, false, ss, &[])
+                .join("\n"),
+        )
+    }
+
+    // TestFirstMessageBangCommandRunsLocally
+    #[tokio::test(flavor = "multi_thread")]
+    async fn first_message_bang_command_runs_locally() {
+        let rt = Arc::new(CycleThinkingRuntime::default());
+        let mut m = bare_model(80);
+        let ctx = Context::background();
+        let app = App::new(&ctx, rt.clone(), Session::new().shared(), []);
+        app.start(&ctx);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let app_sub = Arc::clone(&app);
+        let ctx_sub = ctx.clone();
+        let _sub_thread = std::thread::spawn(move || {
+            app_sub.subscribe_with(&ctx_sub, move |ev| {
+                let _ = tx.send(ev);
+            });
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        m.app = Some(Arc::clone(&app));
+
+        m.send_first_message(&ctx, "!echo bang", "");
+
+        let mut saw = false;
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            if let Event::ShellOutput {
+                command,
+                output,
+                error,
+                done: true,
+                ..
+            } = ev
+            {
+                assert_eq!(command, "echo bang");
+                assert!(error.is_empty(), "shell error: {error}");
+                assert_eq!(output.trim(), "bang");
+                saw = true;
+                break;
+            }
+        }
+        assert!(saw, "expected ShellOutput done event");
+        assert_eq!(rt.run_calls.load(Ordering::SeqCst), 0);
+    }
+
+    // TestStartupLoginDiscardsQueuedTasks
+    #[test]
+    fn startup_login_discards_queued_tasks() {
+        let rt = Arc::new(CycleThinkingRuntime::default());
+        let mut m = bare_model(100);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+        let first = " /login chatgpt ".to_string();
+        m.dispatch_startup_messages(
+            &ctx,
+            Some(&first),
+            "unused-attachment.txt",
+            &["first task".to_string(), "second task".to_string()],
+        );
+
+        assert!(m.queue.is_empty());
+        assert!(m.pending_users.is_empty());
+        assert_eq!(rt.run_calls.load(Ordering::SeqCst), 0);
+        let text = transcript_text(&mut m, 100);
+        assert!(text.contains("/login is not available in lean mode"));
+        assert!(text.contains("Skipped 2 queued startup"));
+    }
+
+    // TestFirstLoginPromptIsHandledLocally
+    #[test]
+    fn first_login_prompt_is_handled_locally() {
+        let rt = Arc::new(CycleThinkingRuntime::default());
+        let mut m = bare_model(100);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+
+        m.send_first_message(&ctx, "/login chatgpt", "unused-attachment.txt");
+
+        assert_eq!(rt.run_calls.load(Ordering::SeqCst), 0);
+        assert!(!m.busy);
+        let text = transcript_text(&mut m, 100);
+        assert!(text.contains("/login is not available in lean mode"));
+    }
+
+    // TestEffortActionsUseNonBlockingAndHandlePending
+    #[test]
+    fn effort_actions_use_non_blocking_and_handle_pending() {
+        let rt = Arc::new(CycleThinkingRuntime {
+            supports: true,
+            err_kind: Some(MockErr::DiscoveryPending),
+            ..Default::default()
+        });
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+
+        m.handle_cycle_thinking_level(&ctx);
+        assert_eq!(rt.cycle_calls.load(Ordering::SeqCst), 1);
+
+        m.handle_set_thinking_level(&ctx, "high");
+        assert_eq!(rt.set_calls.load(Ordering::SeqCst), 1);
+    }
+
+    // TestSubmitBangCommandRunsImmediatelyWhileBusy
+    #[tokio::test(flavor = "multi_thread")]
+    async fn submit_bang_command_runs_immediately_while_busy() {
+        let rt = Arc::new(CycleThinkingRuntime::default());
+        let mut m = bare_model(80);
+        let ctx = Context::background();
+        let app = App::new(&ctx, rt.clone(), Session::new().shared(), []);
+        app.start(&ctx);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let app_sub = Arc::clone(&app);
+        let ctx_sub = ctx.clone();
+        let _sub_thread = std::thread::spawn(move || {
+            app_sub.subscribe_with(&ctx_sub, move |ev| {
+                let _ = tx.send(ev);
+            });
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        m.app = Some(Arc::clone(&app));
+        m.busy = true;
+
+        m.submit_editor(&ctx, "!echo bang");
+
+        let mut saw = false;
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            if let Event::ShellOutput {
+                command,
+                output,
+                done: true,
+                ..
+            } = ev
+            {
+                assert_eq!(command, "echo bang");
+                assert_eq!(output.trim(), "bang");
+                saw = true;
+                break;
+            }
+        }
+        assert!(saw);
+        assert_eq!(rt.run_calls.load(Ordering::SeqCst), 0);
+        assert!(rt.steered.lock().unwrap().is_empty());
+        assert!(m.queue.is_empty());
+        assert!(m.busy);
+    }
+
+    // TestReadOnlySessionRejectsStartupMessages
+    #[test]
+    fn read_only_session_rejects_startup_messages() {
+        for first in ["!echo hi", "first task", ""] {
+            let rt = Arc::new(CycleThinkingRuntime::default());
+            let mut m = bare_model(80);
+            let ctx = Context::background();
+            let sess = Session::new().shared();
+            m.app = Some(App::new(&ctx, rt.clone(), Arc::clone(&sess), [Opt::ReadOnly]));
+            let first_opt = Some(first.to_string());
+            m.dispatch_startup_messages(
+                &ctx,
+                first_opt.as_deref(),
+                "attachment.txt",
+                &["second task".to_string(), "third task".to_string()],
+            );
+            assert!(!m.busy);
+            assert!(m.queue.is_empty());
+            assert!(m.pending_users.is_empty());
+            assert!(sess.read().unwrap().own_messages().is_empty());
+            assert!(transcript_text(&mut m, 80).contains("This session is read-only."));
+        }
+    }
+
+    // TestSubmitBangCommandHonorsReadOnlySession
+    #[test]
+    fn submit_bang_command_honors_read_only_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let output_path = dir.path().join("bang-output");
+        let rt = Arc::new(CycleThinkingRuntime::default());
+        let mut m = bare_model(80);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), [Opt::ReadOnly]));
+
+        m.submit_editor(&ctx, &format!("!printf bang > \"{}\"", output_path.display()));
+
+        assert!(!output_path.exists());
+        assert_eq!(rt.run_calls.load(Ordering::SeqCst), 0);
+        assert!(transcript_text(&mut m, 80).contains("This session is read-only."));
+    }
+
+    // TestSessionsCommandListsCurrentDirectoryAndResumesSelection
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sessions_command_lists_current_directory_and_resumes_selection() {
+        let store = Arc::new(InMemorySessionStore::new());
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let working_dir = dir1.path().to_string_lossy().into_owned();
+        let other_dir = dir2.path().to_string_lossy().into_owned();
+
+        let mut current = Session::new();
+        current.working_dir = working_dir.clone();
+        let current_shared = Arc::new(std::sync::RwLock::new(current.clone()));
+
+        let mut resumable = Session::new();
+        resumable.working_dir = working_dir.clone();
+        resumable.title = "Previous work".to_string();
+        resumable.add_message(SessionMessage::user("continue this task"));
+        resumable.add_message(SessionMessage::agent(
+            "coder",
+            Message {
+                role: MessageRole::Assistant,
+                content: "previous answer".to_string(),
+                ..Default::default()
+            },
+        ));
+        let resumable_id = resumable.id.clone();
+
+        let mut other = Session::new();
+        other.working_dir = other_dir;
+        other.title = "Other directory".to_string();
+
+        let ctx = Context::background();
+        store.add_session(&resumable).await.unwrap();
+        store.add_session(&other).await.unwrap();
+
+        let rt = Arc::new(CycleThinkingRuntime {
+            store,
+            ..Default::default()
+        });
+        let mut m = bare_model(80);
+        m.app = Some(App::new(&ctx, rt, current_shared, []));
+        m.session_state = Some(Arc::new(SessionState::new(Some(&current))));
+
+        assert!(m.handle_slash(&ctx, "/sessions", BusySubmitMode::Steer));
+        assert_eq!(m.screen.editor.text(), "/sessions ");
+        assert!(m.screen.autocomplete.active);
+        let cmd = m.screen.autocomplete.current().cloned().expect("current");
+        assert_eq!(cmd.name, "Previous work");
+        let completion = m.screen.autocomplete.completion(&cmd);
+        assert_eq!(completion, format!("/sessions {resumable_id}"));
+
+        assert!(m.handle_slash(&ctx, &completion, BusySubmitMode::Steer));
+        assert_eq!(
+            m.app.as_ref().unwrap().session().read().unwrap().id,
+            resumable_id
+        );
+        let text = transcript_text(&mut m, 80);
+        assert!(text.contains("continue this task"));
+        assert!(text.contains("previous answer"));
+        assert!(!text.contains("Other directory"));
+    }
+
+    // TestLoadInitialSessionTranscriptMarksRestoredUserMessages
+    #[test]
+    fn load_initial_session_transcript_marks_restored_user_messages() {
+        let mut sess = Session::new();
+        sess.add_message(SessionMessage::user("restored question"));
+        sess.add_message(SessionMessage::agent(
+            "coder",
+            Message {
+                role: MessageRole::Assistant,
+                content: "restored answer".to_string(),
+                ..Default::default()
+            },
+        ));
+        let shared = Arc::new(std::sync::RwLock::new(sess.clone()));
+        let mut m = bare_model(80);
+        let ctx = Context::background();
+        m.app = Some(App::new(
+            &ctx,
+            Arc::new(CycleThinkingRuntime::default()),
+            shared,
+            [],
+        ));
+        m.session_state = Some(Arc::new(SessionState::new(Some(&sess))));
+        m.load_initial_session_transcript();
+
+        let ss = m
+            .session_state
+            .clone()
+            .map(|s| s as Arc<dyn SessionStateReader>);
+        let raw = m
+            .screen
+            .transcript
+            .lines(80, Duration::ZERO, false, ss, &[])
+            .join("\n");
+        assert!(raw.contains("\x1b]133;A;redraw=0\x07"));
+        assert!(raw.contains("restored question"));
+        assert!(raw.contains("restored answer"));
+    }
+
+    // TestLoadSessionTranscriptRestoresToolCalls
+    #[test]
+    fn load_session_transcript_restores_tool_calls() {
+        let mut sess = Session::new();
+        sess.add_message(SessionMessage::user("inspect the repository"));
+        sess.add_message(SessionMessage::agent(
+            "coder",
+            Message {
+                role: MessageRole::Assistant,
+                reasoning_content: "I should inspect the files.".to_string(),
+                content: "I found the issue.".to_string(),
+                tool_calls: vec![ToolCall {
+                    id: "call-1".to_string(),
+                    function: FunctionCall {
+                        name: "inspect_files".to_string(),
+                        arguments: r#"{"path":"pkg/leantui"}"#.to_string(),
+                    },
+                    ..Default::default()
+                }],
+                tool_definitions: vec![Tool {
+                    name: "inspect_files".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ));
+        sess.add_message(SessionMessage::agent(
+            "coder",
+            Message {
+                role: MessageRole::Tool,
+                tool_call_id: "call-1".to_string(),
+                content: "update.go\nview.go".to_string(),
+                ..Default::default()
+            },
+        ));
+
+        let mut m = bare_model(80);
+        m.session_state = Some(Arc::new(SessionState::new(Some(&sess))));
+        m.load_session_transcript(&sess);
+
+        let text = transcript_text(&mut m, 80);
+        assert!(text.contains("inspect the repository"));
+        assert!(text.contains("I should inspect the files."));
+        assert!(text.contains("I found the issue."));
+        assert!(text.contains("inspect_files"));
+        assert!(text.contains("pkg/leantui"));
+        assert!(text.contains("update.go"));
+        assert_eq!(m.screen.transcript.tool_count(), 0);
+    }
+
+    // TestSessionsCommandReportsNoSessionsInCurrentDirectory
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sessions_command_reports_no_sessions_in_current_directory() {
+        let store = Arc::new(InMemorySessionStore::new());
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut other = Session::new();
+        other.working_dir = dir1.path().to_string_lossy().into_owned();
+        let ctx = Context::background();
+        store.add_session(&other).await.unwrap();
+
+        let mut current = Session::new();
+        current.working_dir = dir2.path().to_string_lossy().into_owned();
+        let mut m = bare_model(80);
+        m.app = Some(App::new(
+            &ctx,
+            Arc::new(CycleThinkingRuntime {
+                store,
+                ..Default::default()
+            }),
+            Arc::new(std::sync::RwLock::new(current)),
+            [],
+        ));
+
+        assert!(m.handle_slash(&ctx, "/sessions", BusySubmitMode::Steer));
+        assert!(transcript_text(&mut m, 80).contains("No previous sessions found in this directory"));
+        assert!(!m.screen.autocomplete.active);
+    }
+
+    // TestSessionsCommandDoesNotSwitchWhileBusy
+    #[test]
+    fn sessions_command_does_not_switch_while_busy() {
+        let current = Session::new();
+        let current_id = current.id.clone();
+        let mut m = bare_model(80);
+        let ctx = Context::background();
+        m.app = Some(App::new(
+            &ctx,
+            Arc::new(CycleThinkingRuntime::default()),
+            Arc::new(std::sync::RwLock::new(current)),
+            [],
+        ));
+        m.busy = true;
+
+        assert!(m.handle_slash(&ctx, "/sessions", BusySubmitMode::Steer));
+        assert_eq!(
+            m.app.as_ref().unwrap().session().read().unwrap().id,
+            current_id
+        );
+        assert!(transcript_text(&mut m, 80).contains("Wait for the current response to finish"));
+    }
+
+    // TestShiftTabCyclesThinkingLevel
+    #[test]
+    fn shift_tab_cycles_thinking_level() {
+        let rt = Arc::new(CycleThinkingRuntime {
+            supports: true,
+            level: Level::High,
+            ..Default::default()
+        });
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+
+        m.handle_key(
+            &ctx,
+            Key {
+                typ: KeyType::ShiftTab,
+                runes: vec![],
+            },
+        );
+
+        assert_eq!(rt.cycle_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(m.status.thinking, "high");
+        assert_eq!(m.screen.transcript.block_count(), 0);
+    }
+
+    // TestShiftTabReportsUnsupportedThinkingLevel
+    #[test]
+    fn shift_tab_reports_unsupported_thinking_level() {
+        let rt = Arc::new(CycleThinkingRuntime {
+            supports: true,
+            err_kind: Some(MockErr::Unsupported),
+            ..Default::default()
+        });
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+
+        m.handle_key(
+            &ctx,
+            Key {
+                typ: KeyType::ShiftTab,
+                runes: vec![],
+            },
+        );
+
+        assert_eq!(rt.cycle_calls.load(Ordering::SeqCst), 1);
+        assert!(m.status.thinking.is_empty());
+        assert_eq!(m.screen.transcript.block_count(), 1);
+    }
+
+    // TestEffortCommandSetsThinkingLevel
+    #[test]
+    fn effort_command_sets_thinking_level() {
+        let rt = Arc::new(CycleThinkingRuntime {
+            supports: true,
+            ..Default::default()
+        });
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+
+        m.handle_set_thinking_level(&ctx, "high");
+
+        assert_eq!(rt.set_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*rt.set_level.lock().unwrap(), Some(Level::High));
+        assert_eq!(m.status.thinking, "high");
+    }
+
+    // TestEffortCommandRejectsUnknownLevel
+    #[test]
+    fn effort_command_rejects_unknown_level() {
+        let rt = Arc::new(CycleThinkingRuntime {
+            supports: true,
+            ..Default::default()
+        });
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+
+        m.handle_set_thinking_level(&ctx, "turbo");
+
+        assert_eq!(rt.set_calls.load(Ordering::SeqCst), 0);
+        assert!(m.status.thinking.is_empty());
+        assert_eq!(m.screen.transcript.block_count(), 1);
+    }
+
+    // TestModelCommandSwitchesModel
+    #[test]
+    fn model_command_switches_model() {
+        let rt = Arc::new(CycleThinkingRuntime {
+            supports: true,
+            ..Default::default()
+        });
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+
+        assert!(m.handle_slash(&ctx, "/model openai/gpt-5", BusySubmitMode::Steer));
+
+        assert_eq!(*rt.model_ref.lock().unwrap(), "openai/gpt-5");
+        assert_eq!(m.screen.transcript.block_count(), 1);
+    }
+
+    // TestModelCommandOpensModelAutocomplete
+    #[test]
+    fn model_command_opens_model_autocomplete() {
+        let rt = Arc::new(CycleThinkingRuntime {
+            supports: true,
+            models: vec![
+                ModelChoice {
+                    name: "GPT 5".to_string(),
+                    r#ref: "openai/gpt-5".to_string(),
+                    provider: "openai".to_string(),
+                    model: "gpt-5".to_string(),
+                    is_current: true,
+                    is_default: true,
+                    ..Default::default()
+                },
+                ModelChoice {
+                    name: "Sonnet".to_string(),
+                    r#ref: "anthropic/claude-sonnet-4-6".to_string(),
+                    provider: "anthropic".to_string(),
+                    model: "claude-sonnet-4-6".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt, Session::new().shared(), []));
+
+        assert!(m.handle_slash(&ctx, "/model", BusySubmitMode::Steer));
+
+        assert_eq!(m.screen.editor.text(), "/model ");
+        assert!(m.screen.autocomplete.active);
+        let cmd = m.screen.autocomplete.current().cloned().expect("current");
+        assert_eq!(cmd.name, "openai/gpt-5");
+        assert_eq!(m.screen.autocomplete.completion(&cmd), "/model default");
+
+        assert!(m.screen.autocomplete.sync("/model gpt 5"));
+        let cmd = m.screen.autocomplete.current().cloned().expect("current");
+        assert_eq!(cmd.name, "openai/gpt-5");
+        assert_eq!(m.screen.autocomplete.completion(&cmd), "/model default");
+    }
+
+    // TestEscapeInterruptsActiveRun
+    #[test]
+    fn escape_interrupts_active_run() {
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        let run_ctx = ctx.child();
+        m.busy = true;
+        m.run_cancel = Some(run_ctx.clone());
+        m.queue.push(PendingUserMessage {
+            content: "queued".to_string(),
+            ..Default::default()
+        });
+        m.pending_users.push(PendingUserMessage {
+            content: "pending".to_string(),
+            ..Default::default()
+        });
+        m.ignored_users.push("ignored".to_string());
+        m.screen.confirm = Some(crate::ui::screen::ConfirmModel {
+            tool: "shell".to_string(),
+            view: crate::ui::tool::ToolView::default(),
+        });
+        m.screen
+            .autocomplete
+            .set_commands(vec![Command::new("help", "", "", CommandKind::Builtin)]);
+        m.screen.autocomplete.sync("/h");
+
+        m.handle_key(
+            &ctx,
+            Key {
+                typ: KeyType::Esc,
+                runes: vec![],
+            },
+        );
+
+        assert!(run_ctx.is_cancelled());
+        assert!(m.queue.is_empty());
+        assert!(m.pending_users.is_empty());
+        assert!(m.ignored_users.is_empty());
+        assert!(m.screen.confirm.is_none());
+        assert!(m.cancel_marker_pending);
+    }
+
+    // TestEscapeWhileIdleDismissesAutocomplete
+    #[test]
+    fn escape_while_idle_dismisses_autocomplete() {
+        let mut m = bare_model(24);
+        m.screen
+            .autocomplete
+            .set_commands(vec![Command::new("help", "", "", CommandKind::Builtin)]);
+        m.screen.editor.set_text("/h");
+        assert!(m.screen.autocomplete.sync("/h"));
+
+        m.handle_key(
+            &Context::background(),
+            Key {
+                typ: KeyType::Esc,
+                runes: vec![],
+            },
+        );
+
+        assert!(!m.screen.autocomplete.active);
+        assert!(!m.quitting);
+    }
+
+    // TestCompactRejectedWhileRunActive
+    #[test]
+    fn compact_rejected_while_run_active() {
+        let mut m = bare_model(80);
+        let ctx = Context::background();
+        let sess = Session::new().shared();
+        m.app = Some(App::new(
+            &ctx,
+            Arc::new(CycleThinkingRuntime::default()),
+            sess,
+            [],
+        ));
+
+        let run_ctx = m.begin_run(&ctx);
+        assert!(m.handle_slash(&ctx, "/compact", BusySubmitMode::Steer));
+        assert!(!run_ctx.is_cancelled());
+        assert!(m.busy);
+        assert!(transcript_text(&mut m, 80)
+            .contains("Wait for the current response to finish before compacting"));
+    }
+
+    // TestShiftEnterInsertsNewline
+    #[test]
+    fn shift_enter_inserts_newline() {
+        let mut m = bare_model(24);
+        m.screen.editor.set_text("first line");
+
+        m.handle_key(
+            &Context::background(),
+            Key {
+                typ: KeyType::ShiftEnter,
+                runes: vec![],
+            },
+        );
+
+        assert_eq!(m.screen.editor.text(), "first line\n");
+    }
+
+    // TestAltEnterWhileBusyQueuesRuntimeFollowUp
+    #[test]
+    fn alt_enter_while_busy_queues_runtime_follow_up() {
+        let rt = Arc::new(CycleThinkingRuntime::default());
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+        m.busy = true;
+        m.screen.editor.set_text("do this next");
+
+        m.handle_key(
+            &ctx,
+            Key {
+                typ: KeyType::AltEnter,
+                runes: vec![],
+            },
+        );
+
+        let follow_ups = rt.follow_ups.lock().unwrap();
+        assert_eq!(follow_ups.len(), 1);
+        assert_eq!(follow_ups[0].content, "do this next");
+        assert!(rt.steered.lock().unwrap().is_empty());
+        assert!(m.queue.is_empty());
+        assert_eq!(m.pending_users.len(), 1);
+        let ss = m
+            .session_state
+            .clone()
+            .map(|s| s as Arc<dyn SessionStateReader>);
+        let joined = m
+            .screen
+            .transcript
+            .lines(80, Duration::ZERO, true, ss, &m.pending_users)
+            .join("\n");
+        assert!(strip(&joined).contains("Follow-up: do this next"));
+        assert!(m.screen.editor.is_empty());
+    }
+
+    // TestBusyRecallKeepsProvenanceInRuntimeQueues
+    #[test]
+    fn busy_recall_keeps_provenance_in_runtime_queues() {
+        let rt = Arc::new(CycleThinkingRuntime::default());
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+        m.busy = true;
+
+        let recall_ctx = ruagent_runtime::runtime::message_queue::with_recall(&ctx, true);
+        m.dispatch_user_message(&recall_ctx, "job finished", "job finished", BusySubmitMode::Steer);
+        m.dispatch_user_message(
+            &recall_ctx,
+            "job queued",
+            "job queued",
+            BusySubmitMode::FollowUp,
+        );
+
+        let steered = rt.steered.lock().unwrap();
+        assert_eq!(steered.len(), 1);
+        assert!(steered[0].recall);
+        let follow_ups = rt.follow_ups.lock().unwrap();
+        assert_eq!(follow_ups.len(), 1);
+        assert!(follow_ups[0].recall);
+    }
+
+    // TestOptionUpCancelsPendingSteerAndRestoresEditor
+    #[test]
+    fn option_up_cancels_pending_steer_and_restores_editor() {
+        let rt = Arc::new(CycleThinkingRuntime::default());
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+        m.busy = true;
+        m.screen.editor.set_text("turn left");
+        m.handle_enter(&ctx);
+
+        m.handle_key(
+            &ctx,
+            Key {
+                typ: KeyType::AltUp,
+                runes: vec![],
+            },
+        );
+
+        assert!(rt.steered.lock().unwrap().is_empty());
+        assert!(m.pending_users.is_empty());
+        assert_eq!(m.screen.editor.text(), "turn left");
+        assert!(m.busy);
+    }
+
+    // TestOptionUpCancelsPendingFollowUpAndRestoresEditor
+    #[test]
+    fn option_up_cancels_pending_follow_up_and_restores_editor() {
+        let rt = Arc::new(CycleThinkingRuntime::default());
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+        m.busy = true;
+        m.screen.editor.set_text("do this next");
+        m.handle_key(
+            &ctx,
+            Key {
+                typ: KeyType::AltEnter,
+                runes: vec![],
+            },
+        );
+
+        m.handle_key(
+            &ctx,
+            Key {
+                typ: KeyType::AltUp,
+                runes: vec![],
+            },
+        );
+
+        assert!(rt.follow_ups.lock().unwrap().is_empty());
+        assert!(m.pending_users.is_empty());
+        assert_eq!(m.screen.editor.text(), "do this next");
+        assert!(m.busy);
+    }
+
+    // TestOptionUpCancelsAllPendingMessagesAndConcatenatesThem
+    #[test]
+    fn option_up_cancels_all_pending_messages_and_concatenates_them() {
+        let rt = Arc::new(CycleThinkingRuntime::default());
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+        m.busy = true;
+
+        m.screen.editor.set_text("first steer");
+        m.handle_enter(&ctx);
+        m.screen.editor.set_text("then follow up");
+        m.handle_key(
+            &ctx,
+            Key {
+                typ: KeyType::AltEnter,
+                runes: vec![],
+            },
+        );
+        m.screen.editor.set_text("second steer");
+        m.handle_enter(&ctx);
+
+        m.handle_key(
+            &ctx,
+            Key {
+                typ: KeyType::AltUp,
+                runes: vec![],
+            },
+        );
+
+        assert!(rt.steered.lock().unwrap().is_empty());
+        assert!(rt.follow_ups.lock().unwrap().is_empty());
+        assert!(m.pending_users.is_empty());
+        assert_eq!(
+            m.screen.editor.text(),
+            "first steer\nthen follow up\nsecond steer"
+        );
+        assert!(m.busy);
+    }
+
+    // TestOptionUpRestoresOnlyMessagesStillCancelable
+    #[test]
+    fn option_up_restores_only_messages_still_cancelable() {
+        let rt = Arc::new(CycleThinkingRuntime::default());
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+        m.busy = true;
+        m.pending_users = vec![
+            PendingUserMessage {
+                id: "consumed".to_string(),
+                display: "already sent".to_string(),
+                content: String::new(),
+                kind: PendingUserKind::Steer,
+                recall: false,
+            },
+            PendingUserMessage {
+                id: "pending".to_string(),
+                display: "still pending".to_string(),
+                content: String::new(),
+                kind: PendingUserKind::FollowUp,
+                recall: false,
+            },
+        ];
+        rt.follow_ups.lock().unwrap().push(QueuedMessage {
+            id: "pending".to_string(),
+            content: "still pending".to_string(),
+            ..Default::default()
+        });
+
+        m.handle_key(
+            &ctx,
+            Key {
+                typ: KeyType::AltUp,
+                runes: vec![],
+            },
+        );
+
+        assert!(rt.follow_ups.lock().unwrap().is_empty());
+        assert_eq!(m.screen.editor.text(), "still pending");
+        assert_eq!(
+            m.pending_users,
+            vec![PendingUserMessage {
+                id: "consumed".to_string(),
+                display: "already sent".to_string(),
+                content: String::new(),
+                kind: PendingUserKind::Steer,
+                recall: false,
+            }]
+        );
+    }
+
+    // TestEditorSubmitWhileBusySteersAndRendersAtStreamEnd
+    #[test]
+    fn editor_submit_while_busy_steers_and_renders_at_stream_end() {
+        let rt = Arc::new(CycleThinkingRuntime::default());
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+        m.busy = true;
+        m.screen
+            .transcript
+            .append_assistant("assistant is still streaming");
+        m.screen.editor.set_text("turn left");
+
+        m.handle_enter(&ctx);
+
+        let steered = rt.steered.lock().unwrap();
+        assert_eq!(steered.len(), 1);
+        assert_eq!(steered[0].content, "turn left");
+        assert!(m.queue.is_empty());
+        assert_eq!(m.pending_users.len(), 1);
+
+        let ss = m
+            .session_state
+            .clone()
+            .map(|s| s as Arc<dyn SessionStateReader>);
+        let joined = strip(
+            &m.screen
+                .transcript
+                .lines(80, Duration::ZERO, true, ss, &m.pending_users)
+                .join("\n"),
+        );
+        assert!(joined.contains("Steering: turn left"));
+        let assistant_at = joined.find("assistant is still streaming").unwrap();
+        let steer_at = joined.find("turn left").unwrap();
+        assert!(assistant_at < steer_at);
+    }
+
+    // TestCopyCommandCopiesLastAssistantResponse
+    #[test]
+    fn copy_command_copies_last_assistant_response() {
+        let mut sess = Session::new();
+        sess.add_message(SessionMessage::user("question"));
+        sess.add_message(SessionMessage::agent(
+            "coder",
+            Message {
+                role: MessageRole::Assistant,
+                content: "the last response".to_string(),
+                ..Default::default()
+            },
+        ));
+        let mut m = bare_model(80);
+        let ctx = Context::background();
+        m.app = Some(App::new(
+            &ctx,
+            Arc::new(CycleThinkingRuntime::default()),
+            sess.shared(),
+            [],
+        ));
+
+        let copied = Arc::new(Mutex::new(String::new()));
+        let copied_clone = Arc::clone(&copied);
+        let _guard = clipboard::set_writer_for_test(move |text| {
+            *copied_clone.lock().unwrap() = text.to_string();
+            Ok(())
+        });
+
+        assert!(m.handle_slash(&ctx, "/copy", BusySubmitMode::Steer));
+        assert_eq!(*copied.lock().unwrap(), "the last response");
+        assert!(transcript_text(&mut m, 80).contains("Last response copied to clipboard."));
+    }
+
+    // TestCopyCommandReportsMissingAssistantResponse
+    #[test]
+    fn copy_command_reports_missing_assistant_response() {
+        let mut m = bare_model(80);
+        let ctx = Context::background();
+        m.app = Some(App::new(
+            &ctx,
+            Arc::new(CycleThinkingRuntime::default()),
+            Session::new().shared(),
+            [],
+        ));
+        m.post = Some(Arc::new(|_| panic!("no background work expected")));
+
+        let called = Arc::new(AtomicBool::new(false));
+        let called_clone = Arc::clone(&called);
+        let _guard = clipboard::set_writer_for_test(move |_| {
+            called_clone.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+
+        assert!(m.handle_slash(&ctx, "/copy", BusySubmitMode::Steer));
+        assert!(!called.load(Ordering::SeqCst));
+        assert!(transcript_text(&mut m, 80).contains("No assistant response to copy."));
+    }
+
+    // TestSlashModelFallback
+    #[test]
+    fn slash_model_fallback() {
+        for key in [KeyType::Enter, KeyType::Tab] {
+            let rt = Arc::new(CycleThinkingRuntime {
+                supports: true,
+                models: vec![ModelChoice {
+                    name: "Sonnet".to_string(),
+                    r#ref: "anthropic/claude-sonnet-4-6".to_string(),
+                    provider: "anthropic".to_string(),
+                    model: "claude-sonnet-4-6".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            let mut m = bare_model(24);
+            let ctx = Context::background();
+            m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+            m.refresh_commands(&ctx);
+
+            m.handle_key(
+                &ctx,
+                Key {
+                    typ: KeyType::Rune,
+                    runes: "/sonnet".chars().collect(),
+                },
+            );
+            assert!(m.screen.autocomplete.active);
+            m.handle_key(&ctx, Key { typ: key, runes: vec![] });
+            if key == KeyType::Tab {
+                assert_eq!(
+                    m.screen.editor.text(),
+                    "/model anthropic/claude-sonnet-4-6 "
+                );
+                m.handle_key(
+                    &ctx,
+                    Key {
+                        typ: KeyType::Enter,
+                        runes: vec![],
+                    },
+                );
+            }
+            assert_eq!(
+                *rt.model_ref.lock().unwrap(),
+                "anthropic/claude-sonnet-4-6"
+            );
+        }
+    }
+
+    // TestSlashModelFallbackDisabled
+    #[test]
+    fn slash_model_fallback_disabled() {
+        let rt = Arc::new(CycleThinkingRuntime {
+            supports: true,
+            models: vec![ModelChoice {
+                r#ref: "openai/gpt-5".to_string(),
+                model: "gpt-5".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt, Session::new().shared(), []));
+        m.disabled_commands.insert("model".to_string());
+        m.refresh_commands(&ctx);
+
+        assert!(!m.screen.autocomplete.sync("/gpt"));
+    }
+
+    // TestLoginCommandShowsUnavailableNoticeWithoutSendingToAgent
+    #[test]
+    fn login_command_shows_unavailable_notice_without_sending_to_agent() {
+        for input in ["/login", "/login chatgpt"] {
+            let rt = Arc::new(CycleThinkingRuntime::default());
+            let mut m = bare_model(100);
+            let ctx = Context::background();
+            m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+
+            m.submit(
+                &ctx,
+                input,
+                SubmitOptions {
+                    from_editor: true,
+                    busy_mode: BusySubmitMode::Steer,
+                },
+            );
+
+            assert_eq!(rt.run_calls.load(Ordering::SeqCst), 0);
+            let text = transcript_text(&mut m, 100);
+            assert!(text.contains("/login is not available in lean mode"));
+            assert!(text.contains("docker agent setup"));
+        }
+    }
+
+    // TestLogoutCommandShowsUnavailableNoticeWithoutSendingToAgent
+    #[test]
+    fn logout_command_shows_unavailable_notice_without_sending_to_agent() {
+        for (input, want_notice) in [
+            ("/login", "/login is not available in lean mode"),
+            ("/login chatgpt", "/login is not available in lean mode"),
+            ("/logout", "/logout is not available in lean mode"),
+            ("/logout chatgpt", "/logout is not available in lean mode"),
+        ] {
+            let rt = Arc::new(CycleThinkingRuntime::default());
+            let mut m = bare_model(100);
+            let ctx = Context::background();
+            m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+
+            m.submit(
+                &ctx,
+                input,
+                SubmitOptions {
+                    from_editor: true,
+                    busy_mode: BusySubmitMode::Steer,
+                },
+            );
+
+            assert_eq!(rt.run_calls.load(Ordering::SeqCst), 0);
+            assert!(!m.busy);
+            let text = transcript_text(&mut m, 100);
+            assert!(text.contains(want_notice));
+            assert!(text.contains("--lean"));
+
+            let rt2 = Arc::new(CycleThinkingRuntime::default());
+            let mut m2 = bare_model(100);
+            m2.app = Some(App::new(&ctx, rt2.clone(), Session::new().shared(), []));
+            m2.dispatch_startup_messages(&ctx, Some(input), "", &["must not run".to_string()]);
+            assert_eq!(rt2.run_calls.load(Ordering::SeqCst), 0);
+            assert!(!m2.busy);
+            assert!(m2.queue.is_empty());
+            let text2 = transcript_text(&mut m2, 100);
+            assert!(text2.contains("Skipped 1 queued startup"));
+            assert!(text2.contains(want_notice));
+        }
+    }
+
+    // ---- title_test.go remaining cases (2 tests) ----
+
+    // TestNewSessionResetsWindowTitleOnlyAfterSet
+    #[test]
+    fn new_session_resets_window_title_only_after_set() {
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        m.app = Some(App::new(
+            &ctx,
+            Arc::new(CycleThinkingRuntime::default()),
+            Session::new().shared(),
+            [],
+        ));
+        m.post = Some(Arc::new(|_| panic!("no background work expected")));
+
+        let titles = Arc::new(Mutex::new(Vec::new()));
+        let titles_clone = Arc::clone(&titles);
+        m.set_window_title = Some(Box::new(move |t| {
+            titles_clone.lock().unwrap().push(t.to_string());
+        }));
+
+        assert!(m.handle_slash(&ctx, "/new", BusySubmitMode::Steer));
+        assert!(titles.lock().unwrap().is_empty());
+
+        m.apply_session_title("Investigate leak");
+        assert!(m.handle_slash(&ctx, "/new", BusySubmitMode::Steer));
+        assert_eq!(
+            *titles.lock().unwrap(),
+            vec![
+                "docker agent: Investigate leak".to_string(),
+                "docker agent".to_string()
+            ]
+        );
+        assert!(m
+            .session_state
+            .as_ref()
+            .unwrap()
+            .session_title()
+            .is_empty());
+    }
+
+    // TestResumeSessionUpdatesWindowTitle
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_session_updates_window_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_string_lossy().into_owned();
+        let store = Arc::new(InMemorySessionStore::new());
+
+        let mut titled = Session::new();
+        titled.working_dir = dir_str.clone();
+        titled.title = "Refactor parser".to_string();
+        let titled_id = titled.id.clone();
+
+        let mut untitled = Session::new();
+        untitled.working_dir = dir_str.clone();
+        let untitled_id = untitled.id.clone();
+
+        store.add_session(&titled).await.unwrap();
+        store.add_session(&untitled).await.unwrap();
+
+        let mut current = Session::new();
+        current.working_dir = dir_str;
+        let ctx = Context::background();
+        let mut m = bare_model(24);
+        m.app = Some(App::new(
+            &ctx,
+            Arc::new(CycleThinkingRuntime {
+                store,
+                ..Default::default()
+            }),
+            current.shared(),
+            [],
+        ));
+
+        let titles = Arc::new(Mutex::new(Vec::new()));
+        let titles_clone = Arc::clone(&titles);
+        m.set_window_title = Some(Box::new(move |t| {
+            titles_clone.lock().unwrap().push(t.to_string());
+        }));
+
+        m.resume_session(&ctx, &titled_id);
+        assert_eq!(
+            *titles.lock().unwrap(),
+            vec!["docker agent: Refactor parser".to_string()]
+        );
+
+        m.resume_session(&ctx, &untitled_id);
+        assert_eq!(
+            *titles.lock().unwrap(),
+            vec![
+                "docker agent: Refactor parser".to_string(),
+                "docker agent".to_string()
+            ]
+        );
+    }
+
+    // ---- settings_test.go remaining case ----
+
+    // TestSettingsBusySendModeQueuesMessages
+    #[test]
+    fn settings_busy_send_mode_queues_messages() {
+        let rt = Arc::new(CycleThinkingRuntime::default());
+        let mut m = bare_model(80);
+        let ctx = Context::background();
+        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), []));
+        m.busy = true;
+        m.send_mode = SendMode::Queue;
+
+        m.submit_editor(&ctx, "next task");
+
+        assert!(rt.steered.lock().unwrap().is_empty());
+        assert_eq!(m.queue.len(), 1);
+        assert_eq!(m.queue[0].content, "next task");
+    }
+
+    // ---- side_query_test.go remaining case ----
+
+    // TestBtwUnavailableRuntimeReportsError
+    #[test]
+    fn btw_unavailable_runtime_reports_error() {
+        let mut m = bare_model(24);
+        let ctx = Context::background();
+        m.app = Some(App::new(
+            &ctx,
+            Arc::new(CycleThinkingRuntime::default()),
+            Session::new().shared(),
+            [],
+        ));
+        m.post = Some(Arc::new(|_| panic!("no background work expected")));
+
+        assert!(m.handle_slash(&ctx, "/btw what is this?", BusySubmitMode::Steer));
+        assert!(transcript_text(&mut m, 80).contains("/btw is not available for this runtime"));
     }
 }
