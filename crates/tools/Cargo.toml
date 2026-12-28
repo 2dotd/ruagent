@@ -43,6 +43,11 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # tasks toolset: task IDs (Go uuid.NewV4, github.com/google/uuid). Version
 # already in Cargo.lock (offline-safe).
 uuid = { version = "1", features = ["v4"] }
+# structuredoutput: JSON Schema compilation + validation (Go
+# github.com/google/jsonschema-go). 0.33 is the newest release whose MSRV
+# (1.71) fits the workspace's 1.80 and is already in Cargo.lock via
+# ruagent-config's dev-deps (offline-safe).
+jsonschema = "0.33"
 # calculator toolset: exact rational arithmetic (Go math/big.Rat). Version
 # already in Cargo.lock (offline-safe).
 num-bigint = "0.4.8"

@@ -3933,6 +3933,7 @@ dependencies = [
  "html5ever",
  "ignore",
  "ipnet",
+ "jsonschema",
  "markup5ever_rcdom",
  "num-bigint",
  "pretty_assertions",

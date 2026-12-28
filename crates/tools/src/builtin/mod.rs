@@ -19,6 +19,7 @@ pub mod scheduler;
 pub mod sessioncontext;
 pub mod shell;
 pub mod skills;
+pub mod structuredoutput;
 pub mod tasks;
 pub mod think;
 pub mod todo;
