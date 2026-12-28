@@ -1,18 +1,19 @@
-//! Port of docker-agent `pkg/runtime/remote` (slice 1): the remote-server
-//! runtime package surface — the [`Backend`] client interface
-//! ([`remote_client`]) and the package defaults (Go `defaults.go`).
-//!
-//! Later slices land `Client` (client.go, the HTTP/Connect-RPC
-//! implementation) and `RemoteRuntime: Runtime` (remote_runtime.go).
+//! Port of docker-agent `pkg/runtime/remote`: the remote-server runtime
+//! package surface — the [`Backend`] client interface ([`remote_client`]),
+//! the HTTP [`client`] implementation (client.go), the
+//! [`RemoteRuntime`] (remote_runtime.go), and the package defaults
+//! (Go `defaults.go`).
 
-// Go `client.go` slice. `allow(dead_code)`: the client surface has no
-// caller until the `remote_runtime` slice lands (same pattern as
-// session_manager.rs slice stubs).
+// Go `client.go` slice. `allow(dead_code)`: `Client` is constructed by the
+// server wiring (a later slice); until then nothing builds one, so the
+// crate-internal chain behind it reads as dead.
 #[allow(dead_code)]
 pub mod client;
 mod remote_client;
+pub mod remote_runtime;
 
 pub use remote_client::Backend;
+pub use remote_runtime::RemoteRuntime;
 
 // Go `defaults.go`. Unexported there; consumed by the client slice.
 

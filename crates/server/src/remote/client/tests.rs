@@ -33,8 +33,8 @@ use ruagent_runtime::runtime::Event;
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 
-use crate::remote::DEFAULT_EVENT_CHANNEL_CAPACITY;
 use super::*;
+use crate::remote::DEFAULT_EVENT_CHANNEL_CAPACITY;
 
 /// Go `newTestClient`: options applied over the client defaults. Go
 /// prepends a private-transport `http.Client` with a 30s timeout; Rust's
@@ -164,8 +164,10 @@ async fn test_new_test_client_uses_private_transport() {
     // newTestClient; the Rust default matches.
     assert_eq!(client.timeout, Duration::from_secs(30));
 
-    let timed =
-        new_test_client("http://127.0.0.1:1", [with_timeout(Duration::from_millis(100))]);
+    let timed = new_test_client(
+        "http://127.0.0.1:1",
+        [with_timeout(Duration::from_millis(100))],
+    );
     assert_eq!(timed.timeout, Duration::from_millis(100));
 
     // Option precedence: later options win (Go applies opts in order).
@@ -217,10 +219,7 @@ async fn test_stream_session_events_delivers_multiple_events() {
                 }
                 let payload =
                     format!(r#"{{"type":"session_title","session_id":"s","title":"t{next}"}}"#);
-                Some((
-                    Ok::<_, Infallible>(frame(&payload)),
-                    (next, rx),
-                ))
+                Some((Ok::<_, Infallible>(frame(&payload)), (next, rx)))
             });
             Response::builder()
                 .header("content-type", "text/event-stream")
@@ -266,9 +265,9 @@ async fn test_stream_session_events_stops_when_context_cancelled() {
             |mut interval| async move {
                 interval.tick().await;
                 Some((
-                    Ok::<_, Infallible>(
-                        frame(r#"{"type":"session_title","session_id":"s","title":"x"}"#),
-                    ),
+                    Ok::<_, Infallible>(frame(
+                        r#"{"type":"session_title","session_id":"s","title":"x"}"#,
+                    )),
                     interval,
                 ))
             },
@@ -320,9 +319,7 @@ async fn test_run_agent_ignores_total_http_timeout() {
             let stream = futures::stream::unfold((0u8, rx), |(phase, mut rx)| async move {
                 match phase {
                     0 => Some((
-                        Ok::<_, Infallible>(
-                            frame(r#"{"type":"warning","message":"first"}"#),
-                        ),
+                        Ok::<_, Infallible>(frame(r#"{"type":"warning","message":"first"}"#)),
                         (1, rx),
                     )),
                     1 => {
@@ -348,8 +345,7 @@ async fn test_run_agent_ignores_total_http_timeout() {
     })
     .await;
 
-    let client =
-        new_test_client(&srv.url, [with_timeout(Duration::from_millis(100))]);
+    let client = new_test_client(&srv.url, [with_timeout(Duration::from_millis(100))]);
     let ctx = Context::background();
     let mut stream = client
         .run_agent(&ctx, "s", "agent.yaml", &[], "")
@@ -561,10 +557,7 @@ async fn run_sse_cancel_with_unread_full_buffer(run: bool) {
         while stream.recv().await.is_some() {}
     })
     .await;
-    assert!(
-        closed.is_ok(),
-        "cancelled stream stayed open (run={run})"
-    );
+    assert!(closed.is_ok(), "cancelled stream stayed open (run={run})");
 }
 
 /// Go `TestClient_StreamSessionEventsReconnectsAfterEmptyConnection`: an
@@ -781,12 +774,7 @@ async fn test_agent_choice_reasoning_reset_wire_identity() {
     let payload = String::from_utf8(data).unwrap();
     let srv = TestServer::start(move |_req: Request| {
         let payload = payload.clone();
-        async move {
-            sse_response(vec![
-                frame(&payload),
-                frame(r#"{"type":"stream_stopped"}"#),
-            ])
-        }
+        async move { sse_response(vec![frame(&payload), frame(r#"{"type":"stream_stopped"}"#)]) }
     })
     .await;
 

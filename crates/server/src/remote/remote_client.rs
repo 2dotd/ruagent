@@ -16,7 +16,7 @@ use ruagent_runtime::session::{Item, Message as SessionMessage, Session};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
-use crate::api::Message;
+use crate::api::{Message, SessionSnapshotResponse, UpdateSessionTitleResponse};
 
 /// Go `Backend`: the interface that both HTTP and Connect-RPC clients
 /// implement for communicating with a remote server. It provides methods
@@ -108,8 +108,12 @@ pub trait Backend: Send + Sync {
     ) -> Result<()>;
 
     /// Go `Backend.UpdateSessionTitle`: updates the title of a session.
-    async fn update_session_title(&self, ctx: &Context, session_id: &str, title: &str)
-    -> Result<()>;
+    async fn update_session_title(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        title: &str,
+    ) -> Result<()>;
 
     /// Go `Backend.GetAgentToolCount`: returns the number of tools
     /// available for an agent. Go `int` becomes `usize` (counts are
@@ -244,6 +248,46 @@ pub trait Backend: Send + Sync {
 
     /// Go `Backend.SetSessionStarred`: sets the starred status for a
     /// session.
-    async fn set_session_starred(&self, ctx: &Context, session_id: &str, starred: bool)
-    -> Result<()>;
+    async fn set_session_starred(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        starred: bool,
+    ) -> Result<()>;
+
+    /// Go `remoteEventClient.GetSessionSnapshot`: full session state plus
+    /// the last `/events` sequence number, so a client can tail
+    /// `/events?since=<last_event_seq>` without a gap.
+    ///
+    /// Go keeps this on an optional interface so backends without cursor
+    /// support never replay foreground history through the background sink
+    /// (remote_runtime.go:80); the Rust [`Backend`] is the only surface, so
+    /// every backend implements it (deviation, docs/port/server.md).
+    async fn get_session_snapshot(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+    ) -> Result<SessionSnapshotResponse>;
+
+    /// Go `remoteEventClient.StreamSessionEventsSince`: cursor-based event
+    /// stream for background delivery. See [`Backend::get_session_snapshot`]
+    /// for the trait-shape deviation.
+    async fn stream_session_events_since(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        since: u64,
+    ) -> Result<mpsc::Receiver<Event>>;
+
+    /// Go `versionedTitleClient.UpdateSessionTitleWithState`: title update
+    /// returning the server-assigned version and normalized title. Same
+    /// trait-shape deviation as [`Backend::get_session_snapshot`]: Go's
+    /// interface-assertion fallback to plain [`Backend::update_session_title`]
+    /// is unreachable here.
+    async fn update_session_title_with_state(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        title: &str,
+    ) -> Result<UpdateSessionTitleResponse>;
 }

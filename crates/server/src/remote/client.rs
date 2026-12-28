@@ -40,6 +40,8 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use url::Url;
 
+use super::remote_client::Backend;
+use super::{DEFAULT_EVENT_CHANNEL_CAPACITY, MAX_SSE_LINE_BYTES};
 use crate::api::{
     AddMessageRequest, AddSummaryRequest, Agent, BatchDeleteSessionsRequest,
     BatchExportSessionsRequest, CreateAgentConfigRequest, CreateAgentConfigResponse,
@@ -52,8 +54,6 @@ use crate::api::{
     UpdateMessageRequest, UpdateSessionTitleRequest, UpdateSessionTitleResponse,
     UpdateSessionTokensRequest,
 };
-use super::remote_client::Backend;
-use super::{DEFAULT_EVENT_CHANNEL_CAPACITY, MAX_SSE_LINE_BYTES};
 
 /// Go's zero-value `time.Time` in RFC 3339 form. `AgentContext.timestamp` is
 /// required on the Rust wire; Go's zero time decodes from this string, so it
@@ -61,11 +61,11 @@ use super::{DEFAULT_EVENT_CHANNEL_CAPACITY, MAX_SSE_LINE_BYTES};
 const GO_ZERO_TIME: &str = "0001-01-01T00:00:00Z";
 
 /// Go `sessionEventGapError`.
-const SESSION_EVENT_GAP_ERROR: &str =
+pub(super) const SESSION_EVENT_GAP_ERROR: &str =
     "session event stream has a gap; reload the session snapshot before reconnecting";
 
 /// Go's incomplete-run error text (client.go:440).
-const INCOMPLETE_STREAM_ERROR: &str =
+pub(super) const INCOMPLETE_STREAM_ERROR: &str =
     "remote agent stream ended before completion; the response may be incomplete";
 
 /// Go's reconnect backoff: 250ms doubling to a 5s cap.
@@ -124,7 +124,10 @@ pub(crate) struct LineTooLong;
 
 impl std::fmt::Display for LineTooLong {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SSE line exceeded the maximum of {MAX_SSE_LINE_BYTES} bytes")
+        write!(
+            f,
+            "SSE line exceeded the maximum of {MAX_SSE_LINE_BYTES} bytes"
+        )
     }
 }
 
@@ -199,7 +202,7 @@ impl SseLineReader {
 
 /// Go's `agentruntime.Error(...)` wire event. [`Event::Error`] carries no
 /// agent context, so `session_id`/`code` stay empty.
-fn error_event(message: impl Into<String>) -> Event {
+pub(super) fn error_event(message: impl Into<String>) -> Event {
     Event::Error {
         session_id: String::new(),
         error: message.into(),
@@ -259,7 +262,7 @@ async fn send_event(ctx: &Context, tx: &mpsc::Sender<Event>, event: Event) -> bo
 }
 
 /// Go's `waitEventStreamRetry`.
-async fn wait_event_stream_retry(ctx: &Context, delay: Duration) -> bool {
+pub(super) async fn wait_event_stream_retry(ctx: &Context, delay: Duration) -> bool {
     tokio::select! {
         _ = tokio::time::sleep(delay) => true,
         _ = ctx.cancelled() => false,
@@ -352,7 +355,18 @@ fn escape_go_path(s: &str) -> String {
         b.is_ascii_alphanumeric()
             || matches!(
                 b,
-                b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'+' | b',' | b'/' | b':' | b';' | b'=' | b'@'
+                b'-' | b'_'
+                    | b'.'
+                    | b'~'
+                    | b'$'
+                    | b'&'
+                    | b'+'
+                    | b','
+                    | b'/'
+                    | b':'
+                    | b';'
+                    | b'='
+                    | b'@'
             )
     })
 }
@@ -362,7 +376,10 @@ fn escape_go_path(s: &str) -> String {
 fn path_escape(s: &str) -> String {
     escape_bytes(s, |b| {
         b.is_ascii_alphanumeric()
-            || matches!(b, b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'=' | b'+' | b':' | b'@')
+            || matches!(
+                b,
+                b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'=' | b'+' | b':' | b'@'
+            )
     })
 }
 
@@ -491,8 +508,7 @@ pub(crate) fn new_client(
     base_url: &str,
     options: impl IntoIterator<Item = ClientOption>,
 ) -> anyhow::Result<Client> {
-    let base_url =
-        Url::parse(base_url).map_err(|e| anyhow!("invalid base URL: {e}"))?;
+    let base_url = Url::parse(base_url).map_err(|e| anyhow!("invalid base URL: {e}"))?;
     let mut client = Client {
         base_url,
         http: reqwest::Client::new(),
@@ -620,8 +636,7 @@ impl Client {
     {
         let json_body = match body {
             Some(body) => Some(
-                serde_json::to_vec(body)
-                    .map_err(|e| anyhow!("marshaling request body: {e}"))?,
+                serde_json::to_vec(body).map_err(|e| anyhow!("marshaling request body: {e}"))?,
             ),
             None => None,
         };
@@ -686,8 +701,14 @@ impl Client {
     /// Go `GetAgents` (client.go:166).
     pub(crate) async fn get_agents(&self, ctx: &Context) -> anyhow::Result<Vec<Agent>> {
         let mut agents = Vec::new();
-        self.do_request(ctx, reqwest::Method::GET, "/api/agents", None::<&Value>, Some(&mut agents))
-            .await?;
+        self.do_request(
+            ctx,
+            reqwest::Method::GET,
+            "/api/agents",
+            None::<&Value>,
+            Some(&mut agents),
+        )
+        .await?;
         Ok(agents)
     }
 
@@ -695,8 +716,14 @@ impl Client {
     pub(crate) async fn get_agent(&self, ctx: &Context, id: &str) -> anyhow::Result<Config> {
         let endpoint = format!("/api/agents/{id}");
         let mut config = Config::default();
-        self.do_request(ctx, reqwest::Method::GET, &endpoint, None::<&Value>, Some(&mut config))
-            .await?;
+        self.do_request(
+            ctx,
+            reqwest::Method::GET,
+            &endpoint,
+            None::<&Value>,
+            Some(&mut config),
+        )
+        .await?;
         Ok(config)
     }
 
@@ -710,8 +737,14 @@ impl Client {
             prompt: prompt.to_string(),
         };
         let mut resp = CreateAgentResponse::default();
-        self.do_request(ctx, reqwest::Method::POST, "/api/agents", Some(&req), Some(&mut resp))
-            .await?;
+        self.do_request(
+            ctx,
+            reqwest::Method::POST,
+            "/api/agents",
+            Some(&req),
+            Some(&mut resp),
+        )
+        .await?;
         Ok(resp)
     }
 
@@ -870,7 +903,10 @@ impl Client {
     }
 
     /// Go `GetSessions` (client.go:251).
-    pub(crate) async fn get_sessions(&self, ctx: &Context) -> anyhow::Result<Vec<SessionsResponse>> {
+    pub(crate) async fn get_sessions(
+        &self,
+        ctx: &Context,
+    ) -> anyhow::Result<Vec<SessionsResponse>> {
         let mut sessions = Vec::new();
         self.do_request(
             ctx,
@@ -911,8 +947,14 @@ impl Client {
         // SessionResponse has no `Default`, so decode via an intermediate
         // value (Go unmarshals directly; behavior is equivalent).
         let mut value = Value::Null;
-        self.do_request(ctx, reqwest::Method::GET, &endpoint, None::<&Value>, Some(&mut value))
-            .await?;
+        self.do_request(
+            ctx,
+            reqwest::Method::GET,
+            &endpoint,
+            None::<&Value>,
+            Some(&mut value),
+        )
+        .await?;
         serde_json::from_value(value).map_err(|e| anyhow!("unmarshaling response: {e}"))
     }
 
@@ -950,8 +992,14 @@ impl Client {
             tool_name: tool_name.to_string(),
         };
         let endpoint = format!("/api/sessions/{id}/resume");
-        self.do_request(ctx, reqwest::Method::POST, &endpoint, Some(&req), None::<&mut Value>)
-            .await
+        self.do_request(
+            ctx,
+            reqwest::Method::POST,
+            &endpoint,
+            Some(&req),
+            None::<&mut Value>,
+        )
+        .await
     }
 
     /// Go `SteerSession` (client.go:287).
@@ -965,8 +1013,14 @@ impl Client {
             messages: messages.to_vec(),
         };
         let endpoint = format!("/api/sessions/{session_id}/steer");
-        self.do_request(ctx, reqwest::Method::POST, &endpoint, Some(&req), None::<&mut Value>)
-            .await
+        self.do_request(
+            ctx,
+            reqwest::Method::POST,
+            &endpoint,
+            Some(&req),
+            None::<&mut Value>,
+        )
+        .await
     }
 
     /// Go `FollowUpSession` (client.go:293).
@@ -980,15 +1034,27 @@ impl Client {
             messages: messages.to_vec(),
         };
         let endpoint = format!("/api/sessions/{session_id}/followup");
-        self.do_request(ctx, reqwest::Method::POST, &endpoint, Some(&req), None::<&mut Value>)
-            .await
+        self.do_request(
+            ctx,
+            reqwest::Method::POST,
+            &endpoint,
+            Some(&req),
+            None::<&mut Value>,
+        )
+        .await
     }
 
     /// Go `DeleteSession` (client.go:299).
     pub(crate) async fn delete_session(&self, ctx: &Context, id: &str) -> anyhow::Result<()> {
         let endpoint = format!("/api/sessions/{id}");
-        self.do_request(ctx, reqwest::Method::DELETE, &endpoint, None::<&Value>, None::<&mut Value>)
-            .await
+        self.do_request(
+            ctx,
+            reqwest::Method::DELETE,
+            &endpoint,
+            None::<&Value>,
+            None::<&mut Value>,
+        )
+        .await
     }
 
     /// Go `GetDesktopToken` (client.go:304).
@@ -1043,8 +1109,14 @@ impl Client {
         session_id: &str,
     ) -> anyhow::Result<()> {
         let endpoint = format!("/api/sessions/{session_id}");
-        self.do_request(ctx, reqwest::Method::DELETE, &endpoint, None::<&Value>, None::<&mut Value>)
-            .await
+        self.do_request(
+            ctx,
+            reqwest::Method::DELETE,
+            &endpoint,
+            None::<&Value>,
+            None::<&mut Value>,
+        )
+        .await
     }
 
     /// Go `ResumeElicitation` (client.go:459).
@@ -1062,8 +1134,14 @@ impl Client {
             elicitation_id: elicitation_id.unwrap_or_default().to_string(),
         };
         let endpoint = format!("/api/sessions/{session_id}/elicitation");
-        self.do_request(ctx, reqwest::Method::POST, &endpoint, Some(&req), None::<&mut Value>)
-            .await
+        self.do_request(
+            ctx,
+            reqwest::Method::POST,
+            &endpoint,
+            Some(&req),
+            None::<&mut Value>,
+        )
+        .await
     }
 
     /// Go `UpdateSessionTitle` (client.go:465): discards the committed state.
@@ -1114,11 +1192,15 @@ impl Client {
             path_escape(agent_filename),
             path_escape(agent_name)
         );
-        let mut resp = ToolCountResponse {
-            available_tools: 0,
-        };
-        self.do_request(ctx, reqwest::Method::GET, &endpoint, None::<&Value>, Some(&mut resp))
-            .await?;
+        let mut resp = ToolCountResponse { available_tools: 0 };
+        self.do_request(
+            ctx,
+            reqwest::Method::GET,
+            &endpoint,
+            None::<&Value>,
+            Some(&mut resp),
+        )
+        .await?;
         Ok(resp.available_tools)
     }
 
@@ -1151,16 +1233,28 @@ impl Client {
     ) -> anyhow::Result<Vec<Tool>> {
         let endpoint = format!("/api/sessions/{session_id}/tools");
         let mut tools = Vec::new();
-        self.do_request(ctx, reqwest::Method::GET, &endpoint, None::<&Value>, Some(&mut tools))
-            .await?;
+        self.do_request(
+            ctx,
+            reqwest::Method::GET,
+            &endpoint,
+            None::<&Value>,
+            Some(&mut tools),
+        )
+        .await?;
         Ok(tools)
     }
 
     /// Go `GetAvailableModels` (client.go:711).
     pub(crate) async fn get_available_models(&self, ctx: &Context) -> anyhow::Result<Vec<String>> {
         let mut models = Vec::new();
-        self.do_request(ctx, reqwest::Method::GET, "/api/models", None::<&Value>, Some(&mut models))
-            .await?;
+        self.do_request(
+            ctx,
+            reqwest::Method::GET,
+            "/api/models",
+            None::<&Value>,
+            Some(&mut models),
+        )
+        .await?;
         Ok(models)
     }
 
@@ -1172,8 +1266,14 @@ impl Client {
     ) -> anyhow::Result<Map<String, Value>> {
         let endpoint = format!("/api/sessions/{session_id}/mcp/prompts");
         let mut prompts = Map::new();
-        self.do_request(ctx, reqwest::Method::GET, &endpoint, None::<&Value>, Some(&mut prompts))
-            .await?;
+        self.do_request(
+            ctx,
+            reqwest::Method::GET,
+            &endpoint,
+            None::<&Value>,
+            Some(&mut prompts),
+        )
+        .await?;
         Ok(prompts)
     }
 
@@ -1209,16 +1309,32 @@ impl Client {
     ) -> anyhow::Result<Map<String, Value>> {
         let endpoint = format!("/api/sessions/{session_id}/skills");
         let mut skills = Map::new();
-        self.do_request(ctx, reqwest::Method::GET, &endpoint, None::<&Value>, Some(&mut skills))
-            .await?;
+        self.do_request(
+            ctx,
+            reqwest::Method::GET,
+            &endpoint,
+            None::<&Value>,
+            Some(&mut skills),
+        )
+        .await?;
         Ok(skills)
     }
 
     /// Go `CompactSession` (client.go:744).
-    pub(crate) async fn compact_session(&self, ctx: &Context, session_id: &str) -> anyhow::Result<()> {
+    pub(crate) async fn compact_session(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+    ) -> anyhow::Result<()> {
         let endpoint = format!("/api/sessions/{session_id}/compact");
-        self.do_request(ctx, reqwest::Method::POST, &endpoint, None::<&Value>, None::<&mut Value>)
-            .await
+        self.do_request(
+            ctx,
+            reqwest::Method::POST,
+            &endpoint,
+            None::<&Value>,
+            None::<&mut Value>,
+        )
+        .await
     }
 
     /// Go `GetSessionToolsets` (client.go:750).
@@ -1229,8 +1345,14 @@ impl Client {
     ) -> anyhow::Result<Vec<Map<String, Value>>> {
         let endpoint = format!("/api/sessions/{session_id}/toolsets");
         let mut toolsets = Vec::new();
-        self.do_request(ctx, reqwest::Method::GET, &endpoint, None::<&Value>, Some(&mut toolsets))
-            .await?;
+        self.do_request(
+            ctx,
+            reqwest::Method::GET,
+            &endpoint,
+            None::<&Value>,
+            Some(&mut toolsets),
+        )
+        .await?;
         Ok(toolsets)
     }
 
@@ -1242,15 +1364,31 @@ impl Client {
         toolset_name: &str,
     ) -> anyhow::Result<()> {
         let endpoint = format!("/api/sessions/{session_id}/toolsets/{toolset_name}/restart");
-        self.do_request(ctx, reqwest::Method::POST, &endpoint, None::<&Value>, None::<&mut Value>)
-            .await
+        self.do_request(
+            ctx,
+            reqwest::Method::POST,
+            &endpoint,
+            None::<&Value>,
+            None::<&mut Value>,
+        )
+        .await
     }
 
     /// Go `PauseSession` (client.go:764).
-    pub(crate) async fn pause_session(&self, ctx: &Context, session_id: &str) -> anyhow::Result<()> {
+    pub(crate) async fn pause_session(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+    ) -> anyhow::Result<()> {
         let endpoint = format!("/api/sessions/{session_id}/pause");
-        self.do_request(ctx, reqwest::Method::POST, &endpoint, None::<&Value>, None::<&mut Value>)
-            .await
+        self.do_request(
+            ctx,
+            reqwest::Method::POST,
+            &endpoint,
+            None::<&Value>,
+            None::<&mut Value>,
+        )
+        .await
     }
 
     /// Go `GetSessionSnapshots` (client.go:770).
@@ -1261,23 +1399,45 @@ impl Client {
     ) -> anyhow::Result<Vec<Map<String, Value>>> {
         let endpoint = format!("/api/sessions/{session_id}/snapshots");
         let mut snapshots = Vec::new();
-        self.do_request(ctx, reqwest::Method::GET, &endpoint, None::<&Value>, Some(&mut snapshots))
-            .await?;
+        self.do_request(
+            ctx,
+            reqwest::Method::GET,
+            &endpoint,
+            None::<&Value>,
+            Some(&mut snapshots),
+        )
+        .await?;
         Ok(snapshots)
     }
 
     /// Go `UndoSession` (client.go:778).
     pub(crate) async fn undo_session(&self, ctx: &Context, session_id: &str) -> anyhow::Result<()> {
         let endpoint = format!("/api/sessions/{session_id}/undo");
-        self.do_request(ctx, reqwest::Method::POST, &endpoint, None::<&Value>, None::<&mut Value>)
-            .await
+        self.do_request(
+            ctx,
+            reqwest::Method::POST,
+            &endpoint,
+            None::<&Value>,
+            None::<&mut Value>,
+        )
+        .await
     }
 
     /// Go `ResetSession` (client.go:784).
-    pub(crate) async fn reset_session(&self, ctx: &Context, session_id: &str) -> anyhow::Result<()> {
+    pub(crate) async fn reset_session(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+    ) -> anyhow::Result<()> {
         let endpoint = format!("/api/sessions/{session_id}/reset");
-        self.do_request(ctx, reqwest::Method::POST, &endpoint, None::<&Value>, None::<&mut Value>)
-            .await
+        self.do_request(
+            ctx,
+            reqwest::Method::POST,
+            &endpoint,
+            None::<&Value>,
+            None::<&mut Value>,
+        )
+        .await
     }
 
     /// Go `AddMessage` (client.go:790).
@@ -1291,8 +1451,14 @@ impl Client {
             message: Some(msg.clone()),
         };
         let endpoint = format!("/api/sessions/{session_id}/messages");
-        self.do_request(ctx, reqwest::Method::POST, &endpoint, Some(&req), None::<&mut Value>)
-            .await
+        self.do_request(
+            ctx,
+            reqwest::Method::POST,
+            &endpoint,
+            Some(&req),
+            None::<&mut Value>,
+        )
+        .await
     }
 
     /// Go `UpdateMessage` (client.go:797).
@@ -1307,8 +1473,14 @@ impl Client {
             message: Some(msg.clone()),
         };
         let endpoint = format!("/api/sessions/{session_id}/messages/{msg_id}");
-        self.do_request(ctx, reqwest::Method::PATCH, &endpoint, Some(&req), None::<&mut Value>)
-            .await
+        self.do_request(
+            ctx,
+            reqwest::Method::PATCH,
+            &endpoint,
+            Some(&req),
+            None::<&mut Value>,
+        )
+        .await
     }
 
     /// Go `AddSummary` (client.go:804). `tokens` mirrors `first_kept_entry`
@@ -1329,8 +1501,14 @@ impl Client {
             ..Default::default()
         };
         let endpoint = format!("/api/sessions/{session_id}/summaries");
-        self.do_request(ctx, reqwest::Method::POST, &endpoint, Some(&req), None::<&mut Value>)
-            .await
+        self.do_request(
+            ctx,
+            reqwest::Method::POST,
+            &endpoint,
+            Some(&req),
+            None::<&mut Value>,
+        )
+        .await
     }
 
     /// Go `UpdateSessionTokens` (client.go:820).
@@ -1348,8 +1526,14 @@ impl Client {
             cost,
         };
         let endpoint = format!("/api/sessions/{session_id}/tokens");
-        self.do_request(ctx, reqwest::Method::PATCH, &endpoint, Some(&req), None::<&mut Value>)
-            .await
+        self.do_request(
+            ctx,
+            reqwest::Method::PATCH,
+            &endpoint,
+            Some(&req),
+            None::<&mut Value>,
+        )
+        .await
     }
 
     /// Go `SetSessionStarred` (client.go:827).
@@ -1361,23 +1545,41 @@ impl Client {
     ) -> anyhow::Result<()> {
         let req = SetSessionStarredRequest { starred };
         let endpoint = format!("/api/sessions/{session_id}/starred");
-        self.do_request(ctx, reqwest::Method::PATCH, &endpoint, Some(&req), None::<&mut Value>)
-            .await
+        self.do_request(
+            ctx,
+            reqwest::Method::PATCH,
+            &endpoint,
+            Some(&req),
+            None::<&mut Value>,
+        )
+        .await
     }
 
     /// Go `Health` (client.go:834): discards the response body.
     pub(crate) async fn health(&self, ctx: &Context) -> anyhow::Result<()> {
         let mut resp = HealthResponse::default();
-        self.do_request(ctx, reqwest::Method::GET, "/health", None::<&Value>, Some(&mut resp))
-            .await?;
+        self.do_request(
+            ctx,
+            reqwest::Method::GET,
+            "/health",
+            None::<&Value>,
+            Some(&mut resp),
+        )
+        .await?;
         Ok(())
     }
 
     /// Go `Ready` (client.go:840).
     pub(crate) async fn ready(&self, ctx: &Context) -> anyhow::Result<ReadyResponse> {
         let mut resp = ReadyResponse::default();
-        self.do_request(ctx, reqwest::Method::GET, "/ready", None::<&Value>, Some(&mut resp))
-            .await?;
+        self.do_request(
+            ctx,
+            reqwest::Method::GET,
+            "/ready",
+            None::<&Value>,
+            Some(&mut resp),
+        )
+        .await?;
         Ok(resp)
     }
 
@@ -1389,8 +1591,14 @@ impl Client {
     ) -> anyhow::Result<Map<String, Value>> {
         let endpoint = format!("/api/sessions/{session_id}/recovery");
         let mut data = Map::new();
-        self.do_request(ctx, reqwest::Method::GET, &endpoint, None::<&Value>, Some(&mut data))
-            .await?;
+        self.do_request(
+            ctx,
+            reqwest::Method::GET,
+            &endpoint,
+            None::<&Value>,
+            Some(&mut data),
+        )
+        .await?;
         Ok(data)
     }
 
@@ -1555,7 +1763,8 @@ impl Client {
         ctx: &Context,
         session_id: &str,
     ) -> anyhow::Result<mpsc::Receiver<Event>> {
-        self.stream_session_events_inner(ctx, session_id, None).await
+        self.stream_session_events_inner(ctx, session_id, None)
+            .await
     }
 
     /// Go `StreamSessionEventsSince` (client.go:514).
@@ -1565,7 +1774,8 @@ impl Client {
         session_id: &str,
         since: u64,
     ) -> anyhow::Result<mpsc::Receiver<Event>> {
-        self.stream_session_events_inner(ctx, session_id, Some(since)).await
+        self.stream_session_events_inner(ctx, session_id, Some(since))
+            .await
     }
 
     /// Go `openSessionEventStream` (client.go:558): GET `/events` with the
@@ -1622,7 +1832,9 @@ impl Client {
         session_id: &str,
         since: Option<u64>,
     ) -> anyhow::Result<mpsc::Receiver<Event>> {
-        let response = self.open_session_event_stream(ctx, session_id, since).await?;
+        let response = self
+            .open_session_event_stream(ctx, session_id, since)
+            .await?;
         let (tx, rx) = mpsc::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
         let task_ctx = ctx.clone();
         let this = self.clone();
@@ -1732,7 +1944,15 @@ async fn read_run_agent_stream(
         match chunk {
             Ok(Some(bytes)) => {
                 for line in reader.feed(&bytes) {
-                    match process_run_agent_line(ctx, &tx, &mut saw_root_stop, &mut saw_error, &line, session_id).await
+                    match process_run_agent_line(
+                        ctx,
+                        &tx,
+                        &mut saw_root_stop,
+                        &mut saw_error,
+                        &line,
+                        session_id,
+                    )
+                    .await
                     {
                         RunAgentLine::Continue => {}
                         RunAgentLine::Stop => break 'read,
@@ -1754,7 +1974,15 @@ async fn read_run_agent_stream(
     if stream_error.is_none() {
         // EOF: process the trailing unterminated line (Go's scanner yields it).
         for line in reader.finish() {
-            match process_run_agent_line(ctx, &tx, &mut saw_root_stop, &mut saw_error, &line, session_id).await
+            match process_run_agent_line(
+                ctx,
+                &tx,
+                &mut saw_root_stop,
+                &mut saw_error,
+                &line,
+                session_id,
+            )
+            .await
             {
                 RunAgentLine::Continue => {}
                 RunAgentLine::Stop => return,
@@ -1764,7 +1992,12 @@ async fn read_run_agent_stream(
 
     if let Some(err) = stream_error {
         if !ctx.is_cancelled() {
-            let _ = send_event(ctx, &tx, error_event(format!("reading event stream: {err}"))).await;
+            let _ = send_event(
+                ctx,
+                &tx,
+                error_event(format!("reading event stream: {err}")),
+            )
+            .await;
         }
         return;
     }
@@ -1802,14 +2035,20 @@ async fn process_run_agent_line(
         Ok(None) => return RunAgentLine::Continue, // unregistered / empty type
         Ok(Some(event)) => event,
         Err(e) => {
-            let _ =
-                send_event(ctx, tx, error_event(format!("decoding remote agent event: {e}"))).await;
+            let _ = send_event(
+                ctx,
+                tx,
+                error_event(format!("decoding remote agent event: {e}")),
+            )
+            .await;
             return RunAgentLine::Stop;
         }
     };
 
     match &event {
-        Event::StreamStopped { session_id: ev_sid, .. } => {
+        Event::StreamStopped {
+            session_id: ev_sid, ..
+        } => {
             *saw_root_stop = *saw_root_stop || ev_sid.is_empty() || ev_sid == session_id;
         }
         Event::Error { .. } => *saw_error = true,
@@ -1848,7 +2087,8 @@ async fn read_session_event_stream(
         match chunk {
             Ok(Some(bytes)) => {
                 for line in reader.feed(&bytes) {
-                    match process_session_event_line(ctx, tx, &mut id, &mut saw_data, since, &line).await
+                    match process_session_event_line(ctx, tx, &mut id, &mut saw_data, since, &line)
+                        .await
                     {
                         SessionEventLine::Continue => {}
                         SessionEventLine::Terminal => return (true, None),
@@ -1870,8 +2110,7 @@ async fn read_session_event_stream(
     if stream_error.is_none() {
         // EOF: process the trailing unterminated line.
         for line in reader.finish() {
-            match process_session_event_line(ctx, tx, &mut id, &mut saw_data, since, &line).await
-            {
+            match process_session_event_line(ctx, tx, &mut id, &mut saw_data, since, &line).await {
                 SessionEventLine::Continue => {}
                 SessionEventLine::Terminal => return (true, None),
             }
@@ -1895,7 +2134,7 @@ async fn process_session_event_line(
     line: &[u8],
 ) -> SessionEventLine {
     let line = String::from_utf8_lossy(line); // Go's scanner.Text()
-    // Go: CutPrefix "id:"
+                                              // Go: CutPrefix "id:"
     if let Some(raw) = line.strip_prefix("id:") {
         match raw.trim().parse::<u64>() {
             Ok(seq) => *id = Some(seq),
@@ -2016,7 +2255,8 @@ impl Backend for Client {
         reason: &str,
         tool_name: &str,
     ) -> anyhow::Result<()> {
-        self.resume_session(ctx, id, confirmation, reason, tool_name).await
+        self.resume_session(ctx, id, confirmation, reason, tool_name)
+            .await
     }
 
     async fn resume_elicitation(
@@ -2039,7 +2279,8 @@ impl Backend for Client {
         messages: &[Message],
         model: &str,
     ) -> anyhow::Result<mpsc::Receiver<Event>> {
-        self.run_agent(ctx, session_id, agent, messages, model).await
+        self.run_agent(ctx, session_id, agent, messages, model)
+            .await
     }
 
     async fn run_agent_with_agent_name(
@@ -2088,7 +2329,8 @@ impl Backend for Client {
         agent_filename: &str,
         agent_name: &str,
     ) -> anyhow::Result<usize> {
-        self.get_agent_tool_count(ctx, agent_filename, agent_name).await
+        self.get_agent_tool_count(ctx, agent_filename, agent_name)
+            .await
     }
 
     async fn stream_session_events(
@@ -2107,7 +2349,11 @@ impl Backend for Client {
         self.delete_remote_session(ctx, session_id).await
     }
 
-    async fn get_session_tools(&self, ctx: &Context, session_id: &str) -> anyhow::Result<Vec<Tool>> {
+    async fn get_session_tools(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<Tool>> {
         self.get_session_tools(ctx, session_id).await
     }
 
@@ -2160,7 +2406,8 @@ impl Backend for Client {
         session_id: &str,
         toolset_name: &str,
     ) -> anyhow::Result<()> {
-        self.restart_session_toolset(ctx, session_id, toolset_name).await
+        self.restart_session_toolset(ctx, session_id, toolset_name)
+            .await
     }
 
     async fn pause_session(&self, ctx: &Context, session_id: &str) -> anyhow::Result<()> {
@@ -2225,6 +2472,37 @@ impl Backend for Client {
         starred: bool,
     ) -> anyhow::Result<()> {
         self.set_session_starred(ctx, session_id, starred).await
+    }
+
+    // Inherent methods shadow trait methods on the concrete type, so these
+    // delegate to the `pub(crate)` inherent implementations without
+    // recursing (same pattern as every method above).
+    async fn get_session_snapshot(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+    ) -> anyhow::Result<SessionSnapshotResponse> {
+        self.get_session_snapshot(ctx, session_id).await
+    }
+
+    async fn stream_session_events_since(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        since: u64,
+    ) -> anyhow::Result<mpsc::Receiver<Event>> {
+        self.stream_session_events_since(ctx, session_id, since)
+            .await
+    }
+
+    async fn update_session_title_with_state(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        title: &str,
+    ) -> anyhow::Result<UpdateSessionTitleResponse> {
+        self.update_session_title_with_state(ctx, session_id, title)
+            .await
     }
 }
 
