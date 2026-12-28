@@ -67,8 +67,11 @@ fn opts(timeout: Duration) -> DriverOptions {
     }
 }
 
+static CLIPBOARD_RW: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 #[test]
 fn type_and_assert() {
+    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
     Driver::with_options(Echo::default(), 80, 24, opts(DEFAULT_WAIT_TIMEOUT))
         .type_text("hi")
         .assert(&*contains("echo: hi"));
@@ -76,18 +79,21 @@ fn type_and_assert() {
 
 #[test]
 fn enter_clears_buffer() {
+    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
     let d = Driver::with_options(Echo::default(), 80, 24, DriverOptions::default());
     d.type_text("hello").assert(&*contains("hello")).enter().assert(&*absent("hello"));
 }
 
 #[test]
 fn wait_for_polls_async_frames() {
+    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
     let d = Driver::with_options(Echo::default(), 80, 24, opts(Duration::from_secs(2)));
     d.press('x' as u32, KeyMod::NONE).wait_for(&*contains("later"));
 }
 
 #[test]
 fn wait_for_idle() {
+    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
     let d = Driver::with_options(Echo::default(), 80, 24, DriverOptions::default());
     d.press('x' as u32, KeyMod::NONE).wait_for_idle().assert(&*contains("later"));
 }
@@ -111,6 +117,7 @@ impl Model for QuitModel {
 
 #[test]
 fn send_sync_returns_when_message_quits_program() {
+    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
     let d = Driver::with_options(QuitModel(Echo::default()), 80, 24, opts(Duration::from_secs(2)));
     d.press('q' as u32, KeyMod::NONE);
 }
@@ -141,6 +148,7 @@ impl Model for ShutdownModel {
 
 #[test]
 fn cleanup_shuts_down_model_after_program_stops() {
+    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = Arc::new(AtomicBool::new(false));
     {
@@ -164,6 +172,7 @@ fn cleanup_shuts_down_model_after_program_stops() {
 
 #[test]
 fn mouse_helpers() {
+    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
     let d = Driver::with_options(Echo::default(), 80, 24, DriverOptions::default());
     d.type_text("target");
     assert_eq!(d.must_find_text("target"), ("echo: ".len() as i32, 0));
@@ -175,6 +184,7 @@ fn mouse_helpers() {
 
 #[test]
 fn clipboard_assertions() {
+    let _g = CLIPBOARD_RW.write().unwrap_or_else(|e| e.into_inner());
     let d = Driver::with_options(Echo::default(), 80, 24, DriverOptions::default());
     d.clipboard.lock().unwrap().push("hello clipboard".into());
     d.wait_for_clipboard("clipboard").assert_clipboard(&*contains("hello"));
@@ -203,6 +213,7 @@ fn matchers_table() {
 
 #[test]
 fn debug_frames_dump() {
+    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
     let base = tempfile::tempdir().unwrap();
     let mut d = Driver::with_options(
         Echo::default(),
@@ -226,6 +237,7 @@ fn debug_frames_dump() {
 
 #[test]
 fn debug_live_frames() {
+    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
     let out: Arc<Mutex<Vec<u8>>> = Arc::default();
     let writer: Arc<Mutex<dyn std::io::Write + Send>> = Arc::new(Mutex::new(SharedBuf(out.clone())));
     let d = Driver::with_options(

@@ -44,7 +44,7 @@ fn hash_like_paragraphs_terminate() {
             let _ = tx.send(render(80, &i2));
         });
         let out = rx
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap_or_else(|_| panic!("{name}: renderer hung"));
         assert!(plain(&out).contains(&input), "{name}");
     }

@@ -1,9 +1,8 @@
 //! Ports of `spinner_test.go` and `theme_refresh_test.go`.
 //!
 //! Go's benchmarks are skipped (ledger: no Rust counterpart harness in
-//! this wave). The three theme tests mutate the global theme; Go runs
-//! them sequentially (`t.Parallel` tests yield to them), so they share
-//! a [`THEME_LOCK`] here.
+//! this wave). The three theme tests mutate the global theme; they hold
+//! [`styles::test_lock`] to serialize against other theme-touching tests.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,13 +11,6 @@ use super::*;
 use crate::animation::{animationtest, Scheduler, TICK_RATE};
 use crate::lipgloss::color;
 use crate::tea::msg;
-
-/// Serializes the tests that mutate the global theme (Go runs them
-/// sequentially; `t.Parallel` tests yield to them). Async-aware lock:
-/// the dots-cache test holds it across await points, and
-/// `clippy::await_holding_lock` forbids `std` guards there (same
-/// rationale as the service wave's legacy-facade lock).
-static THEME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// `TestSpinnerCopyDoesNotLeakAnimationSubscription`.
 #[test]
@@ -154,9 +146,9 @@ fn want_label_view(s: &Spinner, fixed_style: &Style) -> String {
 }
 
 /// `TestSpinnerLabelFollowsThemeChange`.
-#[tokio::test]
-async fn test_spinner_label_follows_theme_change() {
-    let _lock = THEME_LOCK.lock().await;
+#[test]
+fn test_spinner_label_follows_theme_change() {
+    let _lock = styles::test_lock();
     let original = styles::current_theme();
     let dark = styles::default_theme();
     styles::apply_theme(Some(Arc::new(dark.clone())));
@@ -217,9 +209,12 @@ fn check_cache(s: &Spinner, style: &Style) {
 }
 
 /// `TestSpinnerDotsCacheFollowsThemeChanges`.
-#[tokio::test]
-async fn test_spinner_dots_cache_follows_theme_changes() {
-    let _lock = THEME_LOCK.lock().await;
+#[test]
+fn test_spinner_dots_cache_follows_theme_changes() {
+    let _lock = styles::test_lock();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
     let original = styles::current_theme();
     let dark = styles::default_theme();
     styles::apply_theme(Some(Arc::new(dark.clone())));
@@ -239,7 +234,7 @@ async fn test_spinner_dots_cache_follows_theme_changes() {
     let n = frames.len();
     for i in 0..n {
         if i > 0 {
-            cmd = advance_frame(&clock, &ar, &mut s, cmd).await;
+            cmd = rt.block_on(advance_frame(&clock, &ar, &mut s, cmd));
         }
         let frame = frames.get(i).unwrap_or("");
         assert_eq!(old_style.render(frame), s.view());
@@ -268,7 +263,7 @@ async fn test_spinner_dots_cache_follows_theme_changes() {
     assert_eq!(new_style.render(last.as_str()), s.view());
     check_cache(&s, &new_style);
     for i in 0..n {
-        cmd = advance_frame(&clock, &ar, &mut s, cmd).await;
+        cmd = rt.block_on(advance_frame(&clock, &ar, &mut s, cmd));
         let frame = frames.get(i).unwrap_or("");
         assert_eq!(new_style.render(frame), s.view());
     }
@@ -283,9 +278,9 @@ async fn test_spinner_dots_cache_follows_theme_changes() {
 }
 
 /// `TestFixedSpinnerDotsKeepExplicitStyleAcrossThemeChanges`.
-#[tokio::test]
-async fn test_fixed_spinner_dots_keep_explicit_style_across_theme_changes() {
-    let _lock = THEME_LOCK.lock().await;
+#[test]
+fn test_fixed_spinner_dots_keep_explicit_style_across_theme_changes() {
+    let _lock = styles::test_lock();
     let original = styles::current_theme();
     let style = Style::default().foreground(color("#abcdef"));
     let ar = Runtime::new_snapshot_runtime(SPINNER_FRAME_DURATION);

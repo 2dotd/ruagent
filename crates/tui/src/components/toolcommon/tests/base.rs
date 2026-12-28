@@ -71,6 +71,7 @@ fn test_base_running_time_footer() {
 /// `TestHiddenToolProgressUsesNeutralIcon`.
 #[test]
 fn test_hidden_tool_progress_uses_neutral_icon() {
+    let _g = styles::test_lock();
     for status in [ToolStatus::Pending, ToolStatus::Running] {
         let msg = Message {
             tool_status: status,

@@ -90,6 +90,7 @@ impl ThemeWatcher {
             tracing::debug!(theme = theme_ref, "No user theme file found, not watching");
             return Ok(());
         };
+        let theme_path = std::fs::canonicalize(&theme_path).unwrap_or(theme_path);
 
         let (tx, rx) = mpsc::unbounded_channel();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
@@ -173,7 +174,11 @@ fn map_event(event: &notify::Event) -> Vec<(PathBuf, Op)> {
         EventKind::Modify(_) => Op::Write,
         _ => return Vec::new(),
     };
-    event.paths.iter().map(|p| (clean(p), op)).collect()
+    event
+        .paths
+        .iter()
+        .map(|p| (std::fs::canonicalize(p).unwrap_or_else(|_| clean(p)), op))
+        .collect()
 }
 
 fn clean(p: &Path) -> PathBuf {

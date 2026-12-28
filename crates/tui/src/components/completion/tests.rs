@@ -43,6 +43,7 @@ fn completion_line(view: &str, label: &str) -> String {
 
 #[test]
 fn completion_label_column_width_is_stable_while_filtering() {
+    let _g = styles::test_lock();
     let mut m = new();
     m.width = 80;
     m.update(msg(OpenMsg {
@@ -101,6 +102,7 @@ fn filter_items_preserves_pinned_items() {
 
 #[test]
 fn completion_manager_stays_open_with_no_results() {
+    let _g = styles::test_lock();
     // query with no matches keeps popup visible
     {
         let mut m = new();
@@ -375,6 +377,7 @@ fn completion_manager_replace_items() {
 
 #[test]
 fn completion_manager_loading() {
+    let _g = styles::test_lock();
     // SetLoadingMsg updates loading state
     {
         let mut m = new();
@@ -812,6 +815,7 @@ fn circular_navigation() {
 
 #[test]
 fn completion_manager_disabled_items() {
+    let _g = styles::test_lock();
     let disabled_item = || Item {
         label: "default (not restartable)".into(),
         description: "not a dynamic toolset".into(),

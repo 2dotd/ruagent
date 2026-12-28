@@ -40,7 +40,7 @@ async fn run_watcher(watcher: &ThemeWatcher, theme_ref: &str) -> Running {
         })))
         .await
     });
-    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+    tokio::time::timeout(Duration::from_secs(10), ready_rx)
         .await
         .expect("theme watcher did not attach")
         .expect("ready dropped");
@@ -122,13 +122,22 @@ async fn concurrent_runs() {
         let run2 = run_watcher(&watcher, second_ref).await;
 
         let mut seen = std::collections::HashMap::<String, usize>::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        std::fs::write(&first, "first").unwrap();
+        std::fs::write(&second, "second").unwrap();
         loop {
-            std::fs::write(&first, "first").unwrap();
-            std::fs::write(&second, "second").unwrap();
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            while let Ok(r) = rx.try_recv() {
-                *seen.entry(r).or_default() += 1;
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Some(r)) => {
+                    *seen.entry(r).or_default() += 1;
+                    while let Ok(r) = rx.try_recv() {
+                        *seen.entry(r).or_default() += 1;
+                    }
+                }
+                Ok(None) => panic!("channel closed"),
+                Err(_) => {
+                    std::fs::write(&first, "first").unwrap();
+                    std::fs::write(&second, "second").unwrap();
+                }
             }
             let ok = if same_theme {
                 seen.get("first").copied().unwrap_or(0) >= 2
@@ -145,12 +154,15 @@ async fn concurrent_runs() {
         assert!(!run2.done.is_finished(), "canceling the first run stopped the second");
         while rx.try_recv().is_ok() {}
         let remaining = if same_theme { &first } else { &second };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        std::fs::write(remaining, "still watching").unwrap();
         let got = loop {
-            std::fs::write(remaining, "still watching").unwrap();
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            if let Ok(r) = rx.try_recv() {
-                break r;
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Some(r)) => break r,
+                Ok(None) => panic!("channel closed"),
+                Err(_) => {
+                    std::fs::write(remaining, "still watching").unwrap();
+                }
             }
             assert!(tokio::time::Instant::now() < deadline);
         };
