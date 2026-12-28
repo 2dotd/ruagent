@@ -103,7 +103,9 @@ fn canonical_json(s: &str) -> String {
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
                 serde_json::Value::Object(entries.into_iter().map(|(k, v)| (k, sort(v))).collect())
             }
-            serde_json::Value::Array(a) => serde_json::Value::Array(a.into_iter().map(sort).collect()),
+            serde_json::Value::Array(a) => {
+                serde_json::Value::Array(a.into_iter().map(sort).collect())
+            }
             other => other,
         }
     }
@@ -148,9 +150,15 @@ mod tests {
         let mut d = LoopDetector::new(2, ["poll"]);
         d.record(&[tc("a", "{}")], &[]);
         assert!(!d.record(&[tc("poll", "{}")], &[]));
-        assert!(d.record(&[tc("a", "{}")], &[]), "polling must not reset the counter");
+        assert!(
+            d.record(&[tc("a", "{}")], &[]),
+            "polling must not reset the counter"
+        );
         let mut d = LoopDetector::new(1, Vec::<String>::new());
-        assert!(!d.record(&[tc("a", "{}")], &["id".into()]), "exempt call id");
+        assert!(
+            !d.record(&[tc("a", "{}")], &["id".into()]),
+            "exempt call id"
+        );
     }
 
     #[test]

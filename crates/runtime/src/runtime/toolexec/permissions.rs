@@ -2,15 +2,16 @@
 //! `applyMode`, `legacyReadOnlyAutoApprove`) and the approval-source
 //! constants from `dispatcher.go`.
 //!
-//! Deviation: the Go `NamedChecker` holds a concrete `*permissions.Checker`.
-//! `ruagent_tools::permissions::Checker` is not reachable from this crate
-//! yet (see docs/port/runtime.md), so checkers are the small
-//! [`PermissionChecker`] trait; the tools checker implements it via an
-//! adapter once wired.
+//! Go's `NamedChecker` holds a concrete `*permissions.Checker`;
+//! [`PermissionChecker`] is the part of it `Decide` reads, and
+//! [`ConfigChecker`] adapts the ported `ruagent_tools::permissions::Checker`
+//! onto it.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ruagent_support::safety::{Class, Label, Origin};
+use ruagent_tools::permissions::Checker as RulesChecker;
 use serde_json::{Map, Value};
 
 use crate::session::{PermissionsConfig, SafetyPolicy};
@@ -22,6 +23,10 @@ pub const APPROVAL_SOURCE_TEAM_PERMISSIONS_ALLOW: &str = "team_permissions_allow
 pub const APPROVAL_SOURCE_TEAM_PERMISSIONS_DENY: &str = "team_permissions_deny";
 pub const APPROVAL_SOURCE_PRE_TOOL_USE_HOOK_ALLOW: &str = "pre_tool_use_hook_allow";
 pub const APPROVAL_SOURCE_PRE_TOOL_USE_HOOK_DENY: &str = "pre_tool_use_hook_deny";
+pub const APPROVAL_SOURCE_TOOL_INPUT_TRANSFORM_DENY: &str = "tool_input_transform_deny";
+pub const APPROVAL_SOURCE_TOOL_GUARD_DENY: &str = "tool_guard_deny";
+pub const APPROVAL_SOURCE_PERMISSION_REQUEST_HOOK_ALLOW: &str = "permission_request_hook_allow";
+pub const APPROVAL_SOURCE_PERMISSION_REQUEST_HOOK_DENY: &str = "permission_request_hook_deny";
 pub const APPROVAL_SOURCE_READ_ONLY_HINT: &str = "readonly_hint";
 pub const APPROVAL_SOURCE_MODE_BALANCED: &str = "mode_balanced";
 pub const APPROVAL_SOURCE_MODE_RESTRICTED: &str = "mode_restricted";
@@ -56,31 +61,32 @@ pub trait PermissionChecker: Send + Sync {
     fn check_with_args(&self, tool_name: &str, args: &Map<String, Value>) -> CheckDecision;
 }
 
-/// Checker over a session's grants. Matches exact names and trailing-`*`
-/// prefixes only; argument-scoped patterns (`shell:cmd=ls*`) need the full
-/// `ruagent_tools::permissions` matcher and never match here, so they
-/// fall back to asking (fail-safe).
+/// Go `permissions.NewChecker(&PermissionsConfig{...})`: the ported
+/// rule matcher (name, `tool:arg=value` argument patterns, trailing `*`),
+/// including the shell command reading. The session tier and the "always
+/// allow this tool" grants use it, like Go.
 #[derive(Debug, Clone, Default)]
-pub struct SimpleChecker(pub PermissionsConfig);
+pub struct ConfigChecker(pub RulesChecker);
 
-fn matches(pattern: &str, tool: &str) -> bool {
-    match pattern.strip_suffix('*') {
-        Some(prefix) if !pattern.contains(':') => tool.starts_with(prefix),
-        _ => pattern == tool,
+impl ConfigChecker {
+    pub fn new(cfg: &PermissionsConfig) -> Self {
+        Self(RulesChecker::from_rules(
+            cfg.allow.clone(),
+            cfg.ask.clone(),
+            cfg.deny.clone(),
+        ))
     }
 }
 
-impl PermissionChecker for SimpleChecker {
-    fn check_with_args(&self, tool: &str, _args: &Map<String, Value>) -> CheckDecision {
-        let any = |v: &[String]| v.iter().any(|p| matches(p, tool));
-        if any(&self.0.deny) {
-            CheckDecision::Deny
-        } else if any(&self.0.allow) {
-            CheckDecision::Allow
-        } else if any(&self.0.ask) {
-            CheckDecision::ForceAsk
-        } else {
-            CheckDecision::Ask
+impl PermissionChecker for ConfigChecker {
+    fn check_with_args(&self, tool: &str, args: &Map<String, Value>) -> CheckDecision {
+        let owned: HashMap<String, Value> =
+            args.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        match self.0.check_with_args(tool, Some(&owned)) {
+            ruagent_tools::permissions::Decision::Ask => CheckDecision::Ask,
+            ruagent_tools::permissions::Decision::Allow => CheckDecision::Allow,
+            ruagent_tools::permissions::Decision::Deny => CheckDecision::Deny,
+            ruagent_tools::permissions::Decision::ForceAsk => CheckDecision::ForceAsk,
         }
     }
 }
@@ -167,7 +173,10 @@ pub fn apply_mode(mode: SafetyPolicy, label: &Label) -> PermissionDecision {
     let safe = label.class == Class::Safe;
     match mode {
         SafetyPolicy::Autonomous => m(Allow, APPROVAL_SOURCE_YOLO),
-        SafetyPolicy::Balanced => m(if safe { Allow } else { Ask }, APPROVAL_SOURCE_MODE_BALANCED),
+        SafetyPolicy::Balanced => m(
+            if safe { Allow } else { Ask },
+            APPROVAL_SOURCE_MODE_BALANCED,
+        ),
         SafetyPolicy::Restricted => m(
             if safe { Allow } else { Deny },
             APPROVAL_SOURCE_MODE_RESTRICTED,
@@ -224,6 +233,7 @@ pub fn parse_tool_input(args: &str) -> Map<String, Value> {
 mod tests {
     use super::*;
     use ruagent_support::safety::label_for_hints;
+    use serde_json::json;
 
     fn safe() -> Label {
         label_for_hints(true, false)
@@ -238,7 +248,7 @@ mod tests {
     fn checker(tier: Tier, allow: &[&str], ask: &[&str], deny: &[&str]) -> NamedChecker {
         let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect();
         NamedChecker {
-            checker: Arc::new(SimpleChecker(PermissionsConfig {
+            checker: Arc::new(ConfigChecker::new(&PermissionsConfig {
                 allow: v(allow),
                 ask: v(ask),
                 deny: v(deny),
@@ -279,7 +289,11 @@ mod tests {
         let args = Map::new();
         let deny = checker(Tier::Team, &[], &[], &["shell"]);
         let d = decide(SafetyPolicy::Autonomous, &safe(), &[deny], "shell", &args);
-        assert_eq!(d.outcome, PermissionOutcome::Deny, "deny blocks even autonomous");
+        assert_eq!(
+            d.outcome,
+            PermissionOutcome::Deny,
+            "deny blocks even autonomous"
+        );
         assert_eq!(d.source, TEAM_PERMISSIONS_SOURCE);
 
         let allow = checker(Tier::Team, &["shell"], &[], &[]);
@@ -294,29 +308,61 @@ mod tests {
             "read_file",
             &args,
         );
-        assert_eq!(d.outcome, PermissionOutcome::Allow, "team ask yields to balanced");
-        let d = decide(SafetyPolicy::Legacy, &safe(), &[team_ask], "read_file", &args);
+        assert_eq!(
+            d.outcome,
+            PermissionOutcome::Allow,
+            "team ask yields to balanced"
+        );
+        let d = decide(
+            SafetyPolicy::Legacy,
+            &safe(),
+            &[team_ask],
+            "read_file",
+            &args,
+        );
         assert_eq!(d.outcome, PermissionOutcome::Ask);
         assert_eq!(d.reason, PermissionReason::Checker);
 
         let sess_ask = checker(Tier::Session, &[], &["read_file"], &[]);
-        let d = decide(SafetyPolicy::Autonomous, &safe(), &[sess_ask], "read_file", &args);
-        assert_eq!(d.outcome, PermissionOutcome::Ask, "session ask always prompts");
+        let d = decide(
+            SafetyPolicy::Autonomous,
+            &safe(),
+            &[sess_ask],
+            "read_file",
+            &args,
+        );
+        assert_eq!(
+            d.outcome,
+            PermissionOutcome::Ask,
+            "session ask always prompts"
+        );
     }
 
     #[test]
     fn legacy_read_only_and_sources() {
         assert!(legacy_read_only_auto_approve(SafetyPolicy::Legacy, &safe()));
-        assert!(!legacy_read_only_auto_approve(SafetyPolicy::Strict, &safe()));
-        assert!(!legacy_read_only_auto_approve(SafetyPolicy::Legacy, &unknown()));
+        assert!(!legacy_read_only_auto_approve(
+            SafetyPolicy::Strict,
+            &safe()
+        ));
+        assert!(!legacy_read_only_auto_approve(
+            SafetyPolicy::Legacy,
+            &unknown()
+        ));
 
         let d = PermissionDecision::new(
             PermissionOutcome::Allow,
             PermissionReason::Checker,
             SESSION_PERMISSIONS_SOURCE,
         );
-        assert_eq!(allow_source_for_decision(&d), APPROVAL_SOURCE_SESSION_PERMISSIONS_ALLOW);
-        assert_eq!(deny_source_for_decision(&d), APPROVAL_SOURCE_SESSION_PERMISSIONS_DENY);
+        assert_eq!(
+            allow_source_for_decision(&d),
+            APPROVAL_SOURCE_SESSION_PERMISSIONS_ALLOW
+        );
+        assert_eq!(
+            deny_source_for_decision(&d),
+            APPROVAL_SOURCE_SESSION_PERMISSIONS_DENY
+        );
         let d = apply_mode(SafetyPolicy::Restricted, &unknown());
         assert!(deny_error_message(&d, "x").contains("restricted safety mode"));
         assert_eq!(
@@ -333,5 +379,59 @@ mod tests {
         assert!(parse_tool_input("[1]").is_empty());
         assert!(parse_tool_input("{bad").is_empty());
         assert_eq!(parse_tool_input(r#"{"a":1}"#)["a"], 1);
+    }
+
+    // hooks_input_test.go. Go tells a nil map (no input) apart from an
+    // empty one; the Rust Map cannot, so both cases assert emptiness and
+    // the nil/empty distinction lives in `Call::hooks_input_for`.
+    #[test]
+    fn parse_tool_input_empty_string() {
+        assert!(parse_tool_input("").is_empty());
+    }
+
+    #[test]
+    fn parse_tool_input_invalid_json() {
+        assert!(parse_tool_input("{not json").is_empty());
+    }
+
+    #[test]
+    fn parse_tool_input_valid_json() {
+        let got = parse_tool_input(r#"{"path":"a.txt","mode":"r"}"#);
+        assert_eq!(
+            got,
+            json!({"path": "a.txt", "mode": "r"})
+                .as_object()
+                .unwrap()
+                .clone()
+        );
+    }
+
+    #[test]
+    fn parse_tool_input_empty_object() {
+        assert!(parse_tool_input("{}").is_empty());
+    }
+
+    // Edge cases Go does not list: every other JSON kind, and trailing
+    // garbage after a valid object, read as "no input".
+    #[test]
+    fn parse_tool_input_non_object_json_kinds_are_empty() {
+        for raw in [
+            "null",
+            "\"path\"",
+            "42",
+            "1.5",
+            "true",
+            "[{\"path\":\"a.txt\"}]",
+            r#"{}} "#,
+            r#"{} {"a":1}"#,
+        ] {
+            assert!(parse_tool_input(raw).is_empty(), "{raw:?}");
+        }
+        // Whitespace around the object is still a valid object.
+        assert_eq!(parse_tool_input("  {\"a\":1}\n")["a"], 1);
+        // Nested values are kept as they are.
+        let got = parse_tool_input(r#"{"path":"a.txt","opts":{"mode":"r","n":[1,2]}}"#);
+        assert_eq!(got["opts"]["mode"], "r");
+        assert_eq!(got["opts"]["n"][1], 2);
     }
 }

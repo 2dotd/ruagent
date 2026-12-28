@@ -929,6 +929,8 @@ impl LocalRuntime {
             approval: self.inner.approval.clone(),
             handlers,
             resume: self.inner.resume.clone(),
+            // Go `PrepareConfirmation: r.armResume`.
+            prepare_confirmation: Some(Arc::new(|rx| while rx.try_recv().is_ok() {})),
         };
         d.process(ctx, sess, calls, tools).await
     }

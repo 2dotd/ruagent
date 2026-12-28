@@ -210,6 +210,14 @@ pub trait ToolRuntime: Send + Sync {
     ) -> Result<String> {
         Err(Error::ConfirmationUnsupported)
     }
+    /// Go `tools.Runtime.RunTool`: reports a nested invocation without
+    /// recording a model-facing response. Runtimes without the dispatcher
+    /// lane keep the default error.
+    async fn run_tool(&self, _ctx: &Context, _tc: ToolCall, _tool: Tool) -> Result<ToolCallResult> {
+        Err(Error::Other(anyhow::anyhow!(
+            "nested tool runs are not supported by this runtime"
+        )))
+    }
     fn supports(&self, _capability: Capability) -> bool {
         false
     }

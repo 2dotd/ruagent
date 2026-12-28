@@ -34,6 +34,11 @@ pub const EVENT_ON_SESSION_RESUME: &str = "on_session_resume";
 pub const EVENT_ON_TOOL_APPROVAL_DECISION: &str = "on_tool_approval_decision";
 pub const EVENT_BEFORE_COMPACTION: &str = "before_compaction";
 pub const EVENT_AFTER_COMPACTION: &str = "after_compaction";
+pub const EVENT_TOOL_INPUT_TRANSFORM: &str = "tool_input_transform";
+pub const EVENT_TOOL_RESPONSE_TRANSFORM: &str = "tool_response_transform";
+/// Go `hooks.EventPreToolUsePreYolo`: runtime-internal lane of pre_tool_use;
+/// hooks on it see `pre_tool_use` as their event name. Not configurable.
+pub const EVENT_PRE_TOOL_USE_PRE_YOLO: &str = "pre_tool_use_pre_yolo";
 
 /// Go `hooks.Decision` (empty = no opinion).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -65,6 +70,17 @@ pub struct Input {
     pub error_message: String,
     pub decision: String,
     pub decision_source: String,
+    /// Go `hooks.Input.SafetyLabel` (on_tool_approval_decision contract).
+    pub safety_label: String,
+    /// Go `hooks.Input.ToolCategory` (tool_transform / guard lanes).
+    pub tool_category: String,
+    /// Go `hooks.Input.ToolResultMeta` (post_tool_use / tool_response_transform).
+    pub tool_result_meta: Option<Value>,
+    /// Go `hooks.Input.ToolDocuments` (post_tool_use / tool_response_transform).
+    pub tool_documents: Vec<ruagent_core::tools::DocumentContent>,
+    /// Go `hooks.Input.ToolInputHidden`: events carry no hook text when the
+    /// call's input is hidden (nested todo transforms).
+    pub tool_input_hidden: bool,
 }
 
 /// The subset of Go `hooks.Result` the runtime reads.
@@ -79,6 +95,15 @@ pub struct HookResult {
     pub modified_input: Option<Map<String, Value>>,
     pub additional_context: String,
     pub summary: String,
+    /// Go `Result.UpdatedToolResponse`: `Some("")` clears the output.
+    pub updated_tool_response: Option<String>,
+    /// Go `Result.UpdatedToolResultMeta`: `Some(Value::Null)` clears metadata.
+    pub updated_tool_result_meta: Option<Value>,
+    /// Go `Result.UpdatedToolDocuments`: inline document attachments.
+    pub updated_tool_documents: Option<Vec<ruagent_core::tools::DocumentContent>>,
+    /// Go `Result.Metadata`: key/value annotations merged onto the tool's own
+    /// metadata for the confirmation event.
+    pub metadata: Option<std::collections::BTreeMap<String, String>>,
     /// Go `Result.ExitCode`: worst exit code (0 success, 2 blocking, -1 exec
     /// failure). Only meaningful with `allowed == false`.
     pub exit_code: i32,
@@ -95,6 +120,10 @@ impl Default for HookResult {
             modified_input: None,
             additional_context: String::new(),
             summary: String::new(),
+            updated_tool_response: None,
+            updated_tool_result_meta: None,
+            updated_tool_documents: None,
+            metadata: None,
             exit_code: 0,
         }
     }

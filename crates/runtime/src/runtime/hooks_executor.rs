@@ -77,7 +77,7 @@ impl HooksExecutors {
 }
 
 /// Field-by-field mapping of the runtime's [`Input`] onto Go `hooks.Input`.
-fn to_hooks_input(event: &str, i: Input) -> HInput {
+pub(crate) fn to_hooks_input(event: &str, i: Input) -> HInput {
     let mut h = HInput {
         session_id: i.session_id,
         agent_name: i.agent_name,
@@ -94,11 +94,16 @@ fn to_hooks_input(event: &str, i: Input) -> HInput {
         iteration: i.iteration.into(),
         approval_decision: i.decision,
         approval_source: i.decision_source,
+        safety_label: i.safety_label,
         ..Default::default()
     };
     if !i.tool_response.is_empty() || event == hooks::EVENT_POST_TOOL_USE {
         h.tool_response = Some(Value::String(i.tool_response));
     }
+    h.tool_category = i.tool_category;
+    h.tool_result_meta = i.tool_result_meta;
+    h.tool_documents = i.tool_documents;
+    h.tool_input_hidden = i.tool_input_hidden;
     if !i.error_message.is_empty() {
         // Go `notify(..., "error", message)`.
         h.notification_level = "error".into();
@@ -116,6 +121,27 @@ fn from_decision(d: &HDecision) -> Decision {
         Decision::Deny
     } else {
         Decision::None
+    }
+}
+
+/// Go returns the executor's `*hooks.Result` as is; this maps it onto the
+/// seam's [`HookResult`].
+pub(crate) fn from_hooks_result(r: ruagent_hooks::HookResult) -> HookResult {
+    HookResult {
+        allowed: r.allowed,
+        permission_allowed: r.permission_allowed,
+        message: r.message,
+        decision: from_decision(&r.decision),
+        decision_reason: r.decision_reason,
+        modified_input: r.modified_input,
+        additional_context: r.additional_context,
+        summary: r.summary,
+        updated_tool_response: r.updated_tool_response,
+        updated_tool_result_meta: r.updated_tool_result_meta,
+        updated_tool_documents: r.updated_tool_documents,
+        // Go `map[string]string` → the seam's ordered map.
+        metadata: r.metadata.map(|m| m.into_iter().collect()),
+        exit_code: r.exit_code,
     }
 }
 
@@ -158,19 +184,11 @@ impl HookDispatcher for HooksExecutors {
                         (false, false) => {
                             format!("{}\n{}", r.additional_context, instructions.join("\n"))
                         }
-                        _ => r.additional_context,
+                        _ => r.additional_context.clone(),
                     };
-                Some(HookResult {
-                    allowed: r.allowed,
-                    permission_allowed: r.permission_allowed,
-                    message: r.message,
-                    decision: from_decision(&r.decision),
-                    decision_reason: r.decision_reason,
-                    modified_input: r.modified_input,
-                    additional_context,
-                    summary: r.summary,
-                    exit_code: r.exit_code,
-                })
+                let mut seam = from_hooks_result(r);
+                seam.additional_context = additional_context;
+                Some(seam)
             }
             Err(e) => {
                 // Go logs dispatch failures and treats them as no opinion.
