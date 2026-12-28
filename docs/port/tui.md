@@ -834,3 +834,20 @@ decoding (keypad/mouse escape sequences → `Key` codes), `tea.Every`,
   (remaining crate warnings are pre-existing, in `ansi`, `components`,
   `lipgloss`, `styles`).
 - Build is warning-free.
+
+## Gap inventory (for full `pkg/tui` / `ruagent run` without `--lean`)
+
+Ordered by what is needed to reach the first interactive chat screen (~49k Go LOC remaining across unported packages):
+
+| Order | Go package(s) | Go LOC (non-test) | Blocks |
+|---|---|---|---|
+| 1 | `messages` (all 14 files ported) | done | `editor`, `chat`, `dialog`, `tui.go` (`SendMsg`, `StartShellMsg`, `OpenDialogMsg`, …) |
+| 2 | `core/input` (245), `internal/{termfeatures,editorname,resizegrip}` (305) | 550 | `editor`, `chat`, `sidebar`, `tui.go` |
+| 3 | `components/{editor,editor/completions,contextbar}` (`components/completion`: **in progress: agy-ui**) | 3,826 | `page/chat` input box, file/slash autocomplete, attachment preview |
+| 4 | `components/{scrollbar,scrollview,message,reasoningblock,workblock,messages,transcript}` + `tool/{defaults,userprompt}` | 10,986 | `page/chat` scrollable transcript & tool/message rendering |
+| 5 | `components/{notification,statusbar,tab,tabbar,sidebar}` + `banner` | 6,435 | `page/chat` chrome, statusbar, tabs, sidebar, welcome banner |
+| 6 | `service/{tuistate,tabstate,supervisor}` | 913 | `tui.go` session/tab lifecycle & persisted UI state |
+| 7 | `page/chat` (10 files) | 3,991 | `tui.go` primary interactive chat page |
+| 8 | `commands` + `commands/defaults` (950) + root `pkg/tui` (`tui.go` + 22 files, 8,655) | 9,605 | `crates/cli` `runFullTUI` (`ruagent run`) |
+| 9 | `components/toolconfirm` (207), `dialog/toolconfirmation` (642), `dialog/common` (1,154), `dialog` (14,714), `components/tour` (367) (`elicitform`: **in progress: agy-ui**) | 17,084 | Interactive tool confirmation, model/session/settings/elicitation dialogs |
+| 10 | `image` (remaining ~700), `recorder` (548), `tuitest` (remaining ~678) | ~1,926 | Kitty image loading/output, SVG/video recording, full-TUI driver tests |
