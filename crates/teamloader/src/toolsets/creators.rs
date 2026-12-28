@@ -4,11 +4,13 @@
 //! Staged deviation: Go's [`default_toolset_creators`] maps ~30 toolset
 //! types; `ruagent-tools` carries real implementations for `shell`,
 //! `filesystem`, `think`, `todo` (ported alongside this registry) plus
-//! `environment`, `random`, `plan`, `user_prompt` and `memory` (slice 2) —
-//! the rest of the catalog is name-constants only or blocked on unported
-//! infrastructure (see `docs/port/teamloader.md`), so this registry registers
-//! exactly those nine. An agent YAML declaring any other type still gets the
-//! loader's skip-with-warning, as before this port.
+//! `calculator`, `environment`, `random`, `plan`, `user_prompt`, `memory`,
+//! `scheduler` and `webhook` (slices 2-4) — the rest of the catalog is
+//! name-constants only
+//! or blocked on unported infrastructure (see `docs/port/teamloader.md`),
+//! so this registry registers exactly those twelve. An agent YAML declaring
+//! any other type still gets the loader's skip-with-warning, as before this
+//! port.
 //!
 //! `mcp` is deliberately absent even though `ruagent-mcp` has a real
 //! creator: it is a dev-dependency of this crate (its tests wire the creator
@@ -18,18 +20,24 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use async_trait::async_trait;
+use ruagent_core::context::Context;
 use ruagent_core::tools::ToolSet;
 use ruagent_core::Error;
+use ruagent_tools::builtin::calculator::CalculatorToolSet;
 use ruagent_tools::builtin::environment::EnvironmentToolSet;
 use ruagent_tools::builtin::filesystem::FilesystemToolSet;
 use ruagent_tools::builtin::memory;
 use ruagent_tools::builtin::plan;
 use ruagent_tools::builtin::random::RandomToolSet;
+use ruagent_tools::builtin::scheduler::SchedulerToolSet;
 use ruagent_tools::builtin::shell::ShellToolSet;
 use ruagent_tools::builtin::think::ThinkToolSet;
 use ruagent_tools::builtin::todo::TodoToolSet;
 use ruagent_tools::builtin::userprompt::UserPromptToolSet;
+use ruagent_tools::builtin::webhook::{TemplateExpander, WebhookToolSet};
 
+use crate::expander::{EnvExpander, Expander};
 use crate::registry::{
     creator, creator_from_toolset, new_toolset_registry, ToolsetCreator, ToolsetRegistry,
 };
@@ -71,6 +79,12 @@ pub fn filesystem_creator() -> ToolsetCreator {
     })
 }
 
+/// Go `teamloader.Creator(calculator.CreateToolSet)`: the constructor reads
+/// nothing from the declaration or runtime config.
+pub fn calculator_creator() -> ToolsetCreator {
+    creator(|| async { CalculatorToolSet::create().map(|ts| ts as Arc<dyn ToolSet>) })
+}
+
 /// Go `teamloader.Creator(environment.CreateToolSet)`: the constructor reads
 /// nothing from the declaration or runtime config.
 pub fn environment_creator() -> ToolsetCreator {
@@ -80,6 +94,14 @@ pub fn environment_creator() -> ToolsetCreator {
 /// Go `teamloader.Creator(random.CreateToolSet)`.
 pub fn random_creator() -> ToolsetCreator {
     creator(|| async { RandomToolSet::create().map(|ts| ts as Arc<dyn ToolSet>) })
+}
+
+/// Go `teamloader.Creator(scheduler.CreateToolSet)`: the constructor reads
+/// nothing from the declaration or runtime config. The set is a
+/// [`ruagent_tools::capabilities::Runnable`]; the runtime that owns the
+/// session spawns it, exactly as Go's `tools.NewStartable`/run loop does.
+pub fn scheduler_creator() -> ToolsetCreator {
+    creator(|| async { SchedulerToolSet::create().map(|ts| ts as Arc<dyn ToolSet>) })
 }
 
 /// Go `plan.Creator` (builtin/plan/creator.go:17): binds file imports and
@@ -115,17 +137,67 @@ pub fn memory_creator() -> ToolsetCreator {
     })
 }
 
+/// Go `webhook.CreateToolSet` builds a `js.NewJsExpander(envProvider)` from
+/// the runtime config inside the constructor; the JavaScript engine is not
+/// ported, so the webhook creator adapts the engine-less [`EnvExpander`] to
+/// the toolset's [`TemplateExpander`] — the same deviation the loader's
+/// `WithExpander` documents.
+struct WebhookExpander(EnvExpander);
+
+#[async_trait]
+impl TemplateExpander for WebhookExpander {
+    async fn expand(&self, ctx: &Context, text: &str, values: &HashMap<String, String>) -> String {
+        self.0.expand(ctx, text, values).await
+    }
+
+    /// Go `js.Expander.ExpandMap` binds env (and tools) to a VM and expands
+    /// every value; [`Expander`] has no map form, so the adapter expands
+    /// value-by-value with no bound names — the same resolution result for
+    /// `${env.NAME}` references.
+    async fn expand_map(
+        &self,
+        ctx: &Context,
+        values: &HashMap<String, String>,
+    ) -> HashMap<String, String> {
+        let mut out = HashMap::with_capacity(values.len());
+        for (k, v) in values {
+            out.insert(k.clone(), self.0.expand(ctx, v, &HashMap::new()).await);
+        }
+        out
+    }
+}
+
+/// Go `teamloader.Creator(webhook.CreateToolSet)` (toolsets.go:77): the
+/// declaration's `webhook_config` plus the runtime config's env provider
+/// build the set.
+pub fn webhook_creator() -> ToolsetCreator {
+    Arc::new(|_ctx, toolset, _parent_dir, run_config, _agent_name| {
+        // The boxed future is 'static, so it owns clones of the borrowed
+        // inputs instead of referencing them.
+        let toolset = toolset.clone();
+        let env = run_config.env_provider();
+        Box::pin(async move {
+            let expander = Arc::new(WebhookExpander(EnvExpander::new(env)));
+            WebhookToolSet::create_tool_set(&toolset, expander)
+                .map(|ts| ts as Arc<dyn ToolSet>)
+                .map_err(|e| Error::Other(anyhow::anyhow!(e)))
+        })
+    })
+}
+
 /// Go `DefaultToolsetCreators`: maps every built-in toolset type to its
 /// creator. Callers may copy and trim it before building a registry. See the
 /// module docs for the staged subset.
 pub fn default_toolset_creators() -> HashMap<String, ToolsetCreator> {
     HashMap::from([
+        ("calculator".to_string(), calculator_creator()),
         ("environment".to_string(), environment_creator()),
         ("filesystem".to_string(), filesystem_creator()),
         ("memory".to_string(), memory_creator()),
         ("plan".to_string(), plan_creator()),
         ("random".to_string(), random_creator()),
         ("shell".to_string(), shell_creator()),
+        ("scheduler".to_string(), scheduler_creator()),
         // Go `teamloader.Creator(userprompt.CreateToolSet)`: the elicitation
         // handler is injected by the UI layer (Go: the TUI, unported), so an
         // unwired set answers with the availability error until then.
@@ -147,6 +219,8 @@ pub fn default_toolset_creators() -> HashMap<String, ToolsetCreator> {
                 async move { TodoToolSet::create(&toolset).map(|ts| ts as Arc<dyn ToolSet>) }
             }),
         ),
+        // Go `teamloader.Creator(webhook.CreateToolSet)`.
+        ("webhook".to_string(), webhook_creator()),
     ])
 }
 
@@ -184,15 +258,18 @@ mod tests {
     #[tokio::test]
     async fn default_registry_resolves_registered_types() {
         let registry = new_default_toolset_registry();
+        assert!(registry.has("calculator"));
         assert!(registry.has("environment"));
         assert!(registry.has("filesystem"));
         assert!(registry.has("memory"));
         assert!(registry.has("plan"));
         assert!(registry.has("random"));
+        assert!(registry.has("scheduler"));
         assert!(registry.has("shell"));
         assert!(registry.has("think"));
         assert!(registry.has("todo"));
         assert!(registry.has("user_prompt"));
+        assert!(registry.has("webhook"));
         assert!(!registry.has("mcp"));
         let dir = tempfile::tempdir().expect("tempdir");
         let ts = registry
@@ -206,6 +283,75 @@ mod tests {
             .await
             .expect("filesystem toolset creates with the default registry");
         assert_eq!(ruagent_tools::named::get_name(&ts), "filesystem");
+    }
+
+    /// Go `scheduler_test.go` `TestToolSetImplementsInterfaces` through the
+    /// registry: the creator yields the three scheduler tools and the set is
+    /// Runnable (the runtime owns the run loop).
+    #[tokio::test]
+    async fn scheduler_creator_yields_runnable_toolset() {
+        let registry = new_default_toolset_registry();
+        assert!(registry.has("scheduler"));
+        let ts = registry
+            .create_tool(
+                &Context::background(),
+                &toolset("scheduler"),
+                ".",
+                &run_config("."),
+                "test-agent",
+            )
+            .await
+            .expect("scheduler toolset creates with the default registry");
+        assert_eq!(ruagent_tools::named::get_name(&ts), "scheduler");
+        assert!(
+            ruagent_tools::graph::as_::<dyn ruagent_tools::capabilities::Runnable>(&ts).is_some()
+        );
+
+        let all_tools = ts.tools(&Context::background()).await.unwrap();
+        let names: Vec<&str> = all_tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["create_schedule", "list_schedules", "cancel_schedule"]
+        );
+    }
+
+    /// Port addition (Go's `registry_test.go` has no webhook-specific case):
+    /// the creator yields the `send_webhook` tool and the set is Startable +
+    /// Instructable, which the runtime wires through `provide`.
+    #[tokio::test]
+    async fn webhook_creator_yields_startable_toolset() {
+        let registry = new_default_toolset_registry();
+        assert!(registry.has("webhook"));
+        let toolset = Toolset {
+            r#type: "webhook".into(),
+            webhook_config: ruagent_config::latest::WebhookToolConfig {
+                url: "https://example.com/hook".into(),
+                provider: "slack".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ts = registry
+            .create_tool(
+                &Context::background(),
+                &toolset,
+                ".",
+                &run_config("."),
+                "test-agent",
+            )
+            .await
+            .expect("webhook toolset creates with the default registry");
+        assert!(
+            ruagent_tools::graph::as_::<dyn ruagent_tools::capabilities::Startable>(&ts).is_some()
+        );
+        assert!(
+            ruagent_tools::graph::as_::<dyn ruagent_tools::capabilities::Instructable>(&ts)
+                .is_some()
+        );
+
+        let all_tools = ts.tools(&Context::background()).await.unwrap();
+        let names: Vec<&str> = all_tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["send_webhook"]);
     }
 
     /// Go `toolsets/random_test.go` `TestRandomToolsetFromConfig`: an agent

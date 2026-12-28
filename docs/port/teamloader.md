@@ -548,4 +548,60 @@ tools 818, runtime 541, model 472, cli 421+50 e2e all pass; clippy clean
  the lock), `background_jobs` (needs the runtime background-jobs manager).
  `mcp` stays out of the production registry (coordinator call). tools 572
  tests (+31), teamloader 293, clippy clean `--all-targets -- -D warnings`.
+  Re-audit 2026-12-28 (qw-f3 builtin-toolset-registry slice 3, calculator):
+  the registry grows from nine to ten types — `calculator` joins the set.
+  New `ruagent-tools` port of Go `pkg/tools/builtin/calculator` 1:1:
+  `evaluate.rs` ports `evaluate.go` (recursive-descent parser over
+  `+ - * / % ^` + parens + scientific notation; exact rational arithmetic
+  on `num-bigint` — a local `Rat` mirroring `math/big.Rat`'s normalization
+  invariant, including `FloatPrec`/`FloatString`/`RatString`/`Cmp` and
+  `SetString` semantics for the parser-producible decimal tokens; Go size
+  limits 8192 bytes / depth 64 / 4096 bits / exponent ±1024; cancellation
+  via `Context::is_cancelled` at evaluate entry + unary, mirroring Go
+  `ctx.Err()`; `%` is truncated integer-remainder like `big.Int.Rem`),
+  `mod.rs` ports `calculator.go` (tool + `Args`/`Result` schemas matching
+  the Go ground-truth dump key-for-key, `Instructions` verbatim, handler
+  errors as `ToolCallResult::error` like Go `ResultError`),
+  `calculator_tests.rs` ports `calculator_test.go` (`TestCalculate` 36
+  rows, `TestCalculateErrors` 37 rows, `TestCalculateCanceled`,
+  `TestCalculatorTool` shape + 3 handler invocations,
+  `TestExactResultsCanBeReused`; `FuzzEvaluate` runs its 7-seed corpus as
+  a plain test with the same invariant — the fuzz harness itself needs
+  cargo-fuzz, not carried). New dependency: `num-bigint` 0.4.8, already in
+  `Cargo.lock` (offline-safe; cargo added the `ruagent-tools` dependency
+  edge to the lock automatically, no manual lock edits). tools 578
+  tests (+6), teamloader 293, clippy clean `--all-targets -- -D warnings`.
+  Re-audit 2026-12-28 (qw-f3 builtin-toolset-registry slice 4, scheduler +
+  webhook): the registry grows from ten to twelve types — `scheduler` and
+  `webhook` join the set. New `ruagent-tools` ports (Go
+  `pkg/tools/builtin/<name>` 1:1, tests included): `scheduler`
+  (`scheduler.go`/`schedule.go`/`store.go`/`loop.go`: create/list/cancel
+  schedule tools over an in-memory store, the firing loop with recall
+  retry; Go duration parse/format → `ruagent_config::GoDuration`,
+  `testing/synctest` → `#[tokio::test(start_paused = true)]` with ms
+  margins; schedule_test.go 1/1, store_test.go 10/10, scheduler_test.go
+  12/12, loop_test.go 5/5 → 32 Rust tests incl. 4 port-side edge cases),
+  and `webhook` (`webhook.go`: fire-and-forget notifications with
+  retry/backoff honouring Retry-After, dedupe + rate limiting, background
+  delivery recalling only on ultimate failure; webhook_test.go 23/23 +
+  expander_test.go 2/2 → 27 Rust tests — the nil-expander Go test splits
+  into 3 because Rust asserts one panic per test; main_test.go is
+  TestMain-only). Webhook deviations (module docs in
+  `builtin/webhook/mod.rs`): the expander is injected by the caller (JS
+  engine unported — `webhook_creator` adapts `EnvExpander` behind a
+  `TemplateExpander` wrapper; `expand_map` loops `expand` per value since
+  `Expander` has no map form); background recall goes through the
+  owner-injected `set_runtime` handle (handlers only receive
+  `&dyn ToolRuntime`, a borrow that cannot outlive the call); an
+  `HttpRequest` stand-in replaces `*http.Request` (reqwest `Body` opaque,
+  extensions private); Go's nil-vs-empty-map expander distinction
+  collapses (an empty header map counts as nil); `wg.Go`/`WaitGroup` →
+  `tokio::spawn` + stored `JoinHandle`s + per-delivery
+  `CancellationToken` (`Stop` cancels then awaits, Go `wg.Wait`); the
+  response snippet snaps to a char boundary at 200 (Go slices raw bytes);
+  invalid header names/values are dropped (Go lets the transport reject).
+  No new dependencies (chrono/sha2/hex/url/reqwest/tokio-util/wiremock
+  already in `crates/tools/Cargo.toml`; Cargo.lock untouched). tools 637
+  tests (+59 across the two slices), teamloader 295 (+1 webhook creator
+  test), clippy clean `--all-targets -- -D warnings`.
 
