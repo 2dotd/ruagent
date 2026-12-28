@@ -8,6 +8,7 @@ pub mod markdown;
 pub mod mermaid;
 pub mod notification;
 pub mod scrollbar;
+pub mod scrollview;
 pub mod spinner;
 pub mod statusbar;
 pub mod tab;

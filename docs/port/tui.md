@@ -73,6 +73,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/service/tabstate` | `tui::service::tabstate` (`tabstate.rs` = `state.go` + `state_test.go`) |
 | `pkg/tui/service/supervisor` | `tui::service::supervisor` (`supervisor.rs` = `supervisor.go` + `supervisor_test.go`) |
 | `pkg/tui/components/scrollbar` | `tui::components::scrollbar` (`mod.rs` = `scrollbar.go`, `tests.rs` = `scrollbar_test.go`) |
+| `pkg/tui/components/scrollview` | `tui::components::scrollview` (`mod.rs` = `scrollview.go`, `fade.rs` = `fade.go`, `visibility.rs` = `visibility.go`, `tests.rs` = `*_test.go`) |
 
 ## Patterns and mapping
 
