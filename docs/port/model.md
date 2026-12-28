@@ -886,3 +886,21 @@ Reusable pieces for the next providers:
 - Tests: `anthropic::adapter::tests::{sse_event, adapter, drain}` (SSE text ? aggregated message), `anthropic::client::tests` (wiremock harness with header/body/query assertions), `anthropic::thinking::tests::opts(json!)` (provider_opts from JSON).
 
 Proposals sent to the coordinator (core/support changes): move the provider-state helpers to `ruagent_core::chat`; add `MessageStreamResponse.start_usage`/`usage_attempts`, `MessageDelta.server_fallback`, `Message.turn_scoped`; add `ErrSchemaEnforcementFailed` to `ruagent_support::modelerrors`.
+## Evaluator provider (`pkg/evaluator/provider` → `crates/model/src/evaluator/provider/`)
+
+Test ledger (all mocked: wiremock or a raw loopback listener, no real API calls):
+
+| Go file | Go tests | Rust | Status |
+|---|---|---|---|
+| `provider_test.go` | 9 | `tests/provider.rs` | ported |
+| `typesafe_test.go` | 11 | `tests/typesafe.rs` | ported |
+| `usage_test.go` | 8 | `tests/usage.rs` | ported |
+| `openai_test.go` | 3 | `tests/openai.rs` | ported |
+| `google_test.go` | 8 | `tests/google.rs` | ported |
+| `gateway_test.go` | 8 | `tests/gateway.rs` | ported |
+| `endpoint_test.go` | 4 | `tests/endpoint.rs` | ported |
+| `main_test.go` | TestMain | — | n/a (harness only) |
+
+Fixes the ported tests surfaced: usage parsing rejects non-object `usage` values (Go `json.Unmarshal` into a struct errors on an array); the gateway URL keeps its query string, as Go's `gatewayURL.String()` does (`TestEvaluateGateway`, `tier=paid`).
+
+Deviations: `TestEvaluateTruncatedResponse` and the cancellation "body" phase use a raw `TcpListener`, because hyper cannot send a short body under a larger `Content-Length`. Go's invalid-value cases (channels, NaN, marshal errors) cannot be built as `serde_json::Value`, so they are not ported.

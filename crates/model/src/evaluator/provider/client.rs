@@ -457,6 +457,13 @@ fn trim_gateway_path(gateway: &str) -> Option<String> {
     if !trimmed.is_empty() {
         out.push_str(trimmed);
     }
+    // Go's `gatewayURL.String()` keeps the gateway's query (and only the
+    // path loses its trailing "/"); the gateway layer merges it into the
+    // request (gateway_test.go TestEvaluateGateway asserts `tier=paid`).
+    if let Some(query) = u.query() {
+        out.push('?');
+        out.push_str(query);
+    }
     Some(out)
 }
 

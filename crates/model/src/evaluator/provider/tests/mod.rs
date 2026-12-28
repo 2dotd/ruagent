@@ -1,13 +1,21 @@
 //! Shared helpers for the evaluator provider tests, ported from the
 //! package-level helpers of Go `provider_test.go` / `typesafe_test.go`.
 
+mod endpoint;
+mod gateway;
+mod google;
+mod openai;
 mod provider;
 mod typesafe;
 mod usage;
 
 // `pub(super)`: visible here and to the sibling test modules via `super::`.
+use super::usage::reported_google_usage;
 use super::usage::reported_openai_usage;
-pub(crate) use super::{new_backend, Backend, DEFAULT_TIMEOUT, MAX_RESPONSE_BYTES};
+pub(crate) use super::{
+    new_backend, Backend, DEFAULT_BASE_URL, DEFAULT_TIMEOUT, GOOGLE_BASE_URL, GOOGLE_SUM_TOLERANCE,
+    MAX_RESPONSE_BYTES, OPENAI_BASE_URL,
+};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
