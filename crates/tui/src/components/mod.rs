@@ -6,6 +6,7 @@ pub mod editor;
 pub mod latex;
 pub mod markdown;
 pub mod mermaid;
+pub mod message;
 pub mod notification;
 pub mod scrollbar;
 pub mod scrollview;

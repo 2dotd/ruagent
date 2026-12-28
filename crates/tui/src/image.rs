@@ -237,3 +237,216 @@ mod tests {
         assert!(render_markers(&img, 0).is_empty());
     }
 }
+
+/// `image.MarkdownReference`: one image reference `![alt](source)` in markdown.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MarkdownReference {
+    pub alt: String,
+    pub source: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+const MAX_MARKDOWN_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// `MarkdownReferences`: extracts `![alt](source)` references outside fenced
+/// and inline code spans.
+pub fn markdown_references(markdown: &str) -> Vec<MarkdownReference> {
+    if !markdown.contains("![") {
+        return Vec::new();
+    }
+    let bytes = markdown.as_bytes();
+    let mut refs = Vec::new();
+    let mut i = 0;
+    let mut fence_char: u8 = 0;
+    let mut fence_len: usize = 0;
+    let mut at_line_start = true;
+
+    while i < bytes.len() {
+        if at_line_start {
+            let mut j = i;
+            let mut spaces = 0;
+            while j < bytes.len() && bytes[j] == b' ' && spaces < 3 {
+                j += 1;
+                spaces += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'`' || bytes[j] == b'~') {
+                let ch = bytes[j];
+                let mut k = j;
+                while k < bytes.len() && bytes[k] == ch {
+                    k += 1;
+                }
+                let count = k - j;
+                if count >= 3 {
+                    if fence_len == 0 {
+                        fence_char = ch;
+                        fence_len = count;
+                    } else if ch == fence_char && count >= fence_len {
+                        let rest_end = markdown[k..].find('\n').map(|p| k + p).unwrap_or(bytes.len());
+                        if markdown[k..rest_end].trim().is_empty() {
+                            fence_len = 0;
+                            fence_char = 0;
+                        }
+                    }
+                    i = markdown[k..].find('\n').map(|p| k + p + 1).unwrap_or(bytes.len());
+                    at_line_start = true;
+                    continue;
+                }
+            }
+            at_line_start = false;
+        }
+
+        if fence_len > 0 {
+            i = markdown[i..].find('\n').map(|p| i + p + 1).unwrap_or(bytes.len());
+            at_line_start = true;
+            continue;
+        }
+
+        if bytes[i] == b'\n' {
+            i += 1;
+            at_line_start = true;
+            continue;
+        }
+
+        if bytes[i] == b'`' {
+            let mut ticks = 0;
+            let mut k = i;
+            while k < bytes.len() && bytes[k] == b'`' {
+                ticks += 1;
+                k += 1;
+            }
+            if let Some(close) = find_closing_backticks(markdown, k, ticks) {
+                i = close;
+                continue;
+            }
+            i = k;
+            continue;
+        }
+
+        if bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            if let Some((alt, source, end)) = parse_image_ref(markdown, i) {
+                refs.push(MarkdownReference {
+                    alt,
+                    source,
+                    start: i,
+                    end,
+                });
+                i = end;
+                continue;
+            }
+        }
+
+        i += markdown[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+
+    refs
+}
+
+fn find_closing_backticks(s: &str, mut i: usize, count: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut k = i;
+            while k < bytes.len() && bytes[k] == b'`' {
+                k += 1;
+            }
+            if k - i == count {
+                return Some(k);
+            }
+            i = k;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn parse_image_ref(s: &str, start: usize) -> Option<(String, String, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = start + 2;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'\n' {
+            return None;
+        }
+        if bytes[i] == b']' {
+            break;
+        }
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b']' {
+        return None;
+    }
+    let alt = s[start + 2..i].to_string();
+    let open_paren = i + 1;
+    if open_paren >= bytes.len() || bytes[open_paren] != b'(' {
+        return None;
+    }
+    let mut j = open_paren + 1;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'\n' || bytes[j] == b'\r' {
+            return None;
+        }
+        if bytes[j] == b')' {
+            let raw_src = s[open_paren + 1..j].trim();
+            if raw_src.is_empty() {
+                return None;
+            }
+            let source = raw_src.split_whitespace().next().unwrap_or("").to_string();
+            return Some((alt, source, j + 1));
+        }
+        j += 1;
+    }
+    None
+}
+
+/// `FromBytes`: decodes an image header (PNG) into [`Inline`].
+pub fn from_bytes(name: &str, mime: &str, data: &[u8]) -> Option<Inline> {
+    let (width, height) = png_dimensions(data)?;
+    Some(Inline {
+        name: name.to_string(),
+        mime: mime.to_string(),
+        png_data: data.to_vec(),
+        width,
+        height,
+    })
+}
+
+fn png_dimensions(data: &[u8]) -> Option<(usize, usize)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if data.len() < 24 || &data[..8] != PNG_SIG || &data[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]) as usize;
+    let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]) as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+/// `LoadMarkdownReference`: loads a `data:` URI markdown image reference.
+pub fn load_markdown_reference(reference: &MarkdownReference) -> Option<Inline> {
+    let mut name = reference.alt.clone();
+    if name.is_empty() {
+        name = std::path::Path::new(&reference.source)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+    }
+    let rest = reference.source.strip_prefix("data:")?;
+    let comma = rest.find(',')?;
+    let header = &rest[..comma];
+    let mime = header.strip_suffix(";base64")?;
+    let payload = &rest[comma + 1..];
+    let decoded = ruagent_core::chat::decode_base64_bounded(payload, MAX_MARKDOWN_IMAGE_BYTES).ok()?;
+    from_bytes(&name, mime, &decoded)
+}

@@ -75,6 +75,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/components/scrollbar` | `tui::components::scrollbar` (`mod.rs` = `scrollbar.go`, `tests.rs` = `scrollbar_test.go`) |
 | `pkg/tui/components/scrollview` | `tui::components::scrollview` (`mod.rs` = `scrollview.go`, `fade.rs` = `fade.go`, `visibility.rs` = `visibility.go`, `tests.rs` = `*_test.go`) |
 | `pkg/tui/components/sidebar` | `tui::components::sidebar` (`mod.rs` = `sidebar.go`, `layout.rs` = `layout.go`, `collapsed_view.rs` = `collapsed_view.go`, `plans.rs` = `plans.go`, `tests/*` = `*_test.go`; also `tui::core::input`, `todotool::SidebarComponent`, `AgentDetails.thinking`) |
+| `pkg/tui/components/message` | `tui::components::message` (`mod.rs` = `message.go`, `styled_lines.rs` = `styled_lines.go`, `tests.rs` = `*_test.go`; also `tui::markdowntransform`, `tui::image` markdown helpers) |
 
 ## Patterns and mapping
 
