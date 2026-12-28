@@ -10,6 +10,7 @@ pub mod banner;
 pub mod bubbles;
 pub mod chroma;
 pub mod clipboard;
+pub mod commands;
 pub mod components;
 pub mod core;
 pub mod elicitform;

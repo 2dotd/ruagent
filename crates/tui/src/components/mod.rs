@@ -2,6 +2,7 @@
 
 pub mod completion;
 pub mod contextbar;
+pub mod editor;
 pub mod latex;
 pub mod markdown;
 pub mod mermaid;
