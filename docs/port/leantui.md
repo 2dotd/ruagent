@@ -39,6 +39,7 @@ will replace them; no real network or real TTY in tests.
 | `ui/transcript.go` | `ui/transcript.rs` | ported (2/2 `transcript_test.go` + 6/6 `transform_test.go` + 1/1 `TestWriteFilePreviewModes`) |
 | `ui/screen.go` | `ui/screen.rs` | ported (no Go test file) |
 | `commands.go` (root) | `src/commands.rs` | ported (micro-batch 6; no Go test file, 1 sanity test) |
+| `elicitation.go` (root) | `src/elicitation.rs` | ported (7/7 tests from `elicitation_test.go`) |
 | `banner.go` (root) | `src/banner.rs` | ported (1/4 tests; `commit_welcome` + 3 tests wait on `ui::Screen`/`ui::Transcript`) |
 | `program_status.go` (root) | `src/program_status.rs` | ported (1 sanity test; controller loop tests wait on `Model`) |
 | `settings.go` (root) | `src/settings.rs` | ported (8/15 Go tests; remaining 7 wait on `Model`/`ui::Screen`) |
