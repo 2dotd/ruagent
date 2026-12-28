@@ -3741,6 +3741,7 @@ dependencies = [
  "ruagent-config",
  "ruagent-core",
  "ruagent-hooks",
+ "ruagent-model",
  "ruagent-platform",
  "ruagent-support",
  "ruagent-tools",
@@ -3753,6 +3754,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]

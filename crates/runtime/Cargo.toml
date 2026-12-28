@@ -30,3 +30,9 @@ rusqlite = { version = "0.32.1", features = ["bundled"] }
 pretty_assertions.workspace = true
 tempfile.workspace = true
 tokio = { version = "1", features = ["full", "test-util"] }
+# Test-only: the evaluator hook integration tests build real typesafe
+# evaluator clients and talk to local wiremock servers exactly like Go's
+# httptest servers; both already resolve for other crates, so this adds
+# dep edges, not new packages.
+ruagent-model.workspace = true
+wiremock = "0.6"

@@ -891,8 +891,9 @@ impl LocalRuntime {
         })
     }
 
-    /// Go `processToolCalls` + `toolDispatcher`.
-    async fn process_tool_calls(
+    /// Go `processToolCalls` + `toolDispatcher`. `pub(crate)` so the
+    /// evaluator-hook integration tests can drive the full pipeline.
+    pub(crate) async fn process_tool_calls(
         &self,
         ctx: &Context,
         sess: &SharedSession,

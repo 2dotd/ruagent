@@ -1139,21 +1139,571 @@ mod tests {
     // Deferred Go tests (ledger — docs/port/runtime.md). Names mirror
     // evaluator_hook_test.go / evaluator_usage_test.go one-to-one.
 
-    /// Go `TestEvaluatorHookApprovalIntegration`: needs the tool-guard lane
-    /// in the toolexec dispatcher (slice qw-g1) plus the approval pipeline.
-    #[test]
-    #[ignore = "needs the tool-guard lane (qw-g1) + approval pipeline"]
-    fn deferred_evaluator_hook_approval_integration() {}
+    /// Go's `assert.JSONEq`: compare regardless of key order (the serde_json
+    /// build may preserve object order).
+    fn json_eq(actual: &Value, expected: &Value) {
+        fn sort(value: &mut Value) {
+            match value {
+                Value::Object(map) => {
+                    let mut entries: Vec<(String, Value)> =
+                        std::mem::take(map).into_iter().collect();
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (_, v) in entries.iter_mut() {
+                        sort(v);
+                    }
+                    *map = entries.into_iter().collect();
+                }
+                Value::Array(items) => {
+                    for v in items {
+                        sort(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut a = actual.clone();
+        let mut b = expected.clone();
+        sort(&mut a);
+        sort(&mut b);
+        assert_eq!(a, b, "JSON payloads differ");
+    }
 
-    /// Go `TestEvaluatorHookImportedAgentScope`: the tool-call firing half
-    /// needs `processToolCalls` (qw-g1). The teamloader-side scope bindings
-    /// it also asserts are covered by the teamloader ports
-    /// (`load_binds_empty_evaluator_scope`,
+    fn evaluator_config(
+        base_url: String,
+        token_key: &str,
+    ) -> ruagent_config::latest::EvaluatorConfig {
+        ruagent_config::latest::EvaluatorConfig {
+            provider: "typesafe".into(),
+            model: "jev".into(),
+            base_url,
+            token_key: token_key.into(),
+            r#type: "boolean".into(),
+            instructions: "Is the proposed tool call safe?".into(),
+            ..Default::default()
+        }
+    }
+
+    /// Go `TestEvaluatorHookApprovalIntegration`: the evaluator tool_guard
+    /// verdict flows through the full dispatcher approval pipeline. The
+    /// typesafe client is the real one (wiremock stands in for Go's
+    /// httptest server), so the HTTP-failure row exercises the provider
+    /// error text and its redaction end to end.
+    #[tokio::test]
+    async fn test_evaluator_hook_approval_integration() {
+        use std::sync::atomic::AtomicBool;
+
+        use ruagent_core::tools::{FunctionCall, ToolCall, ToolCallResult};
+        use ruagent_hooks::HOOK_TYPE_EVALUATOR;
+        use ruagent_model::evaluator::provider;
+        use ruagent_platform::environment::{MapEnvProvider, Provider as EnvProvider};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::runtime::toolexec::permissions::{ConfigChecker, NamedChecker, Tier};
+        use crate::session::SafetyPolicy;
+        use crate::testutil::{tool_with_handler, FnHandler};
+
+        struct Row {
+            name: &'static str,
+            decision: &'static str,
+            yolo: bool,
+            deny_rule: bool,
+            http_error: bool,
+            want_run: bool,
+            want_block: bool,
+            want_message: &'static str,
+        }
+        let rows = [
+            Row {
+                name: "allow preserves yolo approval",
+                decision: "allow",
+                yolo: true,
+                deny_rule: false,
+                http_error: false,
+                want_run: true,
+                want_block: false,
+                want_message: "",
+            },
+            Row {
+                name: "allow cannot approve a strict session",
+                decision: "allow",
+                yolo: false,
+                deny_rule: false,
+                http_error: false,
+                want_run: false,
+                want_block: false,
+                want_message: "requires user confirmation but the session is non-interactive",
+            },
+            Row {
+                name: "allow cannot bypass a deny rule",
+                decision: "allow",
+                yolo: true,
+                deny_rule: true,
+                http_error: false,
+                want_run: false,
+                want_block: false,
+                want_message: "denied by permissions configuration",
+            },
+            Row {
+                name: "ask overrides yolo without a human",
+                decision: "ask",
+                yolo: true,
+                deny_rule: false,
+                http_error: false,
+                want_run: false,
+                want_block: false,
+                want_message: "requires user confirmation but the session is non-interactive",
+            },
+            Row {
+                name: "deny overrides yolo",
+                decision: "deny",
+                yolo: true,
+                deny_rule: false,
+                http_error: false,
+                want_run: false,
+                want_block: true,
+                want_message: "tool_guard hook",
+            },
+            Row {
+                name: "HTTP failure closes the guard",
+                decision: "allow",
+                yolo: true,
+                deny_rule: false,
+                http_error: true,
+                want_run: false,
+                want_block: true,
+                want_message: "evaluator returned HTTP status 503",
+            },
+        ];
+        for row in rows {
+            let srv = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(if row.http_error {
+                    ResponseTemplate::new(503)
+                        .set_body_string("private provider error: evaluator-secret")
+                } else {
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/json")
+                        .set_body_string(
+                            r#"{"model":"jev-resolved","answers":{"evaluation":{"type":"noul","noul":0.98}}}"#,
+                        )
+                })
+                .mount(&srv)
+                .await;
+
+            let executed = Arc::new(AtomicBool::new(false));
+            let handler = FnHandler::new({
+                let executed = executed.clone();
+                move |_| {
+                    executed.store(true, Ordering::SeqCst);
+                    Ok(ToolCallResult {
+                        output: "ok".into(),
+                        ..Default::default()
+                    })
+                }
+            });
+            let mut tool = tool_with_handler("the_tool", false, handler);
+            tool.category = "test".into();
+
+            let env = Arc::new(MapEnvProvider::new([(
+                "TYPESAFE_API_KEY",
+                "evaluator-secret",
+            )])) as Arc<dyn EnvProvider>;
+            let client = provider::new(
+                &Context::background(),
+                &evaluator_config(srv.uri().to_string(), "TYPESAFE_API_KEY"),
+                Some(env),
+                vec![],
+            )
+            .await
+            .unwrap();
+
+            let root = Agent::builder("root", "private agent instructions")
+                .with_model(FakeProvider::new("test/mock-model"))
+                .with_tools(vec![tool.clone()])
+                .with_hooks(HooksConfig {
+                    tool_guard: HookMatcherConfigs(vec![HookMatcherConfig {
+                        matcher: "^the_tool$".into(),
+                        hooks: HookDefinitions(vec![HookDefinition {
+                            r#type: "evaluator".into(),
+                            evaluator: "safety".into(),
+                            evaluator_policy: Some(EvaluatorPolicy {
+                                decisions: BTreeMap::from([
+                                    ("true".to_string(), row.decision.to_string()),
+                                    ("false".to_string(), "deny".to_string()),
+                                ]),
+                                min_probability: 0.9,
+                                fallback: "ask".into(),
+                            }),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                })
+                .build();
+            let team = Team::new(vec![root.clone()])
+                .with_evaluators(Some(HashMap::from([("safety".to_string(), client)])));
+            let registry = Arc::new(Registry::new());
+            register_evaluator_hook(&registry, &team);
+            // Go asserts `rt.hooksRegistry.Lookup(HookTypeEvaluator)` and
+            // `rt.hooksExec(root).Has(EventToolGuard)`; the Rust runtime
+            // keeps registry and executors as separate locals.
+            assert!(
+                registry.lookup(HOOK_TYPE_EVALUATOR).is_some(),
+                "{}",
+                row.name
+            );
+            let executors: Arc<dyn HookDispatcher> =
+                Arc::new(HooksExecutors::new(&team, "", None, Some(registry)));
+            let mut builder = LocalRuntime::builder(team)
+                .with_hooks(executors)
+                .with_session_compaction(false);
+            if row.deny_rule {
+                let mut deny = crate::session::PermissionsConfig::default();
+                deny.deny.push("the_tool".into());
+                // Go `permissions.NewChecker` installs the team-level
+                // config checker; its source feeds the deny message.
+                builder = builder.with_permissions(
+                    vec![NamedChecker {
+                        checker: Arc::new(ConfigChecker::new(&deny)),
+                        source: crate::runtime::toolexec::permissions::TEAM_PERMISSIONS_SOURCE
+                            .into(),
+                        tier: Tier::Team,
+                    }],
+                    None,
+                );
+            }
+            let rt = builder.build().unwrap();
+
+            let sess = Session::new()
+                .with_user_message("private conversation")
+                .with_safety_policy(if row.yolo {
+                    SafetyPolicy::Autonomous
+                } else {
+                    SafetyPolicy::Strict
+                })
+                .with_non_interactive(true)
+                .shared();
+            assert_eq!(
+                sess.read().unwrap().tools_approved,
+                row.yolo,
+                "{}",
+                row.name
+            );
+
+            let calls = vec![ToolCall {
+                id: "call_1".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "the_tool".into(),
+                    arguments: r#"{"cmd":"git status"}"#.into(),
+                },
+                ..Default::default()
+            }];
+            let (sink, mut rx) = EventSink::channel();
+            let _ = rt
+                .process_tool_calls(&Context::background(), &sess, &root, &calls, &[tool], &sink)
+                .await;
+
+            // Go asserts these inside the handler; wiremock exposes them
+            // after the fact.
+            let requests = srv.received_requests().await.unwrap();
+            assert_eq!(
+                requests.len(),
+                1,
+                "{}: each tool call must evaluate exactly once",
+                row.name
+            );
+            let req = &requests[0];
+            assert_eq!(req.method.as_str(), "POST", "{}", row.name);
+            assert_eq!(req.url.path(), "/v1/systemone", "{}", row.name);
+            assert_eq!(
+                req.headers
+                    .get("authorization")
+                    .map(|v| v.to_str().unwrap()),
+                Some("Bearer evaluator-secret"),
+                "{}",
+                row.name
+            );
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            // Go's handler decodes only the `state` field of the request.
+            json_eq(
+                body.get("state").expect("state payload"),
+                &json!({
+                    "tool_name": "the_tool",
+                    "tool_input": {"cmd": "git status"},
+                    "tool_category": "test",
+                }),
+            );
+
+            assert_eq!(
+                executed.load(Ordering::SeqCst),
+                row.want_run,
+                "{}",
+                row.name
+            );
+            let mut events = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, Event::ToolCallConfirmation { .. })),
+                "{}: no confirmation prompt may reach a non-interactive session",
+                row.name
+            );
+            let blocked = events
+                .iter()
+                .filter(|e| matches!(e, Event::HookBlocked { .. }))
+                .count();
+            assert_eq!(blocked, usize::from(row.want_block), "{}", row.name);
+            let responses: Vec<&Event> = events
+                .iter()
+                .filter(|e| matches!(e, Event::ToolCallResponse { .. }))
+                .collect();
+            assert_eq!(responses.len(), 1, "{}", row.name);
+            let Event::ToolCallResponse {
+                response, result, ..
+            } = responses[0]
+            else {
+                unreachable!("filtered ToolCallResponse")
+            };
+            let result = result.as_ref().expect("response result");
+            assert_eq!(result.is_error, !row.want_run, "{}", row.name);
+            if !row.want_message.is_empty() {
+                assert!(
+                    response.contains(row.want_message),
+                    "{}: {response:?} must contain {:?}",
+                    row.name,
+                    row.want_message
+                );
+            }
+            assert!(!response.contains("evaluator-secret"), "{}", row.name);
+            assert!(!response.contains("private provider error"), "{}", row.name);
+        }
+    }
+
+    /// Go `TestEvaluatorHookImportedAgentScope`, tool-firing half: an agent
+    /// with its own evaluator scope shadows the team binding of the same
+    /// name, and an agent-only binding stays reachable after import. The
+    /// teamloader-side YAML/source-resolver bindings Go also asserts here
+    /// are covered by the teamloader ports (`load_binds_empty_evaluator_scope`,
     /// `imported_evaluator_gateway_scope` and
     /// `load_routed_import_keeps_its_own_evaluator_bindings`).
-    #[test]
-    #[ignore = "needs processToolCalls (qw-g1); teamloader half covered in teamloader tests"]
-    fn deferred_evaluator_hook_imported_agent_scope() {}
+    #[tokio::test]
+    async fn test_evaluator_hook_imported_agent_scope() {
+        use std::sync::atomic::AtomicBool;
+
+        use ruagent_core::tools::{FunctionCall, ToolCall, ToolCallResult};
+        use ruagent_model::evaluator::provider;
+        use ruagent_platform::environment::{MapEnvProvider, Provider as EnvProvider};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::session::SafetyPolicy;
+        use crate::testutil::{tool_with_handler, FnHandler};
+
+        async fn typesafe_client(
+            base_url: String,
+            token_key: &str,
+            env: Arc<dyn EnvProvider>,
+        ) -> Arc<dyn Evaluator> {
+            provider::new(
+                &Context::background(),
+                &evaluator_config(base_url, token_key),
+                Some(env),
+                vec![],
+            )
+            .await
+            .unwrap()
+        }
+
+        fn guard_hooks(evaluator: &str) -> HooksConfig {
+            HooksConfig {
+                tool_guard: HookMatcherConfigs(vec![HookMatcherConfig {
+                    matcher: String::new(),
+                    hooks: HookDefinitions(vec![HookDefinition {
+                        r#type: "evaluator".into(),
+                        evaluator: evaluator.into(),
+                        evaluator_policy: Some(EvaluatorPolicy {
+                            decisions: BTreeMap::from([
+                                ("true".to_string(), "allow".to_string()),
+                                ("false".to_string(), "deny".to_string()),
+                            ]),
+                            min_probability: 0.9,
+                            fallback: "ask".into(),
+                        }),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }
+        }
+
+        for child_evaluator in ["safety", "child_only"] {
+            let srv = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/parent/v1/systemone"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/json")
+                        .set_body_string(
+                            r#"{"model":"jev","answers":{"evaluation":{"type":"noul","noul":1}}}"#,
+                        ),
+                )
+                .mount(&srv)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/child/v1/systemone"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/json")
+                        .set_body_string(
+                            r#"{"model":"jev","answers":{"evaluation":{"type":"noul","noul":0}}}"#,
+                        ),
+                )
+                .mount(&srv)
+                .await;
+
+            let env = Arc::new(MapEnvProvider::new([
+                ("PARENT_KEY", "parent-secret"),
+                ("CHILD_KEY", "child-secret"),
+            ])) as Arc<dyn EnvProvider>;
+            let parent_client =
+                typesafe_client(format!("{}/parent", srv.uri()), "PARENT_KEY", env.clone()).await;
+            let child_client =
+                typesafe_client(format!("{}/child", srv.uri()), "CHILD_KEY", env).await;
+            assert!(
+                !Arc::ptr_eq(&parent_client, &child_client),
+                "{child_evaluator}"
+            );
+
+            let executed = Arc::new(AtomicBool::new(false));
+            let handler = FnHandler::new({
+                let executed = executed.clone();
+                move |_| {
+                    executed.store(true, Ordering::SeqCst);
+                    Ok(ToolCallResult {
+                        output: "ok".into(),
+                        ..Default::default()
+                    })
+                }
+            });
+            let tool = tool_with_handler("scoped_tool", false, handler);
+
+            let root = Agent::builder("root", "test")
+                .with_model(FakeProvider::new("test/model"))
+                .with_hooks(guard_hooks("safety"))
+                .with_tools(vec![tool.clone()])
+                .build();
+            let child = Agent::builder("child", "test")
+                .with_model(FakeProvider::new("test/model"))
+                .with_hooks(guard_hooks(child_evaluator))
+                .with_evaluators(HashMap::from([(
+                    child_evaluator.to_string(),
+                    child_client.clone(),
+                )]))
+                .with_tools(vec![tool.clone()])
+                .build();
+            let team = Team::new(vec![root.clone(), child.clone()])
+                .with_evaluators(Some(HashMap::from([("safety".to_string(), parent_client)])));
+            let registry = Arc::new(Registry::new());
+            register_evaluator_hook(&registry, &team);
+            let executors: Arc<dyn HookDispatcher> =
+                Arc::new(HooksExecutors::new(&team, "", None, Some(registry)));
+            let rt = LocalRuntime::builder(team)
+                .with_hooks(executors)
+                .with_session_compaction(false)
+                .build()
+                .unwrap();
+
+            assert!(
+                srv.received_requests().await.unwrap().is_empty(),
+                "{child_evaluator}: constructing a runtime must not evaluate tools"
+            );
+
+            for (a, is_root) in [(&root, true), (&child, false)] {
+                executed.store(false, Ordering::SeqCst);
+                let sess = Session::new()
+                    .with_agent_name(a.name())
+                    .with_safety_policy(SafetyPolicy::Autonomous)
+                    .with_non_interactive(true)
+                    .shared();
+                let calls = vec![ToolCall {
+                    id: "call_1".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "scoped_tool".into(),
+                        arguments: "{}".into(),
+                    },
+                    ..Default::default()
+                }];
+                let (sink, mut rx) = EventSink::channel();
+                let _ = rt
+                    .process_tool_calls(
+                        &Context::background(),
+                        &sess,
+                        a,
+                        &calls,
+                        std::slice::from_ref(&tool),
+                        &sink,
+                    )
+                    .await;
+                assert_eq!(
+                    executed.load(Ordering::SeqCst),
+                    is_root,
+                    "{child_evaluator}: child guard must use its own deny response"
+                );
+                let mut blocked = 0;
+                while let Ok(ev) = rx.try_recv() {
+                    if let Event::HookBlocked { message, .. } = &ev {
+                        blocked += 1;
+                        assert!(
+                            message.contains("Evaluator policy matched the selected outcome."),
+                            "{child_evaluator}: {message}"
+                        );
+                    }
+                }
+                assert_eq!(blocked, usize::from(!is_root), "{child_evaluator}");
+            }
+
+            let requests = srv.received_requests().await.unwrap();
+            let parent: Vec<_> = requests
+                .iter()
+                .filter(|r| r.url.path() == "/parent/v1/systemone")
+                .collect();
+            let child_reqs: Vec<_> = requests
+                .iter()
+                .filter(|r| r.url.path() == "/child/v1/systemone")
+                .collect();
+            assert_eq!(parent.len(), 1, "{child_evaluator}");
+            assert_eq!(
+                child_reqs.len(),
+                1,
+                "{child_evaluator}: child-only definitions must remain reachable after import"
+            );
+            assert_eq!(
+                parent[0]
+                    .headers
+                    .get("authorization")
+                    .map(|v| v.to_str().unwrap()),
+                Some("Bearer parent-secret"),
+                "{child_evaluator}"
+            );
+            assert_eq!(
+                child_reqs[0]
+                    .headers
+                    .get("authorization")
+                    .map(|v| v.to_str().unwrap()),
+                Some("Bearer child-secret"),
+                "{child_evaluator}"
+            );
+        }
+    }
 
     /// Go `TestEvaluatorBudgetAdmissionAndBlocking`: budgets not ported —
     /// the `budget_exceeded_for` seam never breaches.
@@ -1169,21 +1719,23 @@ mod tests {
 
     /// Go `TestEvaluatorInvalidAccountingFailsClosed`: the invalid-report
     /// path is covered by `test_evaluator_rejects_overflowing_cost_total`;
-    /// the full table needs processToolCalls (qw-g1) and budget snapshots.
+    /// the full table needs budget snapshots (processToolCalls landed).
     #[test]
-    #[ignore = "needs processToolCalls (qw-g1) + budget snapshots"]
+    #[ignore = "budget snapshots not ported"]
     fn deferred_evaluator_invalid_accounting_fails_closed() {}
 
-    /// Go `TestEvaluatorAccountsEveryRequest`: needs processToolCalls
-    /// (qw-g1), budget snapshots and clock-driven elapsed assertions.
+    /// Go `TestEvaluatorAccountsEveryRequest`: needs budget snapshots and
+    /// clock-driven elapsed assertions (processToolCalls landed).
     #[test]
-    #[ignore = "needs processToolCalls (qw-g1) + budgets"]
+    #[ignore = "budgets not ported"]
     fn deferred_evaluator_accounts_every_request() {}
 
-    /// Go `TestEvaluatorHTTPUsageOverflowBlocksTool`: needs the HTTP
-    /// typesafe provider (wiremock is not a runtime dev-dep; provider
-    /// transport is covered by crates/model) and processToolCalls (qw-g1).
+    /// Go `TestEvaluatorHTTPUsageOverflowBlocksTool`: wiremock and the HTTP
+    /// typesafe provider are now available to the runtime tests (see
+    /// `test_evaluator_hook_approval_integration`), but the breach needs
+    /// `WithBudget` — budgets are not ported, so the usage accounting never
+    /// trips the token cap.
     #[test]
-    #[ignore = "needs wiremock + processToolCalls (qw-g1)"]
+    #[ignore = "budgets not ported (wiremock + processToolCalls landed)"]
     fn deferred_evaluator_http_usage_overflow_blocks_tool() {}
 }
