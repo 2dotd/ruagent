@@ -43,9 +43,9 @@ use ruagent_model::provider::dmr::dmrmodels::{list_models, NOT_INSTALLED_MESSAGE
 use ruagent_model::provider::options::{self, Opt};
 use ruagent_platform::chatgpt;
 use ruagent_platform::environment::{
-    self, default_sources_with, source_providers, DynProvider, EnvFilesProvider, PrefixedProvider,
-    Source, lookup_names, without_chatgpt_login, is_docker_domain_url, DOCKER_DESKTOP_TOKEN_ENV,
-    SECRETS_DOCS_URL,
+    self, default_sources_with, is_docker_domain_url, lookup_names, source_providers,
+    without_chatgpt_login, DynProvider, EnvFilesProvider, PrefixedProvider, Source,
+    DOCKER_DESKTOP_TOKEN_ENV, SECRETS_DOCS_URL,
 };
 
 use super::flags::{gateway_pre_run, RuntimeConfig};
@@ -325,8 +325,7 @@ impl DoctorFlags {
         })?;
 
         if self.json_output {
-            let s =
-                serde_json::to_string_pretty(&report).map_err(|e| CliError::Other(e.into()))?;
+            let s = serde_json::to_string_pretty(&report).map_err(|e| CliError::Other(e.into()))?;
             let _ = writeln!(out, "{s}");
         } else {
             print_doctor_report(out, &report);
@@ -354,9 +353,7 @@ impl DoctorFlags {
         // the provider table, the auto-selection result, and the agent-file checks
         // can never disagree with each other. No 1Password wrapper: doctor reports
         // presence and must not trigger `op` prompts.
-        let env: DynProvider = Arc::new(PrefixedProvider::new(source_providers(
-            sources.clone(),
-        )));
+        let env: DynProvider = Arc::new(PrefixedProvider::new(source_providers(sources.clone())));
 
         let mut report = DoctorReport {
             models_gateway: self.run_config.models_gateway.clone(),
@@ -458,22 +455,22 @@ impl DoctorFlags {
                 }
             }
         }
-        let harness_only = agent_cfg
-            .as_ref()
-            .is_some_and(all_agents_harness_backed);
+        let harness_only = agent_cfg.as_ref().is_some_and(all_agents_harness_backed);
 
         // Reuse the discovery results above instead of querying DMR a second time.
         let lister = FixedDmrLister {
             models: dmr_models.clone(),
             err: dmr_err.clone(),
         };
-        let default_model = self.run_config.default_model.as_ref().map(|(provider, model)| {
-            ModelConfig {
+        let default_model = self
+            .run_config
+            .default_model
+            .as_ref()
+            .map(|(provider, model)| ModelConfig {
                 provider: provider.clone(),
                 model: model.clone(),
                 ..Default::default()
-            }
-        });
+            });
         let auto = auto_model_config(
             ctx,
             &self.run_config.models_gateway,
@@ -543,7 +540,10 @@ impl DoctorFlags {
                 auto_status.usable = false;
                 let hint = provider_credential_hint(
                     &auto.provider,
-                    primary_env_var.get(&auto.provider).map(String::as_str).unwrap_or(""),
+                    primary_env_var
+                        .get(&auto.provider)
+                        .map(String::as_str)
+                        .unwrap_or(""),
                 );
                 auto_issues.push(format!(
                     "the configured default model {provider}/{model} has no credential for provider {provider}; {hint} ({SECRETS_DOCS_URL})",
@@ -558,9 +558,8 @@ impl DoctorFlags {
         // Agent. A harness-only file never does, so demote them to a note while
         // keeping Usable truthful in the report.
         if harness_only && !auto_issues.is_empty() {
-            auto_status.note = format!(
-                "not required: every agent in {agent_ref} runs through a coding harness"
-            );
+            auto_status.note =
+                format!("not required: every agent in {agent_ref} runs through a coding harness");
         } else {
             report.issues.append(&mut auto_issues);
         }
@@ -596,14 +595,9 @@ impl DoctorFlags {
         // credentials; when none has any, surface it as an issue and keep
         // reporting the rest of the file's requirements. Only the error's first
         // line is kept: the full message repeats the secret-sources guidance.
-        if let Err(e) = resolve_first_available_models(
-            ctx,
-            cfg,
-            &self.run_config.models_gateway,
-            env,
-            &[],
-        )
-        .await
+        if let Err(e) =
+            resolve_first_available_models(ctx, cfg, &self.run_config.models_gateway, env, &[])
+                .await
         {
             let msg = e.to_string();
             let first = msg.split('\n').next().unwrap_or(msg.as_str());
@@ -804,9 +798,11 @@ pub(super) fn typed_providers(
 /// Go `agentsUseClaudeCodeHarness`: reports whether at least one agent in the
 /// configuration delegates its work to a claude-code harness.
 fn agents_use_claude_code_harness(cfg: &latest::Config) -> bool {
-    cfg.agents
-        .iter()
-        .any(|a| a.harness.as_ref().is_some_and(|h| h.r#type == CLAUDE_HARNESS_TYPE))
+    cfg.agents.iter().any(|a| {
+        a.harness
+            .as_ref()
+            .is_some_and(|h| h.r#type == CLAUDE_HARNESS_TYPE)
+    })
 }
 
 /// Go `allAgentsHarnessBacked`: reports whether every agent in the
@@ -854,11 +850,7 @@ fn provider_credential_hint(provider: &str, env_var: &str) -> String {
 /// run-time chain). Empty values are skipped so a source that merely defines
 /// the variable (e.g. an env file with `KEY=`) is not reported as supplying a
 /// credential.
-async fn find_source(
-    ctx: &Context,
-    sources: &[Source],
-    name: &str,
-) -> Option<(String, String)> {
+async fn find_source(ctx: &Context, sources: &[Source], name: &str) -> Option<(String, String)> {
     let (source, found_as, found) = find_source_value(ctx, sources, name, false).await?;
     found.then_some((source, found_as))
 }
@@ -945,7 +937,11 @@ fn render_doctor_report(s: &mut String, report: &DoctorReport) {
     if report.user_config.status == USER_CONFIG_STATUS_OK {
         let _ = writeln!(s, "  {}: ok", report.user_config.path);
     } else {
-        let _ = writeln!(s, "  {}: {}", report.user_config.path, report.user_config.error);
+        let _ = writeln!(
+            s,
+            "  {}: {}",
+            report.user_config.path, report.user_config.error
+        );
     }
 
     let _ = writeln!(s, "\nModel provider credentials");
@@ -1068,7 +1064,12 @@ fn render_doctor_report(s: &mut String, report: &DoctorReport) {
 /// Go `text/tabwriter.NewWriter(w, 0, 2, 3, ' ', 0)`: every column but the
 /// trailing one is padded to the widest cell plus 3 spaces.
 fn tab_write(s: &mut String, rows: &[Vec<String>]) {
-    let aligned = rows.iter().map(|r| r.len()).max().unwrap_or(0).saturating_sub(1);
+    let aligned = rows
+        .iter()
+        .map(|r| r.len())
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
     let mut widths = vec![0usize; aligned];
     for row in rows {
         for (i, cell) in row.iter().enumerate().take(aligned) {
@@ -1296,8 +1297,7 @@ mod tests {
     type DoctorFlagOption = Box<dyn FnOnce(&mut DoctorFlags)>;
 
     fn doctor(args: &[&str]) -> std::result::Result<DoctorCmd, clap::Error> {
-        let m = build_command()
-            .try_get_matches_from(["ruagent", "doctor"].iter().chain(args))?;
+        let m = build_command().try_get_matches_from(["ruagent", "doctor"].iter().chain(args))?;
         DoctorCmd::from_arg_matches(m.subcommand_matches("doctor").unwrap())
     }
 
@@ -1320,7 +1320,9 @@ mod tests {
         assert_eq!(rc.models_gateway, "http://gw");
     }
 
-    fn env_map(pairs: impl IntoIterator<Item = (&'static str, &'static str)>) -> BTreeMap<String, String> {
+    fn env_map(
+        pairs: impl IntoIterator<Item = (&'static str, &'static str)>,
+    ) -> BTreeMap<String, String> {
         pairs
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -1365,10 +1367,12 @@ mod tests {
     /// status.
     fn with_claude_probe(status: ClaudeCliStatus) -> DoctorFlagOption {
         Box::new(move |f: &mut DoctorFlags| {
-            f.claude_probe = Some(Arc::new(move |_ctx: &Context| -> BoxFuture<ClaudeCliStatus> {
-                let status = status.clone();
-                Box::pin(async move { status })
-            }));
+            f.claude_probe = Some(Arc::new(
+                move |_ctx: &Context| -> BoxFuture<ClaudeCliStatus> {
+                    let status = status.clone();
+                    Box::pin(async move { status })
+                },
+            ));
         })
     }
 
@@ -1452,10 +1456,7 @@ mod tests {
     }
 
     fn not_installed_dmr_err() -> Option<String> {
-        Some(
-            ruagent_model::provider::dmr::dmrmodels::err_not_installed()
-                .to_string(),
-        )
+        Some(ruagent_model::provider::dmr::dmrmodels::err_not_installed().to_string())
     }
 
     #[test]
@@ -1482,10 +1483,14 @@ mod tests {
 
     #[test]
     fn doctor_source_precedence_matches_provider_chain() {
-        let file_provider: DynProvider =
-            Arc::new(MapEnvProvider::new(env_map([("OPENAI_API_KEY", "from-file")])));
-        let os_provider: DynProvider =
-            Arc::new(MapEnvProvider::new(env_map([("OPENAI_API_KEY", "from-env")])));
+        let file_provider: DynProvider = Arc::new(MapEnvProvider::new(env_map([(
+            "OPENAI_API_KEY",
+            "from-file",
+        )])));
+        let os_provider: DynProvider = Arc::new(MapEnvProvider::new(env_map([(
+            "OPENAI_API_KEY",
+            "from-env",
+        )])));
 
         let (output, err) = execute_doctor(
             &[],
@@ -1500,8 +1505,10 @@ mod tests {
                         provider: os_provider,
                     },
                 ]);
-                let lister: Arc<dyn DmrModelLister> =
-                    Arc::new(FixedDmrLister { models: vec![], err: None });
+                let lister: Arc<dyn DmrModelLister> = Arc::new(FixedDmrLister {
+                    models: vec![],
+                    err: None,
+                });
                 f.dmr_lister = Some(lister);
                 f.load_user_config = Some(Arc::new(|| Ok(userconfig::Config::default())));
             })],
@@ -1515,11 +1522,10 @@ mod tests {
     fn doctor_chatgpt_login_source() {
         // The chatgpt-login source serves the virtual CHATGPT_OAUTH_TOKEN
         // variable from the stored browser sign-in.
-        let login: DynProvider =
-            Arc::new(MapEnvProvider::new(env_map([(
-                "CHATGPT_OAUTH_TOKEN",
-                "chatgpt-access-token",
-            )])));
+        let login: DynProvider = Arc::new(MapEnvProvider::new(env_map([(
+            "CHATGPT_OAUTH_TOKEN",
+            "chatgpt-access-token",
+        )])));
 
         let (output, err) = execute_doctor(
             &[],
@@ -1592,10 +1598,7 @@ mod tests {
             });
             let mut values = BTreeMap::new();
             if !token.is_empty() {
-                values.insert(
-                    chatgpt::TOKEN_ENV_VAR.to_string(),
-                    token.to_string(),
-                );
+                values.insert(chatgpt::TOKEN_ENV_VAR.to_string(), token.to_string());
             }
             let sources = vec![
                 Source {
@@ -1636,7 +1639,10 @@ mod tests {
             ],
         );
 
-        assert!(err.is_err(), "a default model without credentials is an issue");
+        assert!(
+            err.is_err(),
+            "a default model without credentials is an issue"
+        );
         assert_regex(&output, r"chatgpt\s+not set\s+CHATGPT_OAUTH_TOKEN");
         assert_contains(
             &output,
@@ -1664,7 +1670,11 @@ mod tests {
     fn doctor_no_usable_model() {
         let (output, err) = execute_doctor(
             &[],
-            vec![with_doctor_test_env(BTreeMap::new(), vec![], not_installed_dmr_err())],
+            vec![with_doctor_test_env(
+                BTreeMap::new(),
+                vec![],
+                not_installed_dmr_err(),
+            )],
         );
 
         assert!(err.is_err());
@@ -1697,8 +1707,10 @@ mod tests {
     fn doctor_dmr_model_not_pulled() {
         // DMR reachable with no models pulled: the run would offer a pull, so it
         // is a note on the selection, not an issue.
-        let (output, err) =
-            execute_doctor(&[], vec![with_doctor_test_env(BTreeMap::new(), vec![], None)]);
+        let (output, err) = execute_doctor(
+            &[],
+            vec![with_doctor_test_env(BTreeMap::new(), vec![], None)],
+        );
 
         assert!(err.is_ok(), "{err:?}");
         assert_contains(&output, "auto -> dmr/ai/qwen3:latest");
@@ -1734,9 +1746,8 @@ mod tests {
                     None,
                 ),
                 Box::new(|f: &mut DoctorFlags| {
-                    f.load_user_config = Some(Arc::new(|| {
-                        Err("failed to parse config file".to_string())
-                    }));
+                    f.load_user_config =
+                        Some(Arc::new(|| Err("failed to parse config file".to_string())));
                 }),
             ],
         );
@@ -1772,8 +1783,7 @@ mod tests {
                 }));
                 // Go's pre-run copies the userconfig default model into the
                 // runtime config; the test seam sets it directly.
-                f.run_config.default_model =
-                    Some(("openai".to_string(), "gpt-5".to_string()));
+                f.run_config.default_model = Some(("openai".to_string(), "gpt-5".to_string()));
             })],
         );
 
@@ -1787,7 +1797,11 @@ mod tests {
     fn doctor_models_gateway() {
         let (output, err) = execute_doctor(
             &["--models-gateway", "https://gateway.example.com"],
-            vec![with_doctor_test_env(BTreeMap::new(), vec![], not_installed_dmr_err())],
+            vec![with_doctor_test_env(
+                BTreeMap::new(),
+                vec![],
+                not_installed_dmr_err(),
+            )],
         );
 
         assert!(err.is_ok(), "{err:?}");
@@ -1800,7 +1814,11 @@ mod tests {
     fn doctor_docker_gateway_needs_sign_in() {
         let (output, err) = execute_doctor(
             &["--models-gateway", "https://api.docker.com/gateway"],
-            vec![with_doctor_test_env(BTreeMap::new(), vec![], not_installed_dmr_err())],
+            vec![with_doctor_test_env(
+                BTreeMap::new(),
+                vec![],
+                not_installed_dmr_err(),
+            )],
         );
 
         assert!(err.is_err());
@@ -2030,11 +2048,7 @@ agents:
         let (output, err) = execute_doctor(
             &[&path],
             vec![
-                with_doctor_test_env(
-                    BTreeMap::new(),
-                    vec!["ai/qwen3:latest".to_string()],
-                    None,
-                ),
+                with_doctor_test_env(BTreeMap::new(), vec!["ai/qwen3:latest".to_string()], None),
                 with_claude_probe(authenticated_probe()),
             ],
         );
@@ -2056,11 +2070,7 @@ agents:
         let (output, err) = execute_doctor(
             &[&path],
             vec![
-                with_doctor_test_env(
-                    BTreeMap::new(),
-                    vec!["ai/qwen3:latest".to_string()],
-                    None,
-                ),
+                with_doctor_test_env(BTreeMap::new(), vec!["ai/qwen3:latest".to_string()], None),
                 with_claude_probe(not_installed_probe()),
             ],
         );
@@ -2081,11 +2091,7 @@ agents:
         let (output, err) = execute_doctor(
             &[&path],
             vec![
-                with_doctor_test_env(
-                    BTreeMap::new(),
-                    vec!["ai/qwen3:latest".to_string()],
-                    None,
-                ),
+                with_doctor_test_env(BTreeMap::new(), vec!["ai/qwen3:latest".to_string()], None),
                 with_claude_probe(ClaudeCliStatus {
                     state: CLAUDE_STATE_UNAUTHENTICATED.to_string(),
                     version: "2.1.210 (Claude Code)".to_string(),
@@ -2110,11 +2116,7 @@ agents:
         let (output, err) = execute_doctor(
             &[&path],
             vec![
-                with_doctor_test_env(
-                    BTreeMap::new(),
-                    vec!["ai/qwen3:latest".to_string()],
-                    None,
-                ),
+                with_doctor_test_env(BTreeMap::new(), vec!["ai/qwen3:latest".to_string()], None),
                 with_claude_probe(ClaudeCliStatus {
                     state: CLAUDE_STATE_AUTH_CHECK_FAILED.to_string(),
                     version: "2.1.210 (Claude Code)".to_string(),
@@ -2137,11 +2139,7 @@ agents:
         let (output, err) = execute_doctor(
             &["--json", &path],
             vec![
-                with_doctor_test_env(
-                    BTreeMap::new(),
-                    vec!["ai/qwen3:latest".to_string()],
-                    None,
-                ),
+                with_doctor_test_env(BTreeMap::new(), vec!["ai/qwen3:latest".to_string()], None),
                 with_claude_probe(authenticated_probe()),
             ],
         );
@@ -2208,7 +2206,10 @@ agents:
 
         let (output, err) = execute_doctor(&[&path], opts());
 
-        assert!(err.is_ok(), "a harness-only file must not fail for the unused auto model: {err:?}");
+        assert!(
+            err.is_ok(),
+            "a harness-only file must not fail for the unused auto model: {err:?}"
+        );
         assert_contains(
             &output,
             "Status: logged in (auth: claude.ai, api: firstParty, subscription: pro)",
@@ -2354,15 +2355,13 @@ agents:
             },
             Source {
                 name: "config-env-file".to_string(),
-                provider: Arc::new(MapEnvProvider::new(env_map([(
-                    "DOCKER_AGENT_ENV_KEY",
-                    "",
-                )]))),
+                provider: Arc::new(MapEnvProvider::new(env_map([("DOCKER_AGENT_ENV_KEY", "")]))),
             },
         ];
 
-        let (source, found_as) =
-            find_source(&Context::background(), &sources, "KEY").await.unwrap();
+        let (source, found_as) = find_source(&Context::background(), &sources, "KEY")
+            .await
+            .unwrap();
         assert_eq!(source, "environment");
         assert_eq!(found_as, "KEY");
     }
@@ -2372,10 +2371,7 @@ agents:
         let sources = vec![
             Source {
                 name: "environment".to_string(),
-                provider: Arc::new(MapEnvProvider::new(env_map([(
-                    "DOCKER_AGENT_ENV_KEY",
-                    "",
-                )]))),
+                provider: Arc::new(MapEnvProvider::new(env_map([("DOCKER_AGENT_ENV_KEY", "")]))),
             },
             Source {
                 name: "config-env-file".to_string(),
@@ -2386,14 +2382,18 @@ agents:
             },
         ];
 
-        let (source, found_as) =
-            find_source(&Context::background(), &sources, "KEY").await.unwrap();
+        let (source, found_as) = find_source(&Context::background(), &sources, "KEY")
+            .await
+            .unwrap();
         assert_eq!(source, "config-env-file");
         assert_eq!(found_as, "DOCKER_AGENT_ENV_KEY");
 
         let env = PrefixedProvider::new(source_providers(sources));
         let value = env.get(&Context::background(), "KEY").await.unwrap();
-        assert_eq!(value, "override", "doctor and the run-time chain must agree");
+        assert_eq!(
+            value, "override",
+            "doctor and the run-time chain must agree"
+        );
     }
 
     #[tokio::test]
@@ -2413,8 +2413,9 @@ agents:
             },
         ];
 
-        let (source, found_as) =
-            find_source(&Context::background(), &sources, "KEY").await.unwrap();
+        let (source, found_as) = find_source(&Context::background(), &sources, "KEY")
+            .await
+            .unwrap();
         assert_eq!(source, "filled");
         assert_eq!(found_as, "KEY");
 
@@ -2439,8 +2440,9 @@ agents:
             },
         ];
 
-        let (source, found_as) =
-            find_source(&Context::background(), &sources, "KEY").await.unwrap();
+        let (source, found_as) = find_source(&Context::background(), &sources, "KEY")
+            .await
+            .unwrap();
         assert_eq!(source, "config-env-file");
         assert_eq!(found_as, "DOCKER_AGENT_ENV_KEY");
     }
@@ -2473,11 +2475,7 @@ agents:
         let (output, err) = execute_doctor(
             &[&path],
             vec![
-                with_doctor_test_env(
-                    env_map([("OPENAI_API_KEY", "test")]),
-                    vec![],
-                    None,
-                ),
+                with_doctor_test_env(env_map([("OPENAI_API_KEY", "test")]), vec![], None),
                 Box::new(|f: &mut DoctorFlags| {
                     f.load_user_config = Some(Arc::new(|| {
                         Ok(userconfig::Config {
@@ -2497,6 +2495,126 @@ agents:
         assert!(err.is_err());
         assert_contains(&output, "CORPORATE_KEY");
         assert_contains(&output, "evaluators");
+    }
+
+    /// Go `TestDoctorDiscoversDropInEvaluatorRequirements`
+    /// (cmd/root/evaluator_preflight_test.go:148): drop-in hooks merged
+    /// from hooks.d contribute their evaluator's credential requirement.
+    /// Deviation: Go writes a real drop-in file and uses the real
+    /// `config.LoadHookDropIns`; the port overrides `load_hook_drop_ins`
+    /// with the same parsed config so the test never reads the developer's
+    /// config dir (the drop-in *file* loading itself is covered by the
+    /// configload crate).
+    #[test]
+    fn doctor_discovers_drop_in_evaluator_requirements() {
+        const EVALUATOR_PREFLIGHT_AGENT: &str = r#"
+evaluators:
+  risk:
+    provider: typesafe
+    model: jev-latest
+    token_key: EVALUATOR_PREFLIGHT_KEY
+    type: boolean
+    instructions: Assess risk.
+agents:
+  root:
+    model: openai/gpt-5-mini
+"#;
+        const EVALUATOR_PREFLIGHT_HOOK: &str = r#"tool_guard:
+  - hooks:
+      - type: evaluator
+        evaluator: risk
+        evaluator_policy:
+          decisions: {"true": ask}
+          min_probability: 0.9
+          fallback: ask
+"#;
+        for (name, secret) in [
+            ("missing credential", ""),
+            ("credential found", "test-doctor-evaluator-secret"),
+        ] {
+            let found = !secret.is_empty();
+            let (_dir, path) = write_temp_file("agent with spaces.yaml", EVALUATOR_PREFLIGHT_AGENT);
+            let mut env = env_map([("OPENAI_API_KEY", "test-model-secret")]);
+            if found {
+                env.insert("EVALUATOR_PREFLIGHT_KEY".to_string(), secret.to_string());
+            }
+            let hook_yaml = EVALUATOR_PREFLIGHT_HOOK.to_string();
+            let (output, err) = execute_doctor(
+                &["--json", &path],
+                vec![
+                    with_doctor_test_env(env, vec![], None),
+                    Box::new(move |f: &mut DoctorFlags| {
+                        f.load_hook_drop_ins = Some(Arc::new(move || {
+                            serde_yaml::from_str::<latest::HooksConfig>(&hook_yaml).ok()
+                        }));
+                    }),
+                ],
+            );
+            if found {
+                assert!(err.is_ok(), "{name}: {err:?}");
+                assert!(
+                    !output.contains(secret),
+                    "{name}: secrets must not leak into the report"
+                );
+            } else {
+                assert!(err.is_err(), "{name}");
+                assert_status_code(&err, 1);
+            }
+
+            let report: DoctorReport =
+                serde_json::from_str(&output).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let agent_file = report.agent_file.as_ref().expect("agent file status");
+            // Go's ElementsMatch is order-insensitive.
+            let mut got: Vec<(String, String, bool, String)> = agent_file
+                .requirements
+                .iter()
+                .map(|r| {
+                    (
+                        r.env_var.clone(),
+                        r.required_by.clone(),
+                        r.found,
+                        r.source.clone(),
+                    )
+                })
+                .collect();
+            got.sort();
+            let mut want = vec![
+                (
+                    "EVALUATOR_PREFLIGHT_KEY".to_string(),
+                    "evaluators".to_string(),
+                    found,
+                    if found {
+                        "environment".to_string()
+                    } else {
+                        String::new()
+                    },
+                ),
+                (
+                    "OPENAI_API_KEY".to_string(),
+                    "models".to_string(),
+                    true,
+                    "environment".to_string(),
+                ),
+            ];
+            want.sort();
+            assert_eq!(got, want, "{name}");
+            if found {
+                assert!(report.issues.is_empty(), "{name}: {:?}", report.issues);
+            } else {
+                assert_eq!(report.issues.len(), 1, "{name}");
+                assert!(
+                    report.issues[0].contains(
+                        "requires environment variables that are not set: EVALUATOR_PREFLIGHT_KEY"
+                    ),
+                    "{name}: {}",
+                    report.issues[0]
+                );
+            }
+            assert!(
+                !output.contains("test-model-secret"),
+                "{name}: model secrets must not leak into the report"
+            );
+        }
     }
 
     #[test]
@@ -2666,7 +2784,9 @@ agents:
             ),
             (
                 "chat api type",
-                Some("provider: typesafe\nbase_url: https://example.com\napi_type: openai_responses"),
+                Some(
+                    "provider: typesafe\nbase_url: https://example.com\napi_type: openai_responses",
+                ),
                 "evaluator providers do not support auth or api_type".to_string(),
             ),
             (
@@ -2708,11 +2828,7 @@ agents:
             let (output, err) = execute_doctor(
                 &["--json", &path],
                 vec![
-                    with_doctor_test_env(
-                        env_map([("OPENAI_API_KEY", "test")]),
-                        vec![],
-                        None,
-                    ),
+                    with_doctor_test_env(env_map([("OPENAI_API_KEY", "test")]), vec![], None),
                     Box::new(move |f: &mut DoctorFlags| {
                         let providers = providers.clone();
                         f.load_user_config = Some(Arc::new(move || {
@@ -2764,10 +2880,7 @@ agents:
                         r#type: "evaluator".to_string(),
                         evaluator: "risk".to_string(),
                         evaluator_policy: Some(latest::EvaluatorPolicy {
-                            decisions: BTreeMap::from([(
-                                "true".to_string(),
-                                "ask".to_string(),
-                            )]),
+                            decisions: BTreeMap::from([("true".to_string(), "ask".to_string())]),
                             min_probability: 0.9,
                             fallback: "ask".to_string(),
                         }),
@@ -2781,8 +2894,7 @@ agents:
 
             let mut flags = DoctorFlags::default();
             flags.run_config.models_gateway = "http://localhost:7777".to_string();
-            let env: DynProvider =
-                Arc::new(ruagent_platform::environment::NoEnvProvider::new());
+            let env: DynProvider = Arc::new(ruagent_platform::environment::NoEnvProvider::new());
             let mut report = DoctorReport::default();
             flags
                 .check_agent_file(

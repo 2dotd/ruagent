@@ -4,15 +4,18 @@
 //! |---|---|
 //! | `TestLoadExternalAgent_InheritsLoaderOptions` (strict_test.go:139) | [`external_agent_without_toon_feature_is_rejected_like_the_parent`], [`external_agent_inherits_expander_and_toon_wrap`] |
 //! | `TestConfigVersionsAndExternalInheritance` (config_versions_test.go:16) | [`config_versions_and_external_inheritance`] |
+//! | `TestLoadRoutedImportKeepsItsOwnEvaluatorBindings` (routing_evaluators_test.go:74) | [`load_routed_import_keeps_its_own_evaluator_bindings`] |
 //! | `TestLoadRoutingRejectsExternalTargets` (routing_evaluators_test.go:138) | [`routing_rejects_external_target_before_resolution`] |
 //! | `TestLoadRejectsRoutedImport` (routing_evaluators_test.go:157) | [`routed_import_is_rejected`] |
 //! | `TestStreamIdleTimeoutImportedAgentAndWorkspace` (stream_idle_timeout_test.go:14) | [`imported_agent_keeps_its_own_stream_idle_timeout`] — full port incl. the `ForWorkingDir` halves |
 //!
 //! Deviations from the Go tests:
-//! - The routing tests' `routedConfig` binds a routing evaluator hook; the
-//!   ports use a `before_agent_run` command hook instead (evaluators are not
-//!   ported) to satisfy the same routing-hook requirement and drive the
-//!   identical rejection assertions.
+//! - The two routing *rejection* ports' `routedConfig` binds a routing
+//!   evaluator hook; the ports use a `before_agent_run` command hook
+//!   instead (written before evaluators were ported) to satisfy the same
+//!   routing-hook requirement and drive the identical rejection
+//!   assertions. The faithful evaluator-hook `routedConfig` is exercised
+//!   by [`load_routed_import_keeps_its_own_evaluator_bindings`].
 //! - The stream-idle test's `ForWorkingDir` assertions are runtime-workspace
 //!   territory (the imported agent gets a workspace like any local one), so
 //!   only the agent-level timeout assertions port here.
@@ -38,10 +41,13 @@ use std::sync::{Arc, Mutex};
 use ruagent_config::versions::VersionRegistrar;
 use ruagent_configload::config::new_bytes_source;
 use ruagent_configload::config::requirements::Feature;
-use ruagent_core::Context;
 use ruagent_core::tools::ToolSet;
+use ruagent_core::Context;
 use ruagent_model::provider::providers::new_default_registry;
 use ruagent_platform::environment::MapEnvProvider;
+use serde_json::json;
+use wiremock::matchers::any;
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::loader::{SourceResolver, ToonWrap};
 use crate::registry::{creator, new_toolset_registry};
@@ -373,6 +379,162 @@ async fn routed_import_is_rejected() {
     assert!(
         chain.contains("routed agents cannot be imported"),
         "{chain}"
+    );
+}
+
+// ---- Go TestLoadRoutedImportKeepsItsOwnEvaluatorBindings (routing_evaluators_test.go:74)
+
+/// Go `choiceServer` (routing_evaluators_test.go:19): answers every
+/// assessment with the given choice.
+async fn choice_server(choice: &str) -> MockServer {
+    let other = if choice == "yes" { "no" } else { "yes" };
+    let body = format!(
+        r#"{{"model":"jev","answers":{{"evaluation":{{"type":"choice","choice":"{choice}","probabilities":{{"{choice}":0.95,"{other}":0.05}}}}}},"usage":{{"input_tokens":1,"output_tokens":0}}}}"#
+    );
+    let srv = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&srv)
+        .await;
+    srv
+}
+
+/// Go `routedConfig` (routing_evaluators_test.go:37): a routing evaluator
+/// named `task_route` that talks to `url`.
+fn routed_config(url: &str) -> String {
+    format!(
+        r#"
+evaluators:
+  task_route:
+    provider: typesafe
+    base_url: {url}
+    token_key: ROUTE_KEY
+    model: jev
+    type: choice
+    instructions: Pick a route.
+    choices:
+      yes: Route onward
+      no: Stay
+agents:
+  root:
+    model: openai/gpt-4o
+    description: entry
+    instruction: test
+    routing:
+      allowed_agents: [helper]
+      default_agent: helper
+    hooks:
+      before_agent_run:
+        - type: evaluator
+          evaluator: task_route
+          routing_policy:
+            routes: {{yes: helper, no: helper}}
+            min_probability: 0.5
+  helper:
+    model: openai/gpt-4o
+    description: helper
+    instruction: test
+"#
+    )
+}
+
+/// An imported agent keeps the evaluator bindings of its own source
+/// configuration, even when the importing configuration defines the same
+/// name.
+#[tokio::test]
+async fn load_routed_import_keeps_its_own_evaluator_bindings() {
+    let parent_srv = choice_server("yes").await;
+    let child_srv = choice_server("no").await;
+
+    let parent_yaml = format!(
+        "{}    sub_agents: [child:example/imported]\n",
+        routed_config(&parent_srv.uri())
+    );
+    // Routed agents cannot be imported, so the child only declares the
+    // evaluator.
+    let child_yaml = format!(
+        r#"
+evaluators:
+  task_route:
+    provider: typesafe
+    base_url: {}
+    token_key: ROUTE_KEY
+    model: jev
+    type: choice
+    instructions: Pick a route.
+    choices:
+      yes: Route onward
+      no: Stay
+agents:
+  root:
+    model: openai/gpt-4o
+    description: imported
+    instruction: test
+"#,
+        child_srv.uri()
+    );
+
+    let resolver: SourceResolver = Arc::new(move |r: &str, _env| {
+        assert_eq!(r, "example/imported", "unexpected external reference");
+        Ok(new_bytes_source("child.yaml", child_yaml.clone()))
+    });
+    let loaded = load_root(
+        &parent_yaml,
+        [("OPENAI_API_KEY", "fake-chat-key"), ("ROUTE_KEY", "secret")],
+        LoadOptions::new()
+            .with_provider_registry(Some(new_default_registry()))
+            .with_source_resolver(resolver),
+    )
+    .await
+    .expect("load");
+    assert!(
+        parent_srv.received_requests().await.unwrap().is_empty()
+            && child_srv.received_requests().await.unwrap().is_empty(),
+        "loading must not call any evaluator"
+    );
+
+    let team = loaded.team.expect("team");
+    let root = team.agent("root").unwrap();
+    let child = team.agent("child").unwrap();
+    assert!(root.has_evaluator_scope());
+    assert!(
+        child.has_evaluator_scope(),
+        "an imported agent must keep a bound scope"
+    );
+
+    let root_eval = root.evaluator("task_route").expect("root task_route");
+    let child_eval = child.evaluator("task_route").expect("child task_route");
+    assert!(
+        !Arc::ptr_eq(&root_eval, &child_eval),
+        "each source configuration owns its own client"
+    );
+
+    let root_result = root_eval
+        .evaluate(&Context::background(), json!({"input": "q"}))
+        .await
+        .expect("root evaluate");
+    let child_result = child_eval
+        .evaluate(&Context::background(), json!({"input": "q"}))
+        .await
+        .expect("child evaluate");
+
+    assert_eq!(
+        root_result.choice, "yes",
+        "the parent's evaluator answers for the parent"
+    );
+    assert_eq!(
+        child_result.choice, "no",
+        "the imported agent's evaluator answers for the import"
+    );
+    assert_eq!(
+        parent_srv.received_requests().await.unwrap().len(),
+        1,
+        "the parent evaluator hit only the parent endpoint"
+    );
+    assert_eq!(
+        child_srv.received_requests().await.unwrap().len(),
+        1,
+        "the imported evaluator hit only its own endpoint"
     );
 }
 

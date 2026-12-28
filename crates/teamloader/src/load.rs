@@ -2,17 +2,15 @@
 //! that turns an agent YAML into a runnable [`Team`].
 //!
 //! Ported: config preparation (:271-379, `prepare_config`), model resolution
-//! (:381-421, `resolve_models`), per-agent options, agent cache
-//! (:495-501, `build_agent_cache`), harness agents (:503-508), models,
-//! fallback/title/compaction models, toolsets (`agentToolOptions` :886 →
-//! `get_tools_for_agent`), the skills half of `agentToolOptions`
-//! (:911-940), the working-dir factory install (:574-591), sub-agents,
-//! handoffs, force_handoff, routing, permissions and the `LoadResult`
-//! assembly.
+//! (:381-421, `resolve_models`), evaluator construction (:424-435), per-agent
+//! options, agent cache (:495-501, `build_agent_cache`), harness agents
+//! (:503-508), models, fallback/title/compaction models, toolsets
+//! (`agentToolOptions` :886 → `get_tools_for_agent`), the skills half of
+//! `agentToolOptions` (:911-940), the working-dir factory install
+//! (:574-591), sub-agents, handoffs, force_handoff, routing, permissions and
+//! the `LoadResult` assembly.
 //!
-//! Not ported yet: evaluators (:424-435) fail loudly with
-//! `… is not supported yet` instead of loading a team that silently
-//! behaves differently from Go. The MCP-skills half of `agentToolOptions`
+//! The MCP-skills half of `agentToolOptions`
 //! (:942-951 — Go `pkg/skills/mcp.go` `MCPSkillProvider` has no ruagent
 //! counterpart: `ruagent-mcp` implements no skill discovery, so there is
 //! no provider to attach and `mcp:` skills are silently absent) is
@@ -26,20 +24,22 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use anyhow::{Context as _, anyhow, bail};
+use anyhow::{anyhow, bail, Context as _};
 use ruagent_config::latest::{
     AgentConfig, Config, HarnessConfig, HooksConfig, SafetyMode, StreamIdleTimeout,
     StructuredOutput,
 };
 use ruagent_config::types::Commands;
 use ruagent_configload::config::{
-    DynSource, RuntimeConfig, auto_model_config, is_external_reference,
+    auto_model_config, is_external_reference, DynSource, RuntimeConfig,
 };
 use ruagent_core::provider::Provider;
 use ruagent_core::tools::ToolSet;
 use ruagent_core::{Context, Error};
+use ruagent_model::evaluator::provider as evaluator_provider;
 use ruagent_model::provider::factory::Registry;
 use ruagent_platform::cache::Cache;
+use ruagent_platform::evaluator::Evaluator;
 use ruagent_runtime::agent::{Agent, AgentBuilder, Routing, WorkingDirFactory};
 use ruagent_runtime::team::Team;
 use ruagent_tools::builtin::skills::SkillsToolSet;
@@ -51,11 +51,11 @@ use crate::cache::build_agent_cache;
 use crate::expander::Expander;
 use crate::external::ExternalResolver;
 use crate::loader::{
-    DisposalRegistry, LoadOptions, LoadResult, compaction_threshold_for_agent,
-    config_name_from_source, dispose_created_tools, filter_skills_by_name, fork_skill_tool_sets,
-    get_compaction_model_for_agent, get_fallback_models_for_agent, get_models_for_agent,
-    get_title_model_for_agent, get_tools_for_agent, inline_skills, override_with_inline_skills,
-    prepare_config, resolve_models,
+    compaction_threshold_for_agent, config_name_from_source, dispose_created_tools, evaluator_opts,
+    filter_skills_by_name, fork_skill_tool_sets, get_compaction_model_for_agent,
+    get_fallback_models_for_agent, get_models_for_agent, get_title_model_for_agent,
+    get_tools_for_agent, inline_skills, override_with_inline_skills, prepare_config,
+    resolve_models, DisposalRegistry, LoadOptions, LoadResult,
 };
 use crate::skill_loading::SKILL_LOADING_ENABLED;
 
@@ -89,6 +89,27 @@ pub async fn load_with_config(
     let mut cfg = prepared.cfg;
     let mut run_config = prepared.run_config;
     reject_unsupported(&cfg)?;
+
+    // Go :424-435: build every evaluator client once per load, each
+    // definition resolved against the merged providers. Go hands the same
+    // (possibly empty, always non-nil) map to every agent and to the team,
+    // so loaded agents always carry a bound evaluator scope and the runtime
+    // hook lookup never falls back to the team's map for them.
+    let mut evaluators: HashMap<String, Arc<dyn Evaluator>> = HashMap::new();
+    for (name, def) in cfg.evaluators.iter() {
+        let resolved = def
+            .resolve(&cfg.providers)
+            .map_err(|e| anyhow!("evaluator {name:?}: {e}"))?;
+        let client = evaluator_provider::new(
+            ctx,
+            &resolved,
+            Some(run_config.env_provider()),
+            evaluator_opts(&run_config, &load_opts),
+        )
+        .await
+        .map_err(|e| anyhow!("evaluator {name:?}: {e}"))?;
+        evaluators.insert(name.clone(), client);
+    }
 
     // Go renames the imported default agent after the load (`agent.WithName`
     // in resolveAgentRefs, teamloader.go:1300); Rust agents are immutable, so
@@ -185,6 +206,7 @@ pub async fn load_with_config(
                 .await,
             structured_output: agent_cfg.structured_output.clone(),
             hooks: agent_cfg.hooks.clone(),
+            evaluators: evaluators.clone(),
             stream_idle_timeout: cfg.runtime.as_ref().and_then(|rt| rt.stream_idle_timeout),
             cache: None,
             harness: None,
@@ -403,7 +425,8 @@ pub async fn load_with_config(
     let team = Team::new(agents)
         .with_permissions(Checker::new(cfg.permissions.as_ref()))
         .with_agent_configs(agent_configs)
-        .with_runtime_safety(runtime_safety);
+        .with_runtime_safety(runtime_safety)
+        .with_evaluators(Some(evaluators));
 
     Ok(LoadResult {
         team: Some(Arc::new(team)),
@@ -444,6 +467,10 @@ struct AgentBase {
     commands: Commands,
     structured_output: Option<StructuredOutput>,
     hooks: Option<HooksConfig>,
+    /// Go `agent.WithEvaluators(evaluators)` (:487): the load-wide map,
+    /// always bound (non-nil even when empty), so loaded agents never fall
+    /// back to the team's evaluator scope.
+    evaluators: HashMap<String, Arc<dyn Evaluator>>,
     stream_idle_timeout: Option<StreamIdleTimeout>,
     cache: Option<Arc<Cache>>,
     harness: Option<HarnessConfig>,
@@ -482,6 +509,7 @@ impl AgentBase {
         if let Some(hooks) = &self.hooks {
             b = b.with_hooks(hooks.clone());
         }
+        b = b.with_evaluators(self.evaluators.clone());
         b = b.with_stream_idle_timeout(self.stream_idle_timeout);
         if let Some(cache) = &self.cache {
             b = b.with_cache(Some(cache.clone()));
@@ -688,9 +716,6 @@ fn harness_config_for(agent_cfg: &AgentConfig) -> Option<HarnessConfig> {
 
 /// Features of the full Go `Load` that this staged port does not build yet.
 fn reject_unsupported(cfg: &Config) -> anyhow::Result<()> {
-    if !cfg.evaluators.is_empty() {
-        bail!("evaluators are not supported yet in ruagent");
-    }
     let local: HashSet<&str> = cfg.agents.names().collect();
     for a in cfg.agents.0.iter() {
         let refs = a.sub_agents.iter().chain(a.handoffs.iter());
@@ -849,6 +874,9 @@ mod tests;
 #[cfg(test)]
 #[path = "load_harness_tests.rs"]
 mod harness_tests;
+#[cfg(test)]
+#[path = "load_evaluators_tests.rs"]
+mod load_evaluators_tests;
 #[cfg(test)]
 #[path = "load_external_tests.rs"]
 mod load_external_tests;

@@ -1145,10 +1145,14 @@ mod tests {
     #[ignore = "needs the tool-guard lane (qw-g1) + approval pipeline"]
     fn deferred_evaluator_hook_approval_integration() {}
 
-    /// Go `TestEvaluatorHookImportedAgentScope`: needs teamloader
-    /// construction of scoped evaluators (slice B).
+    /// Go `TestEvaluatorHookImportedAgentScope`: the tool-call firing half
+    /// needs `processToolCalls` (qw-g1). The teamloader-side scope bindings
+    /// it also asserts are covered by the teamloader ports
+    /// (`load_binds_empty_evaluator_scope`,
+    /// `imported_evaluator_gateway_scope` and
+    /// `load_routed_import_keeps_its_own_evaluator_bindings`).
     #[test]
-    #[ignore = "needs teamloader construction (slice B)"]
+    #[ignore = "needs processToolCalls (qw-g1); teamloader half covered in teamloader tests"]
     fn deferred_evaluator_hook_imported_agent_scope() {}
 
     /// Go `TestEvaluatorBudgetAdmissionAndBlocking`: budgets not ported —

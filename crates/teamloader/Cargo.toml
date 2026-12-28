@@ -32,6 +32,10 @@ tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 pretty_assertions.workspace = true
+# Test-only: the evaluator tests talk to local wiremock servers exactly like
+# Go's httptest servers; the version already resolves for model/cli/mcp, so
+# this adds a dep edge, not a new package.
+wiremock = "0.6"
 # Test-only: the registry tests mirror Go's test-local `testToolsetRegistry`
 # (registry_test.go:31) with the real `ruagent-mcp` creator; the production
 # registry wiring lands with the app layer.

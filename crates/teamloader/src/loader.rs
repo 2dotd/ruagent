@@ -29,29 +29,29 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
 use ruagent_config::latest::{
-    AgentConfig, BudgetConfig, Config, InlineSkill, ModelConfig, ProviderConfig, Toolset,
-    parse_model_ref,
+    parse_model_ref, AgentConfig, BudgetConfig, Config, InlineSkill, ModelConfig, ProviderConfig,
+    Toolset,
 };
 use ruagent_config::versions::VersionRegistrar;
 use ruagent_configload::config::effective::{
     effective_compaction_model_ref, effective_title_model_ref,
 };
-use ruagent_configload::config::requirements::{Feature, Requirements, requires};
+use ruagent_configload::config::requirements::{requires, Feature, Requirements};
 use ruagent_configload::config::{
-    DmrModelLister, DynSource, LoadOptions as ConfigLoadOptions, RuntimeConfig,
     apply_model_override_policy, apply_model_overrides, check_required_env_vars,
     load as load_config, merge_agent_hooks, merge_global_providers, merge_hooks,
     prefer_local_dmr_models, resolve_first_available_models, resolve_model_aliases,
-    validate_context_window_caps, validate_context_windows,
+    validate_context_window_caps, validate_context_windows, DmrModelLister, DynSource,
+    LoadOptions as ConfigLoadOptions, RuntimeConfig,
 };
 use ruagent_core::tools::ToolSet;
 use ruagent_core::{Context, Result};
 use ruagent_model::provider::defaults::resolve_type;
 use ruagent_model::provider::factory::Registry;
 use ruagent_model::provider::options::Opt as ModelOpt;
-use ruagent_model::provider::{ModelProvider, options};
+use ruagent_model::provider::{options, ModelProvider};
 use ruagent_platform::environment::{DynProvider, Provider};
-use ruagent_platform::modelsdev::{Store, new_id};
+use ruagent_platform::modelsdev::{new_id, Store};
 use ruagent_runtime::team::Team;
 use ruagent_tools::capabilities::{MergeSibling, Mergeable};
 use ruagent_tools::disposal::dispose;
@@ -65,7 +65,7 @@ use crate::filter::{with_no_tools_filter, with_tools_exclude_filter, with_tools_
 use crate::instructions::with_instructions;
 use crate::model_override::with_model_override;
 use crate::readonly::with_read_only_filter;
-use crate::registry::{ToolsetRegistry, new_default_toolset_registry};
+use crate::registry::{new_default_toolset_registry, ToolsetRegistry};
 use crate::skill_loading::SKILL_LOADING_ENABLED;
 
 /// Port of `filepath.Base` (teamloader.go:1241): the last path element, with
@@ -621,6 +621,18 @@ pub(crate) async fn prepare_config(
     })
 }
 
+/// Go teamloader.go:405-409: the evaluator opts combine the runtime
+/// gateway/encrypted-config with the load and runtime evaluator options.
+pub(crate) fn evaluator_opts(run_config: &RuntimeConfig, load_opts: &LoadOptions) -> Vec<ModelOpt> {
+    let mut opts = vec![
+        options::with_gateway(run_config.config.models_gateway.clone()),
+        options::with_encrypted_config(run_config.config.encrypted_config.clone()),
+    ];
+    opts.extend_from_slice(&load_opts.model_opts);
+    opts.extend_from_slice(&run_config.config.evaluator_options);
+    opts
+}
+
 // ---- resolve_models (teamloader.go:381-421, the model-resolution stage) ----
 
 /// Port of Go `LoadWithConfig`'s model-resolution stage
@@ -693,14 +705,7 @@ pub(crate) async fn resolve_models(
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    // The evaluator opts combine the runtime gateway/encrypted-config with
-    // the load and runtime evaluator options (Go :405-409).
-    let mut evaluator_opts = vec![
-        options::with_gateway(prepared.run_config.config.models_gateway.clone()),
-        options::with_encrypted_config(prepared.run_config.config.encrypted_config.clone()),
-    ];
-    evaluator_opts.extend_from_slice(&load_opts.model_opts);
-    evaluator_opts.extend_from_slice(&prepared.run_config.config.evaluator_options);
+    let evaluator_opts = evaluator_opts(&prepared.run_config, load_opts);
     check_required_env_vars(
         ctx,
         &prepared.cfg,
@@ -1568,18 +1573,18 @@ pub(crate) fn context_with_external_depth(ctx: &Context, depth: usize) -> Contex
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::{ToolsetCreator, creator, new_toolset_registry};
+    use crate::registry::{creator, new_toolset_registry, ToolsetCreator};
     use crate::testutil::{
-        MockToolSet, all_tool_names, background_jobs_creator, read_only_tool, shell_creator, tool,
-        tool_names,
+        all_tool_names, background_jobs_creator, read_only_tool, shell_creator, tool, tool_names,
+        MockToolSet,
     };
     use async_trait::async_trait;
     use ruagent_config::latest::{Agents, DeferConfig, ModelConfig, Toolset};
     use ruagent_config::types::Commands;
     use ruagent_configload::config::requirements::UnsupportedError;
-    use ruagent_configload::config::{EncryptedConfigSource, Source, new_bytes_source};
-    use ruagent_core::Context;
+    use ruagent_configload::config::{new_bytes_source, EncryptedConfigSource, Source};
     use ruagent_core::tools::Tool;
+    use ruagent_core::Context;
     use ruagent_model::provider::anthropic;
     use ruagent_model::provider::factory::adapt;
     use ruagent_model::provider::providers::new_default_registry;
@@ -2173,12 +2178,10 @@ agents:
             "anthropic/claude-sonnet-4-5"
         );
         // `ensure_models_exist` registered the inline spec.
-        assert!(
-            prepared
-                .cfg
-                .models
-                .contains_key("anthropic/claude-sonnet-4-5")
-        );
+        assert!(prepared
+            .cfg
+            .models
+            .contains_key("anthropic/claude-sonnet-4-5"));
     }
 
     #[tokio::test]
