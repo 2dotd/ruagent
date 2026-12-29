@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use crate::tea::Cmd;
 
+pub mod defaults;
+
 /// Function that executes a command with an optional argument (`ExecuteFunc`).
 pub type ExecuteFunc = Arc<dyn Fn(&str) -> Cmd + Send + Sync>;
 
@@ -60,10 +62,7 @@ impl Parser {
         let Some((item, arg)) = self.lookup(input) else {
             return (Cmd::none(), false);
         };
-        let cmd = item
-            .execute
-            .as_ref()
-            .map_or_else(Cmd::none, |f| f(arg));
+        let cmd = item.execute.as_ref().map_or_else(Cmd::none, |f| f(arg));
         (cmd, item.message_only)
     }
 
@@ -84,5 +83,64 @@ impl Parser {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Go TestParserContracts: only immediate commands resolve, the argument
+    // is everything after the first space (untrimmed), and Execute is never
+    // called for a non-match.
+    #[tokio::test]
+    async fn parser_contracts() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let execute = {
+            let calls = Arc::clone(&calls);
+            Arc::new(move |arg: &str| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Cmd::msg(arg.to_string())
+            }) as ExecuteFunc
+        };
+        let parser = Parser::new(vec![Category {
+            commands: vec![
+                Item {
+                    slash_command: "/now".to_string(),
+                    immediate: true,
+                    execute: Some(Arc::clone(&execute)),
+                    ..Default::default()
+                },
+                Item {
+                    slash_command: "/hidden".to_string(),
+                    immediate: true,
+                    hidden: true,
+                    execute: Some(Arc::clone(&execute)),
+                    ..Default::default()
+                },
+                Item {
+                    slash_command: "/queued".to_string(),
+                    execute: Some(execute),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }]);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        for input in ["", "now", " /now", "/unknown", "/queued", "/now\targ"] {
+            assert!(parser.parse(input).is_none());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        for input in ["/now  unchanged ", "/hidden  unchanged "] {
+            let cmd = parser.parse(input);
+            assert!(!cmd.is_none());
+            let msg = cmd.run().await.unwrap();
+            assert_eq!(
+                msg.downcast_ref::<String>(),
+                Some(&" unchanged ".to_string())
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

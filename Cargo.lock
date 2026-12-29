@@ -3974,6 +3974,7 @@ dependencies = [
  "pretty_assertions",
  "rand 0.8.8",
  "regex",
+ "ruagent-config",
  "ruagent-core",
  "ruagent-runtime",
  "ruagent-support",

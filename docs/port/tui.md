@@ -57,6 +57,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/components/spinner` | `tui::components::spinner` (`mod.rs` = `spinner.go`, `tests.rs` = `spinner_test.go` + `theme_refresh_test.go`) |
 | `pkg/tui/components/toolcommon` | `tui::components::toolcommon` (`mod.rs`, `base.rs` = `base.go`, `common.rs` = `common.go`, `effort_gauge.rs` = `effort_gauge.go`, `hyperlink.rs` = `hyperlink.go`, `pluralize.rs`, `runewidth.rs`, `thinking.rs`, `tokencount.rs`, `truncate.rs` = `truncate.go`) |
 | `pkg/tui/components/toolconfirm` | `tui::components::toolconfirm` (`mod.rs` = `toolconfirm.go`, `tests.rs` = `toolconfirm_test.go`) |
+| `pkg/tui/commands` + `pkg/tui/commands/defaults` | `tui::commands` (`commands.rs` = `commands.go` `Parser`/`Item`/`Category`/`ArgumentCandidate`, parser-contract test inline; `commands/defaults.rs` = `defaults/commands.go` built-in palette items + `build_command_categories` behind the `CommandCategoriesSource` seam; tests in `commands/defaults_tests.rs` = the 4 Go test files) |
 | `pkg/tui/dialog/common` | `tui::dialog::common` (`base.rs` = `base.go`, `dialog.rs` = `dialog.go`, `multi_choice.rs` = `multi_choice.go`; tests in `multi_choice_test.rs`, `theme_refresh_test.rs`, `transitions_test.rs`) |
 | `pkg/tui/dialog/internal/testutil` | `tui::dialog::internal::testutil` (`commands.go`, test-only) |
 | `pkg/tui/dialog/toolconfirmation` | `tui::dialog::toolconfirmation` (`tool_confirmation.rs` = `tool_confirmation.go`, `tool_rejection_reason.rs` = `tool_rejection_reason.go`, `scroll_view.rs` = scrollable tool-call slice of `components/messages/messages.go`; tests in `tool_confirmation_test.rs`, `transitions_test.rs`, `scrollbar_test.rs`) |
@@ -1031,6 +1032,58 @@ here), marked not-Go-ports: `attachment_default_is_empty`,
 
 `readonly_scroll_dialog.rs` and `snapshot.rs` have no dedicated Go test
 files; their behavior is covered through the dialogs built on them.
+### commands / commands/defaults (`src/commands.rs` mod tests, `src/commands/defaults_tests.rs`; 55 tests)
+
+Go sources: `pkg/tui/commands/commands_test.go` and
+`pkg/tui/commands/defaults/{commands_test.go,commands_agent_command_test.go,commands_mcp_prompt_test.go,commands_plans_test.go}`
+(32 test funcs; Go subtests become one Rust fn each, all under
+`commands::defaults::defaults_tests::*` unless noted).
+
+Deviations (ledger): `BuildCommandCategories(ctx, *app.App)` →
+`build_command_categories(ctx: &Context, source: Arc<S>)` with
+`S: CommandCategoriesSource` (ruagent-tui cannot depend on ruagent-app; the
+per-helper source traits mirror Go's minimal `toolsetStatusSource` /
+`effortLevelsSource` / `attachedFilesSource`). `effortCandidates` passes the
+context through — Go's `harness.WithNonBlockingDiscovery` has no Rust
+harness counterpart yet, so the discovery policy belongs to the source impl.
+`chatgpt.ProviderName` / `feedback.Link` are local consts.
+`ShowMCPPromptInputMsg.prompt_info` is `Box<dyn Any + Send>`; stub sources
+hold a `Mutex` so the fresh-query regression tests can mutate after attach.
+
+| Go test | Rust | Status |
+|---|---|---|
+| commands TestParserContracts | commands::tests::parser_contracts | P |
+| defaults TestParseSlashCommand_Title (3 subtests) | parse_slash_command_title_with_argument_sets_title, parse_slash_command_title_without_argument_regenerates, parse_slash_command_title_with_only_whitespace_regenerates | P |
+| defaults TestParseSlashCommand_OtherCommands (16 subtests) | parse_slash_command_{exit,new,clear,star,settings,undo,snapshots,skills,context}_command, parse_slash_command_drop_command_with_path, parse_slash_command_drop_command_without_path_opens_the_context_dialog, parse_slash_command_effort_command_with_level, parse_slash_command_effort_command_without_level, parse_slash_command_{unknown_command_returns_none,non_slash_input_returns_none,empty_input_returns_none} | P |
+| defaults TestParseSlashCommand_New (4 subtests, #4046) | parse_slash_command_new_{without_argument_keeps_the_generic_behavior,with_directory_argument,trims_whitespace_around_the_argument,with_whitespace_only_argument_behaves_like_no_argument} | P |
+| defaults TestParseSlashCommand_Compact (2 subtests) | parse_slash_command_compact_{without_argument,with_argument} | P |
+| defaults TestRemoveByIDsDropsSnapshotCommands | remove_by_ids_drops_snapshot_commands | P |
+| defaults TestSettingsCommandLabel | settings_command_label | P |
+| defaults TestToolsetRestartCandidates_AllShownWithDisabledFlag | toolset_restart_candidates_all_shown_with_disabled_flag | P |
+| defaults TestToolsetRestartCandidates_DedupePrefersRestartable | toolset_restart_candidates_dedupe_prefers_restartable | P |
+| defaults TestToolsetRestartCandidates_EmptyNameSkipped | toolset_restart_candidates_empty_name_skipped | P |
+| defaults TestAttachToolsetRestartCompletion | attach_toolset_restart_completion_wires_restart_item | P (fn renamed: a test fn named like the production fn shadows it through the glob import) |
+| defaults TestAttachToolsetRestartCompletion_QueriesFreshOnEachCall (PR #3728) | attach_toolset_restart_completion_queries_fresh_on_each_call | P |
+| defaults TestEffortCandidates_ReturnsSupportedLevelsInOrder | effort_candidates_returns_supported_levels_in_order | P |
+| defaults TestEffortCandidates_NoSupportedLevelsIsEmpty | effort_candidates_no_supported_levels_is_empty | P |
+| defaults TestAttachEffortCompletion | attach_effort_completion_wires_effort_item | P (renamed, same shadowing reason) |
+| defaults TestAttachEffortCompletion_QueriesFreshOnEachCall (PR #3728) | attach_effort_completion_queries_fresh_on_each_call | P |
+| defaults TestDropCandidates_ReturnsAttachedFilesInOrder | drop_candidates_returns_attached_files_in_order | P |
+| defaults TestDropCandidates_NoAttachmentsIsEmpty | drop_candidates_no_attachments_is_empty | P |
+| defaults TestAttachDropCompletion | attach_drop_completion_wires_drop_item | P (renamed) |
+| defaults TestAttachDropCompletion_QueriesFreshOnEachCall (PR #3728) | attach_drop_completion_queries_fresh_on_each_call | P |
+| defaults TestParseSlashCommand_Login (2 subtests) | parse_slash_command_login_{without_argument,with_provider_argument} | P |
+| defaults TestParseSlashCommand_Logout (2 subtests) | parse_slash_command_logout_{without_argument,with_provider_argument} | P |
+| defaults TestLoginProviderCandidates | login_provider_candidates_on_login_item | P (renamed) |
+| defaults(agent) TestAgentCommandItem_WiredForSlashDispatch | agent_command_item_wired_for_slash_dispatch | P |
+| defaults(agent) TestAgentCommandItem_ParseForwardsCommandWithArg | agent_command_item_parse_forwards_command_with_arg | P |
+| defaults(agent) TestAgentCommandItem_ParseForwardsCommandNoArg | agent_command_item_parse_forwards_command_no_arg | P |
+| defaults(mcp) TestMCPPromptItem_WiredForSlashDispatch | mcp_prompt_item_wired_for_slash_dispatch | P |
+| defaults(mcp) TestMCPPromptItem_ParseMapsArgToFirstArgument | mcp_prompt_item_parse_maps_arg_to_first_argument | P |
+| defaults(mcp) TestMCPPromptItem_ParseNoArgNoRequiredRunsEmpty | mcp_prompt_item_parse_no_arg_no_required_runs_empty | P |
+| defaults(mcp) TestMCPPromptItem_ParseNoArgWithRequiredOpensDialog | mcp_prompt_item_parse_no_arg_with_required_opens_dialog | P |
+| defaults(plans) TestParseSlashCommand_Plans | parse_slash_command_plans | P |
+| defaults(plans) TestPlansCommandRegistration | plans_command_registration | P |
 
 ## Deferred (next round / later waves)
 
@@ -1083,4 +1136,6 @@ Ordered by what is needed to reach the first interactive chat screen (~49k Go LO
 | 7 | `page/chat` (10 files) | 3,991 | `tui.go` primary interactive chat page |
 | 8 | `commands` + `commands/defaults` (950) + root `pkg/tui` (`tui.go` + 22 files, 8,655) | 9,605 | `crates/cli` `runFullTUI` (`ruagent run`) |
 | 9 | `components/toolconfirm` (**done** 6/6), `dialog/toolconfirmation` (**done** 22/22), `dialog/common` (**done** 52/52), `dialog` (14,714; root: `base` + `exit_confirmation` + `interrupt_confirmation` + `max_iterations` + `effort_picker` + `readonly_scroll_dialog` + `skills` + `snapshot` + `tour_offer` **done**, remaining dialogs next), `components/tour` (367) (`elicitform`: **in progress: agy-ui**) | 17,084 | Interactive tool confirmation, model/session/settings/elicitation dialogs |
+| 8 | `commands` + `commands/defaults` (**ported**: parser 1/1 + defaults 32/32 Go test funcs, 55 Rust tests) + root `pkg/tui` (`tui.go` + 22 files, 8,655) | 9,605 | `crates/cli` `runFullTUI` (`ruagent run`) |
+| 9 | `components/toolconfirm` (**done** 6/6), `dialog/toolconfirmation` (**done** 22/22), `dialog/common` (**done** 52/52), `dialog` (14,714), `components/tour` (367) (`elicitform`: **in progress: agy-ui**) | 17,084 | Interactive tool confirmation, model/session/settings/elicitation dialogs |
 | 10 | `image` (remaining ~700), `recorder` (548), `tuitest` (remaining ~678) | ~1,926 | Kitty image loading/output, SVG/video recording, full-TUI driver tests |

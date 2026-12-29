@@ -23,6 +23,29 @@ pub struct Command {
     pub url: String,
 }
 
+impl Command {
+    /// Go `Command.DisplayText` (pkg/config/types/commands.go): the text to
+    /// show in completion dialogs. Description wins, then Instruction; for
+    /// agent-only commands it falls back to a short "Open"/"Switch to" hint
+    /// so the dialog still shows something meaningful; empty when nothing
+    /// is set.
+    pub fn display_text(&self) -> String {
+        if !self.description.is_empty() {
+            return self.description.clone();
+        }
+        if !self.instruction.is_empty() {
+            return self.instruction.clone();
+        }
+        if !self.url.is_empty() {
+            return format!("Open {}", self.url);
+        }
+        if !self.agent.is_empty() {
+            return format!("Switch to {}", self.agent);
+        }
+        String::new()
+    }
+}
+
 /// Go `types.Commands`: name → command. Accepts a map or a list of
 /// single-entry maps; any other shape decodes to an empty set (as in Go).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -269,24 +292,11 @@ mod tests {
         assert_eq!(many.0, vec!["a", "b"]);
     }
 
-    /// Go `Command.DisplayText` (pkg/config/types/commands.go); not ported to
-    /// production yet — local copy, same adaptation as configload's
-    /// resolve_tests display_text helper (extended with the URL/agent arms
-    /// for TestCommandsUnmarshal_URL).
+    /// Delegates to the production [`Command::display_text`] (Go
+    /// `Command.DisplayText`, pkg/config/types/commands.go); kept as a
+    /// helper so call sites read like the Go tests.
     fn display_text(c: &Command) -> String {
-        if !c.description.is_empty() {
-            return c.description.clone();
-        }
-        if !c.instruction.is_empty() {
-            return c.instruction.clone();
-        }
-        if !c.url.is_empty() {
-            return format!("Open {}", c.url);
-        }
-        if !c.agent.is_empty() {
-            return format!("Switch to {}", c.agent);
-        }
-        String::new()
+        c.display_text()
     }
 
     /// Port of Go TestCommandsUnmarshal_Map (pkg/config/types_test.go).
