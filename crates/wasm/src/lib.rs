@@ -5,6 +5,8 @@
 //!   form, into the JS events the page sees.
 //! - [`answers`] (Go `handle.go` `parseDecision`/`parseElicitationAnswer`)
 //!   reads the page's replies.
+//! - [`session`] (Go `session.go`, `handle.go` `answer`) is the turn
+//!   lifecycle over a backend trait.
 //! - [`options`] (Go `parseSessionOptions`/`jsDocuments`) reads the
 //!   session options object.
 //! - [`audit`] (Go `checkBrowserConfig` & co.) rejects config the browser
@@ -19,6 +21,7 @@
 pub mod answers;
 pub mod events;
 pub mod options;
+pub mod session;
 
 #[cfg(feature = "native")]
 pub mod audit;

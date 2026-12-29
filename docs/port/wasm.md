@@ -1,4 +1,4 @@
-LOGIC: 4/16 Go source files fully = 25% (events.go, rag_off.go, cloud_off.go, small_tags.go; 7 more partially: handle.go, main.go, bridge.go, runtime.go, toolsets.go, rag.go, small_off.go/small.go profile tables. Left: session.go, providers.go, cloud.go, vertex.go and the session halves, blocked on wasm32 builds of the runtime crates)
+LOGIC: 45/88 Go funcs = 51% (9/16 Go source files fully: events, handle, main, session, small, small_off, small_tags, rag_off, cloud_off; 4 partially: bridge, runtime, toolsets, rag). Everything that builds for wasm32 with features off is ported: event projection, reply/options parsing and document caps, the session turn lifecycle and compat chat; the config audit and parseConfig/listAgents run on the host (`native`). Blocked: providers.go, cloud.go, vertex.go and the runtime-backed halves (opening a session, browser toolset/provider registries, RAG indexing, JS promise glue) — they need ruagent-runtime/model/tools to build for wasm32 (workspace tokio = full → mio, rusqlite, notify).
 
 # `crates/wasm` — port of docker-agent `cmd/wasm`
 
@@ -24,10 +24,16 @@ including the handoff-from-`agent_info` rule), the confirmation and
 elicitation reply parsing, and `parseConfig`/`listAgents` (`configToMap`)
 on the host, all behind a crate that builds for `wasm32-unknown-unknown`.
 
-Left out (blocked, see the audit below): the in-browser session loop
-(`createSession`, `chat`, abort), browser toolset/provider registries, RAG
-and the small/cloud build profiles. They need the runtime crates to build
-for wasm32.
+Also migrated: the session turn lifecycle (`session.rs`, wasm32-clean):
+concurrent-send and restarting rejections, abort that keeps the session
+usable and emits nothing after it, pending-confirmation tracking by call ID,
+confirm/elicitation answers with reject/decline fallback, per-turn usage
+sums, idempotent close, and the compat `chat()` flow.
+
+Left out (blocked, see the audit below): the runtime-backed `Backend`
+(opening an embedded chat session), browser toolset/provider registries,
+RAG indexing and the cloud/Vertex providers. They need the runtime crates to
+build for wasm32.
 
 ## Module map
 
@@ -39,7 +45,8 @@ for wasm32.
 | `main.go` `parseSessionOptions`, `jsDocuments`; `bridge.go` `jsObjectToStringMap`, `boolField` | `options.rs` | yes |
 | `runtime.go` `checkBrowserConfig`, `checkHooks`; `toolsets.go` `checkBrowserToolset`, `checkRemoteMCP`, `checkMemory`; `rag.go` `checkRAG`; `small_off.go`/`small.go` `checkOpenAPI`, `browserBuiltinHooks`, profile split | `audit.rs` (feature `native`, `Profile`) | no (needs config) |
 | `main.go` JS registration | `bindings.rs` (`EventProjector`, `parseDecision`, `parseElicitationAnswer`) | yes |
-| `runtime.go`, `session.go`, `handle.go` (sessions), `bridge.go` (chat/abort/awaitJS), `providers.go`, `toolsets.go`, `cloud*.go`, `vertex.go`, `rag*.go`, `small*.go` | — | blocked |
+| `session.go` `chatSession` (start/run/send, trackConfirmation, confirm, respondToElicitation, abort, restart, close, resumeRequest), `handle.go` `answer`, `main.go` `runCompatChat` | `session.rs` (`ChatSession` over a `Backend` trait, `Handle`, `compat_chat`) | yes |
+| `session.go` `openSession`, `runtime.go` `newSession`/`lifetimeContext`, `toolsets.go` creators, `rag.go` `ragCreator`, `providers.go`, `cloud.go`, `vertex.go`, `small*.go` `modelsStore`/`registerProviders`, `bridge.go` JS promise glue (`awaitJS`, `promise`, `notify`, `emit`) and `jsToMessages`, `handle.go` JS method wrappers | — | blocked: a `Backend` needs `ruagent_serve::embeddedchat` + the runtime, model and tools crates, which do not build for wasm32 (workspace `tokio = full` → mio, `rusqlite`, `notify`) |
 
 ## Patterns
 
@@ -108,9 +115,18 @@ watchers in `ruagent-support` behind a default `native` feature.
 | bridge_test.go TestJSDocuments | `options::tests::documents_enforce_types_and_limits` | adapted |
 | — | `options::tests::parses_options`, `audit::tests::unknown_agent_and_errors_are_joined` | added |
 | — | `config::tests::{parse_config_maps_agents_and_models, list_agents_keeps_declaration_order, errors_are_prefixed, legacy_versions_are_upgraded}` | added (Go has no direct test) |
-| bridge_test.go (12 others: compat chat, awaitJS, jsDocuments, notify/emit) | — | blocked: need `chat`/session in wasm |
-| runtime_test.go (28), runtime_wasm_test.go (1) | — | blocked: embedded session loop |
+| bridge_test.go (the other 8: compat history/usage/abort, awaitJS, notify/emit) | — | blocked: JS promise glue and the runtime-backed session |
+| runtime_test.go TestSendStreamsTextReasoningAndUsage | `session::tests::send_streams_and_sums_usage` | adapted (scripted backend) |
+| runtime_test.go TestToolCallAsksForConfirmation, TestConfirmRejectsWhenNothingIsPending | `session::tests::confirmation_is_answered_during_the_turn` | adapted |
+| runtime_test.go TestAbortCancelsTurnAndKeepsSessionUsable, TestUnansweredConfirmationDoesNotHangWhenAborted, TestPendingConfirmationClearsWhenTurnIsAborted | `session::tests::abort_cuts_the_turn_and_session_stays_usable` | adapted |
+| runtime_test.go TestModelErrorRejectsWithoutFinish | `session::tests::model_error_rejects` | adapted |
+| runtime_test.go TestRestartStartsFreshConversation, TestCloseIsIdempotentAndRejectsSend | `session::tests::restart_and_close` | adapted |
+| runtime_test.go TestConcurrentSendIsRejected, TestSendIsRejectedWhileRestarting | `session::tests::reentrant_send_and_restart_are_rejected` | adapted |
+| runtime_test.go TestResumeRequest | `session::tests::resume_request_maps_decisions` | ported |
+| bridge_test.go TestCompatChatDeclinesConfirmationWithoutHandler, TestCompatChatHandlerAnswersConfirmation | `session::tests::compat_chat_answers_from_the_handler_and_closes` | adapted |
+| — | `session::tests::{track_confirmation_clears_only_its_call, answer_falls_back_to_reject_and_decline}` | added |
+| runtime_test.go (the other 15: tool loops, handoffs, fallback, history, env isolation, tool proxy, hooks running) and runtime_wasm_test.go | — | blocked: need a real runtime-backed session |
 | toolsets_test.go (17), providers_test.go (2), vertex_test.go (1), cloud*_test.go (6), rag*_test.go (7), small*_test.go (9) | — | blocked: browser toolset/provider registries and build profiles depend on the runtime crates |
 
-Totals: 6 Go tests ported, 54 blocked on the wasm32 audit; 10 Rust tests,
+Totals: 27 Go tests ported or adapted, 33 blocked on the wasm32 audit; 26 Rust tests,
 plus the `wasm32-unknown-unknown --no-default-features` build and clippy.
