@@ -25,6 +25,7 @@ Protocol revision pinned: **v1.1.0** (`PROTOCOL_VERSION`), supported negotiation
 | `pkg/ahphost/chats/` (conversation mirror, reducers, chatMirror harness) | `chats.rs` | pending (needs `Conversation` seam over `ruagent_runtime::Runtime`) |
 | `pkg/ahphost/translate/` (`turn.go`, `elicitation.go`) | `translate/{mod,turn,elicitation}.rs` + `translate/turn_tests.rs` | done (qw-a4) |
 | `pkg/ahphost/agents/`, `terminals/`, `files/`, `trust/`, `telemetry/` | same-named modules | pending (assignments: qw-f3 `reduce/` → `translate/` → `terminals/` → `agents/` → `chats/` → `server.rs`; qw-f2 `trust/` + `telemetry/`; qw-f4 `files/`) |
+| `pkg/ahphost/terminals/` | `terminals/{mod,actions,reduce,terminals_test}.rs` | done (1/1 Go test) |
 | `pkg/ahphost/ahptest/` harness (in-memory transport) | ported inside `protocol/tests.rs` (`MemTransport` + `TestClient` + `Notes`) — no standalone module; no real network | done |
 
 ## Seam traits / cross-ledger dependencies
@@ -268,6 +269,33 @@ Full Go census for the remaining modules (to be filled per slice as ports land):
 `chats` 29, `files` 9, `protocol` 10, root `server_test.go` 1, `telemetry` 1,
 `terminals` 1, `translate` 5 (+3 subtests), `trust` 2. `main_test.go` `TestMain` hits are
 harness plumbing, not test cases.
+
+### Slice — `terminals/` (`terminals.go`, `actions.go`): **1/1 Go test**
+
+Rust: `crates/serve/src/ahphost/terminals/{mod.rs,actions.rs,reduce.rs,terminals_test.rs}`;
+pty: `crates/support/src/pty.rs` (creack/pty subset: `start_with_size`, `set_size`,
+plus `kill_group`; 2 tests). `pty` lives in `ruagent-support` because that crate
+already depends on `libc`; adding it to `ruagent-serve` would change `Cargo.lock`.
+
+| Go test | Rust test |
+|---|---|
+| `TestTerminalRunsAShell` | `terminals::terminals_test::terminal_runs_a_shell` (unix) |
+| — | `terminals::terminals_test::output_retention_helpers` (new: `latestLines`, `retention`, `ToValidUTF8`) |
+
+Deviations:
+- `reduce.rs` ports the SDK's `ahp.ApplyActionToTerminal` until the `reduce/` slice
+  takes it over.
+- The hub's `Channel` trait has no downcast, so a `Registry` maps a channel's address
+  back to its terminal (Go `ch.(*terminal)`).
+- Shells end through `OnClose` because `Ctx` carries no cancellation (S-3). Go's
+  `CommandContext` ends them with the server context instead.
+- A blocked read can't be interrupted from another thread, so `kill` stops the pty
+  shell's process group. Go closes the output fd instead.
+- Without a pty, stdout and stderr are read through two pipes merged into one stream.
+  Go uses one `os.Pipe`; `std::io::pipe` is newer than the MSRV.
+- The test harness repeats the private `ahptest` slice from `protocol/tests.rs`. It uses
+  an allow-all `FolderPolicy` because `trust` is not on this branch, and gives the root
+  reducer seam (S-1) its `root/terminalsChanged` case.
 
 ## Deviations (documented, intentional)
 

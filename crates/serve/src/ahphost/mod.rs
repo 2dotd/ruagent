@@ -2,6 +2,7 @@
 
 pub mod protocol;
 pub mod translate;
+pub mod terminals;
 pub mod types;
 pub mod wire;
 pub mod trust;

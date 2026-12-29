@@ -21,6 +21,7 @@ pub mod paths;
 pub mod profiling;
 pub mod programresume;
 pub mod programstatus;
+pub mod pty;
 pub mod reference;
 pub mod runregistry;
 pub mod safety;
