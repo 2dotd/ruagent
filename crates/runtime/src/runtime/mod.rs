@@ -315,6 +315,11 @@ pub trait Runtime: Send + Sync {
     ) -> Option<inspection::AgentConfigInfo> {
         None
     }
+    /// Go `RefreshModelsCatalog` (optional, LocalRuntime only): forces a
+    /// models.dev catalog refetch. Default: unsupported (remote runtimes).
+    async fn refresh_models_catalog(&self, _ctx: &Context) -> Result<()> {
+        Err(unsupported())
+    }
     /// Go `CurrentAgentSkillsToolset`: the active agent's skills toolset,
     /// `None` when skills are disabled or the runtime has none (remote).
     fn current_agent_skills_toolset(
