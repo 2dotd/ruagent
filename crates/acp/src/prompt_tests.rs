@@ -380,6 +380,7 @@ fn build_session(runtime: Option<Arc<dyn Runtime>>) -> Arc<Session> {
         title_order: Mutex::new(TitleOrder::default()),
         command_lock: tokio::sync::Mutex::new(()),
         config: Default::default(),
+        terminals: None,
     })
 }
 
@@ -1600,3 +1601,6 @@ mod commands_dispatch_tests;
 
 #[path = "filesystem_toolset_tests.rs"]
 mod filesystem_toolset_tests;
+
+#[path = "terminal_tests.rs"]
+mod terminal_tests;

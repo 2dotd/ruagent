@@ -67,25 +67,32 @@ async fn create_tool_filesystem_is_acp_contained() {
 }
 
 /// Go registry.go:34-40: with the client terminal advertised, shell and
-/// environment hit the terminal branches (unported terminal manager);
-/// without it they defer to the wrapped registry (empty → unknown type).
+/// environment build the client-terminal toolsets; without it they defer
+/// to the wrapped registry (empty → unknown type).
 #[tokio::test]
 async fn create_tool_client_terminal_branches() {
     let agent = agent_with_terminal(true);
     let registry = create_toolset_registry(&agent);
-    for typ in ["shell", "environment"] {
-        let err = registry
+    let dir = tempfile::tempdir().unwrap();
+    let mut run_config = RuntimeConfig::default();
+    run_config.config.working_dir = dir.path().to_str().unwrap().to_string();
+    for (typ, tool, want) in [
+        ("shell", "shell", "ACP client's terminal"),
+        ("environment", "get_environment_info", "ACP client terminal"),
+    ] {
+        let ts = registry
             .create_tool(
                 &Context::background(),
                 &toolset(typ),
                 "",
-                &RuntimeConfig::default(),
+                &run_config,
                 "root",
             )
             .await
-            .err()
-            .expect("expected a toolset error");
-        assert!(err.to_string().contains("not ported"), "{typ}: {err}");
+            .unwrap_or_else(|e| panic!("{typ}: {e}"));
+        let tools = ts.tools(&Context::background()).await.unwrap();
+        let def = tools.iter().find(|t| t.name == tool).expect(tool);
+        assert!(def.description.contains(want), "{typ}: {}", def.description);
     }
 
     let plain = agent_with_terminal(false);

@@ -4,9 +4,8 @@
 //! ACP-contained filesystem toolset).
 //!
 //! The filesystem branch builds the ACP [`FilesystemToolset`]
-//! (filesystem_toolset.rs). Staged: `newTerminalToolset` and
-//! `terminalEnvironment` (docs/port/acp.md) answer with a typed "not
-//! ported" error instead of constructing toolsets.
+//! (filesystem_toolset.rs); with a client terminal, `shell` and
+//! `environment` build the terminal.rs toolsets.
 //!
 //! [`FilesystemToolset`]: crate::filesystem_toolset::FilesystemToolset `Has` and the fallback delegation are 1:1. Go has
 //! no registry tests; the tests here are additive edge coverage (crate
@@ -68,13 +67,10 @@ impl ToolsetRegistry for AcpToolsetRegistry {
         })?;
         let client_terminal = agent.client_terminal();
         if client_terminal && toolset.r#type == "shell" {
-            // Go: newTerminalToolset(ctx, toolset, runConfig) — the terminal
-            // manager layer is unported.
-            return Err(not_ported("shell", "client-terminal shell toolset"));
+            return crate::terminal::new_terminal_toolset(ctx, toolset, run_config).await;
         }
         if client_terminal && toolset.r#type == "environment" {
-            // Go: &terminalEnvironment{} — unported.
-            return Err(not_ported("environment", "client-terminal environment"));
+            return Ok(crate::terminal::TerminalEnvironment::new());
         }
         if toolset.r#type == "filesystem" {
             // Go registry.go:39-54: the builtin toolset wrapped so text
@@ -110,16 +106,6 @@ impl ToolsetRegistry for AcpToolsetRegistry {
     /// other type defers to the wrapped registry.
     fn has(&self, toolset_type: &str) -> bool {
         toolset_type == "filesystem" || self.registry.has(toolset_type)
-    }
-}
-
-/// The staged error for the unported toolset branches: Go's counterpart
-/// constructors (terminal manager, `filesystem.NewFromConfig`) live in
-/// layers this crate has not reached yet.
-fn not_ported(toolset_type: &str, what: &str) -> Error {
-    Error::Tool {
-        name: toolset_type.into(),
-        message: format!("{what} is not ported yet (see docs/port/acp.md)"),
     }
 }
 

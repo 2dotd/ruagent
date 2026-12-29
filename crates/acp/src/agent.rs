@@ -380,6 +380,8 @@ pub struct Session {
     pub command_lock: tokio::sync::Mutex<()>,
     /// Go `configEnabled` / `lastConfig` (agent.go:85-86).
     pub config: crate::configuration::SessionConfigState,
+    /// Go `s.terminals` (agent.go:76): the client-terminal owner.
+    pub terminals: Option<Arc<crate::terminal::TerminalManager>>,
 }
 
 impl Session {
@@ -413,6 +415,10 @@ impl Session {
     /// the admitted turn (or load replay) to hand the turn token back, then
     /// stop the session team's toolsets under a detached 30s budget.
     pub(crate) async fn cleanup(&self, ctx: &Context) -> Result<(), String> {
+        let terminals = self.terminals.clone().map(|terminals| {
+            terminals.retire();
+            tokio::spawn(async move { terminals.cleanup().await })
+        });
         let mcp_close = self.client_mcp.generation().map(|generation| {
             generation.retire();
             let ctx = ctx.without_cancel();
@@ -426,6 +432,13 @@ impl Session {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => errors.push(format!("closing ACP runtime: {err}")),
                 Err(err) => errors.push(format!("closing ACP runtime: {err}")),
+            }
+        }
+        if let Some(terminals) = terminals {
+            match terminals.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => errors.push(err),
+                Err(err) => errors.push(err.to_string()),
             }
         }
         if let Some(close) = mcp_close {
@@ -959,6 +972,10 @@ impl Agent {
                 title_order: Mutex::new(ruagent_runtime::session::TitleOrder::default()),
                 command_lock: tokio::sync::Mutex::new(()),
                 config: crate::configuration::SessionConfigState::enabled(),
+                terminals: Some(crate::terminal::TerminalManager::new(
+                    self.conn.lock().unwrap().clone(),
+                    &session_id,
+                )),
             });
             sessions.insert(session_id.clone(), acp_sess);
         }
@@ -1420,7 +1437,9 @@ impl Agent {
         if s.closed.load(Ordering::Acquire) {
             return Err(session_closed());
         }
-        // Go's `s.terminals.failure()` probe: terminals are unported.
+        if let Some(err) = s.terminals.as_ref().and_then(|t| t.failure()) {
+            return Err(internal_error(&err));
+        }
         if let Some(failed) = s.failed.lock().unwrap().clone() {
             return Err(failed);
         }
@@ -1569,6 +1588,10 @@ impl Agent {
             title_order: Mutex::new(ruagent_runtime::session::TitleOrder::default()),
             command_lock: tokio::sync::Mutex::new(()),
             config: crate::configuration::SessionConfigState::enabled(),
+            terminals: Some(crate::terminal::TerminalManager::new(
+                self.conn.lock().unwrap().clone(),
+                session_id,
+            )),
         })
     }
 

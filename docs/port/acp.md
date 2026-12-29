@@ -40,6 +40,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | `resume.go`, `replay.go`, `agent.go` LoadSession/ResumeSession/CloseSession | `resume`, `replay`, `agent` | done (11 + load_test.go 22/22) — configuration snapshot and model-override restore staged |
 | `outcome.go` (pure prompt-outcome helper only) | `outcome` | done (15 tests) — `Prompt` wiring pending |
 | `usage.go` (usage accounting of the acp `Session`) | `usage` | done (7 tests) — `Session`/`Prompt` wiring pending |
+| `terminal.go`, `terminal_tool.go`, `terminal_unix.go`/`terminal_windows.go` (`terminalManager` ownership/poisoning/cleanup, client-terminal `shell` over `terminal/*`, `terminalEnvironment`; registry branches; session cleanup + turn/reconnect failure probes) | `terminal`, `registry` | done (5 tests in `terminal_tests.rs`) — intentionally not tested: cancellation/late-create races, concurrent close (code ported) |
 | `configuration.go` (`session/set_config_option`, `session/set_mode`, `config_option_update`/`current_mode_update`, configuration in new/load/resume responses, refresh around turns) | `configuration` | partial (mode selector; 7 tests in `configuration_tests.rs`) — `model`/`thought_level` selectors blocked: `LocalRuntime` has no model switcher (`supports_model_switching` false, no `SetAgentThinkingLevel`/`AgentThinkingConfiguration`/`HasActiveWork`); Rust SQLite store does not persist `safety_policy` |
 | `delete.go` (`UnstableDeleteSession` RPC: single in-flight deletion, descendant guard, close+drain, stored-subtree delete; Stop joins it; session cleanup now calls `Runtime::close` and drains detached) | `delete` | done (13 of 15 Go tests in `delete_tests.rs`) |
 | `list.go` (`ListSessions` RPC + pagination/cursor/path-validation core) | `list`, `agent` | done (8 + 5 RPC tests in `list_rpc_tests.rs`) |
@@ -522,19 +523,19 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | terminal_cleanup_test.go | TestTerminalCleanupFailureIsCachedBySession | | pending |
 | terminal_cleanup_test.go | TestTerminalAdmissionRacingSessionClose | | pending |
 | terminal_cleanup_test.go | TestTerminalCleanupConcurrentFirstClosers | | pending |
-| terminal_test.go | TestClientTerminalShellRequestAndEnvironment | | pending |
+| terminal_test.go | TestClientTerminalShellRequestAndEnvironment | `prompt::prompt_tests::terminal_tests::shell_request_shape_and_release` + `registry::registry_tests::create_tool_client_terminal_branches` | adapted (request shape + environment tool description; env-override expansion not asserted) |
 | terminal_test.go | TestClientTerminalShellAliasAndValidation | | pending |
-| terminal_test.go | TestClientTerminalOutputAndFailures | | pending |
+| terminal_test.go | TestClientTerminalOutputAndFailures | `prompt::prompt_tests::terminal_tests::shell_exit_status_signal_and_missing_status` | adapted (exit/signal/missing-status mapping) |
 | terminal_test.go | TestClientTerminalCancellationWaitAndLateCreate | | pending |
-| terminal_test.go | TestClientTerminalTimeoutAndUnknownCreate | | pending |
-| terminal_test.go | TestClientTerminalReleaseRetriesOnlyDuringFinalCleanup | | pending |
+| terminal_test.go | TestClientTerminalTimeoutAndUnknownCreate | `prompt::prompt_tests::terminal_tests::create_rejection_vs_unknown_outcome` | adapted (unknown-create half; timeout not exercised) |
+| terminal_test.go | TestClientTerminalReleaseRetriesOnlyDuringFinalCleanup | `prompt::prompt_tests::terminal_tests::release_failure_blocks_until_cleanup` | adapted (release-failure poisoning; final-sweep retry not exercised) |
 | terminal_test.go | TestClientTerminalConcurrentOwnershipAndClose | | pending |
 | terminal_test.go | TestClientTerminalValidationBeforeCreate | | pending |
 | terminal_test.go | TestClientTerminalCapabilityRegistryAndReadonly | | pending |
 | terminal_test.go | TestClientTerminalRealRuntimeTransformsOutputAndKeepsApproval | | pending |
 | terminal_test.go | TestClientTerminalSessionCloseAndDeleteRetainCleanupFailure | | pending |
 | terminal_test.go | TestClientTerminalQueuedPromptRechecksCleanupHealth | | pending |
-| terminal_test.go | TestClientTerminalDefinitiveRejectionDoesNotPoisonOwner | | pending |
+| terminal_test.go | TestClientTerminalDefinitiveRejectionDoesNotPoisonOwner | `prompt::prompt_tests::terminal_tests::create_rejection_vs_unknown_outcome` | ported |
 | terminal_test.go | TestClientTerminalInterpreterIsAbsolute | | pending |
 | terminal_test.go | TestClientTerminalCloseJoinsLateCreateAndBackgroundWait | | pending |
 | terminal_test.go | TestClientTerminalWaitErrorAndMissingCreateID | | pending |

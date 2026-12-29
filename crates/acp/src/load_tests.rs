@@ -540,6 +540,7 @@ fn acp_session(
         title_order: Mutex::new(TitleOrder::default()),
         command_lock: tokio::sync::Mutex::new(()),
         config: Default::default(),
+        terminals: None,
     })
 }
 

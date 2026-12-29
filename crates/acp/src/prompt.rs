@@ -255,7 +255,11 @@ impl Session {
                 Some(json!({"error": "session is loading; retry after load completes"})),
             )));
         }
-        // Go's `s.terminals.failure()` probe: terminals are unported.
+        if let Some(err) = self.terminals.as_ref().and_then(|t| t.failure()) {
+            return Err(TurnReserveError::Request(crate::agent::internal_error(
+                &err,
+            )));
+        }
         if let Some(failed) = self.failed.lock().unwrap().clone() {
             return Err(TurnReserveError::Request(failed));
         }
@@ -521,9 +525,12 @@ impl Agent {
         self.refresh_configuration(ctx, sess).await;
         // Go runTurn's `withSessionID`: the ACP filesystem/terminal tools
         // find their session through the run context.
-        let run_ctx = ctx
+        let mut run_ctx = ctx
             .child()
             .with_value(crate::filesystem_toolset::AcpSessionId(sess.id.clone()));
+        if let Some(terminals) = &sess.terminals {
+            run_ctx = run_ctx.with_value(crate::terminal::TerminalOwner(Arc::clone(terminals)));
+        }
         let Some(rt) = sess.runtime.as_ref() else {
             return Err(wire_error("session has no runtime"));
         };

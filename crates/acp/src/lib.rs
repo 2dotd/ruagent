@@ -21,6 +21,7 @@ pub mod resume;
 pub mod run;
 pub mod sdk;
 pub mod steering;
+pub mod terminal;
 #[cfg(test)]
 mod test_support;
 pub mod tool_lifecycle;
