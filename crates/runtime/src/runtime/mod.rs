@@ -14,6 +14,7 @@ pub mod hooks;
 pub mod hooks_executor;
 pub mod inspection;
 pub mod jscommands;
+pub mod live_session;
 pub mod local;
 pub mod loop_steps;
 pub mod mcp;
@@ -50,6 +51,7 @@ use mcp::PromptInfo;
 use modelcatalog::ModelChoice;
 
 pub use event::{Event, EventSink};
+pub use live_session::LiveSession;
 pub use local::{LocalRuntime, LocalRuntimeBuilder, ModelDefinition, ModelStore};
 pub use message_queue::{InMemoryMessageQueue, MessageQueue, QueueStatus, QueuedMessage};
 pub use resume::{ElicitationAction, ResumeRequest, ResumeType};
@@ -101,7 +103,9 @@ pub type ContextSinkHandler = Arc<dyn Fn(&Context, Event) + Send + Sync>;
 /// OnElicitationRequest, CancelSteer, CancelFollowUp
 /// (PendingMessageCanceler), MirrorsElicitationOnRunStream,
 /// IsRemoteRuntime, RetireBackgroundEvents, CancelElicitations,
-/// OnElicitationRequestWithContext, OnBackgroundEventWithContext.
+/// OnElicitationRequestWithContext, OnBackgroundEventWithContext,
+/// agentThinkingLevelsProvider/Resolver, liveSessionLister,
+/// liveSessionCompactor, generatedFileResolver (for app).
 /// Deferred (wiring, not types): CurrentAgentSkillsToolset,
 /// RunSkillFork — the needed types have landed as
 /// `builtin::skills::{SkillsToolSet, RunSkillArgs, PreparedSkillFork}`;
@@ -300,6 +304,45 @@ pub trait Runtime: Send + Sync {
     /// preserving the originating run's context. Default: no-op,
     /// consistent with [`Runtime::on_elicitation_request`].
     fn on_elicitation_request_with_context(&self, _handler: Option<ContextSinkHandler>) {}
+    /// Go `agentThinkingLevelsProvider.CurrentAgentThinkingLevels`
+    /// (pkg/app/app.go:338): `None` = the runtime lacks the capability
+    /// (Go's type-assertion miss); `Some(vec![])` = capable but no levels.
+    fn current_agent_thinking_levels(&self, _ctx: &Context) -> Option<Vec<Level>> {
+        None
+    }
+    /// Go `agentThinkingLevelsResolver.ResolveCurrentAgentThinkingLevels`
+    /// (pkg/app/app.go:342): `None` = capability absent.
+    fn resolve_current_agent_thinking_levels(&self, _ctx: &Context) -> Option<Result<Vec<Level>>> {
+        None
+    }
+    /// Go `liveSessionLister.LiveSessions` (pkg/app/app.go:1552): `None` =
+    /// no live-session tracking (remote runtimes).
+    fn live_sessions(&self, _ctx: &Context, _current: &SharedSession) -> Option<Vec<LiveSession>> {
+        None
+    }
+    /// Go `liveSessionCompactor.CompactLiveSession` (pkg/app/app.go:1569):
+    /// `None` = capability absent; otherwise the runtime's verdict.
+    fn compact_live_session(
+        &self,
+        _ctx: &Context,
+        _session_id: &str,
+        _additional_prompt: &str,
+        _events: EventSink,
+    ) -> Option<Result<()>> {
+        None
+    }
+    /// Go `generatedFileResolver` probe (pkg/app/app.go:1512).
+    fn can_resolve_generated_files(&self) -> bool {
+        false
+    }
+    /// Go `generatedFileResolver.ResolveGeneratedFile`. Default: unsupported.
+    async fn resolve_generated_file(
+        &self,
+        _ctx: &Context,
+        _file_ref: &artifacts::GeneratedFileRef,
+    ) -> Result<artifacts::ResolvedGeneratedFile> {
+        Err(unsupported())
+    }
     /// Releases runtime resources (not the session store).
     fn close(&self) -> Result<()> {
         Ok(())
