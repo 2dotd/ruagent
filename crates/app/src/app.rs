@@ -3108,6 +3108,55 @@ impl App {
         }
     }
 
+    /// Go `SendFirstMessage`: a command that prepares the `--prompt` first
+    /// message (slash commands, agent switching, `/attach`) and reports it
+    /// with the queued prompts as a `StartupPromptsMsg`; `None` without a
+    /// first message. Preparation runs when the command runs, off the UI
+    /// loop.
+    pub fn send_first_message(&self) -> Option<ruagent_tui::tea::Cmd> {
+        let (Some(input), attachment, queued) = self.startup_input() else {
+            return None;
+        };
+        let sess = self.session();
+        let runtime = Arc::clone(&self.runtime);
+        let ctx = self.base_ctx.without_cancel();
+        Some(ruagent_tui::tea::Cmd::from_fn(move || {
+            let session_id = sess.read().expect("session lock poisoned").id.clone();
+            let mut pending = ruagent_tui::messages::StartupPromptsMsg {
+                session_id,
+                prompts: queued.clone(),
+                first_attachment: None,
+                err: None,
+            };
+            match crate::cli::prepare::prepare_session_user_message(
+                &ctx,
+                runtime.as_ref(),
+                Some(&sess),
+                &input,
+                &attachment,
+            ) {
+                Err(err) => {
+                    tracing::error!(error = %err, "Failed to prepare first message");
+                    pending.err = Some(err.to_string());
+                }
+                // An agent-only command switches agents without a message.
+                Ok((None, _)) => {}
+                Ok((Some(msg), attached_path)) => {
+                    sess.write()
+                        .expect("session lock poisoned")
+                        .add_attached_file(&attached_path);
+                    pending.prompts = std::iter::once(msg.message.content.clone())
+                        .chain(queued)
+                        .collect();
+                    if !msg.message.multi_content.is_empty() {
+                        pending.first_attachment = Some(msg);
+                    }
+                }
+            }
+            Some(ruagent_tui::tea::msg(pending))
+        }))
+    }
+
     /// The App's session (Go `a.session`).
     pub fn session(&self) -> SharedSession {
         Arc::clone(&self.session.read().expect("session lock poisoned"))

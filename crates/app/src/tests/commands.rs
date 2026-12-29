@@ -263,3 +263,56 @@ fn fork_on_unsupported_runtime_reports_error() {
     assert!(saw_error);
     assert_eq!(stops, 1);
 }
+
+fn first_message_prompts(input: &str) -> ruagent_tui::messages::StartupPromptsMsg {
+    let mut commands = Commands::default();
+    commands.insert(
+        "fix".into(),
+        Command {
+            instruction: "Fix the bug".into(),
+            ..Default::default()
+        },
+    );
+    commands.insert(
+        "review".into(),
+        Command {
+            agent: "reviewer".into(),
+            ..Default::default()
+        },
+    );
+    let app = App::new(
+        &Context::background(),
+        Arc::new(MockRuntime::new().with_commands(commands)),
+        Arc::new(RwLock::new(Session::new())),
+        [
+            Opt::first_message(input),
+            Opt::queued_messages(vec!["next".into()]),
+        ],
+    );
+    let cmd = app.send_first_message().expect("a first message is set");
+    let msg = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(cmd.run())
+        .expect("the command reports the startup prompts");
+    msg.downcast_ref::<ruagent_tui::messages::StartupPromptsMsg>()
+        .expect("StartupPromptsMsg")
+        .clone()
+}
+
+/// Go `SendFirstMessage`: the first message is prepared (slash command
+/// resolved) and leads the queued prompts; an agent-only command switches
+/// agents and sends nothing of its own.
+#[test]
+fn send_first_message_prepares_startup_prompts() {
+    let got = first_message_prompts("/fix in main.go");
+    assert!(got.err.is_none(), "{:?}", got.err);
+    assert_eq!(got.prompts, ["Fix the bug in main.go", "next"]);
+    assert!(got.first_attachment.is_none());
+
+    let got = first_message_prompts("/review");
+    assert_eq!(got.prompts, ["next"]);
+
+    let app = app_with_commands();
+    assert!(app.send_first_message().is_none(), "no first message");
+}

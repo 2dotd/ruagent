@@ -6,6 +6,7 @@
 //! condvar primitives with short poll ticks (see the ledger's DEVIATIONS).
 
 pub mod bus;
+pub mod cli;
 pub mod eventmerge;
 pub mod export;
 pub mod replay;
