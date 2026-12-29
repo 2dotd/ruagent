@@ -593,12 +593,6 @@ fn pre_run(rt: &RuntimeConfigFlags) -> Result<RuntimeConfig> {
     Ok(rc)
 }
 
-fn not_implemented(name: &str) -> CliError {
-    CliError::not_implemented(
-        &format!("serve {name}"),
-        "server backends are a later porting wave",
-    )
-}
 
 /// Go `(f *apiFlags) runAPICommand` (cmd/root/api.go).
 ///
@@ -1104,17 +1098,16 @@ impl ServeCmd {
                 c.serve(ctx, loader_cfg, agent_file, session_db)
             }
             ServeSubcommand::AgUi(c) => {
-                pre_run(&c.runtime)?;
+                let rc = pre_run(&c.runtime)?;
                 c.validate()?;
-                for w in c.warnings() {
-                    writeln!(ctx.out(), "{w}")?;
-                }
-                Err(not_implemented("ag-ui"))
+                let context = ctx.context.clone();
+                super::serve_backends::run_agui(&context, ctx.out(), &c, &rc)
             }
             ServeSubcommand::Ahp(c) => {
-                pre_run(&c.runtime)?;
+                let rc = pre_run(&c.runtime)?;
                 c.validate()?;
-                Err(not_implemented("ahp"))
+                let context = ctx.context.clone();
+                super::serve_backends::run_ahp(&context, ctx.out(), &c, &rc)
             }
             ServeSubcommand::Api(c) => {
                 let rc = pre_run(&c.runtime)?;
@@ -1128,9 +1121,10 @@ impl ServeCmd {
                 tokio_rt.block_on(run_api_command(ctx, c, rc))
             }
             ServeSubcommand::Chat(c) => {
-                pre_run(&c.runtime)?;
+                let rc = pre_run(&c.runtime)?;
                 c.validate()?;
-                Err(not_implemented("chat"))
+                let context = ctx.context.clone();
+                super::serve_backends::run_chat(&context, ctx.out(), &c, &rc)
             }
             ServeSubcommand::Mcp(mut c) => {
                 let rc = pre_run(&c.runtime)?;

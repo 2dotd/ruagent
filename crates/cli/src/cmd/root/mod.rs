@@ -48,6 +48,7 @@ mod sandbox;
 mod sandbox_cloud;
 pub mod sandbox_cmd;
 pub mod serve;
+mod serve_backends;
 pub mod sessions;
 pub mod setup;
 pub mod share;
