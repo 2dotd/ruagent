@@ -2656,6 +2656,16 @@ impl App {
     /// Bridges an async call into the synchronous App surface (ledger
     /// DEVIATIONS): drives the future on a dedicated current-thread runtime.
     /// Inside an existing tokio runtime it runs on a scoped helper thread.
+    /// Crate-internal bridge for sibling modules (`side_query`).
+    pub(crate) fn bridge<T: Send>(future: impl std::future::Future<Output = T> + Send) -> T {
+        Self::block_on(future)
+    }
+
+    /// The runtime handle (crate-internal).
+    pub(crate) fn runtime(&self) -> Arc<dyn Runtime> {
+        Arc::clone(&self.runtime)
+    }
+
     /// [`App::block_on`] for non-`Send` futures: always a current-thread
     /// runtime on the calling thread (panics inside a tokio worker).
     fn block_on_local<T>(future: impl std::future::Future<Output = T>) -> T {
