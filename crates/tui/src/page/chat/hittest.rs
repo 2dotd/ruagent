@@ -66,13 +66,16 @@ impl<'a> HitTest<'a> {
             return MouseTarget::SidebarResizeHandle;
         }
 
-        if let Some(target) = self.sidebar_click_target(x, y) {
-            return target;
-        }
-
         let adjusted_x = x - styles::APP_PADDING as i32;
         if sl.mode == SidebarLayoutMode::Vertical && sl.is_in_sidebar(adjusted_x) {
-            return MouseTarget::Sidebar;
+            return self
+                .sidebar_click_target(x, y)
+                .unwrap_or(MouseTarget::Sidebar);
+        }
+        if sl.is_in_band(y) {
+            return self
+                .sidebar_click_target(x, y)
+                .unwrap_or(MouseTarget::Sidebar);
         }
 
         MouseTarget::Messages
@@ -109,10 +112,7 @@ impl<'a> HitTest<'a> {
             return false;
         }
         let adjusted_x = x - styles::APP_PADDING as i32;
-        adjusted_x >= sl.handle_x as i32
-            && adjusted_x < (sl.handle_x + TOGGLE_COLUMN_WIDTH) as i32
-            && y >= 0
-            && y < sl.chat_height as i32
+        sl.is_on_handle(adjusted_x) && y >= 0 && y < sl.chat_height as i32
     }
 
     fn sidebar_click_target(&mut self, x: i32, y: i32) -> Option<MouseTarget> {

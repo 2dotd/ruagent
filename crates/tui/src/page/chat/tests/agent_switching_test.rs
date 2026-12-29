@@ -8,7 +8,7 @@ use crate::animation::Runtime as AnimationRuntime;
 use crate::ansi;
 use crate::core::layout::{Model as _, Sizeable as _};
 use crate::messages::RoutedMsg;
-use crate::tea;
+use crate::tea::{self, Cmd, Msg};
 use crate::types::{ToolStatus, AGENT_RETURN_LABEL};
 
 use super::super::app::ChatApp;
@@ -310,4 +310,62 @@ fn compact_work_observed_transfer_and_return() {
     }
     assert_eq!(frame.matches("Work [-]").count(), 1, "{frame}");
     assert!(!frame.contains("─►"));
+}
+
+/// Runs a (possibly batched) command, following nested batches, and returns
+/// the messages it produces (Go `runTimerCmd`).
+fn run_timer_cmd(cmd: Cmd) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Msg>>>> {
+    Box::pin(async move {
+        let Some(msg) = cmd.run().await else {
+            return Vec::new();
+        };
+        match msg.downcast::<tea::BatchMsg>() {
+            Ok(batch) => {
+                let mut out = Vec::new();
+                for inner in batch.0 {
+                    out.extend(run_timer_cmd(inner).await);
+                }
+                out
+            }
+            Err(msg) => vec![msg],
+        }
+    })
+}
+
+/// Visible marker of the sidebar transfer box (the box title embedded in the
+/// rounded top border).
+const TRANSFER_BOX_MARKER: &str = "─ Transfer ";
+
+/// DEVIATION: Go rewraps each timer payload with a 1ms duration under
+/// synctest; Rust runs the page's real routed timer commands under tokio's
+/// paused clock, which auto-advances to each deadline.
+#[tokio::test(start_paused = true)]
+async fn routed_timer_expiry_drives_sidebar_on_owner_page() {
+    let mut p = new_switching_test_page();
+    p.set_routing_id("tab-1".to_string());
+    p.session_state.set_current_agent_name("root");
+
+    let (handled, cmd) = p.handle_runtime_event(&tea::msg(Event::agent_switching(
+        true,
+        "root",
+        "researcher",
+    )));
+    assert!(handled);
+    assert!(
+        ansi::strip(&p.sidebar.view()).contains(TRANSFER_BOX_MARKER),
+        "the outbound box shows on the hop start"
+    );
+
+    let routed: Vec<RoutedMsg> = run_timer_cmd(cmd)
+        .await
+        .into_iter()
+        .filter_map(|m| m.downcast::<RoutedMsg>().ok().map(|r| *r))
+        .collect();
+    assert_eq!(routed.len(), 2, "min and max timers are armed");
+    for r in routed {
+        assert_eq!(r.session_id, "tab-1");
+        let _ = p.update(r.inner);
+    }
+
+    assert!(!ansi::strip(&p.sidebar.view()).contains(TRANSFER_BOX_MARKER));
 }

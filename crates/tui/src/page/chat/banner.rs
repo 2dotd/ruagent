@@ -76,8 +76,9 @@ pub fn point_banner(page: &mut dyn Page, x: i32, y: i32, click: bool) -> Cmd {
 
     let lx = (x - ox) as f64;
     let ly = (y - oy) as f64;
-    let inside =
-        lx >= 0.0 && lx < tuibanner::WIDTH as f64 && ly >= 0.0 && ly < tuibanner::HEIGHT as f64;
+    let left = ((sl.chat_width - tuibanner::WIDTH) / 2) as f64;
+    let right = left + tuibanner::WIDTH as f64;
+    let inside = lx >= left && lx < right && ly >= 0.0 && ly < tuibanner::HEIGHT as f64;
     if !inside
         && !p
             .banner_flock
@@ -138,10 +139,12 @@ pub fn composite_banner(page: &dyn Page, frame: &str, masks: &[Rect]) -> String 
             .paint(&mut c, progress, sl.chat_width, origin);
     }
     if snowing {
+        let left = ((sl.chat_width - tuibanner::WIDTH) / 2) as i32;
+        let wordmark_x = ox + left;
         let behind = Rect::new(
-            ox,
+            wordmark_x,
             oy,
-            ox + tuibanner::WIDTH as i32,
+            wordmark_x + tuibanner::WIDTH as i32,
             oy + tuibanner::HEIGHT as i32,
         );
         p.banner_snow.paint(&mut c, viewport, behind);
@@ -162,9 +165,7 @@ impl ChatPage {
         if !self.banner_visible(sl) {
             return None;
         }
-        let ox = styles::APP_PADDING as i32
-            + sl.chat_start_x as i32
-            + ((sl.chat_width - tuibanner::WIDTH) / 2) as i32;
+        let ox = styles::APP_PADDING as i32 + sl.chat_start_x as i32;
         let oy = sl.band_height() as i32 + ((sl.chat_height - tuibanner::HEIGHT) / 2) as i32;
         Some((ox, oy, true))
     }

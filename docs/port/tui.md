@@ -205,11 +205,12 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 24. **`service` nil receivers and evaluation costs**: Go's nil-receiver
     defaults (`ExpandThinking` → true, `PauseState` → `PauseNone`,
     `ApplyTitleEvent` → false) are unreachable in Rust (no nil receiver for
-    a concrete state). `collectAgentCosts`'s `item.Evaluation != nil` case
-    is omitted: `ruagent-runtime`'s `session::Item` defers the evaluation
-    variant, so evaluator costs stay unattributed until it lands
-    (`TestSessionStateRestoredEvaluatorCosts` is skipped for the same
-    reason). `SessionState` guards its fields with a `std::sync::Mutex`
+    a concrete state). `collectAgentCosts` includes persisted
+    `session::Item.evaluation` costs, matching Go's evaluator branch and
+    `TestSessionStateRestoredEvaluatorCosts`. The separate transient message
+    and evaluation usage-history APIs remain unported in `ruagent-runtime`;
+    cost-dialog and page/chat tests that require those histories stay skipped
+    (Deviation 58). `SessionState` guards its fields with a `std::sync::Mutex`
     (Go shares a `*SessionState`); every access is short and synchronous,
     so no guard spans an await point. `SessionTitleEvent` is a TUI-facing
     struct carrying `TitleSource`; the runtime's `Event::SessionTitle`
@@ -357,12 +358,12 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     JSON string quoting (`serde_json::Value::String`) — identical for
     the printable-ASCII cases the tests exercise; exotic control
     characters escape per JSON rather than Go rules.
-44. **Todotool's sidebar defers to the chat wave**: Go's
-    `todotool/sidebar.go` + `todotool.go` (`renderTodoIcon`, sidebar
-    rendering, 6 `sidebar_test.go` tests) depend on the `tab` component
-    and the live `session::Session`, neither of which exists in the Rust
-    tree yet. `todotool.rs` ports `component.go` only (the `NoArgs`
-    header view); the sidebar lands with the chat wave.
+44. **Todotool sidebar metadata**: `todotool.rs` now includes Go's sidebar
+    rendering and cache behavior; five of the six `sidebar_test.go` tests are
+    ported. `TestSetTodosRedactedMetadata` remains skipped because its fixture
+    requires `ruagent-hooks` builtins (`redact_secrets` and `portcullis`), while
+    `ruagent-tui` has no hooks dependency. Adding the test requires a
+    `Cargo.toml`/`Cargo.lock` dependency change outside this package's scope.
 45. **Shell preview highlighting uses syntect, not chroma lexers**: Go's
     `preview.go` tokenizes with `lexers.Get(language)` (chroma). The Rust
     tree ports no chroma lexers; `markdown/codeblock.rs` established the
@@ -484,6 +485,32 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     typed `ResumeType`. The layer-position test reads the public
     `Layer::{x,y,content}` fields with `lipgloss::width/height` (Go's
     `GetX`/`GetY`/`Width`/`Height`).
+
+57. **Input blink identity and clock**: Go addresses `BlinkMsg` to an input
+    pointer; movable Rust inputs carry unique blink IDs. Blink deadlines use
+    tokio's clock, and the two `synctest` tests use paused-time tokio tests.
+    `messages::Model` receives cursor-change callbacks through an atomic dirty
+    flag; consuming that flag increments `visual_generation` before replacing
+    only the inline-edit overlay, preserving the transcript buffers.
+
+58. **Transient cost histories remain runtime work**: eight cost-dialog tests
+    and two page/chat evaluation-usage tests require
+    `Session::{add_message_usage_record, add_message_usage_record_for_session,
+    message_usage_history_snapshot, add_evaluation_usage_record,
+    evaluation_usage_history_snapshot, evaluation_usage_history_count}` and
+    Go's auxiliary-usage item. `ruagent-runtime` has none of these APIs, so the
+    TUI cannot reproduce remote-chat fallback, history deduplication, or the
+    history-based cache key. Persisted `Item::evaluation` costs are supported
+    separately (Deviation 24).
+
+59. **Image-output guard integration is cross-crate**:
+    `TestImageOutputGuard_RuntimeToTUI_RejectsBeforeDispatchAndClearsSpinner`
+    imports the Gemini provider to prove pre-dispatch rejection before feeding
+    the resulting runtime error to chat. `ruagent-tui` deliberately has no
+    `ruagent-model` dependency, and adding the required dev dependency needs
+    forbidden `Cargo.toml`/`Cargo.lock` changes. The provider guard and its
+    error-format seam are covered in `ruagent-model`; this TUI integration test
+    remains skipped until the dependency is approved.
 
 ## Verification against Go
 
@@ -743,7 +770,7 @@ snake_case it. All wall-clock-boundary tests run under
 | hover TestHoverFadeNilRuntime | hover_fade_nil_runtime | P |
 | architecture TestSingleGlobalTimingSourceArchitecture | single_global_timing_source_architecture | P |
 
-### service (`src/service/tests.rs`, 5 tests)
+### service (`src/service/tests.rs`, 6 tests)
 
 Go source: `pkg/tui/service` (`sessionstate_test.go`).
 
@@ -754,7 +781,7 @@ Go source: `pkg/tui/service` (`sessionstate_test.go`).
 | TestSessionState_AgentCost_SessionHandoffMovesAttribution | agent_cost_session_handoff_moves_attribution | P |
 | TestSessionState_SeedRestoredCosts | seed_restored_costs | P |
 | TestSessionState_SeedRestoredCosts_LiveSnapshotsAddOnlyNewSpend | seed_restored_costs_live_snapshots_add_only_new_spend | P |
-| TestSessionStateRestoredEvaluatorCosts (evaluation_usage_test.go) | — | S (Deviation 24: `session.Evaluation` deferred in `ruagent-runtime`) |
+| TestSessionStateRestoredEvaluatorCosts (evaluation_usage_test.go) | session_state_restored_evaluator_costs | P (persisted `Item::evaluation` costs; transient evaluation history is not needed) |
 | TestMain (main_test.go, temp-home wrapper) | — | S (no global home dependence in these tests) |
 
 ### components/spinner (`src/components/spinner/tests.rs`, 6 tests)
@@ -1123,6 +1150,60 @@ hold a `Mutex` so the fresh-query regression tests can mutate after attach.
 | TestProgressLabel | test_progress_label | P |
 | TestRestart_ResetsProgress | test_restart_resets_progress | P |
 
+### Deferred-test completion: input, messages, service, cost, and todotool
+
+| Go test | Rust | Status |
+|---|---|---|
+| core/input TestRapidEditsAndFocusChanges | core::input_test::rapid_edits_and_focus_changes | P (paused tokio clock; Deviation 57) |
+| core/input TestDirectAreaEditsWakeCursor | core::input_test::direct_area_edits_wake_cursor | P (paused tokio clock; Deviation 57) |
+| messages TestInlineEditBlinkPreservesTranscript | components::messages::tests::inline_edit_blink_test::inline_edit_blink_preserves_transcript | P (Deviation 57) |
+| service TestSessionStateRestoredEvaluatorCosts | service::tests::session_state_restored_evaluator_costs | P (persisted evaluation costs; Deviation 24) |
+| cost TestGatherCostDataConcurrentSessionUsageFallback | dialog::cost_test::gather_cost_data_concurrent_session_usage_fallback | P (`set_usage` + cost under one session write lock) |
+| cost TestCostDialogCacheIncludesUnknownSubSessionEvaluation | dialog::cost_test::cost_dialog_cache_includes_unknown_sub_session_evaluation | P |
+| cost TestGatherCostDataConcurrent | — | S (message usage-history APIs absent; Deviation 58) |
+| cost TestCostDialogEvaluatorRemoteChatFallback | — | S (message usage-history APIs absent; Deviation 58) |
+| cost TestCostDialogEvaluationHistoryOnly | — | S (evaluation usage-history APIs absent; Deviation 58) |
+| cost TestCostDialogEvaluationHistoryDeduplicatesTree | — | S (evaluation usage-history APIs absent; Deviation 58) |
+| cost TestCostDialogEvaluationHistoryKeepsChatFallback | — | S (both transient histories absent; Deviation 58) |
+| cost TestCostDialogCacheIncludesEvaluationHistory | — | S (`evaluation_usage_history_count` absent; Deviation 58) |
+| cost TestGatherCostDataConcurrentEvaluationHistory | — | S (evaluation usage-history APIs absent; Deviation 58) |
+| cost TestCostDialogEvaluatorDoesNotDuplicateChildChat | — | S (both transient histories absent; Deviation 58) |
+| todotool TestRenderCacheReflectsTodoChanges | todotool::tests::render_cache_reflects_todo_changes | P |
+| todotool TestRenderCacheKeyedByWidth | todotool::tests::render_cache_keyed_by_width | P |
+| todotool TestInvalidateCacheForcesRecompute | todotool::tests::invalidate_cache_forces_recompute | P |
+| todotool TestRenderCacheBounded | todotool::tests::render_cache_bounded | P |
+| todotool TestLoadFromSessionShowsLastTodoList | todotool::tests::load_from_session_shows_last_todo_list | P |
+| todotool TestSetTodosRedactedMetadata | — | S (`ruagent-hooks` dev dependency required; Deviation 44) |
+
+The cost-dialog file now maps 31 of 39 Go tests; the eight skips above are
+all blocked by the same missing runtime history surface.
+
+### dialog login/logout deferred tests
+
+All 17 `login_test.go` functions and all 22 `logout_test.go` functions have
+1:1 Rust coverage in `dialog/login_test.rs` and `dialog/logout_test.rs`.
+Go's blocking auth operations run in `Cmd`s so constructors and Esc handling
+remain non-blocking. Tests that render global styles hold
+`styles::test_lock()`; the unreadable-path clipboard test also holds
+`clipboard::test_lock()`.
+
+### page/chat deferred tests
+
+| Go test group | Rust | Status |
+|---|---|---|
+| TestRoutedTimerExpiryDrivesSidebarOnOwnerPage | routed_timer_expiry_drives_sidebar_on_owner_page | P |
+| TestAsyncInputRetiredWhileEnqueueIsBlocked | async_input_retired_while_enqueue_is_blocked | P |
+| TestStartupBannerColorsSurviveChatLayout, TestBannerSnowSettlesOnWordmark, TestBannerSnowParallaxFollowsPointer, TestBannerSnowSyncSkipsTranscriptRender | matching snake_case tests in `banner_animation_test.rs` | P |
+| TestProcessMessageCapturesRunCancel | process_message_captures_run_cancel | P |
+| TestCompactWorkDurationIncludesAttentionPause | compact_work_duration_includes_attention_pause | P |
+| TestRoutedHandoffLiveAndRestored | routed_handoff_live_and_restored | A (live cases complete; restored routing decisions remain absent from `ruagent-runtime`) |
+| TestComputeSidebarLayout_Top, TestComputeSidebarLayout_Bottom, TestComputeSidebarLayout_ZeroValueDefaultsToRight | matching snake_case tests in `layout_position_test.rs` | P |
+| TestSetLayoutSettingsForwardsInfoModeToSidebar, TestSetLayoutSettingsForwardsActiveAgentsOnlyToSidebar, TestSetLayoutSettingsForwardsVisibilityToSidebar, TestSectionVisibilityMapsAllFields, TestAgentInfoModeMapsValues, TestStartupBannerIsCenteredInEmptyChat | matching snake_case tests in `layout_position_test.rs` | P |
+| TestAppBatchedSkillContentKeepsSessionIdentity, TestAppBatchedParallelSkillContentStaysSeparate, TestDelayedCancellationCleanupDoesNotSplitNextReply | matching snake_case tests in `skill_output_test.rs` | A (`ruagent-app` batching is represented by the same per-batch merge at the TUI boundary) |
+| TestEvaluationUsageEventKeepsTransientAccountingSeparate | — | S (transient usage histories absent; Deviation 58) |
+| TestEvaluationUsageSnapshotsKeepChatHistoryAndChildContextSeparate | — | S (transient usage histories absent; Deviation 58) |
+| TestImageOutputGuard_RuntimeToTUI_RejectsBeforeDispatchAndClearsSpinner | — | S (`ruagent-model` dependency required; Deviation 59) |
+
 ## Deferred (next round / later waves)
 
 `scrollbar`, `scrollview`, `statusbar`,
@@ -1134,30 +1215,10 @@ decoding (keypad/mouse escape sequences → `Key` codes), `tea.Every`,
 
 ## Validation status
 
-- `cargo test -p ruagent-tui`: 474 tests, all passing (batch C added the 6
-  shell tests; batch D slice 1 adds 2 word-diff tokenizer tests; 7 consecutive clean runs after batch C, plus a flaky-under-load failure of `hash_like_paragraphs_terminate` that passed on isolation and re-run. Earlier parallel-load
-  runs showed the pre-existing timing-flaky
-  `styles::tests::theme_watcher::{concurrent_runs,run_file_changes}` and
-  one `markdown::tests::fences::source_copy_trusted_sgr_display_safety`
-  background mismatch — that test computes its expectation under
-  `styles::test_lock()` but renders outside it, so any theme-mutating
-  test can slip into the gap; the batch-C theme test holds the lock and
-  restores the theme even on panic (Deviation 47). Both pass in isolation
-  and re-runs). Suite breakdown:
-  tool 38, toolcommon 28,
-  spinner 6, service 5, animation 37, tea 36, bubbles 12, types 12,
-  streamcontent 5, image 3, human_size 1, ansi + lipgloss gap-fill tests
-  2; rest as
-  before. `cargo test -p ruagent-support --lib mermaid`: 15 passed.
-  (`styles::tests::theme_watcher::*` and
-  `components::markdown::tests::fast_renderer_a::hash_like_paragraphs_terminate`
-  are timing-flaky under parallel load; pre-existing, pass in isolation.)
-- `cargo clippy -p ruagent-tui --all-targets --no-deps -- -D warnings`:
-  clean (exit 0), including `toolcommon`/`spinner`/`service`/`animation`.
-  No warnings in `tea`/`bubbles`/`types`/`streamcontent`/`image`
-  (remaining crate warnings are pre-existing, in `ansi`, `components`,
-  `lipgloss`, `styles`).
-- Build is warning-free.
+- `cargo test -p ruagent-tui -p ruagent-leantui`: `ruagent-tui` 1,878
+  passed; `ruagent-leantui` 226 unit tests plus 1 integration test passed;
+  doc tests passed.
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean.
 
 ## Gap inventory (for full `pkg/tui` / `ruagent run` without `--lean`)
 

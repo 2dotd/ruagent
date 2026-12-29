@@ -12,9 +12,11 @@ use crate::lipgloss;
 use crate::messages::{LayoutSettings, SidebarInfoMode, SidebarPosition};
 use crate::tea;
 
+use crate::components::sidebar::{AgentInfoMode, SectionVisibility};
+
 use super::super::chat::{
-    with_layout_settings, ChatPage, Page as _, SidebarLayout, SidebarLayoutMode,
-    TOGGLE_COLUMN_WIDTH,
+    agent_info_mode, section_visibility, with_layout_settings, ChatPage, Page as _, SidebarLayout,
+    SidebarLayoutMode, TOGGLE_COLUMN_WIDTH,
 };
 use super::{new_layout_test_page, new_session_state};
 
@@ -137,25 +139,35 @@ fn compute_sidebar_layout_left() {
     assert!(sl.is_in_sidebar((sl.handle_x - 1) as i32));
     assert!(!sl.is_in_sidebar(sl.handle_x as i32));
     assert!(!sl.is_in_sidebar((sl.chat_start_x + 5) as i32));
+    assert!(sl.is_on_handle(sl.handle_x as i32));
 }
 
 #[test]
-fn compute_sidebar_layout_top_and_bottom() {
+fn compute_sidebar_layout_top() {
     let mut top = new_layout_test_page(SidebarPosition::Top);
-    let sl_top = top.compute_sidebar_layout();
-    assert_eq!(sl_top.mode, SidebarLayoutMode::CollapsedNarrow);
-    assert!(!sl_top.band_at_bottom);
-    assert_eq!(sl_top.band_y(), 0);
-    assert_eq!(sl_top.chat_width, sl_top.inner_width);
-    assert_eq!(sl_top.chat_height, top.height - sl_top.sidebar_height);
-    assert_eq!(sl_top.band_content_y(1), 1);
+    let sl = top.compute_sidebar_layout();
+    assert_eq!(sl.mode, SidebarLayoutMode::CollapsedNarrow);
+    assert!(!sl.band_at_bottom);
+    assert_eq!(sl.band_y(), 0);
+    assert_eq!(sl.chat_width, sl.inner_width);
+    assert_eq!(sl.chat_height, top.height - sl.sidebar_height);
+    assert!(sl.is_in_band(0));
+    assert!(!sl.is_in_band(sl.sidebar_height as i32));
+    assert_eq!(sl.band_content_y(1), 1);
+}
 
+#[test]
+fn compute_sidebar_layout_bottom() {
     let mut bottom = new_layout_test_page(SidebarPosition::Bottom);
-    let sl_bot = bottom.compute_sidebar_layout();
-    assert_eq!(sl_bot.mode, SidebarLayoutMode::CollapsedNarrow);
-    assert!(sl_bot.band_at_bottom);
-    assert_eq!(sl_bot.band_y(), sl_bot.chat_height as i32);
-    assert_eq!(sl_bot.band_content_y((sl_bot.chat_height + 1) as i32), 0);
+    let sl = bottom.compute_sidebar_layout();
+    assert_eq!(sl.mode, SidebarLayoutMode::CollapsedNarrow);
+    assert!(sl.band_at_bottom);
+    assert_eq!(sl.band_y(), sl.chat_height as i32);
+    assert!(!sl.is_in_band(0), "chat rows are not in the band");
+    assert!(sl.is_in_band(sl.chat_height as i32));
+    assert!(sl.is_in_band((sl.chat_height + sl.sidebar_height - 1) as i32));
+    assert!(!sl.is_in_band((sl.chat_height + sl.sidebar_height) as i32));
+    assert_eq!(sl.band_content_y((sl.chat_height + 1) as i32), 0);
 }
 
 #[test]
@@ -184,7 +196,40 @@ fn compute_sidebar_layout_left_collapses_to_top_band() {
 }
 
 #[test]
-fn set_layout_settings_forwards_info_mode_and_active_agents_to_sidebar() {
+fn set_layout_settings_forwards_info_mode_to_sidebar() {
+    let mut p = new_layout_test_page(SidebarPosition::Right);
+    p.session_state.set_current_agent_name("root");
+    p.sidebar.set_team_info(vec![AgentDetails {
+        name: "root".to_string(),
+        provider: "openai".to_string(),
+        model: "gpt-4".to_string(),
+        thinking: "high".to_string(),
+        ..Default::default()
+    }]);
+    let _ = p.set_size(160, 40);
+    assert!(
+        !ansi::strip(&p.view()).contains("Eff high"),
+        "the default layout renders the compact roster"
+    );
+
+    let _ = p.set_layout_settings(LayoutSettings {
+        sidebar_info_mode: SidebarInfoMode::Detailed,
+        ..Default::default()
+    });
+    assert!(
+        ansi::strip(&p.view()).contains("Eff high"),
+        "detailed mode renders the labeled agent cards"
+    );
+
+    let _ = p.set_layout_settings(LayoutSettings::default());
+    assert!(
+        !ansi::strip(&p.view()).contains("Eff high"),
+        "switching back live restores the compact roster"
+    );
+}
+
+#[test]
+fn set_layout_settings_forwards_active_agents_only_to_sidebar() {
     let mut p = new_layout_test_page(SidebarPosition::Right);
     p.session_state.set_current_agent_name("root");
     p.sidebar.set_team_info(vec![
@@ -192,7 +237,6 @@ fn set_layout_settings_forwards_info_mode_and_active_agents_to_sidebar() {
             name: "root".to_string(),
             provider: "openai".to_string(),
             model: "gpt-4".to_string(),
-            thinking: "high".to_string(),
             ..Default::default()
         },
         AgentDetails {
@@ -203,23 +247,25 @@ fn set_layout_settings_forwards_info_mode_and_active_agents_to_sidebar() {
         },
     ]);
     let _ = p.set_size(160, 40);
-    assert!(!ansi::strip(&p.view()).contains("Eff high"));
-    assert!(ansi::strip(&p.view()).contains("idle"));
-
-    let _ = p.set_layout_settings(LayoutSettings {
-        sidebar_info_mode: SidebarInfoMode::Detailed,
-        ..Default::default()
-    });
-    assert!(ansi::strip(&p.view()).contains("Eff high"));
+    assert!(
+        ansi::strip(&p.view()).contains("idle"),
+        "the default layout renders the whole team"
+    );
 
     let _ = p.set_layout_settings(LayoutSettings {
         active_agents_only: true,
         ..Default::default()
     });
-    assert!(!ansi::strip(&p.view()).contains("idle"));
+    assert!(
+        !ansi::strip(&p.view()).contains("idle"),
+        "the filter hides agents without session participation"
+    );
 
     let _ = p.set_layout_settings(LayoutSettings::default());
-    assert!(ansi::strip(&p.view()).contains("idle"));
+    assert!(
+        ansi::strip(&p.view()).contains("idle"),
+        "switching the filter off live restores the whole team"
+    );
 }
 
 #[test]
@@ -302,4 +348,106 @@ fn view_places_band_at_configured_edge() {
     let bottom_view = bottom.view();
     let bottom_idx = sidebar_title_line(&bottom_view).unwrap();
     assert!(bottom_idx >= bottom.compute_sidebar_layout().chat_height);
+}
+
+#[test]
+fn startup_banner_is_centered_in_empty_chat() {
+    let mut p = new_layout_test_page(SidebarPosition::Right);
+    p.show_startup_banner = true;
+    let _ = p.set_size(p.width, p.height);
+    let sl = p.compute_sidebar_layout();
+
+    let view = p.messages_view(&sl);
+    let lines: Vec<&str> = view.split('\n').collect();
+    assert_eq!(lines.len(), sl.chat_height);
+
+    let first_banner_line = lines
+        .iter()
+        .position(|line| ansi::strip(line).contains(tuibanner::LINES[0]))
+        .expect("banner line");
+    assert_eq!(
+        first_banner_line,
+        (sl.chat_height - tuibanner::LINES.len()) / 2
+    );
+    let stripped = ansi::strip(lines[first_banner_line]);
+    let col = stripped.find(tuibanner::LINES[0]).unwrap();
+    assert_eq!(
+        ansi::string_width(&stripped[..col]),
+        (sl.chat_width - tuibanner::WIDTH) / 2
+    );
+}
+
+/// Go passes the zero value `""`; the Rust enum's default (and the parse of
+/// an empty string) is `Right`.
+#[test]
+fn compute_sidebar_layout_zero_value_defaults_to_right() {
+    assert_eq!(SidebarPosition::parse(""), SidebarPosition::Right);
+    let mut p = new_layout_test_page(SidebarPosition::default());
+    let sl = p.compute_sidebar_layout();
+
+    assert_eq!(sl.mode, SidebarLayoutMode::Vertical);
+    assert!(!sl.sidebar_on_left);
+}
+
+#[test]
+fn set_layout_settings_forwards_visibility_to_sidebar() {
+    let mut p = new_layout_test_page(SidebarPosition::Right);
+    let _ = p.set_layout_settings(LayoutSettings {
+        sidebar_position: SidebarPosition::Left,
+        hide_usage: true,
+        ..Default::default()
+    });
+
+    assert_eq!(p.layout_settings.sidebar_position, SidebarPosition::Left);
+    let sl = p.compute_sidebar_layout();
+    assert!(sl.sidebar_on_left);
+}
+
+#[test]
+fn section_visibility_maps_all_fields() {
+    assert_eq!(
+        SectionVisibility::default(),
+        section_visibility(LayoutSettings::default()),
+        "the default layout hides nothing"
+    );
+    assert_eq!(
+        SectionVisibility {
+            hide_session_path: true,
+            hide_usage: true,
+            hide_agents: true,
+            hide_tools: true,
+            hide_todos: true,
+            ..Default::default()
+        },
+        section_visibility(LayoutSettings {
+            hide_session_path: true,
+            hide_usage: true,
+            hide_agents: true,
+            hide_tools: true,
+            hide_todos: true,
+            ..Default::default()
+        })
+    );
+}
+
+#[test]
+fn agent_info_mode_maps_values() {
+    assert_eq!(
+        agent_info_mode(SidebarInfoMode::default()),
+        AgentInfoMode::Compact,
+        "the zero value maps to compact"
+    );
+    assert_eq!(
+        agent_info_mode(SidebarInfoMode::Compact),
+        AgentInfoMode::Compact
+    );
+    assert_eq!(
+        agent_info_mode(SidebarInfoMode::Detailed),
+        AgentInfoMode::Detailed
+    );
+    assert_eq!(
+        agent_info_mode(SidebarInfoMode::parse("bogus")),
+        AgentInfoMode::Compact,
+        "unknown values map to compact"
+    );
 }

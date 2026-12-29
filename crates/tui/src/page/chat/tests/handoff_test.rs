@@ -29,14 +29,25 @@ fn new_handoff_test_page() -> (ChatPage, String) {
     (p, sess_id)
 }
 
+/// DEVIATION: Go also reloads the transcript with `LoadFromSession` and
+/// re-checks it; ruagent-runtime `Session` has no persisted routing
+/// decisions (`Session::add_routing_decision` / `Item.routing_decision`), so
+/// only the live half is ported.
 #[test]
-fn routed_handoff_live() {
-    for (phase, action) in [
-        ("force_handoff", "force_handoff"),
-        ("after_agent_complete", "route"),
-        ("before_agent_run", "route"),
+fn routed_handoff_live_and_restored() {
+    for (name, phase, action) in [
+        ("forced", "force_handoff", "force_handoff"),
+        ("forwarded child", "force_handoff", "force_handoff"),
+        ("completion hook", "after_agent_complete", "route"),
+        ("entry hook", "before_agent_run", "route"),
     ] {
-        let (mut p, sess_id) = new_handoff_test_page();
+        let (mut p, mut sess_id) = new_handoff_test_page();
+        if name == "forwarded child" {
+            let _ = p.handle_runtime_event(&tea::msg(Event::stream_started(&sess_id, "parent")));
+            sess_id = ruagent_runtime::session::Session::new()
+                .with_parent_id(sess_id)
+                .id;
+        }
         let _ = p.handle_runtime_event(&tea::msg(Event::StreamStarted {
             ctx: AgentContext::new("writer"),
             session_id: sess_id.clone(),
@@ -99,7 +110,10 @@ fn routed_handoff_live() {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(frame.contains("editor ─► reviewer"), "frame={frame}");
+        assert!(
+            frame.contains("editor ─► reviewer"),
+            "{name}: frame={frame}"
+        );
 
         let _ = p.handle_runtime_event(&tea::msg(Event::AgentChoice {
             ctx: AgentContext::new("reviewer"),
@@ -111,7 +125,7 @@ fn routed_handoff_live() {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        assert_eq!(out.matches("─►").count(), 2, "out={out}");
+        assert_eq!(out.matches("─►").count(), 2, "{name}: out={out}");
         assert!(out.contains("writer ─► editor"));
         assert!(out.contains("Final answer."));
         assert!(out.find("writer ─► editor").unwrap() < out.find("editor ─► reviewer").unwrap());

@@ -18,6 +18,7 @@ use crate::components::messages::{Model as MessagesModel, SessionState as Messag
 use crate::components::notification;
 use crate::components::sidebar::{
     AgentInfoMode, ClickResult, Mode as SidebarMode, SectionVisibility, Sidebar as SidebarModel,
+    TransferTimerMsg,
 };
 use crate::components::tool::defaults as tooldefaults;
 use crate::components::tool::Registry as ToolRegistry;
@@ -116,7 +117,23 @@ impl SidebarLayout {
         }
     }
 
+    /// `isOnHandle`: `adjusted_x` is already adjusted for app padding.
+    pub(crate) fn is_on_handle(&self, adjusted_x: i32) -> bool {
+        self.mode == SidebarLayoutMode::Vertical && adjusted_x == self.handle_x as i32
+    }
+
+    /// `isInBand`: `y` falls within the collapsed sidebar band.
+    pub(crate) fn is_in_band(&self, y: i32) -> bool {
+        if self.mode == SidebarLayoutMode::Vertical {
+            return false;
+        }
+        y >= self.band_y() && y < self.band_y() + self.sidebar_height as i32
+    }
+
     pub(crate) fn is_in_sidebar(&self, adjusted_x: i32) -> bool {
+        if self.mode != SidebarLayoutMode::Vertical {
+            return false;
+        }
         if self.sidebar_on_left {
             adjusted_x >= 0 && adjusted_x < self.handle_x as i32
         } else {
@@ -715,7 +732,9 @@ impl ChatPage {
             return tea::batch(vec![sb_cmd, msg_cmd]);
         }
 
-        if msg.is::<PlanSidebarDataMsg>() {
+        // Go forwards unhandled messages to the sidebar too; transfer-box
+        // deadlines are sidebar-only.
+        if msg.is::<PlanSidebarDataMsg>() || msg.is::<TransferTimerMsg>() {
             return self.sidebar.update(msg);
         }
         if let Some(ws) = msg.downcast_ref::<WindowSizeMsg>() {
@@ -911,7 +930,7 @@ impl ChatPage {
             .render(&lines.join("\n"))
     }
 
-    fn messages_view(&mut self, sl: &SidebarLayout) -> String {
+    pub(crate) fn messages_view(&mut self, sl: &SidebarLayout) -> String {
         let messages_view = self.messages.view();
         if !messages_view.is_empty() || !self.show_startup_banner || self.hide_banner {
             return messages_view;
@@ -2040,7 +2059,7 @@ pub(crate) struct FollowUpFailedMsg {
     pub(crate) original: SendMsg,
 }
 
-fn section_visibility(settings: LayoutSettings) -> SectionVisibility {
+pub(crate) fn section_visibility(settings: LayoutSettings) -> SectionVisibility {
     SectionVisibility {
         show_plans: settings.show_plans,
         hide_session_path: settings.hide_session_path,
@@ -2051,7 +2070,7 @@ fn section_visibility(settings: LayoutSettings) -> SectionVisibility {
     }
 }
 
-fn agent_info_mode(mode: SidebarInfoMode) -> AgentInfoMode {
+pub(crate) fn agent_info_mode(mode: SidebarInfoMode) -> AgentInfoMode {
     if SidebarInfoMode::parse(mode.as_str()) == SidebarInfoMode::Detailed {
         AgentInfoMode::Detailed
     } else {

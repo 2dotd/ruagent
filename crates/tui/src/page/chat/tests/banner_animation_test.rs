@@ -329,3 +329,281 @@ fn banner_snow_stops_when_cancelled() {
     assert_eq!(ar.active_count(), 0);
     cleanup(&mut p);
 }
+
+const WINTER: Duration = Duration::from_secs(1734652800); // 2024-12-20
+
+/// One rendered terminal cell: its grapheme and the SGR foreground in effect
+/// (Go `uv.NewStyledString(...).Lines`).
+type StyledCell = (String, Option<String>);
+
+fn styled_cells(s: &str) -> Vec<Vec<StyledCell>> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut rows = Vec::new();
+    let mut fg: Option<String> = None;
+    for line in s.split('\n') {
+        let b = line.as_bytes();
+        let mut row = Vec::new();
+        let mut i = 0;
+        let mut text_start = 0;
+        let flush = |row: &mut Vec<StyledCell>, text: &str, fg: &Option<String>| {
+            for g in text.graphemes(true) {
+                row.push((g.to_string(), fg.clone()));
+            }
+        };
+        while i < b.len() {
+            let Some(n) = crate::ansi::escape_len(b, i) else {
+                i += 1;
+                continue;
+            };
+            flush(&mut row, &line[text_start..i], &fg);
+            let seq = &line[i..i + n];
+            if let Some(params) = seq.strip_prefix("\x1b[").and_then(|r| r.strip_suffix('m')) {
+                let parts: Vec<&str> = params.split([';', ':']).collect();
+                let mut k = 0;
+                while k < parts.len() {
+                    match parts[k] {
+                        "" | "0" => fg = None,
+                        "39" => fg = None,
+                        "38" | "48" => {
+                            let take = if parts.get(k + 1) == Some(&"5") { 2 } else { 4 };
+                            let end = (k + 1 + take).min(parts.len());
+                            if parts[k] == "38" {
+                                fg = Some(parts[k..end].join(";"));
+                            }
+                            k = end;
+                            continue;
+                        }
+                        c if matches!(c.parse::<u8>(), Ok(30..=37 | 90..=97)) => {
+                            fg = Some(c.to_string());
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+            }
+            i += n;
+            text_start = i;
+        }
+        flush(&mut row, &line[text_start..], &fg);
+        rows.push(row);
+    }
+    rows
+}
+
+fn assert_colors(want_lines: &[String], view: &str, name: &str) {
+    let got: std::collections::HashSet<StyledCell> = styled_cells(view)
+        .into_iter()
+        .flatten()
+        .filter(|(_, fg)| fg.is_some())
+        .collect();
+    for row in styled_cells(&want_lines.join("\n")) {
+        for expected in row {
+            if expected.0.trim().is_empty() {
+                continue;
+            }
+            assert!(
+                expected.1.is_some() && got.contains(&expected),
+                "{name}: missing cell {:?} with style {:?}",
+                expected.0,
+                expected.1
+            );
+        }
+    }
+}
+
+#[allow(clippy::await_holding_lock)] // serializes global theme changes across animation awaits
+#[tokio::test]
+async fn startup_banner_colors_survive_chat_layout() {
+    let _g = styles::test_lock();
+    let previous = styles::current_theme();
+    for name in ["default-light", "default"] {
+        let theme = styles::load_theme(name).expect("theme");
+        styles::apply_theme(Some(theme));
+        let (mut p, ar) = banner_page();
+        let view = p.view();
+        assert_colors(&tuibanner::render(), &view, name);
+
+        let mut cmd = start_startup_banner(&mut p);
+        assert!(!cmd.is_none());
+        while p.banner_transition.progress() < 0.7 {
+            let msg = cmd.0.take().unwrap().await.unwrap();
+            let tick = *msg.downcast::<TickMsg>().expect("TickMsg");
+            let (accepted, ok) = ar.accept(tick);
+            assert!(ok);
+            let _ = p.update(tea::msg(accepted));
+            cmd = ar.continue_();
+            assert!(!cmd.is_none());
+        }
+        let chat_width = p.compute_sidebar_layout().chat_width;
+        let frame = tuibanner::render_frame(p.banner_transition.progress(), chat_width)
+            .expect("frame while running");
+        let view = p.view();
+        assert_colors(&frame, &view, name);
+        cleanup(&mut p);
+    }
+    styles::apply_theme(Some(previous));
+}
+
+#[allow(clippy::await_holding_lock)] // serializes global theme reads across animation awaits
+#[tokio::test]
+async fn banner_snow_settles_on_wordmark() {
+    let _g = styles::test_lock();
+    let winter = UNIX_EPOCH + WINTER;
+    let (mut p, ar) = banner_page();
+    p.banner_snow_enabled = true;
+    let mut cmd = sync_banner_snow(&mut p, winter);
+    assert!(!cmd.is_none());
+    for _ in 0..14 * 30 {
+        let msg = cmd.0.take().unwrap().await.unwrap();
+        let tick = *msg.downcast::<TickMsg>().expect("TickMsg");
+        let (accepted, ok) = ar.accept(tick);
+        assert!(ok);
+        let _ = p.update(tea::msg(accepted));
+        cmd = ar.continue_();
+    }
+    let view = p.view();
+    let frame = composite_banner(&p, &view, &[]);
+    p.banner_snow_motion.stop();
+    let cells = |s: &str| -> Vec<Vec<String>> {
+        styled_cells(s)
+            .into_iter()
+            .map(|row| row.into_iter().map(|(g, _)| g).collect())
+            .collect()
+    };
+    let plain = cells(&p.view());
+    let snowy = cells(&frame);
+    let bits = |cell: Option<&String>| -> u8 {
+        let Some(cell) = cell else { return 0 };
+        let mut chars = cell.chars();
+        match (chars.next(), chars.next()) {
+            (Some(r), None) if ('⠀'..='⣿').contains(&r) => (r as u32 - '⠀' as u32) as u8,
+            _ => 0,
+        }
+    };
+    let dots: [[u8; 4]; 2] = [[1, 2, 4, 64], [8, 16, 32, 128]];
+    // top is the highest wordmark dot in each dot column.
+    let mut top: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for (y, row) in plain.iter().enumerate() {
+        for x in 0..row.len() {
+            for (dx, col) in dots.iter().enumerate() {
+                for (dy, dot) in col.iter().enumerate() {
+                    if bits(row.get(x)) & dot != 0 {
+                        top.entry(x * 2 + dx).or_insert(y * 4 + dy);
+                    }
+                }
+            }
+        }
+    }
+    let mut capped = false;
+    for (y, row) in plain.iter().enumerate() {
+        for x in 0..row.len() {
+            let glyph = bits(row.get(x));
+            if glyph == 0 {
+                continue;
+            }
+            let added = bits(snowy.get(y).and_then(|r| r.get(x))) & !glyph;
+            for (dx, col) in dots.iter().enumerate() {
+                for (dy, dot) in col.iter().enumerate() {
+                    if added & dot != 0 {
+                        capped = true;
+                        if let Some(&surface) = top.get(&(x * 2 + dx)) {
+                            assert!(
+                                y * 4 + dy < surface,
+                                "snow inside the wordmark at cell {x},{y}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(capped, "snow rests on the wordmark's glyphs");
+    cleanup(&mut p);
+}
+
+#[allow(clippy::await_holding_lock)] // serializes global theme reads across animation awaits
+#[tokio::test]
+async fn banner_snow_parallax_follows_pointer() {
+    let _g = styles::test_lock();
+    let winter = UNIX_EPOCH + WINTER;
+    let (mut p_base, ar_base) = banner_page();
+    p_base.banner_snow_enabled = true;
+    let mut cmd_base = sync_banner_snow(&mut p_base, winter);
+    assert!(!cmd_base.is_none());
+
+    let (mut p_hover, ar_hover) = banner_page();
+    p_hover.banner_snow_enabled = true;
+    let mut cmd_hover = sync_banner_snow(&mut p_hover, winter);
+    assert!(!cmd_hover.is_none());
+
+    let sl = p_hover.compute_sidebar_layout();
+    // Go `chatOrigin`: the chat pane's top-left terminal cell.
+    let (ox, oy) = (
+        (styles::APP_PADDING + sl.chat_start_x) as i32,
+        sl.band_height() as i32,
+    );
+    // Point near the right edge of the chat pane, outside the wordmark.
+    let _ = point_banner(
+        &mut p_hover,
+        ox + sl.chat_width as i32 - 1,
+        oy + sl.chat_height as i32 - 1,
+        false,
+    );
+
+    async fn step(p: &mut ChatPage, ar: &Arc<AnimationRuntime>, cmd: Cmd) -> Cmd {
+        let msg = cmd.0.unwrap().await.unwrap();
+        let tick = *msg.downcast::<TickMsg>().expect("TickMsg");
+        let (accepted, ok) = ar.accept(tick);
+        assert!(ok);
+        let _ = p.update(tea::msg(accepted));
+        ar.continue_()
+    }
+    fn render(p: &mut ChatPage) -> String {
+        let v = p.view();
+        composite_banner(p, &v, &[])
+    }
+    for _ in 0..15 {
+        cmd_base = step(&mut p_base, &ar_base, cmd_base).await;
+        cmd_hover = step(&mut p_hover, &ar_hover, cmd_hover).await;
+    }
+    assert_ne!(
+        render(&mut p_base),
+        render(&mut p_hover),
+        "pointer over pane should shift snow via parallax"
+    );
+
+    let _ = leave_banner(&mut p_hover);
+    for _ in 0..40 {
+        cmd_base = step(&mut p_base, &ar_base, cmd_base).await;
+        cmd_hover = step(&mut p_hover, &ar_hover, cmd_hover).await;
+    }
+    assert_eq!(
+        render(&mut p_base),
+        render(&mut p_hover),
+        "leaving should relax snow parallax back to center"
+    );
+    cleanup(&mut p_base);
+    cleanup(&mut p_hover);
+}
+
+/// DEVIATION: Go wraps `messages.Model` in a `View` call counter; the Rust
+/// page holds the concrete model, so the test pins the observable contract
+/// (no snow for a restored transcript) and `banner_visible`'s use of the
+/// non-rendering `messages.empty()` check.
+#[test]
+fn banner_snow_sync_skips_transcript_render() {
+    let winter = UNIX_EPOCH + WINTER;
+    let (mut p, ar) = banner_page();
+    p.banner_snow_enabled = true;
+    // Restored sessions keep show_startup_banner while the transcript has content.
+    let _ = p.messages.add_shell_output_message("restored");
+    assert!(p.show_startup_banner);
+    let generation = p.messages.visual_generation();
+
+    for _ in 0..10 {
+        assert!(sync_banner_snow(&mut p, winter).is_none());
+    }
+    assert_eq!(p.messages.visual_generation(), generation);
+    assert_eq!(ar.active_count(), 0);
+    cleanup(&mut p);
+}

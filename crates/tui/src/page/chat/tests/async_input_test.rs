@@ -131,6 +131,66 @@ async fn async_input_rejects_replacement_page() {
     }
 }
 
+/// DEVIATION: Go's recording runtime drops a cancelled entry from its steer
+/// or follow-up list; `MockChatApp` records the rollback in
+/// `cancelled_pending`, so the accepted entry must appear there.
+#[tokio::test]
+async fn async_input_retired_while_enqueue_is_blocked() {
+    for follow in [false, true] {
+        let (tx_started, rx_started) = std::sync::mpsc::channel();
+        let (tx_release, rx_release) = std::sync::mpsc::channel::<()>();
+        let tx_started = std::sync::Mutex::new(Some(tx_started));
+        let rx_release = std::sync::Mutex::new(Some(rx_release));
+        let gate = move |_ctx: &Context, content: &str| {
+            if let Some(tx) = tx_started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = rx_release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            Ok(QueuedMessage {
+                id: "q-1".to_string(),
+                content: content.to_string(),
+                ..Default::default()
+            })
+        };
+        let mut mock = MockChatApp::default();
+        if follow {
+            mock.follow_up_fn = Some(Box::new(gate));
+        } else {
+            mock.steer_fn = Some(Box::new(gate));
+        }
+        let mock = Arc::new(mock);
+        let app: Arc<dyn ChatApp> = Arc::clone(&mock) as Arc<dyn ChatApp>;
+        let sess = app.session().unwrap();
+        let mut p = ChatPage::new(
+            AnimationRuntime::new(),
+            &Context::background(),
+            Some(app),
+            super::new_session_state(&sess),
+            vec![],
+        );
+        p.working = true;
+        let cmd = p.handle_send_msg(SendMsg {
+            content: "old input".to_string(),
+            follow_up: follow,
+            ..Default::default()
+        });
+        let handle = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(cmd.0.unwrap())
+        });
+        rx_started.recv().unwrap();
+        cleanup(&mut p);
+        let _ = tx_release.send(());
+        assert!(handle.await.unwrap().is_none());
+        assert_eq!(
+            *mock.cancelled_pending.lock().unwrap(),
+            vec![("q-1".to_string(), follow)],
+            "the entry accepted after retirement is rolled back"
+        );
+    }
+}
+
 #[tokio::test]
 async fn async_input_retired_before_command_starts() {
     for follow in [false, true] {

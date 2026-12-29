@@ -12,6 +12,7 @@ use ruagent_runtime::session::Message as SessionMessage;
 use crate::animation::Runtime as AnimationRuntime;
 use crate::ansi;
 use crate::core::layout::{Model as _, Sizeable as _};
+use crate::messages::StreamCancelledMsg;
 use crate::tea;
 use crate::types::MessageType;
 
@@ -309,4 +310,168 @@ fn sibling_stream_lifecycle_does_not_split_content() {
     assert!(
         ansi::strip(&p.messages.view()).contains("https://github.com/example/project/pull/2287")
     );
+}
+
+/// Joins runs of same-identity content chunks inside one delivery batch, as
+/// the App's throttled subscription does before events reach the page.
+fn merge_batch(batch: Vec<Event>) -> Vec<Event> {
+    let mut out: Vec<Event> = Vec::new();
+    for ev in batch {
+        if let Some(prev) = out.last_mut() {
+            match (prev, &ev) {
+                (
+                    Event::AgentChoice {
+                        ctx: a,
+                        session_id: sa,
+                        message_id: ma,
+                        content: ca,
+                        ..
+                    },
+                    Event::AgentChoice {
+                        ctx: b,
+                        session_id: sb,
+                        message_id: mb,
+                        content: cb,
+                        ..
+                    },
+                )
+                | (
+                    Event::AgentChoiceReasoning {
+                        ctx: a,
+                        session_id: sa,
+                        message_id: ma,
+                        content: ca,
+                        ..
+                    },
+                    Event::AgentChoiceReasoning {
+                        ctx: b,
+                        session_id: sb,
+                        message_id: mb,
+                        content: cb,
+                        ..
+                    },
+                ) if a.agent_name == b.agent_name && sa == sb && ma == mb => {
+                    ca.push_str(cb);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(ev);
+    }
+    out
+}
+
+/// DEVIATION: Go drives the batches through `app.SubscribeWith`'s throttled
+/// bus (ruagent-app, which ruagent-tui cannot depend on); Rust applies the
+/// same per-batch chunk merge and delivers each batch in order.
+fn render_app_event_batches(batches: impl FnOnce(&str) -> Vec<Vec<Event>>) -> ChatPage {
+    let (mut p, sess_id) = new_skill_page(false);
+    for batch in batches(&sess_id) {
+        for ev in merge_batch(batch) {
+            let _ = p.handle_runtime_event(&tea::msg(ev));
+        }
+    }
+    p
+}
+
+#[test]
+fn app_batched_skill_content_keeps_session_identity() {
+    for reasoning in [false, true] {
+        let content_event = |text: &str| {
+            if reasoning {
+                Event::agent_choice_reasoning("root", "child", text, "")
+            } else {
+                Event::agent_choice("root", "child", text, "")
+            }
+        };
+        let message_type = if reasoning {
+            MessageType::AssistantReasoningBlock
+        } else {
+            MessageType::Assistant
+        };
+        let p = render_app_event_batches(|sess_id| {
+            vec![
+                vec![
+                    Event::stream_started(sess_id, "root"),
+                    Event::stream_started("child", "root"),
+                    content_event("first"),
+                ],
+                vec![
+                    content_event(" second"),
+                    content_event(" third"),
+                    Event::stream_stopped("child", "root", "normal", None),
+                    Event::stream_stopped(sess_id, "root", "normal", None),
+                ],
+            ]
+        });
+        assert_eq!(
+            p.messages.message_type_count(message_type),
+            1,
+            "reasoning={reasoning}"
+        );
+    }
+}
+
+#[test]
+fn app_batched_parallel_skill_content_stays_separate() {
+    let p = render_app_event_batches(|root| {
+        vec![vec![
+            Event::stream_started(root, "root"),
+            Event::stream_started("first", "root"),
+            Event::stream_started("second", "root"),
+            Event::agent_choice("root", "first", "first ", ""),
+            Event::agent_choice("root", "first", "reply", ""),
+            Event::agent_choice("root", "second", "second reply", ""),
+            Event::agent_choice("root", "first", "first again", ""),
+            Event::stream_stopped("first", "root", "normal", None),
+            Event::stream_stopped("second", "root", "normal", None),
+            Event::stream_stopped(root, "root", "normal", None),
+        ]]
+    });
+    assert_eq!(p.messages.message_type_count(MessageType::Assistant), 3);
+}
+
+#[test]
+fn delayed_cancellation_cleanup_does_not_split_next_reply() {
+    let (mut p, sess_id) = new_skill_page(false);
+    let _ = p.messages.set_size(100, 40);
+    let _ = p.handle_runtime_event(&tea::msg(Event::stream_started(&sess_id, "root")));
+    let _ = p.handle_runtime_event(&tea::msg(Event::agent_choice(
+        "root",
+        &sess_id,
+        "old reply",
+        "",
+    )));
+    for i in 0..4 {
+        let _ = p.handle_runtime_event(&tea::msg(Event::tool_call(
+            ToolCall {
+                id: i.to_string(),
+                function: FunctionCall {
+                    name: "shell".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Tool::default(),
+            "root",
+        )));
+    }
+    p.msg_cancel = Some(Context::background().child());
+    let _ = p.cancel_stream(false);
+    let _ = p.handle_runtime_event(&tea::msg(Event::stream_stopped(
+        &sess_id, "root", "canceled", None,
+    )));
+    let _ = p.messages.add_user_message("next question");
+    let _ = p.handle_runtime_event(&tea::msg(Event::stream_started(&sess_id, "root")));
+    let _ = p.update(tea::msg(StreamCancelledMsg::default()));
+    for chunk in ["next", " answer", "."] {
+        let _ = p.handle_runtime_event(&tea::msg(Event::agent_choice("root", &sess_id, chunk, "")));
+    }
+    let _ = p.handle_runtime_event(&tea::msg(Event::stream_stopped(
+        &sess_id, "root", "normal", None,
+    )));
+
+    assert_eq!(p.messages.message_type_count(MessageType::Assistant), 2);
+    assert!(ansi::strip(&p.messages.view()).contains("next answer."));
 }
