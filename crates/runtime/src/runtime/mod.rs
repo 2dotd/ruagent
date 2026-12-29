@@ -10,6 +10,7 @@ pub mod eventmerge;
 pub mod fallback;
 pub mod hooks;
 pub mod hooks_executor;
+pub mod inspection;
 pub mod local;
 pub mod loop_steps;
 pub mod mcp;
