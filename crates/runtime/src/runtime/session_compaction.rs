@@ -1,17 +1,18 @@
-//! Port of docker-agent `pkg/runtime/session_compaction.go`,
-//! `compaction_controller.go` (threshold checks) and the LLM strategy of
-//! `pkg/runtime/compactor` (`RunLLM`, `extractMessages`,
-//! `firstKeptSessionIndex`, token budgets).
+//! Port of docker-agent `pkg/runtime/session_compaction.go` and
+//! `compaction_controller.go` (threshold checks). Message extraction, the
+//! kept-tail boundary and token budgets come from [`super::compactor`].
 //!
 //! Deviations: the summary runs as one direct model call on the agent's
 //! model instead of a compaction sub-runtime (provider `Clone` with
 //! MaxTokens/compacting options is not in core); no native compaction,
-//! background compaction, summary-overflow retries, before/after
-//! compaction summaries from hooks, or `BoundToolMessages`.
+//! background compaction or summary-overflow retries here yet; wiring
+//! [`super::compactor::run_llm`] needs a summary sub-runtime (`RunAgent`)
+//! and provider cloning (see docs/port/runtime.md).
 
-use ruagent_core::chat::{Message as ChatMessage, MessageRole, Usage as ChatUsage};
+use ruagent_core::chat::{Message as ChatMessage, Usage as ChatUsage};
 use ruagent_core::{Context, Error, Result};
 
+use super::compactor;
 use super::event::{Event, EventSink};
 use super::hooks;
 use super::local::{LocalRuntime, compute_message_cost};
@@ -31,27 +32,10 @@ pub const COMPACTION_OUTCOME_FAILED: &str = "failed";
 /// Go `ErrCompactionInProgress`.
 pub const ERR_COMPACTION_IN_PROGRESS: &str = "compaction already in progress";
 
-/// Go `compactor.MaxSummaryTokens`.
-pub const MAX_SUMMARY_TOKENS: i64 = 16_000;
-const MAX_KEEP_TOKENS: i64 = 20_000;
-
-/// Go `summaryTokenBudget`.
-pub fn summary_token_budget(context_limit: i64) -> i64 {
-    MAX_SUMMARY_TOKENS.min(context_limit / 4)
-}
-
-/// Go `keepTokenBudget`.
-pub fn keep_token_budget(context_limit: i64) -> i64 {
-    if context_limit <= 0 {
-        return MAX_KEEP_TOKENS;
-    }
-    MAX_KEEP_TOKENS.min(context_limit / 5)
-}
-
-/// Go `firstKeptSessionIndex`.
-pub fn first_kept_session_index(indices: &[usize], item_count: usize, split: usize) -> usize {
-    indices.get(split).copied().unwrap_or(item_count)
-}
+pub use super::compactor::{
+    CompactionResult, MAX_SUMMARY_TOKENS, first_kept_session_index, keep_token_budget,
+    summary_token_budget,
+};
 
 /// Go `preCompactSourceFor`.
 pub fn pre_compact_source_for(reason: &str) -> &str {
@@ -70,70 +54,6 @@ pub fn join_prompts(a: &str, b: &str) -> String {
         (_, true) => a.into(),
         _ => format!("{a}\n\n{b}"),
     }
-}
-
-/// Go `compactor.extractMessages` (without the overflow-retry budget):
-/// the summary request, the first kept entry and the conversation tokens.
-pub fn extract_messages(
-    sess: &Session,
-    context_limit: i64,
-    additional_prompt: &str,
-    now: &str,
-) -> (Vec<ChatMessage>, usize, i64) {
-    let (messages, indices, item_count) = sess.compaction_input();
-    let split = compaction::split_index_for_keep(&messages, keep_token_budget(context_limit));
-    let first_kept = first_kept_session_index(&indices, item_count, split);
-    let mut messages = messages[..split.min(messages.len())].to_vec();
-
-    let system = ChatMessage {
-        role: MessageRole::System,
-        content: compaction::SYSTEM_PROMPT.into(),
-        created_at: now.into(),
-        ..Default::default()
-    };
-    let mut user_prompt = compaction::USER_PROMPT.to_string();
-    if !additional_prompt.is_empty() {
-        user_prompt.push_str("\n\n");
-        user_prompt.push_str(additional_prompt);
-    }
-    let user = ChatMessage {
-        role: MessageRole::User,
-        content: user_prompt,
-        created_at: now.into(),
-        ..Default::default()
-    };
-    let available = (context_limit
-        - summary_token_budget(context_limit)
-        - compaction::estimate_message_tokens(&system)
-        - compaction::estimate_message_tokens(&user))
-    .max(0);
-    let estimator = compaction::new_slice_estimator(&messages);
-    let first = compaction::first_index_in_budget(&messages, available);
-    messages = if first < messages.len() {
-        messages[first..].to_vec()
-    } else {
-        Vec::new()
-    };
-    let tokens = messages
-        .iter()
-        .map(|m| estimator.estimate_message_tokens(m))
-        .sum();
-    let mut out = Vec::with_capacity(messages.len() + 2);
-    out.push(system);
-    out.extend(messages);
-    out.push(user);
-    (out, first_kept, tokens)
-}
-
-/// Go `compactor.Result`.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct CompactionResult {
-    pub summary: String,
-    pub first_kept_entry: usize,
-    pub cost: f64,
-    pub model: String,
-    pub usage: ChatUsage,
-    pub input_tokens: i64,
 }
 
 impl LocalRuntime {
@@ -299,13 +219,12 @@ impl LocalRuntime {
 
         // A before_compaction hook may supply the summary itself.
         if let Some(r) = before.filter(|r| !r.summary.is_empty()) {
-            let s = sess.read().unwrap();
-            let (messages, indices, count) = s.compaction_input();
-            let split = compaction::split_index_for_keep(&messages, keep_token_budget(limit));
+            let first_kept_entry =
+                compactor::compute_first_kept_entry(&sess.read().unwrap(), limit);
             let tokens = compaction::estimate_message_tokens(&ChatMessage::user(&r.summary));
             return Ok(Some(CompactionResult {
                 summary: r.summary,
-                first_kept_entry: first_kept_session_index(&indices, count, split),
+                first_kept_entry,
                 input_tokens: tokens,
                 ..Default::default()
             }));
@@ -322,7 +241,7 @@ impl LocalRuntime {
         }
         let (messages, first_kept, _) = {
             let s = sess.read().unwrap();
-            extract_messages(&s, limit, additional_prompt, &self.now_rfc3339())
+            compactor::extract_messages(&s, limit, additional_prompt, 0, &self.now_rfc3339())
         };
         if messages.len() <= 2 {
             tracing::warn!(
@@ -447,12 +366,13 @@ pub fn added_context_tokens(sess: &Session, before: usize) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ruagent_core::chat::MessageRole;
 
     #[test]
     fn budgets_scale_with_window() {
         assert_eq!(summary_token_budget(8_000), 2_000);
         assert_eq!(summary_token_budget(1_000_000), MAX_SUMMARY_TOKENS);
-        assert_eq!(keep_token_budget(0), MAX_KEEP_TOKENS);
+        assert_eq!(keep_token_budget(0), 20_000);
         assert_eq!(keep_token_budget(10_000), 2_000);
         assert_eq!(first_kept_session_index(&[1, 3], 5, 1), 3);
         assert_eq!(first_kept_session_index(&[1, 3], 5, 2), 5);
@@ -467,7 +387,7 @@ mod tests {
         let s = Session::new()
             .with_user_message("hello")
             .with_messages(vec![]);
-        let (m, _, _) = extract_messages(&s, 100_000, "", "now");
+        let (m, _, _) = compactor::extract_messages(&s, 100_000, "", 0, "now");
         assert_eq!(m.len(), 2, "empty conversation yields only the prompts");
 
         let mut s = Session::new();
@@ -478,7 +398,7 @@ mod tests {
                 ChatMessage::assistant(format!("a{i}")),
             ));
         }
-        let (m, first_kept, _) = extract_messages(&s, 100_000, "focus", "now");
+        let (m, first_kept, _) = compactor::extract_messages(&s, 100_000, "focus", 0, "now");
         assert_eq!(m.first().unwrap().role, MessageRole::System);
         assert!(m.last().unwrap().content.ends_with("\n\nfocus"));
         assert!(first_kept <= 8);

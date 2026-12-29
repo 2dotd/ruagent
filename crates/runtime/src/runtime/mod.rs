@@ -4,6 +4,7 @@ pub mod agent_delegation;
 pub mod artifacts;
 pub mod budget;
 pub mod commands;
+pub mod compactor;
 pub mod cooldown_manager;
 pub mod evaluator_usage;
 pub mod event;
