@@ -3709,6 +3709,7 @@ dependencies = [
  "ruagent-model",
  "ruagent-platform",
  "ruagent-runtime",
+ "ruagent-support",
  "ruagent-teamloader",
  "ruagent-tools",
  "rusqlite",

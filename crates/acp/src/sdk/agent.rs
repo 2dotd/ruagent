@@ -582,6 +582,17 @@ impl AgentSideConnection {
             .await
     }
 
+    /// A raw request (pkg/acp's elicitation path needs the untouched
+    /// response text, like Go's `elicitationReader`).
+    pub async fn send_request_raw(
+        &self,
+        ctx: &Context,
+        method: &str,
+        params: Option<Box<serde_json::value::RawValue>>,
+    ) -> Result<Option<Box<serde_json::value::RawValue>>, RequestError> {
+        self.conn.send_request_raw(ctx, method, params).await
+    }
+
     /// Go `(*AgentSideConnection).ReadTextFile`.
     pub async fn read_text_file(
         &self,

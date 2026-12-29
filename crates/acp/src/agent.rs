@@ -928,6 +928,7 @@ impl Agent {
 
         let hooks = session_hooks(&team, &cwd).map_err(NewSessionError::Runtime)?;
         let runtime = LocalRuntime::builder((*team).clone())
+            .with_elicitation_handler(self.session_elicitation_handler(&session_id))
             .with_current_agent(default_agent.name().to_string())
             .with_session_store(self.session_store.clone())
             .with_hooks(hooks)
@@ -1194,6 +1195,18 @@ impl Agent {
             anyhow::bail!("context canceled");
         }
         load_team(ctx, working_dir).await
+    }
+
+    /// Go `a.elicitationHandler(sid)` (elicitation.go:15).
+    fn session_elicitation_handler(
+        &self,
+        sid: &str,
+    ) -> Option<ruagent_tools::elicitation::ElicitationHandler> {
+        crate::elicitation::elicitation_handler(
+            self.conn.lock().unwrap().clone(),
+            self.client_elicitation.lock().unwrap().clone(),
+            sid,
+        )
     }
 
     /// Go `a.stopped`.
@@ -1625,6 +1638,7 @@ impl Agent {
             .map_err(|e| internal_error(&format!("failed to resolve default agent: {e}")))?;
         let hooks = session_hooks(&team, &working_dir).map_err(|e| internal_error(&e))?;
         let runtime = LocalRuntime::builder((*team).clone())
+            .with_elicitation_handler(self.session_elicitation_handler(session_id))
             .with_current_agent(default_agent.name().to_string())
             .with_session_store(self.session_store.clone())
             .with_hooks(hooks)

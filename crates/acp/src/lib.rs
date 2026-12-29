@@ -7,6 +7,7 @@ pub mod commands;
 pub mod configuration;
 pub mod content;
 pub mod delete;
+pub mod elicitation;
 pub mod filesystem;
 pub mod filesystem_toolset;
 pub mod list;

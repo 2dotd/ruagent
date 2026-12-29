@@ -30,7 +30,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | `agent.go` NewSession request validation (`resolveWorkingDir`/`validateWorkingDir`/`resolveAdditionalDirectories` → -32602, construction admission via `beginSessionConstruction` + a cancellable operation) | `agent` | done (`configuration_tests::new_session_validates_workspace`) |
 | `lifecycle.go` `loadTeamSerialized`, agent.go `rt.OnBackgroundEvent(retainUsage)` | `agent` | done — one team load at a time behind a cancellable gate; background-work usage is retained per session (weak handle) |
 | `tracing.go` (`startACPRequest` on the session RPCs, `traceMeta` on `session/update`, `fs/*`, `terminal/*`) | `trace_context` | done (2 tests) — no OpenTelemetry SDK: W3C traceparent/tracestate pass-through with a fresh child span ID; baggage never forwarded |
-| `elicitation.go`, `elicitation_transport.go` | — | blocked: the Rust `LocalRuntime` has no elicitation-handler option / elicitation bridge, and `elicitationform` lives in `crates/serve` (above acp in the DAG) |
+| `elicitation.go`, `elicitation_transport.go` (session-scoped `elicitation/create` for toolset elicitations, local declines, answer validation; wired through `LocalRuntimeBuilder::with_elicitation_handler`) | `elicitation` | done (4 tests in `elicitation_tests.rs`) — the request is serialized with top-level `sessionId` and the response read raw, instead of Go's outbound/inbound line rewriting; `WithNonInteractive(handler == nil)` has no Rust runtime option |
 | `authentication.go` lifecycle (credential refresh waiting for live sessions, Logout retiring client MCP and draining foreground work, sticky cleanup errors) | `agent` | mostly done — Logout closes registered sessions and cancels/joins session operations; Authenticate refuses during session operations and discards the previous validation team. Left out: the asynchronous logout handle (Logout drains synchronously) and the sticky `cleanupErr` |
 | `runagent.go`, `prompt.go`, `turn.go`, `usage`/`outcome`/`toolcall` wiring of the `Prompt` RPC (`runAgent`/`runAgentEvent` turn machinery, `session/update` emission, tool-call wire layer) | `prompt` | done (10 tests in `prompt_tests.rs`) — steering, elicitation, MCP process lifecycle pending |
 | `toolcall.go` (pure wire content builders: start/complete/update payloads, title+detail, tool kind, locations, argument parsing, todo plan-update trio) | `toolcall` | done (19 tests) — `*fileChange` diff branch of `buildToolCallComplete` pending with filesystem.go |
@@ -120,9 +120,6 @@ client filesystem and client terminal toolsets, client MCP servers,
 configuration (safety mode), W3C trace-context propagation.
 
 Intentionally left out or blocked:
-- `elicitation.go`, `elicitation_transport.go`: blocked — `LocalRuntime`
-  has no elicitation-handler option and `elicitationform` lives in
-  `crates/serve`.
 - `model` / `thought_level` configuration selectors, model-override restore
   on load, `modelAuthenticationError`: blocked — no runtime model switcher.
 - Edit-completion diff (`fileChange` metadata): `ToolCallResult.meta` is a

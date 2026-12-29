@@ -1604,3 +1604,6 @@ mod filesystem_toolset_tests;
 
 #[path = "terminal_tests.rs"]
 mod terminal_tests;
+
+#[path = "elicitation_tests.rs"]
+mod elicitation_tests;
