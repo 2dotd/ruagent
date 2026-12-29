@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 
 use super::prepare::{
     create_user_message_with_attachment, lookup_session_command, parse_attach_command,
-    prepare_user_message, resolve_session_command, tokenize, SessionCommandLookup,
+    prepare_user_message, resolve_session_command, tokenize,
 };
 use super::printer::*;
 use super::*;
@@ -158,6 +158,10 @@ impl Runtime for PrepareMockRuntime {
         "test".into()
     }
 
+    fn session_agent_commands(&self, _ctx: &Context, _sess: Option<&SharedSession>) -> Commands {
+        self.commands.clone()
+    }
+
     fn set_current_agent(&self, _ctx: &Context, agent_name: &str) -> CoreResult<()> {
         self.set_agent_calls
             .lock()
@@ -221,11 +225,6 @@ impl Runtime for PrepareMockRuntime {
     }
 }
 
-impl SessionCommandLookup for PrepareMockRuntime {
-    fn session_agent_commands(&self, _ctx: &Context, _sess: Option<&SharedSession>) -> Commands {
-        self.commands.clone()
-    }
-}
 
 /// Go `TestPrepareUserMessage_AgentSwitching` (runner_test.go:364):
 /// agent-switching commands and the empty-message / error outcomes around
