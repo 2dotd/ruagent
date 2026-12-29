@@ -353,6 +353,10 @@ pub struct Session {
     pub attached_files: Vec<String>,
     #[serde(skip)]
     pub excluded_tools: Vec<String>,
+    /// Go `MessageUsageHistory` (`json:"-"`, session.go:520): per-message
+    /// usage for remote mode, where messages are not stored locally.
+    #[serde(skip)]
+    pub message_usage_history: Vec<MessageUsageRecord>,
     #[serde(skip)]
     pub agent_name: String,
     /// Go `allowAgentHandoffs` (session.go:491, unexported): skill forks
@@ -418,6 +422,17 @@ fn is_zero_i32(n: &i32) -> bool {
     *n == 0
 }
 
+/// Go `MessageUsageRecord` (session.go:571).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MessageUsageRecord {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    pub agent_name: String,
+    pub model: String,
+    pub cost: f64,
+    pub usage: Usage,
+}
+
 impl Default for Session {
     fn default() -> Self {
         Session::new()
@@ -458,6 +473,7 @@ impl Session {
             agent_model_overrides: BTreeMap::new(),
             custom_models_used: Vec::new(),
             attached_files: Vec::new(),
+            message_usage_history: Vec::new(),
             excluded_tools: Vec::new(),
             agent_name: String::new(),
             allow_agent_handoffs: false,
@@ -684,6 +700,57 @@ impl Session {
 
     pub fn usage(&self) -> (i64, i64) {
         (self.input_tokens, self.output_tokens)
+    }
+
+    /// Go `TokensAndCost` (session.go:1101).
+    pub fn tokens_and_cost(&self) -> (i64, i64, f64) {
+        (self.input_tokens, self.output_tokens, self.cost)
+    }
+
+    /// Go `SetTokensAndCost` (session.go:1113): the three fields move
+    /// together; callers sharing a session hold its write lock.
+    pub fn set_tokens_and_cost(&mut self, input: i64, output: i64, cost: f64) {
+        self.input_tokens = input;
+        self.output_tokens = output;
+        self.cost = cost;
+    }
+
+    /// Go `AddMessageUsageRecord` (session.go:1564).
+    pub fn add_message_usage_record(
+        &mut self,
+        agent_name: &str,
+        model: &str,
+        cost: f64,
+        usage: Option<&Usage>,
+    ) {
+        let id = self.id.clone();
+        self.add_message_usage_record_for_session(&id, agent_name, model, cost, usage);
+    }
+
+    /// Go `AddMessageUsageRecordForSession` (session.go:1569): keeps the
+    /// child session's provenance when its events reach a parent UI; a nil
+    /// usage records nothing.
+    pub fn add_message_usage_record_for_session(
+        &mut self,
+        session_id: &str,
+        agent_name: &str,
+        model: &str,
+        cost: f64,
+        usage: Option<&Usage>,
+    ) {
+        let Some(usage) = usage else { return };
+        self.message_usage_history.push(MessageUsageRecord {
+            session_id: session_id.into(),
+            agent_name: agent_name.into(),
+            model: model.into(),
+            cost,
+            usage: usage.clone(),
+        });
+    }
+
+    /// Go `MessageUsageHistorySnapshot` (session.go:1587).
+    pub fn message_usage_history_snapshot(&self) -> Vec<MessageUsageRecord> {
+        self.message_usage_history.clone()
     }
 
     /// Go `ApplyCompaction`: records the summary item and resets usage.
@@ -1502,6 +1569,8 @@ fn middle_out_cut(content: &str, keep: usize) -> (usize, usize) {
 mod tests;
 #[cfg(test)]
 mod generated_media_manifest_test;
+#[cfg(test)]
+mod session_race_test;
 
 /// Go `min(math.MaxFloat64, cost)`: caps +Inf but, unlike `f64::min`, keeps
 /// NaN so callers can still reject an invalid history.
