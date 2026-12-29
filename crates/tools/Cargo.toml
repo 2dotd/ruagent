@@ -64,6 +64,11 @@ num-bigint = "0.4.8"
 html5ever = "0.39"
 markup5ever_rcdom = "0.39"
 ipnet = "2.12"
+# datetime toolset: IANA zones from the system zoneinfo (Go time.LoadLocation)
+# and the host zone name (Go time.Local). Both already in Cargo.lock; no
+# bundled-tzdb feature, so no new packages.
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-fat", "tzdb-zoneinfo"] }
+iana-time-zone = "0.1"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
