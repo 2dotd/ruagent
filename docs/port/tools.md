@@ -266,3 +266,28 @@ Status: ✅ ported · 🟡 adapted · ⏭ skipped (reason) · ⏳ pending wave.
 | `builtin/file/file_test.go` (1) | `builtin::file::file_tests::toolset_tools` (1; qw-f3, 2026-12-28). Registered as `file` in teamloader `toolsets/creators.rs` (Go toolsets.go, `file.Creator`). Deviations: Go's `tools.As[*filesystem.ToolSet]` re-assertion unobservable (port holds the concrete `Arc<FilesystemToolSet>`; the "unexpected type" row cannot occur); `assert.Same` → `Arc::ptr_eq` on the boxed trait objects; `t.TempDir()` → `tempfile` |
 | `builtin/openapi/openapi_test.go` (34), `limit_test.go` (4), `expander_test.go` (2); `main_test.go` TestMain-only | `builtin::openapi::openapi_tests::*` (44; qw-f3, 2026-12-28) + teamloader `toolsets::creators::tests::openapi_creator_yields_tools_and_resolves_env_at_request_time` (1). Registered as `openapi` in teamloader `toolsets/creators.rs` (Go toolsets.go:65, `openapi.Creator`). Go's two subtest-heavy tests split into five functions (`RefSiblingVersionAndObjectRules` → 3, `LongRefChainMemoryAndBudget` → 2) + port-side 1 (`parse_openapi_spec_rejects_swagger2_via_toolset`). Deviations (full list in `mod.rs` module docs): `httptest` → `wiremock`; `t.TempDir()` → `tempfile`; Go nil params → `HashMap::new`; Go's `yaml.MapSlice` slice-header sharing makes the `mergedPairs` cache a DAG (29-level pure-ref diamond = O(levels)), owned `serde_yaml::Value` materializes a tree (2^28 nodes), so each merge result is capped at `MERGE_MATERIALIZE_BUDGET` (16,384) nodes; `big.Rat` enum-intersection keys → shortest round-trip decimal (`-0.0` → `"0"`, NaN/Inf → Null); duplicate YAML keys collapse at first position (serde_yaml) vs Go keeping both (untested); `url.URL.Host` keeps an explicit port in the no-`servers` base-URL fallback; Go sync `headerExpander` → async `HeaderExpander` (both `expand`/`expand_map`; Go declares only `ExpandMap`); nil-expander/nil-headers panic semantics via `Option`+`BTreeMap`; `upstream.ResolveHeaders` legacy `${headers.X}` skipped (same as api slice); SSRF IP-literal guard + `SsrfResolver` (IP-literal redirect target is the one gap vs Go's dial control); Go `json.Marshal` body-key sort → `preserve_order` insertion order; Go `%v` float rendering (`1e+21`) → Rust shortest form (`1e21`), `null` → `<nil>`; timeout test uses a bare `TcpListener` (wiremock cannot hang) |
 | builtin/** | — | ⏳ W3–W5 |
+
+## `pkg/tools/a2a` → `crates/tools/src/a2a/`
+
+`a2a.go` → `toolset.rs`, `card.go` → `card.rs`, `carderror.go` → `carderror.rs`,
+`creator.go` → `ruagent_teamloader::toolsets::creators::a2a_creator` (registered as `a2a`).
+The a2a-go v2 client surface it drives (agent-card resolver, client factory transport
+selection — newest protocol version first, card order on ties — and the JSON-RPC
+`SendStreamingMessage` (1.0) / `message/stream` (0.3) SSE transports) → `client.rs`.
+`ruagent-a2a` holds the full protocol types but depends on `ruagent-tools`, so they
+cannot be reused here.
+
+Tests (22 Go funcs → 25 Rust; subtests split where Go's run independent servers):
+`a2a_tests.rs` (3), `backoff_tests.rs` (3), `carderror_tests.rs` (5 → 7: the three
+`NoStatusNoStatusError` subtests are separate fns), `compat_tests.rs` (6),
+`expander_tests.rs` (2 → 3: the nil-expander panic is its own `should_panic` fn; Go's
+nil and typed-nil cases are one Rust default), `streaming_sender_tests.rs` (2),
+`v1_server_tests.rs` (1). The a2a-go servers Go's tests run are wiremock fakes
+(`testserver.rs`) that answer only the right JSON-RPC method on the right path, so a
+client on the wrong version or endpoint fails.
+
+Deviations: the JavaScript header expander is injected (teamloader adapts `EnvExpander`,
+as for openapi); `HeaderExpander::expand_map` takes `Option` so the nil expander can
+tell Go's nil map from an empty one; headers go to the selected interface's requests
+(Go scopes by origin; that is the only origin the transport posts to); Go's test
+assertion that the handler passes its own `ctx` through has no identity check in Rust.

@@ -6,9 +6,9 @@
 //! `filesystem`, `think`, `todo` (ported alongside this registry) plus
 //! `calculator`, `environment`, `random`, `plan`, `user_prompt`, `memory`,
 //! `scheduler`, `tasks`, `webhook`, `fetch`, `api`, `file`, `model_picker`,
-//! `openapi`, and `background_agents` — the rest of the catalog is
+//! `openapi`, `background_agents`, and `a2a` — the rest of the catalog is
 //! name-constants only or blocked on unported infrastructure (see
-//! `docs/port/teamloader.md`), so this registry registers those nineteen plus
+//! `docs/port/teamloader.md`), so this registry registers those twenty plus
 //! `mcp_catalog`. An agent YAML declaring any other type still gets the
 //! loader's skip-with-warning, as before this port.
 //!
@@ -25,6 +25,7 @@ use async_trait::async_trait;
 use ruagent_core::context::Context;
 use ruagent_core::tools::ToolSet;
 use ruagent_core::Error;
+use ruagent_tools::a2a::{A2aToolset, HeaderExpander as A2aHeaderExpander};
 use ruagent_tools::builtin::agent::AgentToolSet;
 use ruagent_tools::builtin::api::{ApiExpander, ApiToolSet};
 use ruagent_tools::builtin::calculator::CalculatorToolSet;
@@ -365,6 +366,49 @@ pub fn openapi_creator() -> ToolsetCreator {
     })
 }
 
+/// Go `a2a.CreateToolSet` builds a `js.NewJsExpander(runConfig.EnvProvider)`;
+/// the JavaScript engine is not ported, so the a2a creator adapts the
+/// engine-less [`EnvExpander`], as the openapi creator does.
+struct A2aExpanderAdapter(EnvExpander);
+
+#[async_trait]
+impl A2aHeaderExpander for A2aExpanderAdapter {
+    /// Go `js.Expander.ExpandMap`: nil stays nil; each value is expanded.
+    async fn expand_map(
+        &self,
+        ctx: &Context,
+        values: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Option<std::collections::BTreeMap<String, String>> {
+        let values = values?;
+        let mut out = std::collections::BTreeMap::new();
+        for (k, v) in values {
+            out.insert(
+                k.clone(),
+                self.0
+                    .expand(ctx, v, &std::collections::HashMap::new())
+                    .await,
+            );
+        }
+        Some(out)
+    }
+}
+
+/// Go `a2a.Creator` (registered as `a2a`, toolsets.go): the declaration's
+/// `name`/`url`/`headers`/`timeout`/`allow_private_ips` plus the runtime
+/// config's env provider build the set; the card is fetched at start.
+pub fn a2a_creator() -> ToolsetCreator {
+    Arc::new(|_ctx, toolset, _parent_dir, run_config, _agent_name| {
+        // The boxed future is 'static, so it owns clones of the borrowed
+        // inputs instead of referencing them.
+        let toolset = toolset.clone();
+        let env = run_config.env_provider();
+        Box::pin(async move {
+            let expander = Arc::new(A2aExpanderAdapter(EnvExpander::new(env)));
+            Ok(A2aToolset::create_tool_set(&toolset, expander) as Arc<dyn ToolSet>)
+        })
+    })
+}
+
 /// Go `file.CreateToolSet` (registered as `file`, toolsets.go:56): builds
 /// the filesystem set from the declaration rooted at the runtime config's
 /// working directory, then wraps it in the single-file view.
@@ -420,6 +464,8 @@ pub fn mcp_catalog_creator() -> ToolsetCreator {
 /// module docs for the staged subset.
 pub fn default_toolset_creators() -> HashMap<String, ToolsetCreator> {
     HashMap::from([
+        // Go `a2a.Creator`.
+        ("a2a".to_string(), a2a_creator()),
         ("api".to_string(), api_creator()),
         // Go `teamloader.Creator(agenttool.CreateToolSet)`.
         ("background_agents".to_string(), background_agents_creator()),
@@ -515,6 +561,7 @@ mod tests {
     #[tokio::test]
     async fn default_registry_resolves_registered_types() {
         let registry = new_default_toolset_registry();
+        assert!(registry.has("a2a"));
         assert!(registry.has("background_agents"));
         assert!(registry.has("calculator"));
         assert!(registry.has("environment"));

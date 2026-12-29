@@ -1,6 +1,7 @@
 //! Port of docker-agent `pkg/tools` (non-MCP), `pkg/tools/builtin`,
 //! `pkg/permissions`, `pkg/toolapproval`. See `docs/port/tools.md`.
 
+pub mod a2a;
 pub mod aijson;
 pub mod builtin;
 pub mod capabilities;
