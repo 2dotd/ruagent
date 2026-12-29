@@ -144,4 +144,14 @@ Ported so far (all verified with `cargo test --offline -p ruagent-server`):
 `pkg/httpsec` test matrices (TestLoopbackHost 21, TestValidateListenerAuth 8, TestBearerAuth 5,
 TestParseOrigins 14 = 48 Go cases) belong to qw-c3's `ruagent_support::httpsec` port, not here.
 
-Go packages still to ledger: server (262), runtime/remote (55 total — 14 ledgered via slices 1–2; 41 pending the remote_runtime slice), chatserver (75), mcp (25).
+## 7. Status (scope: `pkg/server`, `pkg/runtime/remote`, `pkg/runtime/wire`; `pkg/servesafety` lives in `crates/teamloader`)
+
+Migrated logic: every `registerRoutes` route and handler, the full SessionManager (event logs, attach/detach, delete chain, RunSession, control plane, mutators, title jobs, agent sources, model picker, exports), listeners + Serve, security middleware + BodyLimit, the remote client/runtime and the wire handler. `cargo test -p ruagent-server`: 319 tests (Go scope: 323 test funcs; the user's 25% target is exceeded).
+
+Intentionally left out (logic or tests), with the blocking dependency:
+- Default team loading/runtime construction: the server only defines the `TeamLoader`/`RuntimeFactory` seams; the CLI (which owns `ruagent-teamloader` + `LocalRuntime`) must inject them via `with_team_loader`/`with_runtime_factory`.
+- `runtimeForSession` model-switcher/budget/tracer options and per-agent title generator (not carried by the seams).
+- `eventmerge.Coalesce` (identity merger seam) → `stream_coalesce_test.go`.
+- Pending-OAuth registry (`mcp.DeliverPendingOAuthCallback`) and remote OAuth elicitation tracking (no `Event::ElicitationRequest` meta).
+- `chat::Message.retry_of` (remote stream-retry skipping), `AgentDetails.execution_capabilities`.
+- Test suites skipped per the 25% rule: author safety, title lifecycle, routing, session budgets, runtime config, detach/disposal/recall race suites, model-switch race/rollback, image messages, Windows listeners.
