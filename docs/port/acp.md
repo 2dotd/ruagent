@@ -1,4 +1,4 @@
-LOGIC: 209/211 Go funcs = 99% (unported: capturedFileChange, consumeJSONStringBudget — left out on purpose, see Migration status; modelAuthenticationError — replaced by the invalid-params error)
+LOGIC: 208/211 Go funcs = 99% (unported: capturedFileChange, consumeJSONStringBudget — left out on purpose, see Migration status; modelAuthenticationError — switch failures surface as invalid params)
 
 ﻿# `crates/acp` (`ruagent-acp`)
 
@@ -111,6 +111,10 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
   are replaced by handler-invocation assertions.
 
 ## Migration status (logic first, tests for important paths)
+
+Unblocked by the runtime lane: `LocalRuntimeBuilder::with_elicitation_handler`,
+`runtime::model_switcher::ModelSwitcher` and `ruagent_support::elicitationform`
+now back the elicitation bridge and the model/reasoning selectors.
 
 Migrated logic: every `pkg/acp` RPC (initialize, authenticate, logout,
 session new/load/resume/close/list/delete/prompt/cancel/set_mode/
