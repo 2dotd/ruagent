@@ -1,51 +1,32 @@
 //! Ports of the ChatGPT Codex auth tests (`chatgpt_test.go`, 12 funcs).
 //!
-//! Adaptation strategy (the pending `Client::new` chatgpt branch — see
-//! `super`'s module docs — blocks the Go tests' end-to-end halves):
-//!
-//! - Body assertions run through the real request builder: a helper drives
-//!   `Client::build_responses_request` (an `openai`-typed client, since
-//!   `Client::new` still rejects `chatgpt`; builder + policy are
-//!   provider-agnostic) and applies [`apply_chatgpt_responses_policy`], so
-//!   the conversion + policy chain is the production one.
-//! - Header assertions run through [`ChatGPTHeaderInjector::apply`] (the
-//!   WebSocket handshake shape) and, for the wire shape, through
-//!   [`chatgpt_auth_middleware`] over a real `HttpClient` + wiremock round
-//!   trip — exactly what the pending middleware installs per request.
-//! - Stored-login tests inject the [`StoredTokenSource`] seam instead of
-//!   replacing the credentials file (Go's `SetCredentialsPathForTests` is a
-//!   platform-internal `#[cfg(test)]` seam); the file/refresh mechanics are
-//!   the platform crate's, tested there.
-//!
-//! `TestChatGPTImageInputFromOpenAICatalog` is deferred: it asserts image/PDF
-//! document attachments reaching the backend as `input_image` parts, but the
-//! Responses conversion drops documents (`warn_document_dropped`) until the
-//! `pkg/attachment` DocumentConverter seam lands (docs/port/model.md, oaistream
-//! row). Port it together with that seam.
-//!
-//! The file also carries four edge-case tests Go's suite lacks (marked in the
-//! "Edge cases" section at the bottom); the overload test lives in
-//! `chatgpt_overload_tests.rs`, mirroring Go's separate test file.
+//! The tests drive the wired `Client::new` ChatGPT branch, Responses policy,
+//! HTTP middleware, WebSocket header injector, stored-token policy, and the
+//! OpenAI-catalog image-only capability alias. The overload test lives in
+//! `chatgpt_overload_tests.rs`, matching Go's separate file. Four additional
+//! edge-case tests remain at the bottom.
 
 use super::chatgpt::{
     apply_chatgpt_responses_policy, chatgpt_auth_middleware, chatgpt_token_source_with_stored,
     extract_system_instructions, uses_custom_chatgpt_token_key, ChatGPTHeaderInjector,
-    StoredTokenSource, CHATGPT_BETA_HEADER, CHATGPT_DEFAULT_INSTRUCTIONS,
-    CHATGPT_WS_BETA_HEADER,
+    StoredTokenSource, CHATGPT_BETA_HEADER, CHATGPT_DEFAULT_INSTRUCTIONS, CHATGPT_WS_BETA_HEADER,
 };
-use super::client::{get_api_type, is_chatgpt_provider, Client};
+use super::client::Client;
 use crate::config::environment::{self, MapEnvProvider};
-use crate::config::{ModelConfig, ModelConfigExt};
+use crate::config::{CapabilitiesConfig, ModelConfig, ModelConfigExt};
 use crate::httpclient::{HttpClient, RetryPolicy};
+use crate::modelsdev::{new_id, Modalities, Model, Store};
 use crate::provider::catalog;
-use crate::provider::options::TokenSource;
-use ruagent_core::chat::{Message, MessageRole};
+use crate::provider::options::{self, TokenSource};
+use ruagent_core::chat::{
+    Document, DocumentSource, Message, MessagePart, MessagePartType, MessageRole,
+};
 use ruagent_core::tools::ToolCall;
 use ruagent_core::Context;
 use ruagent_platform::chatgpt::{BASE_URL, ORIGINATOR, TOKEN_ENV_VAR};
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -53,8 +34,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 /// claim, the shape the injector parses the account id from.
 fn chatgpt_test_token(account_id: &str) -> String {
     use base64::Engine as _;
-    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(r#"{"alg":"none","typ":"JWT"}"#);
+    let header =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
         serde_json::to_vec(&json!({
             "https://api.openai.com/auth": {"chatgpt_account_id": account_id},
@@ -65,9 +46,12 @@ fn chatgpt_test_token(account_id: &str) -> String {
 }
 
 fn map_env(pairs: &[(&str, &str)]) -> Arc<dyn environment::Provider> {
-    Arc::new(MapEnvProvider::new(
-        pairs.iter().map(|(k, v)| (*k, *v)),
-    ))
+    Arc::new(MapEnvProvider::new(pairs.iter().map(|(k, v)| (*k, *v))))
+}
+
+fn credentials_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 fn static_token_source(token: &str) -> TokenSource {
@@ -86,14 +70,6 @@ fn ok_stored(token: &str) -> StoredTokenSource {
         let _ = ctx;
         let token = token.clone();
         Box::pin(async move { Ok::<String, String>(token) })
-    })
-}
-
-/// Stored-login fallback that fails like a missing ChatGPT login.
-fn failing_stored(message: &'static str) -> StoredTokenSource {
-    Arc::new(move |ctx: &Context| {
-        let _ = ctx;
-        Box::pin(async move { Err::<String, String>(message.to_string()) })
     })
 }
 
@@ -120,31 +96,29 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-/// Builds a Responses body through the real conversion + request builder and
-/// applies the ChatGPT policy on top (see the module docs for why the client
-/// carries an `openai` config).
+/// Builds a ChatGPT Responses body through the production client and policy.
 async fn chatgpt_policy_body(
     messages: &[Message],
     configure: impl FnOnce(&mut ModelConfig),
 ) -> Map<String, Value> {
-    let mut cfg = ModelConfig::new("openai", "gpt-5.2");
-    cfg.base_url = "https://api.openai.com/v1".into();
+    let mut cfg = ModelConfig::new("chatgpt", "gpt-5.2");
+    cfg.base_url = BASE_URL.into();
+    cfg.token_key = TOKEN_ENV_VAR.into();
     configure(&mut cfg);
     let client = Client::new(
         &Context::background(),
         cfg,
-        map_env(&[("OPENAI_API_KEY", "sk-test")]),
+        map_env(&[(TOKEN_ENV_VAR, &chatgpt_test_token("acc_body"))]),
         vec![],
     )
     .await
-    .expect("openai client constructs");
+    .expect("chatgpt client constructs");
     let body = client
         .build_responses_request(&Context::background(), messages, &[])
         .expect("responses body builds");
-    let Value::Object(mut map) = body else {
+    let Value::Object(map) = body else {
         panic!("expected an object body");
     };
-    apply_chatgpt_responses_policy(&mut map);
     map
 }
 
@@ -235,9 +209,8 @@ async fn chatgpt_request_shape_and_headers() {
         .respond_with(ResponseTemplate::new(200))
         .mount(&srv)
         .await;
-    let http = HttpClient::new().with_middleware(Arc::new(chatgpt_auth_middleware(
-        Arc::new(injector),
-    )));
+    let http =
+        HttpClient::new().with_middleware(Arc::new(chatgpt_auth_middleware(Arc::new(injector))));
     let req = http
         .inner()
         .post(format!("{}/responses", srv.uri()))
@@ -260,21 +233,22 @@ async fn chatgpt_request_shape_and_headers() {
 }
 
 /// Go `TestChatGPTIgnoresExplicitChatCompletionsAPIType`.
-///
-/// Adapted: the end-to-end assertion (the request lands on `/responses`
-/// despite `api_type: openai_chatcompletions`) waits on the `Client::new`
-/// chatgpt branch; the ported dispatch (`Client::uses_responses_api`)
-/// short-circuits on the chatgpt provider before reading `api_type`, which
-/// is what these predicates feed.
-#[test]
-fn chatgpt_ignores_explicit_chatcompletions_api_type() {
+#[tokio::test]
+async fn chatgpt_ignores_explicit_chatcompletions_api_type() {
     let mut cfg = ModelConfig::new("chatgpt", "gpt-5.2");
+    cfg.base_url = BASE_URL.into();
+    cfg.token_key = TOKEN_ENV_VAR.into();
     cfg.provider_opts
         .insert("api_type".into(), json!("openai_chatcompletions"));
-    assert!(is_chatgpt_provider(&cfg));
-    assert_eq!(get_api_type(&cfg), "openai_chatcompletions");
-    // `uses_responses_api` returns true for the chatgpt provider regardless
-    // of the api_type above, so the request goes to /responses.
+    let client = Client::new(
+        &Context::background(),
+        cfg,
+        map_env(&[(TOKEN_ENV_VAR, &chatgpt_test_token("acc_1"))]),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(client.uses_responses_api());
 }
 
 /// Go `TestChatGPTDefaultInstructionsWhenNoSystemMessage`.
@@ -328,42 +302,48 @@ async fn chatgpt_keeps_tool_call_items_in_input() {
 }
 
 /// Go `TestChatGPTNotSignedInFailsFastWithGuidance`.
-///
-/// Adapted: `NewClient`'s construction-time probe is pending wiring; the
-/// guidance itself lives in the token source (Go's default endpoint resolves
-/// to a trusted Codex login endpoint, so `allow_stored` is true and the
-/// stored-login failure surfaces the sign-in guidance).
 #[tokio::test]
 async fn chatgpt_not_signed_in_fails_fast_with_guidance() {
-    let source = chatgpt_token_source_with_stored(
-        map_env(&[]),
-        "",
-        false,
-        true,
-        failing_stored("not logged in"),
-    );
-    let err = (source)(&Context::background()).await.unwrap_err();
-    assert!(err.contains("docker agent setup"), "{err}");
-    assert!(err.contains(TOKEN_ENV_VAR), "{err}");
+    let _guard = credentials_lock().lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let restore =
+        ruagent_platform::chatgpt::set_credentials_path_for_tests(dir.path().join("missing.json"));
+    let cfg = ModelConfig::new("chatgpt", "gpt-5.2");
+    let err = Client::new(&Context::background(), cfg, map_env(&[]), vec![])
+        .await
+        .unwrap_err();
+    restore();
+    let message = err.to_string();
+    assert!(message.contains("docker agent setup"), "{message}");
+    assert!(message.contains(TOKEN_ENV_VAR), "{message}");
 }
 
 /// Go `TestDeferredChatGPTAuthSuggestsInteractiveLogin`.
-///
-/// Adapted: the deferred probe itself is `Client::new` wiring (Go:
-/// `interactiveLogin := globalOptions.DeferChatGPTAuth()`); the interactive
-/// guidance comes from the token source.
 #[tokio::test]
 async fn deferred_chatgpt_auth_suggests_interactive_login() {
-    let source = chatgpt_token_source_with_stored(
+    let _guard = credentials_lock().lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let restore =
+        ruagent_platform::chatgpt::set_credentials_path_for_tests(dir.path().join("missing.json"));
+    let client = Client::new(
+        &Context::background(),
+        ModelConfig::new("chatgpt", "gpt-5.2"),
         map_env(&[]),
-        "",
-        true,
-        true,
-        failing_stored("not logged in"),
-    );
-    let err = (source)(&Context::background()).await.unwrap_err();
-    assert!(err.contains("/login"), "{err}");
-    assert!(err.contains("docker agent setup"), "{err}");
+        vec![options::with_deferred_chatgpt_auth()],
+    )
+    .await
+    .expect("deferred trusted auth does not probe at construction");
+    let err = match client
+        .create_response_stream(&Context::background(), &[Message::user("hi")], &[])
+        .await
+    {
+        Ok(_) => panic!("missing deferred credential must fail before sending"),
+        Err(err) => err,
+    };
+    restore();
+    let message = err.to_string();
+    assert!(message.contains("/login"), "{message}");
+    assert!(message.contains("docker agent setup"), "{message}");
 }
 
 /// Go `TestChatGPTCustomEndpointRequiresExplicitCredentials`.
@@ -377,20 +357,17 @@ async fn deferred_chatgpt_auth_suggests_interactive_login() {
 #[tokio::test]
 async fn chatgpt_custom_endpoint_requires_explicit_credentials() {
     // Go's allowStored computation (client.go:84-86), pinned at its inputs.
-    assert!(!catalog::is_chatgpt_login_endpoint("https://example.invalid"));
+    assert!(!catalog::is_chatgpt_login_endpoint(
+        "https://example.invalid"
+    ));
     assert!(catalog::is_chatgpt_login_endpoint(BASE_URL));
 
     // A custom endpoint never consults the stored login, even when it would
     // succeed: only the explicit token (or the guidance error) comes out.
     // Go also asserts the deferred variant fails the same way — with
     // allow_stored=false the construction probe runs regardless.
-    let source = chatgpt_token_source_with_stored(
-        map_env(&[]),
-        "",
-        true,
-        false,
-        ok_stored("stored-login"),
-    );
+    let source =
+        chatgpt_token_source_with_stored(map_env(&[]), "", true, false, ok_stored("stored-login"));
     let err = (source)(&Context::background()).await.unwrap_err();
     assert!(err.contains("set CHATGPT_OAUTH_TOKEN explicitly"), "{err}");
     assert!(err.contains(TOKEN_ENV_VAR), "{err}");
@@ -422,13 +399,8 @@ async fn chatgpt_custom_endpoint_requires_explicit_credentials() {
     // the WebSocket handshake headers (Go asserts the same for the stream
     // and for `buildWSHeaderFn`, while the previous request's captured
     // headers stay intact).
-    let source = chatgpt_token_source_with_stored(
-        map_env(&[]),
-        "",
-        true,
-        false,
-        ok_stored("stored-login"),
-    );
+    let source =
+        chatgpt_token_source_with_stored(map_env(&[]), "", true, false, ok_stored("stored-login"));
     let injector = ChatGPTHeaderInjector::new(source);
     let mut headers = Vec::new();
     let err = injector
@@ -447,13 +419,7 @@ async fn chatgpt_custom_endpoint_requires_explicit_credentials() {
 #[tokio::test]
 async fn chatgpt_falls_back_to_stored_login() {
     let token = chatgpt_test_token("acc_stored");
-    let source = chatgpt_token_source_with_stored(
-        map_env(&[]),
-        "",
-        true,
-        true,
-        ok_stored(&token),
-    );
+    let source = chatgpt_token_source_with_stored(map_env(&[]), "", true, true, ok_stored(&token));
     assert_eq!(
         (source.clone())(&Context::background()).await.unwrap(),
         token
@@ -473,6 +439,131 @@ async fn chatgpt_falls_back_to_stored_login() {
         header(&headers, "chatgpt-account-id").unwrap(),
         "acc_stored"
     );
+}
+
+/// Go `TestChatGPTImageInputFromOpenAICatalog` (three subcases).
+#[tokio::test]
+async fn chatgpt_image_input_from_openai_catalog() {
+    let store = Arc::new(Store::new().with_model(
+        new_id("openai", "gpt-6.1-sol"),
+        Model {
+            modalities: Modalities {
+                input: vec![
+                    "text".into(),
+                    "image".into(),
+                    "pdf".into(),
+                    "audio".into(),
+                    "video".into(),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ));
+    for (name, override_caps, want_image) in [
+        ("no override", None, true),
+        (
+            "explicit image true",
+            Some(CapabilitiesConfig {
+                image: true,
+                ..Default::default()
+            }),
+            true,
+        ),
+        (
+            "explicit image false",
+            Some(CapabilitiesConfig::default()),
+            false,
+        ),
+    ] {
+        let mut cfg = ModelConfig::new("chatgpt", "gpt-6.1-sol");
+        cfg.base_url = BASE_URL.into();
+        cfg.token_key = TOKEN_ENV_VAR.into();
+        cfg.capabilities = override_caps;
+        let client = Client::new(
+            &Context::background(),
+            cfg,
+            map_env(&[(TOKEN_ENV_VAR, &chatgpt_test_token("acc_images"))]),
+            vec![options::with_models_dev_store(store.clone())],
+        )
+        .await
+        .unwrap();
+        let document = |name: &str, mime_type: &str, data: &[u8]| MessagePart {
+            kind: Some(MessagePartType::Document),
+            text: String::new(),
+            image_url: None,
+            file: None,
+            document: Some(Document {
+                name: name.into(),
+                mime_type: mime_type.into(),
+                source: DocumentSource {
+                    inline_data: data.to_vec(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        };
+        let image = document("screenshot.png", "image/png", &[1, 2, 3]);
+        let pdf = document("report.pdf", "application/pdf", b"%PDF");
+        let text = MessagePart {
+            kind: Some(MessagePartType::Text),
+            text: "describe this image".into(),
+            image_url: None,
+            file: None,
+            document: None,
+        };
+        let messages = vec![
+            Message {
+                role: MessageRole::User,
+                multi_content: vec![text, image.clone(), pdf.clone()],
+                ..Default::default()
+            },
+            Message {
+                role: MessageRole::Assistant,
+                tool_calls: vec![ToolCall::function("call_image", "screenshot", "{}")],
+                ..Default::default()
+            },
+            Message {
+                role: MessageRole::Tool,
+                tool_call_id: "call_image".into(),
+                content: "screenshot captured".into(),
+                multi_content: vec![image, pdf],
+                ..Default::default()
+            },
+        ];
+        let body = client
+            .build_responses_request(&Context::background(), &messages, &[])
+            .unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 3, "{name}");
+        assert_eq!(input[0]["role"], "user", "{name}");
+        assert_eq!(input[1]["type"], "function_call", "{name}");
+        assert_eq!(input[2]["type"], "function_call_output", "{name}");
+        assert_eq!(input[2]["call_id"], "call_image", "{name}");
+        if want_image {
+            let output = input[2]["output"].as_array().unwrap();
+            assert_eq!(output.len(), 2, "{name}");
+            assert_eq!(output[0]["text"], "screenshot captured", "{name}");
+        } else {
+            assert_eq!(input[2]["output"], "screenshot captured", "{name}");
+        }
+        let mut images = 0;
+        for item in input {
+            let parts = if item["type"] == "function_call_output" {
+                item["output"].as_array()
+            } else {
+                item["content"].as_array()
+            };
+            for part in parts.into_iter().flatten() {
+                assert_ne!(part["type"], "input_file", "{name}: PDFs stay disabled");
+                if part["type"] == "input_image" {
+                    assert_eq!(part["image_url"], "data:image/png;base64,AQID", "{name}");
+                    images += 1;
+                }
+            }
+        }
+        assert_eq!(images, if want_image { 2 } else { 0 }, "{name}");
+    }
 }
 
 /// Go `TestChatGPTReLoginTakesEffectOnNextRequest`.
@@ -546,7 +637,10 @@ async fn chatgpt_relogin_takes_effect_over_websocket() {
         header(&first, "Authorization").unwrap(),
         format!("Bearer {token1}")
     );
-    assert_eq!(header(&first, "chatgpt-account-id").unwrap(), "acc_ws_first");
+    assert_eq!(
+        header(&first, "chatgpt-account-id").unwrap(),
+        "acc_ws_first"
+    );
     assert_eq!(
         header(&first, "OpenAI-Beta").unwrap(),
         CHATGPT_WS_BETA_HEADER,
@@ -567,7 +661,10 @@ async fn chatgpt_relogin_takes_effect_over_websocket() {
         header(&third, "Authorization").unwrap(),
         format!("Bearer {token2}")
     );
-    assert_eq!(header(&third, "chatgpt-account-id").unwrap(), "acc_ws_second");
+    assert_eq!(
+        header(&third, "chatgpt-account-id").unwrap(),
+        "acc_ws_second"
+    );
     assert_eq!(
         header(&third, "OpenAI-Beta").unwrap(),
         CHATGPT_WS_BETA_HEADER
@@ -634,13 +731,8 @@ async fn deferred_chatgpt_auth_never_uses_stored_login_for_explicit_key() {
         "stored-login"
     );
 
-    let source = chatgpt_token_source_with_stored(
-        map_env(&[]),
-        "",
-        true,
-        true,
-        ok_stored("stored-login"),
-    );
+    let source =
+        chatgpt_token_source_with_stored(map_env(&[]), "", true, true, ok_stored("stored-login"));
     assert_eq!(
         (source)(&Context::background()).await.unwrap(),
         "stored-login"
@@ -656,7 +748,10 @@ async fn deferred_chatgpt_auth_never_uses_stored_login_for_explicit_key() {
 fn extract_system_instructions_edge_cases() {
     // No `input` at all: nothing to extract, the body is untouched.
     let mut body = json!({"model": "gpt-5.2"});
-    assert_eq!(extract_system_instructions(body.as_object_mut().unwrap()), "");
+    assert_eq!(
+        extract_system_instructions(body.as_object_mut().unwrap()),
+        ""
+    );
     assert!(body.get("model").is_some());
 
     let mut body = json!({

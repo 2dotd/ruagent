@@ -20,9 +20,10 @@ use ruagent_support::modelerrors::{self, StatusError};
 use serde_json::{json, Map, Value};
 
 use super::attachments::convert_document;
+use super::chatgpt::apply_chatgpt_responses_policy;
 use super::client::{
-    clamp_max_tokens, openai_reasoning_effort, sends_real_none_effort, service_tier, Client,
-    NO_THINKING_MIN_OUTPUT_TOKENS,
+    clamp_max_tokens, is_chatgpt_provider, openai_reasoning_effort, sends_real_none_effort,
+    service_tier, Client, NO_THINKING_MIN_OUTPUT_TOKENS,
 };
 use super::prompt_cache::{mark_response_cache_breakpoint, sends_explicit_cache_breakpoints};
 use super::state::{log_cache_diagnostics, replayable_response_item};
@@ -314,6 +315,9 @@ impl Client {
                     "strict": so.strict,
                 }}),
             );
+        }
+        if is_chatgpt_provider(c) {
+            apply_chatgpt_responses_policy(&mut body);
         }
         Ok(Value::Object(body))
     }

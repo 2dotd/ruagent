@@ -264,6 +264,19 @@ async fn keyless_alias_omits_openai_key() {
         .is_none());
 }
 
+/// Go `keyless_alias_test.go` `TestBuildWSHeaderFn_KeylessAliasOmitsOpenAIKey`.
+#[tokio::test]
+async fn build_ws_header_fn_keyless_alias_omits_openai_key() {
+    let c = client(ModelConfig::new("ollama", "llama3.2"), vec![]).await;
+    let headers =
+        ws_header_fn(&c.cfg.model_config, c.api_key.clone(), None)(&Context::background())
+            .await
+            .unwrap();
+    assert!(!headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("authorization")));
+}
+
 #[tokio::test]
 async fn custom_provider_without_token_key_sends_no_auth() {
     let srv = server().await;
@@ -280,7 +293,7 @@ async fn custom_provider_without_token_key_sends_no_auth() {
 }
 
 #[tokio::test]
-async fn gateway_builds_client_and_chatgpt_is_typed_error() {
+async fn gateway_and_chatgpt_build_clients() {
     // The gateway branch builds a client (Go openai/client.go gateway
     // branch); the proxied base URL carries the "/v1/" suffix. Go keeps
     // `Config.BaseURL` at the resolved endpoint (`resolvedBaseURL` stays the
@@ -299,17 +312,18 @@ async fn gateway_builds_client_and_chatgpt_is_typed_error() {
         Some("https://gw.example/v1/"),
         "requests target the gateway"
     );
-    let err = Client::new(
+    let mut chatgpt = ModelConfig::new("chatgpt", "gpt-5");
+    chatgpt.base_url = ruagent_platform::chatgpt::BASE_URL.into();
+    chatgpt.token_key = ruagent_platform::chatgpt::TOKEN_ENV_VAR.into();
+    let c = Client::new(
         &Context::background(),
-        ModelConfig::new("chatgpt", "gpt-5"),
-        env(&[]),
+        chatgpt,
+        env(&[(ruagent_platform::chatgpt::TOKEN_ENV_VAR, "a.b.c")]),
         vec![],
     )
     .await
-    .unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("ChatGPT subscription auth is not supported yet"));
+    .unwrap();
+    assert!(c.uses_responses_api());
 }
 
 // --- api_type_test.go ---

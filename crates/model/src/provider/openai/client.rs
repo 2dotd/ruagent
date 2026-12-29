@@ -14,6 +14,9 @@ use ruagent_core::tools::Tool;
 use ruagent_core::{Context, Error, Result};
 use serde_json::{json, Map, Value};
 
+use super::chatgpt::{
+    chatgpt_auth_middleware, chatgpt_token_source, ChatGPTHeaderInjector, CHATGPT_WS_BETA_HEADER,
+};
 use super::headers::build_header_map;
 use super::prompt_cache::{mark_chat_cache_breakpoint, sends_explicit_cache_breakpoints};
 use super::schema::convert_parameters_to_schema;
@@ -23,8 +26,8 @@ use crate::httpclient::{HttpClient, HttpError, HttpResult, Middleware, Next, Ret
 use crate::modelinfo;
 use crate::provider::base;
 use crate::provider::catalog;
-use crate::provider::modelsgateway;
 use crate::provider::contracts::{Config, ModelProvider};
+use crate::provider::modelsgateway;
 use crate::provider::oaistream;
 use crate::provider::options::{self, Opt, TokenSource};
 use crate::provider::providerutil;
@@ -278,6 +281,23 @@ fn ws_header_fn(
     })
 }
 
+fn chatgpt_ws_header_fn(
+    cfg: &ModelConfig,
+    injector: Arc<ChatGPTHeaderInjector>,
+) -> super::ws::HeaderFn {
+    let headers: Vec<(String, String)> = build_header_map(cfg).into_iter().collect();
+    Arc::new(move |ctx: &Context| {
+        let (mut headers, injector, ctx) = (headers.clone(), injector.clone(), ctx.clone());
+        Box::pin(async move {
+            injector
+                .apply(&ctx, &mut headers, CHATGPT_WS_BETA_HEADER)
+                .await
+                .map_err(Error::Provider)?;
+            Ok(headers)
+        })
+    })
+}
+
 impl Client {
     /// Go `NewClient`.
     pub async fn new(
@@ -335,11 +355,6 @@ impl Client {
                 gateway_base_url: Some(conn.base_url),
             });
         }
-        if is_chatgpt_provider(&cfg) {
-            return Err(Error::Provider(
-                "ChatGPT subscription auth is not supported yet".into(),
-            ));
-        }
         let os_base = std::env::var("OPENAI_BASE_URL").unwrap_or_default();
         let base_url = [cfg.base_url.as_str(), os_base.as_str()]
             .into_iter()
@@ -349,7 +364,22 @@ impl Client {
 
         let mut http = HttpClient::new();
         let mut api_key = None;
-        if let Some(source) = global.token_source() {
+        let mut chatgpt_auth = None;
+        if is_chatgpt_provider(&cfg) {
+            let interactive_login = global.defer_chatgpt_auth();
+            let trusted = catalog::is_chatgpt_login_endpoint(&base_url);
+            let allow_stored = trusted
+                && (!interactive_login
+                    || !super::chatgpt::uses_custom_chatgpt_token_key(&cfg.token_key));
+            let source =
+                chatgpt_token_source(env.clone(), &cfg.token_key, interactive_login, allow_stored);
+            if !interactive_login || !allow_stored {
+                source(ctx).await.map_err(Error::Provider)?;
+            }
+            let injector = Arc::new(ChatGPTHeaderInjector::new(source));
+            http = http.with_middleware(Arc::new(chatgpt_auth_middleware(injector.clone())));
+            chatgpt_auth = Some(injector);
+        } else if let Some(source) = global.token_source() {
             source(ctx)
                 .await
                 .map_err(|e| Error::Provider(format!("resolving access token: {e}")))?;
@@ -382,8 +412,10 @@ impl Client {
         }
 
         let ws_enabled = web_socket_enabled(&cfg, &global);
-        let ws_header_fn =
-            ws_enabled.then(|| ws_header_fn(&cfg, api_key.clone(), global.token_source().cloned()));
+        let ws_header_fn = ws_enabled.then(|| match &chatgpt_auth {
+            Some(auth) => chatgpt_ws_header_fn(&cfg, auth.clone()),
+            None => ws_header_fn(&cfg, api_key.clone(), global.token_source().cloned()),
+        });
         let lookup = catalog::lookup(&cfg.provider);
         let query = lookup
             .query_params

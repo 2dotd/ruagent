@@ -22,12 +22,9 @@
 //!    attach values to its debug log; `tracing` has no counterpart, so the
 //!    policy takes the request body alone.
 //!
-//! Pending wiring (see docs/port/model.md): the `chatgpt` branch of
-//! `Client::new` — the trust computation via `catalog::is_chatgpt_login_endpoint`,
-//! the construction-time probe unless `DeferChatGPTAuth` + `allow_stored`, and
-//! installing [`chatgpt_auth_middleware`] — the [`apply_chatgpt_responses_policy`]
-//! call from `create_response_stream`, and the ChatGPT branch of
-//! `buildWSHeaderFn`. Until then this module is exercised from its tests.
+//! The client installs this module's middleware and WebSocket header injector
+//! in `Client::new`, and applies [`apply_chatgpt_responses_policy`] to every
+//! ChatGPT Responses request.
 
 use std::sync::{Arc, Mutex};
 
@@ -195,7 +192,11 @@ impl ChatGPTHeaderInjector {
         let token = self.resolve(ctx).await?;
         header_set(headers, "Authorization", &format!("Bearer {token}"));
         let id = self.account_id(&token);
-        if !id.is_empty() && header_get(headers, "chatgpt-account-id").unwrap_or("").is_empty() {
+        if !id.is_empty()
+            && header_get(headers, "chatgpt-account-id")
+                .unwrap_or("")
+                .is_empty()
+        {
             header_set(headers, "chatgpt-account-id", &id);
         }
         if !beta_header.is_empty() && header_get(headers, "OpenAI-Beta").unwrap_or("").is_empty() {
@@ -242,20 +243,11 @@ pub fn chatgpt_auth_middleware(injector: Arc<ChatGPTHeaderInjector>) -> ChatGPTA
 
 #[async_trait]
 impl Middleware for ChatGPTAuthMiddleware {
-    async fn handle(
-        &self,
-        ctx: &Context,
-        mut req: reqwest::Request,
-        next: Next<'_>,
-    ) -> HttpResult {
+    async fn handle(&self, ctx: &Context, mut req: reqwest::Request, next: Next<'_>) -> HttpResult {
         // Go runs one `apply` over `http.Header` for both transports; the
         // HTTP side carries a `HeaderMap`, so the same rules run here in
         // this shape (the list form lives in `ChatGPTHeaderInjector::apply`).
-        let token = self
-            .injector
-            .resolve(ctx)
-            .await
-            .map_err(HttpError::Other)?;
+        let token = self.injector.resolve(ctx).await.map_err(HttpError::Other)?;
         let headers = req.headers_mut();
         headers.insert(
             http::header::AUTHORIZATION,

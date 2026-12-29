@@ -6,14 +6,8 @@
 //! so it must still reach the retry loop as a structured 503 carrying the
 //! provider-supplied retry interval.
 //!
-//! Adaptation (same pattern as `chatgpt_tests.rs`): the Go test drives a
-//! `chatgpt`-provider client end to end, but `Client::new` still rejects that
-//! provider (pending wiring — see the `super::chatgpt` module docs), so the
-//! identical wire scenario runs on an `openai`-typed Responses client pointed
-//! at a wiremock backend. The in-band-error decode + wrap
-//! (`oaistream::decode_sse_json` → `wrap_stream_error`) is
-//! provider-agnostic; once the chatgpt branch lands, the only difference is
-//! the auth headers on the request.
+//! The test drives the wired `chatgpt` client against the same HTTP 200
+//! in-band error that Go's fake Codex backend returns.
 
 use super::client::Client;
 use crate::config::environment::{self, MapEnvProvider};
@@ -23,7 +17,6 @@ use ruagent_core::chat::Message;
 use ruagent_core::provider::Provider;
 use ruagent_core::{Context, Error};
 use ruagent_support::modelerrors;
-use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use wiremock::matchers::{method, path};
@@ -34,9 +27,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const OVERLOAD_EVENT: &str = r#"{"type":"error","error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","param":null,"code":"server_is_overloaded","headers":{"retry-after":"330","retry-after-ms":"330000"}}}"#;
 
 fn map_env(pairs: &[(&str, &str)]) -> Arc<dyn environment::Provider> {
-    Arc::new(MapEnvProvider::new(
-        pairs.iter().map(|(k, v)| (*k, *v)),
-    ))
+    Arc::new(MapEnvProvider::new(pairs.iter().map(|(k, v)| (*k, *v))))
 }
 
 /// Go `TestChatGPTOverloadedStreamErrorIsStructured503`.
@@ -53,14 +44,13 @@ async fn chatgpt_overloaded_stream_error_is_structured_503() {
         .mount(&srv)
         .await;
 
-    let mut cfg = ModelConfig::new("openai", "gpt-5.2");
+    let mut cfg = ModelConfig::new("chatgpt", "gpt-5.2");
     cfg.base_url = srv.uri();
-    cfg.provider_opts
-        .insert("api_type".into(), json!("openai_responses"));
+    cfg.token_key = ruagent_platform::chatgpt::TOKEN_ENV_VAR.into();
     let client = Client::new(
         &Context::background(),
         cfg,
-        map_env(&[("OPENAI_API_KEY", "sk-test")]),
+        map_env(&[(ruagent_platform::chatgpt::TOKEN_ENV_VAR, "a.b.c")]),
         vec![],
     )
     .await
