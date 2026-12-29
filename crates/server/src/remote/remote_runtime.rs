@@ -1820,7 +1820,14 @@ mod tests {
         /// Go `mcpPromptsClient.GetSessionMCPPrompts` override: prompts
         /// decoded as nested Values, exactly like the HTTP client decodes them.
         mcp_prompts: Mutex<Map<String, Value>>,
+        /// Go `stallingRemoteClient`/`versionedStubClient` RunAgent
+        /// overrides: builds the run stream from the request ctx.
+        run_script: Mutex<Option<RunScript>>,
+        /// Go `versionedStubClient.updateResp`/`updateErr` (consumed per call).
+        title_resp: Mutex<Option<Result<UpdateSessionTitleResponse>>>,
     }
+
+    type RunScript = Box<dyn FnOnce(Context) -> mpsc::Receiver<Event> + Send>;
 
     impl RunStreamRecordingClient {
         fn new(cfg: Config) -> Self {
@@ -1834,6 +1841,8 @@ mod tests {
                 open_err: Mutex::new(None),
                 streams: Mutex::new(None),
                 mcp_prompts: Mutex::new(Map::new()),
+                run_script: Mutex::new(None),
+                title_resp: Mutex::new(None),
             }
         }
     }
@@ -1884,6 +1893,9 @@ mod tests {
 
             if let Some(err) = self.run_err.lock().unwrap().take() {
                 return Err(err);
+            }
+            if let Some(script) = self.run_script.lock().unwrap().take() {
+                return Ok(script(_ctx.clone()));
             }
 
             let (tx, rx) = mpsc::channel(1);
@@ -2109,7 +2121,11 @@ mod tests {
             _session_id: &str,
             _title: &str,
         ) -> Result<UpdateSessionTitleResponse> {
-            unimplemented!("UpdateSessionTitleWithState not exercised")
+            self.title_resp
+                .lock()
+                .unwrap()
+                .take()
+                .expect("UpdateSessionTitleWithState not exercised")
         }
     }
 
@@ -3740,5 +3756,141 @@ mod tests {
                 "partial saved text must not be emitted, got {event:?}"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // run_drain_test.go / title_supersession_test.go
+    // -----------------------------------------------------------------------
+
+    /// Go TestRemoteRuntime_RunCancelsAndDrainsStreamOnError (run_drain_test.go):
+    /// the stream fails, waits for the caller's cancel, then floods more
+    /// events than the buffer holds; only a consumer that cancels and drains
+    /// lets the producer finish. Go uses synctest; the real clock suffices
+    /// (no timers on the path).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_runtime_run_cancels_and_drains_stream_on_error() {
+        let (rt, client) = new_recording_runtime();
+        let done = Arc::new(AtomicBool::new(false));
+        let producer_done = Arc::clone(&done);
+        *client.run_script.lock().unwrap() = Some(Box::new(move |ctx: Context| {
+            let (tx, rx) = mpsc::channel(1);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Event::Error {
+                        session_id: String::new(),
+                        error: "remote failure".into(),
+                        code: String::new(),
+                    })
+                    .await;
+                ctx.cancel.cancelled().await;
+                for _ in 0..2 * crate::remote::DEFAULT_EVENT_CHANNEL_CAPACITY {
+                    let _ = tx.send(Event::warning("trailing", "test")).await;
+                }
+                producer_done.store(true, Ordering::SeqCst);
+            });
+            rx
+        }));
+        let mut sess = Session::new();
+        sess.add_message(SessionMessage::user("hi"));
+        let sess: SharedSession = Arc::new(std::sync::RwLock::new(sess));
+
+        let err = rt.run(&Context::background(), sess).await.unwrap_err();
+        assert_eq!(err.to_string(), "remote failure");
+        // The producer finishes once the forwarding task drained it; allow
+        // the spawned tasks to settle (Go: synctest bubble quiescence).
+        for _ in 0..200 {
+            if done.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("Run returned without cancelling and draining its stream");
+    }
+
+    /// Go TestRemoteRuntime_ManualTitleProtectionAndEventOrdering
+    /// (title_supersession_test.go).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_runtime_manual_title_protection_and_event_ordering() {
+        use crate::api::TitleSource as ApiTitleSource;
+        use ruagent_runtime::session::title::TitleSource;
+
+        let (rt, client) = new_recording_runtime();
+        let sess_id = "sess-title";
+        rt.seed_session_id(sess_id);
+        let sess: SharedSession = Arc::new(std::sync::RwLock::new(Session::new().with_id(sess_id)));
+        let ctx = Context::background();
+
+        // Failed PATCH must not mutate the local title or mark it manual.
+        *client.title_resp.lock().unwrap() = Some(Err(anyhow!("network down")));
+        assert!(rt
+            .update_session_title(&ctx, &sess, "Manual Title")
+            .await
+            .is_err());
+        assert_eq!(sess.read().unwrap().title_snapshot(), "");
+        assert_eq!(
+            sess.read().unwrap().title_state().source,
+            TitleSource::Unset
+        );
+
+        // A successful PATCH adopts the server version and rejects delayed
+        // auto titles on RunStream.
+        *client.title_resp.lock().unwrap() = Some(Ok(UpdateSessionTitleResponse {
+            id: sess_id.into(),
+            title: "Manual Title".into(),
+            title_version: 2,
+            title_source: ApiTitleSource::Manual,
+        }));
+        rt.update_session_title(&ctx, &sess, "Manual Title")
+            .await
+            .unwrap();
+        assert_eq!(sess.read().unwrap().title_snapshot(), "Manual Title");
+        assert_eq!(sess.read().unwrap().title_state().version, 2);
+
+        let title = |t: &str, version: i64, source: &str| Event::SessionTitle {
+            ctx: AgentContext::new(""),
+            session_id: sess_id.into(),
+            title: t.into(),
+            version,
+            source: source.into(),
+        };
+        let stream_evs = vec![
+            title("Delayed Auto V1", 1, "auto"),
+            title("Unversioned Auto", 0, ""),
+            title("", 0, ""), // spinner clear passes through
+            Event::stream_stopped(sess_id, "root", "normal", None),
+        ];
+        *client.run_script.lock().unwrap() = Some(Box::new(move |_ctx: Context| {
+            let (tx, rx) = mpsc::channel(stream_evs.len());
+            for ev in stream_evs {
+                tx.try_send(ev).unwrap();
+            }
+            rx
+        }));
+        sess.write()
+            .unwrap()
+            .add_message(SessionMessage::user("hi"));
+        let mut rx = rt.run_stream(&ctx, Arc::clone(&sess));
+        let mut titles = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let Event::SessionTitle { title, .. } = ev {
+                titles.push(title);
+            }
+        }
+        assert_eq!(titles, vec![String::new()]);
+
+        // Snapshot reconciliation adopts a newer manual version and rejects
+        // a stale auto one.
+        let snap = |t: &str, version: i64, source: ApiTitleSource| SessionSnapshotResponse {
+            title: t.into(),
+            title_version: version,
+            title_source: source,
+            ..snapshot_response(sess_id, 0, None)
+        };
+        assert!(rt
+            .inner
+            .record_snapshot_title(&snap("Manual V3", 3, ApiTitleSource::Manual)));
+        assert!(!rt
+            .inner
+            .record_snapshot_title(&snap("Stale Auto", 4, ApiTitleSource::Auto)));
     }
 }

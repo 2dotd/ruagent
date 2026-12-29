@@ -800,3 +800,6 @@ async fn test_agent_choice_reasoning_reset_wire_identity() {
     }
     assert!(matches!(events[1], Event::StreamStopped { .. }));
 }
+
+#[path = "decode_tests.rs"]
+mod decode_tests;
