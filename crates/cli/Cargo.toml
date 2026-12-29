@@ -27,6 +27,9 @@ ruagent-mcp.workspace = true
 base64 = "0.22"
 # debug tool (cmd/root/debug_team.rs): per-call hook session IDs.
 uuid = { version = "1", features = ["v4"] }
+# --debug logging (cmd/root/logging.rs): Go's slog text handler on the
+# rotating debug log.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 # eval (cmd/root/eval_run.rs): pkg/evaluation.
 ruagent-eval = { path = "../eval" }
 ruagent-support.workspace = true

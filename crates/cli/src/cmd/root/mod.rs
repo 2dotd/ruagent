@@ -18,6 +18,7 @@ mod eval_run;
 mod evaluator_preflight_test;
 pub mod flags;
 pub mod getting_started;
+pub mod logging;
 mod mcp;
 #[cfg(test)]
 mod mock_script_test;
@@ -335,7 +336,11 @@ pub fn root_pre_run(flags: &RootFlags, stderr: &mut dyn Write) -> Result<()> {
             "\nWelcome to docker agent! 🚀\n\nFor any feedback, please visit: {FEEDBACK_LINK}\n\n"
         );
     }
-    // --debug logging and --otel export are wired with the telemetry wave.
+    if let Err(e) = logging::setup_logging(flags.debug, &flags.log_file) {
+        // Go: streaming debug records to stderr would overwrite the TUI.
+        let _ = writeln!(stderr, "Warning: debug logging disabled: {e}");
+    }
+    // --otel export is wired with the telemetry wave.
     Ok(())
 }
 
