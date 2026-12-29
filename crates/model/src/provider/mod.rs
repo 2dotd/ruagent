@@ -12,6 +12,7 @@ pub mod defaults;
 pub mod dmr;
 pub mod factory;
 pub mod gemini;
+pub mod internal;
 pub mod modelsgateway;
 pub mod oaistream;
 pub mod openai;
