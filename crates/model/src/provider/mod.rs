@@ -23,6 +23,8 @@ pub mod providerutil;
 pub mod rulebased;
 pub mod vertexai;
 
+#[cfg(test)]
+mod named_custom_openai_provider_tests;
 /// `pkg/model/provider/catalog`, hosted in `ruagent-platform` (modelinfo imports it).
 pub use ruagent_platform::catalog;
 
