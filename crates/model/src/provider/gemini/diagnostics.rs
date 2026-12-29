@@ -161,14 +161,7 @@ mod tests {
                 "thinking_summaries": "auto"
             }
         });
-        let shape = new_request_shape(
-            true,
-            API_SURFACE_GEMINI_API,
-            true,
-            1,
-            true,
-            &body,
-        );
+        let shape = new_request_shape(true, API_SURFACE_GEMINI_API, true, 1, true, &body);
         assert_eq!(shape.response_formats, vec!["text", "image"]);
         assert!(shape.structured_output_present);
         assert_eq!(shape.built_in_tool_kinds, vec!["google_search"]);
@@ -183,14 +176,7 @@ mod tests {
 
     #[test]
     fn empty_body_defaults() {
-        let shape = new_request_shape(
-            false,
-            API_SURFACE_VERTEX_AI,
-            false,
-            0,
-            false,
-            &json!({}),
-        );
+        let shape = new_request_shape(false, API_SURFACE_VERTEX_AI, false, 0, false, &json!({}));
         assert!(shape.response_formats.is_empty());
         assert!(shape.built_in_tool_kinds.is_empty());
         assert!(!shape.structured_output_present);
@@ -202,25 +188,14 @@ mod tests {
     //
     // Go's `shapeOf` helper drives newRequestShape through
     // `client.buildChatRequest`; the Rust `new_request_shape` takes the
-    // resolved inputs + final wire body directly (client.rs is not ported
-    // yet), so each row supplies the same values the Go client would have
-    // produced. The client-driven chain is re-verified when client.rs
-    // lands. Deferred Go rows: TestCreateChatCompletionStream_DebugLogNever
-    // LeaksToolSchemas (client/integration) and
-    // TestSplitDiffView_NeverReferencedInToolOrRequestBuildingSource
-    // (Go-source-scan meta-test with no Rust counterpart).
+    // resolved inputs + final wire body directly, so each row supplies the
+    // same values the client produces. Client-coupled logging and source
+    // classification coverage lives in `diagnostics_tests.rs`.
 
     /// Go `TestNewRequestShape_Minimal`.
     #[test]
     fn new_request_shape_minimal() {
-        let shape = new_request_shape(
-            false,
-            API_SURFACE_GEMINI_API,
-            false,
-            0,
-            false,
-            &json!({}),
-        );
+        let shape = new_request_shape(false, API_SURFACE_GEMINI_API, false, 0, false, &json!({}));
         assert_eq!(
             shape,
             RequestShape {
@@ -241,15 +216,11 @@ mod tests {
                 {"type": "google_maps"}
             ]
         });
-        let shape = new_request_shape(
-            false,
-            API_SURFACE_VERTEX_AI,
-            false,
-            2,
-            false,
-            &body,
+        let shape = new_request_shape(false, API_SURFACE_VERTEX_AI, false, 2, false, &body);
+        assert_eq!(
+            shape.built_in_tool_kinds,
+            vec!["google_search", "google_maps"]
         );
-        assert_eq!(shape.built_in_tool_kinds, vec!["google_search", "google_maps"]);
         assert_eq!(shape.function_tool_count, 2);
         assert!(!shape.stream_function_call_arguments);
         assert_eq!(shape.api_surface, API_SURFACE_VERTEX_AI);
@@ -262,14 +233,7 @@ mod tests {
             "tools": [{"type": "function"}],
             "generation_config": {"stream_function_call_arguments": true}
         });
-        let shape = new_request_shape(
-            false,
-            API_SURFACE_GEMINI_API,
-            false,
-            1,
-            false,
-            &body,
-        );
+        let shape = new_request_shape(false, API_SURFACE_GEMINI_API, false, 1, false, &body);
         assert!(shape.built_in_tool_kinds.is_empty());
         assert_eq!(shape.function_tool_count, 1);
         assert!(shape.stream_function_call_arguments);
@@ -280,14 +244,7 @@ mod tests {
     #[test]
     fn new_request_shape_built_in_tools_only() {
         let body = json!({"tools": [{"type": "google_search"}]});
-        let shape = new_request_shape(
-            false,
-            API_SURFACE_GEMINI_API,
-            false,
-            0,
-            false,
-            &body,
-        );
+        let shape = new_request_shape(false, API_SURFACE_GEMINI_API, false, 0, false, &body);
         assert_eq!(shape.built_in_tool_kinds, vec!["google_search"]);
         assert_eq!(shape.function_tool_count, 0);
         assert!(!shape.stream_function_call_arguments);
@@ -299,14 +256,7 @@ mod tests {
         let body = json!({
             "response_format": [{"type": "text"}, {"type": "image"}]
         });
-        let shape = new_request_shape(
-            false,
-            API_SURFACE_GEMINI_API,
-            true,
-            0,
-            true,
-            &body,
-        );
+        let shape = new_request_shape(false, API_SURFACE_GEMINI_API, true, 0, true, &body);
         assert_eq!(shape.response_formats, vec!["text", "image"]);
         assert!(shape.output_capability_known);
         assert!(shape.output_capability_enabled);
@@ -317,14 +267,7 @@ mod tests {
     /// the no-thinking intent even when no thinking configuration is sent.
     #[test]
     fn new_request_shape_no_thinking_requested() {
-        let shape = new_request_shape(
-            true,
-            API_SURFACE_GEMINI_API,
-            false,
-            0,
-            false,
-            &json!({}),
-        );
+        let shape = new_request_shape(true, API_SURFACE_GEMINI_API, false, 0, false, &json!({}));
         assert!(shape.thinking_level.is_empty());
         assert!(shape.no_thinking_requested);
     }
@@ -335,14 +278,7 @@ mod tests {
         let body = json!({
             "generation_config": {"thinking_level": "high", "thinking_summaries": "auto"}
         });
-        let shape = new_request_shape(
-            false,
-            API_SURFACE_GEMINI_API,
-            false,
-            0,
-            false,
-            &body,
-        );
+        let shape = new_request_shape(false, API_SURFACE_GEMINI_API, false, 0, false, &body);
         assert_eq!(shape.thinking_level, "high");
         assert_eq!(shape.thinking_summaries, "auto");
     }
@@ -356,14 +292,7 @@ mod tests {
                 {"type": "text", "schema": {"type": "object", "properties": {"secret_field_name": {"type": "string"}}}}
             ]
         });
-        let shape = new_request_shape(
-            false,
-            API_SURFACE_GEMINI_API,
-            false,
-            0,
-            false,
-            &body,
-        );
+        let shape = new_request_shape(false, API_SURFACE_GEMINI_API, false, 0, false, &body);
         assert!(shape.structured_output_present);
         for (_, value) in shape.log_attrs() {
             assert!(!value.contains("secret_field_name"));
@@ -406,14 +335,7 @@ mod tests {
                 "function": {"name": MARKER, "description": MARKER, "parameters": {"type": "object", "properties": {MARKER: {"type": "string"}}}}
             }]
         });
-        let shape = new_request_shape(
-            false,
-            API_SURFACE_GEMINI_API,
-            false,
-            1,
-            false,
-            &body,
-        );
+        let shape = new_request_shape(false, API_SURFACE_GEMINI_API, false, 1, false, &body);
         for (key, value) in shape.log_attrs() {
             assert!(
                 !value.contains(MARKER) && !key.contains(MARKER),

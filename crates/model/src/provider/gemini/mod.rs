@@ -31,6 +31,13 @@ mod stream;
 mod thinking;
 mod wrap;
 
+#[cfg(test)]
+mod diagnostics_tests;
+#[cfg(test)]
+mod image_output_guard_tests;
+#[cfg(test)]
+mod image_output_instruction_tests;
+
 use std::sync::Arc;
 
 use ruagent_core::{Context, Result};
