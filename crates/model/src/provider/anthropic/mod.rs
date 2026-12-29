@@ -15,6 +15,7 @@ pub mod convert;
 pub mod fallbacks;
 pub mod federation;
 pub mod replay;
+pub mod rerank;
 pub(crate) mod strict_tools;
 pub mod thinking;
 pub mod vertex;
@@ -24,6 +25,8 @@ pub mod wrap;
 mod features_integration_tests;
 #[cfg(test)]
 mod opencode_tests;
+#[cfg(test)]
+mod request_logging_tests;
 #[cfg(test)]
 mod system_context_tests;
 

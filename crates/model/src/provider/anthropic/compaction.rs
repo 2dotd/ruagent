@@ -223,10 +223,23 @@ impl Client {
 
 /// The SDK's `Accumulate` loop over a compaction stream; it must reach
 /// `message_stop`.
-async fn accumulate_compaction(
+async fn accumulate_compaction(events: oaistream::EventStream, url: &str) -> Result<Accumulator> {
+    let (response, complete) = accumulate_stream(events, url, "compaction").await?;
+    if !complete {
+        return Err(Error::Provider(
+            "anthropic: incomplete compaction response".into(),
+        ));
+    }
+    Ok(response)
+}
+
+/// Drains a Messages API stream into the accumulated message (SDK
+/// `Accumulate`); the flag reports whether the last event was `message_stop`.
+pub(crate) async fn accumulate_stream(
     mut events: oaistream::EventStream,
     url: &str,
-) -> Result<Accumulator> {
+    what: &str,
+) -> Result<(Accumulator, bool)> {
     let mut response = Accumulator::default();
     let mut complete = false;
     while let Some(event) = events.next().await {
@@ -236,7 +249,7 @@ async fn accumulate_compaction(
                 continue;
             }
             return Err(Error::Provider(format!(
-                "anthropic: accumulate compaction: invalid event data: {}",
+                "anthropic: accumulate {what}: invalid event data: {}",
                 event.data
             )));
         };
@@ -259,15 +272,10 @@ async fn accumulate_compaction(
         }
         response
             .accumulate(&kind, &value)
-            .map_err(|e| Error::Provider(format!("anthropic: accumulate compaction: {e}")))?;
+            .map_err(|e| Error::Provider(format!("anthropic: accumulate {what}: {e}")))?;
         complete = kind == "message_stop";
     }
-    if !complete {
-        return Err(Error::Provider(
-            "anthropic: incomplete compaction response".into(),
-        ));
-    }
-    Ok(response)
+    Ok((response, complete))
 }
 
 #[cfg(test)]

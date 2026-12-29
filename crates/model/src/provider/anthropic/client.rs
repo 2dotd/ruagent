@@ -681,6 +681,18 @@ impl Client {
         tracing::debug!(model = %self.cfg.model_config.model, message_count = messages.len(), tool_count = tools.len(), "Creating Anthropic chat completion stream");
         let req = self.build_request(messages, tools)?;
         tracing::debug!(model = %self.cfg.model_config.model, max_tokens = req.max_tokens, beta = req.beta, "Anthropic chat completion stream request");
+        // Go logs the standard-path request; attachment payloads never reach the log.
+        if !req.beta && tracing::enabled!(tracing::Level::DEBUG) {
+            match serde_json::to_vec(&req.body) {
+                Ok(json) => {
+                    let redacted =
+                        ruagent_platform::attachment::redact_request(ctx, &json, messages);
+                    let request = String::from_utf8_lossy(&redacted).into_owned();
+                    tracing::debug!(request = %request, "Request");
+                }
+                Err(error) => tracing::error!(%error, "Failed to marshal Anthropic request"),
+            }
+        }
         self.stream_request(ctx, &req).await
     }
 }
@@ -689,6 +701,10 @@ impl Client {
 impl Provider for Client {
     fn id(&self) -> ModelId {
         self.cfg.id()
+    }
+
+    fn as_reranking(&self) -> Option<&dyn ruagent_core::provider::RerankingProvider> {
+        Some(self)
     }
 
     async fn create_chat_completion_stream(

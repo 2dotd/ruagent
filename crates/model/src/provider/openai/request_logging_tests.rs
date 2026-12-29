@@ -41,8 +41,8 @@ impl Visit for FieldWriter<'_> {
     }
 }
 
-/// Go's DEBUG-level JSON slog handler: records openai debug events of this
-/// thread.
+/// Go's DEBUG-level JSON slog handler: records provider debug events of
+/// this thread.
 pub(crate) struct DebugCapture;
 
 impl Subscriber for DebugCapture {
@@ -61,7 +61,7 @@ impl Subscriber for DebugCapture {
         if !event
             .metadata()
             .target()
-            .starts_with("ruagent_model::provider::openai")
+            .starts_with("ruagent_model::provider::")
         {
             return;
         }
