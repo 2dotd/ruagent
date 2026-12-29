@@ -15,6 +15,7 @@ pub mod branch;
 pub mod generated_media_manifest;
 pub mod safety;
 pub mod store;
+pub mod think_scratchpad;
 pub mod title;
 pub mod working_dir;
 

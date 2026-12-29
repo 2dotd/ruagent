@@ -24,6 +24,7 @@ use super::title::{
 use super::generated_media_manifest::{
     GeneratedFile, GeneratedMediaBlobStore, GeneratedMediaManifest,
 };
+use super::think_scratchpad::{ScratchpadState, ThinkScratchpadStore};
 use super::{Error as SessionError, Evaluation, Item, Message, Session, Termination};
 
 /// Go `session.Summary`.
@@ -175,6 +176,10 @@ pub trait Store: Send + Sync {
     fn generated_media_blob_store(&self) -> Option<&dyn GeneratedMediaBlobStore> {
         None
     }
+    /// Go `store.(session.ThinkScratchpadStore)`.
+    fn think_scratchpad_store(&self) -> Option<&dyn ThinkScratchpadStore> {
+        None
+    }
 }
 
 fn summarize(s: &Session) -> Summary {
@@ -190,10 +195,12 @@ fn summarize(s: &Session) -> Summary {
     }
 }
 
-/// Go `InMemorySessionStore`. Sub-sessions are embedded in the parent only.
+/// Go `InMemorySessionStore`.
 #[derive(Default)]
 pub struct InMemorySessionStore {
     sessions: Mutex<HashMap<String, Session>>,
+    /// Go `scratchpadMu` + `scratchpads` + `scratchpadOwners`.
+    pub(super) scratchpad: Mutex<ScratchpadState>,
     next_msg_id: Mutex<i64>,
     /// Keyed by `generated_file_key`.
     pub(super) generated_files: Mutex<HashMap<String, GeneratedFile>>,
@@ -203,6 +210,15 @@ pub struct InMemorySessionStore {
 impl InMemorySessionStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether `id` is a stored session without a parent.
+    pub(super) fn is_root_session(&self, id: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|s| s.parent_id.is_empty())
     }
 
     fn with<T>(&self, id: &str, f: impl FnOnce(&mut Session) -> T) -> Result<T> {
@@ -218,6 +234,9 @@ impl Store for InMemorySessionStore {
         Some(self)
     }
     fn generated_media_blob_store(&self) -> Option<&dyn GeneratedMediaBlobStore> {
+        Some(self)
+    }
+    fn think_scratchpad_store(&self) -> Option<&dyn ThinkScratchpadStore> {
         Some(self)
     }
     async fn add_session(&self, s: &Session) -> Result<()> {
@@ -252,7 +271,16 @@ impl Store for InMemorySessionStore {
             .ok_or_else(|| err_not_found(id))
     }
     async fn get_sessions(&self) -> Result<Vec<Session>> {
-        let mut v: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        // Root sessions only, like the SQLite store. Go's in-memory
+        // GetSessions also lists the children AddSubSession stores.
+        let mut v: Vec<_> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| s.parent_id.is_empty())
+            .cloned()
+            .collect();
         v.sort_by_key(|s| std::cmp::Reverse(s.created_at));
         Ok(v)
     }
@@ -270,6 +298,8 @@ impl Store for InMemorySessionStore {
         if id.is_empty() {
             return Err(err_empty_id());
         }
+        // Lock order matches append_thought: scratchpad, then sessions.
+        let mut pad = self.scratchpad.lock().unwrap();
         let mut g = self.sessions.lock().unwrap();
         if !g.contains_key(id) {
             return Err(err_not_found(id));
@@ -277,8 +307,8 @@ impl Store for InMemorySessionStore {
         // Go InMemorySessionStore.DeleteSession (store.go:251-320): map
         // parent_id links and embedded sub-session links over every stored
         // session, then BFS-delete the target's subtree, pruning each deleted
-        // session's generated-media records. The scratchpad and todo-list
-        // pruning that follows is N/A — those stores are not ported.
+        // session's generated-media records and think scratchpads. Todo-list
+        // pruning is N/A — that store is not ported.
         let mut children: HashMap<String, Vec<String>> = HashMap::new();
         let mut stack: Vec<&Session> = g.values().collect();
         let mut visited: HashSet<String> = HashSet::new();
@@ -312,6 +342,7 @@ impl Store for InMemorySessionStore {
             g.remove(&cur);
             self.delete_generated_media(&cur);
         }
+        pad.prune(&seen);
         Ok(())
     }
     async fn update_session(&self, s: &Session) -> Result<()> {
@@ -375,9 +406,15 @@ impl Store for InMemorySessionStore {
         })?
     }
     async fn add_sub_session(&self, parent_id: &str, sub: &Session) -> Result<()> {
-        self.with(parent_id, |s| {
-            s.messages.push(Item::sub_session(sub.clone()))
-        })
+        // Go store.go:442-457: the child is stored under its own id (with
+        // its parent link) as well as embedded in the parent.
+        let mut g = self.sessions.lock().unwrap();
+        let parent = g.get_mut(parent_id).ok_or_else(|| err_not_found(parent_id))?;
+        let mut child = sub.clone();
+        child.parent_id = parent_id.to_string();
+        parent.messages.push(Item::sub_session(child.clone()));
+        g.insert(child.id.clone(), child);
+        Ok(())
     }
     async fn add_summary(&self, session_id: &str, item: &Item) -> Result<()> {
         self.with(session_id, |s| s.messages.push(item.clone()))
@@ -541,6 +578,17 @@ CREATE TABLE IF NOT EXISTS generated_media_blobs (
     data BLOB NOT NULL,
     PRIMARY KEY (session_id, rel_path)
 );
+-- Go migration 031.
+CREATE TABLE IF NOT EXISTS think_scratchpad (
+    root_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    agent_name TEXT NOT NULL,
+    toolset_key TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    thought TEXT NOT NULL,
+    PRIMARY KEY (session_id, agent_name, toolset_key, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_think_scratchpad_root ON think_scratchpad(root_id);
 "#;
 
 /// Go `SQLiteSessionStore`.
@@ -1109,6 +1157,9 @@ impl Store for SqliteSessionStore {
     fn generated_media_blob_store(&self) -> Option<&dyn GeneratedMediaBlobStore> {
         Some(self)
     }
+    fn think_scratchpad_store(&self) -> Option<&dyn ThinkScratchpadStore> {
+        Some(self)
+    }
     async fn add_session(&self, s: &Session) -> Result<()> {
         self.run(|c| {
             let existing: Option<String> = c
@@ -1213,8 +1264,10 @@ impl Store for SqliteSessionStore {
             // this schema has no such FK, so the CTE deletes them explicitly.
             // session_items rows cascade through their own FK. The
             // generated-media tables carry no FK (records may precede the
-            // session row), so they are pruned explicitly first; scratchpad
-            // and todo pruning is N/A — those tables are not ported.
+            // session row), so they are pruned explicitly first, followed by
+            // the think scratchpads keyed by or rooted at the subtree (their
+            // root_id FK does not cascade when foreign keys are off). Todo
+            // pruning is N/A — that table is not ported.
             let tx = c.transaction().map_err(sql_err)?;
             for table in ["generated_media_blobs", "generated_media_manifest"] {
                 tx.execute(
@@ -1231,6 +1284,18 @@ impl Store for SqliteSessionStore {
                 )
                 .map_err(sql_err)?;
             }
+            tx.execute(
+                "WITH RECURSIVE subtree(id) AS (
+                     SELECT id FROM sessions WHERE id = ?1
+                   UNION
+                     SELECT sessions.id FROM sessions
+                     JOIN subtree ON sessions.parent_id = subtree.id
+                 )
+                 DELETE FROM think_scratchpad
+                 WHERE session_id IN (SELECT id FROM subtree) OR root_id IN (SELECT id FROM subtree)",
+                params![id],
+            )
+            .map_err(sql_err)?;
             let n = tx
                 .execute(
                     "WITH RECURSIVE subtree(id) AS (
