@@ -19,7 +19,7 @@ module.
 | `pkg/hubauth` | `hubauth` | done (slices 1/2a/2b) — see [hubauth.md](hubauth.md) |
 | `pkg/telemetry` | `telemetry` | slices 1-3 done (`types.go`/`utils.go`/`context.go` + the `Record*` bookkeeping from `events.go`; slice 2: `client.go` → `client.rs`, `global.go` → `global.rs`; slice 3: `events.go` → `events.rs` (track machinery), `http.go` → `http.rs` (create/send)); `genai/` ported (kr-5, see `### telemetry/genai` below); deferred: `mcp/` — see the telemetry ledger below |
 | `pkg/js` command evaluator (`expand.go`, `braces.go`) | `js::Evaluator` | command-evaluation slice done for `runtime/jscommands`: `${...}` expressions, `args`, tool bindings, per-expression failure fallback |
-| `pkg/desktop` | pending | |
+| `pkg/desktop` | `desktop` | ported (kr-5) except the unix-socket proxy transport — see `### desktop` below |
 | `pkg/environment/expand.go` (+ `pkg/path` subset: `NormalizeEnvRefs`, `ExpandHomeDir`, `ValidatePathInDirectory`) | `environment::{expand, path_util}` | done; `normalize_env_refs`/`expand_home_dir` re-exported from `ruagent_support::path` (DEDUPE 2026-12-26) |
 | `pkg/evaluator` (`evaluator.go`, `terminal.go`, `usage.go`) | `evaluator` | done (core only; `pkg/evaluator/provider` NOT ported — see the evaluator ledger below) |
 
@@ -588,3 +588,44 @@ content capture opt-in and forced off (error text kept off the span), span
 nesting with a stream error, the embedding span, and error classification.
 `telemetry::genai::testing` is an in-memory tracer provider other crates use
 to assert spans.
+
+### desktop (kr-5)
+
+`pkg/desktop` → `desktop`: socket paths per OS (`paths`, `is_wsl`), the
+backend API client (`RawClient`, `client_backend`; HTTP/1.1 over the backend
+socket or named pipe, with Go's short-symlink retry for overlong unix paths),
+`is_docker_desktop_running`, `get_version` (5 min memo), `get_uuid`, the
+token chain (`get_token_with_source`: secrets engine, then Desktop, then the
+minted token, then a forced Desktop refresh; 30 s cache, refused tokens via
+`invalidate_token`), `get_user_info`, and `secrets_engine_error`. The
+`transport` detection seam now probes Desktop (1 min cache, stale answers
+served during a background refresh).
+
+The secrets engine uses a port of the `github.com/docker/secrets-engine/client`
+subset docker-agent needs (`desktop::secrets_client`): Connect unary RPC over
+the engine socket with hand-rolled protobuf for `Authorize`, `GetSecrets`
+and `GetVersion`, `ConnectError` with its hints, pattern match/expand, the
+Docker Hub realms and the default-profile → session lookup with the JWT
+shape check.
+
+`desktop::Desktop` implements the `environment::DesktopInfo` and
+`useragent::DesktopVersion` seams; it is not installed by default (callers
+opt in), so existing behaviour does not change.
+
+Deviations:
+- HTTP is a minimal one-request-per-connection HTTP/1.1 client
+  (`desktop::http1`) instead of `net/http` (no `hyper` dependency).
+- Callers wait for a secrets-engine lookup up to its 5 s budget (Go also
+  caps the wait at half the caller's deadline; Rust has no context
+  deadline).
+- `paths()` stays empty instead of panicking when the home directory is
+  unknown.
+- Pending: `NewDesktopTransport` (the PAC proxy through Desktop's
+  `httpproxy.sock` with direct fallback); a running Desktop still gets the
+  direct transport.
+
+Tests (`desktop::tests`, 6, unix only): the backend client over a scripted
+unix-socket server (JSON, chunked bodies, error status text, missing
+socket), the Desktop token when the engine is down plus refused tokens,
+the secrets-engine session winning over Desktop, the Connect proto wire
+format and `ConnectError` hint, and pattern matching.
