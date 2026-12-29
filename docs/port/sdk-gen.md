@@ -50,27 +50,33 @@ Writes `src/generated/*.ts` and `schemas/*.json` like `go run ./sdk/typescript/g
   schema. `every_rust_event_is_in_the_union` adds one cross-check (every
   `ruagent_runtime` `EVENT_TYPES` tag is in the SDK union).
 
-## Test ledger (Go: 22 funcs)
+## Test ledger (Go: 22 funcs, one row each)
 
-| Go test | Rust test | Status |
-|---|---|---|
-| TestEmitTypeScriptGolden | `emit_typescript_golden` | adapted: the sample defs Go's builder derives from `SampleEvent` are written as JSON Schema; output byte-equal to `testdata/sample.ts.golden` |
-| TestEmitIndex | `emit_index_lists_files_sorted` | ported |
-| TestAddFilesRejectsCollisions | `add_files_rejects_collisions` | ported |
-| TestEmitTypeScriptRejectsUnsupportedSchemas | `emit_typescript_rejects_unsupported_schemas` | ported |
-| TestBuildFailsLoudly (6 cases) | `defs_from_document_requires_known_module` | adapted ("package without module"); the other 5 cases (Marshaler override, name collision, shadowed global, enum constants, non-string enum) test the reflection builder — dropped |
-| TestZodOf (18 rows) | `zod_of_table` | ported |
-| TestZodOfFailsOnUnsupportedSchemas (18 rows) | `zod_of_fails_on_unsupported_schemas` | ported |
-| TestUniqueToolArgsRejectsConflictingSchemas | `unique_tool_args_rejects_conflicting_schemas` | ported |
-| TestEmitZodRejectsNameCollisions | `emit_zod_rejects_name_collisions` | ported |
-| TestNames | `names` | ported |
-| TestGenerateIsDeterministic | `generate_is_deterministic` | ported |
-| TestEveryAPITypeIsGenerated, TestSchemasMatchEncodedValues | `regenerates_published_package_byte_for_byte` | adapted: compatibility with the published package instead of Go-value round trips |
-| TestEveryEventIsInTheUnion | `every_rust_event_is_in_the_union` | adapted (Rust runtime events) |
-| TestEveryBuiltinToolNameIsGenerated | `toolset_lists_cover_every_tool_arg` | adapted |
-| TestStreamIdleTimeoutSchema | — | dropped: checks the Go override for `StreamIdleTimeout`; the schema is carried by the published document |
-| TestEveryToolsetTypeIsBuiltOrDynamic, TestValidateCasesAreToolsetTypes, TestToolsetUnionHasAVariantPerType, TestToolsetRestrictionsMatchValidate, TestCollectToolsetsKeepsPropertyOrder, TestMCPCatalogExtrasMatchToolset | — | dropped: test Go `collectToolsets`/`toolsetconfig.go` against Go `latest.Toolset.validate()` source; the Toolset type ↔ registry sync is covered by xtask `Lint/ToolsetSchemaRegistrySync` |
-| — | `emit_typescript_imports_cross_module_refs_and_wraps_long_unions`, `canonical_encoding_matches_jsonschema_go`, `write_dir_replaces_stale_files` | added |
+| Go file | Go test | Rust test | Status | Notes |
+|---|---|---|---|---|
+| schema_test.go | TestGenerateIsDeterministic | `generate_is_deterministic` | ported |  |
+| schema_test.go | TestEveryAPITypeIsGenerated | `regenerates_published_package_byte_for_byte` | adapted | every published def is regenerated; Go reflects over api roots instead |
+| schema_test.go | TestEveryEventIsInTheUnion | `every_rust_event_is_in_the_union` | adapted | checked against `ruagent_runtime` `EVENT_TYPES` |
+| schema_test.go | TestSchemasMatchEncodedValues | `regenerates_published_package_byte_for_byte` | adapted | Go encodes sample Go values and validates them; Rust has no reflected Go values, so compatibility is the byte-exact schema/TS regeneration |
+| schema_test.go | TestStreamIdleTimeoutSchema | — | skipped | tests the Go `overrides.go` entry for `StreamIdleTimeout`; Rust reads the schema from the published document, no override layer |
+| toolsets_test.go | TestEveryToolsetTypeIsBuiltOrDynamic | — | skipped | tests Go `collectToolsets` building each Go toolset; Rust takes toolset lists as input (registry sync is xtask `Lint/ToolsetSchemaRegistrySync`) |
+| toolsets_test.go | TestValidateCasesAreToolsetTypes | — | skipped | parses Go `latest.Toolset.validate()` source with go/ast; no Go source in Rust |
+| toolsets_test.go | TestToolsetUnionHasAVariantPerType | — | skipped | tests Go `toolsetconfig.go` union construction from Go types; the Rust input already carries the union |
+| toolsets_test.go | TestToolsetRestrictionsMatchValidate | — | skipped | compares Go `toolsetFields` with Go validate() source; no reflection front end |
+| toolsets_test.go | TestEveryBuiltinToolNameIsGenerated | `toolset_lists_cover_every_tool_arg` | adapted | tool lists ↔ argument schemas instead of building Go toolsets |
+| toolsets_test.go | TestCollectToolsetsKeepsPropertyOrder | `regenerates_published_package_byte_for_byte` | adapted | property order preserved through serde_json `preserve_order`; byte-exact `toolArgs.ts` proves it |
+| toolsets_test.go | TestMCPCatalogExtrasMatchToolset | — | skipped | checks Go mcpcatalog extras against Go `latest.Toolset` fields; no Go types in Rust |
+| typescript_test.go | TestEmitTypeScriptGolden | `emit_typescript_golden` | adapted | sample defs written as JSON Schema; output byte-equal to `sample.ts.golden` |
+| typescript_test.go | TestEmitIndex | `emit_index_lists_files_sorted` | ported |  |
+| typescript_test.go | TestAddFilesRejectsCollisions | `add_files_rejects_collisions` | ported |  |
+| typescript_test.go | TestBuildFailsLoudly | `defs_from_document_requires_known_module` | adapted | "package without module" case kept; the 5 reflection-builder cases (Marshaler override, name collision, shadowed global, enum constants, non-string enum) have no Rust builder |
+| typescript_test.go | TestEmitTypeScriptRejectsUnsupportedSchemas | `emit_typescript_rejects_unsupported_schemas` | ported |  |
+| zod_test.go | TestZodOf | `zod_of_table` | ported | all 18 rows |
+| zod_test.go | TestZodOfFailsOnUnsupportedSchemas | `zod_of_fails_on_unsupported_schemas` | ported | all 18 rows |
+| zod_test.go | TestUniqueToolArgsRejectsConflictingSchemas | `unique_tool_args_rejects_conflicting_schemas` | ported |  |
+| zod_test.go | TestEmitZodRejectsNameCollisions | `emit_zod_rejects_name_collisions` | ported |  |
+| zod_test.go | TestNames | `names` | ported |  |
 
-Totals: 15 Go tests ported/adapted, 7 dropped with reason (+ 5 builder
-sub-cases); 17 Rust tests.
+Rust-only tests: `emit_typescript_imports_cross_module_refs_and_wraps_long_unions`, `canonical_encoding_matches_jsonschema_go`, `write_dir_replaces_stale_files`.
+
+Totals: 22 Go funcs: 9 ported, 7 adapted, 6 skipped with reason; 17 Rust tests.

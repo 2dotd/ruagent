@@ -56,30 +56,109 @@ Owner: ru-tooling (wave 7). Binary `xtask` (`publish = false`), run with
 | SilentLimitedRead | dropped | `io.LimitReader` truncation; Rust reads are bounded via explicit `take()` + length checks reviewed per crate, and the inter-procedural flow analysis has no cheap syn equivalent |
 | rubocop-go shared cops (`NewLint*`: wrap errors, maps/slices helpers, slog, WaitGroup.Go, …) | dropped | Go-idiom cops; `clippy -D warnings` is the Rust analogue |
 
-## Lint: test ledger (Go `lint/*_test.go`, 95 funcs)
+## Lint: test ledger (Go `lint/*_test.go`, 95 funcs, one row each)
 
-| Go test(s) | Rust test | Status |
-|---|---|---|
-| TestStatePathViaPathsPackage{FlagsHardcodedCagent, FlagsDirectDotCagent, AllowsPathsPackage, AllowsTests, IgnoresUnrelatedStrings} | `state_path_*` (5) | ported |
-| TestEnvironmentVariablePrefix{FlagsUnpairedLegacyName, AllowsLegacyAlias, RequiresMatchingAlias, AllowsInternalAskpassVariables, IgnoresNonEnvironmentStrings} | `env_prefix_*` (5) | ported |
-| TestAtomicStateWrite{FlagsMarshalledData, FlagsMarshalDirectly, AllowsNonMarshalledData, AllowsTests, AllowsAtomicfilePackage} (+ `TestSave` fixture) | `atomic_write_*` (5) + `atomic_write_binding_is_function_scoped` | ported + added |
-| TestToolArgumentsViaAIJSON{FlagsJSONUnmarshal, FlagsAliasedImports, AllowsSharedDecoder, FlagsFunctionArgumentsShape, IgnoresOrdinaryJSON} | `tool_args_*` (5) | ported |
-| TestHTTPClientTransport{FlagsBareClient, FlagsClientWithTimeoutOnly, AllowsClientWithTransport, AllowsHTTPClientPackage, AllowsTests, AllowsFakePackage} (+ `TestFoo` fixture) | `http_*` (6) + `http_ignores_unrelated_client_types` | adapted (reqwest analogues) + added |
-| TestConfigVersionsRegistered | `config_versions_registered` | adapted |
-| TestConfigVersionBridge | `config_version_tables_must_agree` | adapted |
-| TestConfigVersionBoundary, TestConfigVersionImportFrozenChainAndLatestBoundary, TestVersionFromImport | — | dropped (cops dropped, see triage) |
-| — | `config_versions_ignores_other_files` | added |
-| TestHookBuiltinsRegistered | `hook_builtins_registered` | ported |
-| TestHookBuiltinsInSchema, TestHookBuiltinsInReference | `hook_builtins_in_schema_names`, `hook_builtins_in_reference_names` | ported |
-| — | `hook_builtins_documented_reports_schema_gaps` | added |
-| TestToolsetSchemaRegistrySync{FlagsMissingSchema, IgnoresOtherFiles}, TestToolsetRegistryKeysExtraction | `toolset_sync_ignores_other_files`, `toolset_registry_keys_extraction`, `toolset_sync_flags_both_directions` | ported (Go's "no panic on snippet" test becomes a real two-direction check) |
-| TestCopRegistrations | `registrations_are_unique` | adapted |
-| TestOutsideFrozenConfig | `test_path_detection` | adapted (scope helpers) |
-| — | `allow_marker_suppresses_offense`, `baseline_filters_known_offenses`, `repo_is_lint_clean` | added |
-| TestOTelTracerName* (5) | — | dropped (cop dropped) |
-| TestChannelDirection* (10), TestSplitGoroutineLifetime* (10), TestBoundedCommandPipeLifetime* (4), TestDrainRunStreamBeforeRelease* (3), TestExclusiveStreamLease* (3), TestSilentLimitedRead* (6), TestSessionStateAccessors, TestTUIAnimationDuration, TestTUIKeyBindings* (7) | — | dropped (Go-concurrency / Go-visibility / bubbletea cops, see triage) |
+| Go file | Go test | Rust test | Status | Notes |
+|---|---|---|---|---|
+| atomic_state_write_test.go | TestAtomicStateWriteFlagsMarshalledData | `atomic_write_flags_marshalled_data` | ported |  |
+| atomic_state_write_test.go | TestAtomicStateWriteFlagsMarshalDirectly | `atomic_write_flags_marshal_directly` | ported |  |
+| atomic_state_write_test.go | TestAtomicStateWriteAllowsNonMarshalledData | `atomic_write_allows_non_marshalled_data` | ported |  |
+| atomic_state_write_test.go | TestAtomicStateWriteAllowsTests | `atomic_write_allows_tests` | ported |  |
+| atomic_state_write_test.go | TestSave | — | skipped | fixture: Go source inside the TestAtomicStateWriteAllowsTests snippet, not a test |
+| atomic_state_write_test.go | TestAtomicStateWriteAllowsAtomicfilePackage | `atomic_write_allows_atomicfile_package` | ported |  |
+| benchmark_test.go | BenchmarkLintRepository | — | skipped | benchmark of a Go-only cop / the Go program loader; no Rust counterpart (Rust repo run is the `repo_is_lint_clean` test) |
+| benchmark_test.go | BenchmarkChannelDirection | — | skipped | benchmark of a Go-only cop / the Go program loader; no Rust counterpart (Rust repo run is the `repo_is_lint_clean` test) |
+| benchmark_test.go | BenchmarkBoundedCommandPipeLifetime | — | skipped | benchmark of a Go-only cop / the Go program loader; no Rust counterpart (Rust repo run is the `repo_is_lint_clean` test) |
+| benchmark_test.go | BenchmarkSilentLimitedRead | — | skipped | benchmark of a Go-only cop / the Go program loader; no Rust counterpart (Rust repo run is the `repo_is_lint_clean` test) |
+| bounded_command_pipe_lifetime_test.go | TestBoundedCommandPipeLifetime | — | skipped | Go-concurrency cop dropped: os/exec pipe Start/Wait ordering; tokio Child owns its pipes |
+| bounded_command_pipe_lifetime_test.go | TestBoundedCommandPipeLifetimeScope | — | skipped | Go-concurrency cop dropped: os/exec pipe Start/Wait ordering; tokio Child owns its pipes |
+| bounded_command_pipe_lifetime_test.go | TestBoundedCommandPipeLifetimeSkillsRunCommand | — | skipped | Go-concurrency cop dropped: os/exec pipe Start/Wait ordering; tokio Child owns its pipes |
+| bounded_command_pipe_lifetime_test.go | TestBoundedCommandPipeLifetimeSuppressions | — | skipped | Go-concurrency cop dropped: os/exec pipe Start/Wait ordering; tokio Child owns its pipes |
+| channel_direction_cache_test.go | TestChannelDirectionPositionKeys | — | skipped | Go-concurrency cop dropped: Rust splits Sender/Receiver by type |
+| channel_direction_cache_test.go | TestChannelDirectionEscapeTypeCache | — | skipped | Go-concurrency cop dropped: Rust splits Sender/Receiver by type |
+| channel_direction_cache_test.go | TestChannelDirectionRepeatedEscapes | — | skipped | Go-concurrency cop dropped: Rust splits Sender/Receiver by type |
+| channel_direction_test.go | TestChannelDirection | — | skipped | Go-concurrency cop dropped: Rust splits Sender/Receiver by type |
+| channel_direction_test.go | TestChannelDirectionPackagesAndTests | — | skipped | Go-concurrency cop dropped: Rust splits Sender/Receiver by type |
+| channel_direction_test.go | TestBoth | — | skipped | fixture: Go source inside the TestChannelDirectionPackagesAndTests snippet, not a test |
+| channel_direction_test.go | TestChannelDirectionScopes | — | skipped | Go-concurrency cop dropped: Rust splits Sender/Receiver by type |
+| channel_direction_test.go | TestChannelDirectionBridge | — | skipped | Go-concurrency cop dropped: Rust splits Sender/Receiver by type |
+| channel_direction_test.go | TestChannelDirectionInvalidTests | — | skipped | Go-concurrency cop dropped: Rust splits Sender/Receiver by type |
+| channel_direction_test.go | TestChannelDirectionRepeatedInterfaceUses | — | skipped | Go-concurrency cop dropped: Rust splits Sender/Receiver by type |
+| config_versions_registered_test.go | TestConfigVersionsRegistered | `config_versions_registered` | adapted | Rust versions are `parsers!`/`upgraders!` tables, not vN dirs |
+| config_versions_registered_test.go | TestConfigVersionBoundary | — | skipped | cop dropped: Rust module privacy keeps legacy versions out of the default loader |
+| config_versions_registered_test.go | TestConfigVersionBridge | `config_version_tables_must_agree` | adapted | final-hop bridge = upgraders table reaches LAST with matching fns |
+| config_versions_registered_test.go | TestConfigVersionImportFrozenChainAndLatestBoundary | — | skipped | cop dropped: no per-version packages/import chain in Rust |
+| configpath_test.go | TestVersionFromImport | — | skipped | helper for Go `pkg/config/vN` import paths; no such paths in Rust |
+| drain_run_stream_before_release_test.go | TestDrainRunStreamBeforeRelease | — | skipped | Go-concurrency cop dropped: an mpsc Receiver is owned; dropping it is the release |
+| drain_run_stream_before_release_test.go | TestDrainRunStreamBeforeReleaseSkipsTests | — | skipped | Go-concurrency cop dropped: an mpsc Receiver is owned; dropping it is the release |
+| drain_run_stream_before_release_test.go | TestDrainRunStreamBeforeReleaseImportedRuntime | — | skipped | Go-concurrency cop dropped: an mpsc Receiver is owned; dropping it is the release |
+| environment_variable_prefix_test.go | TestEnvironmentVariablePrefixFlagsUnpairedLegacyName | `env_prefix_flags_unpaired_legacy_name` | ported |  |
+| environment_variable_prefix_test.go | TestEnvironmentVariablePrefixAllowsLegacyAlias | `env_prefix_allows_legacy_alias` | ported |  |
+| environment_variable_prefix_test.go | TestEnvironmentVariablePrefixRequiresMatchingAlias | `env_prefix_requires_matching_alias` | ported |  |
+| environment_variable_prefix_test.go | TestEnvironmentVariablePrefixAllowsInternalAskpassVariables | `env_prefix_allows_internal_askpass_variables` | ported |  |
+| environment_variable_prefix_test.go | TestEnvironmentVariablePrefixIgnoresNonEnvironmentStrings | `env_prefix_ignores_non_environment_strings` | ported |  |
+| exclusive_stream_lease_test.go | TestExclusiveStreamLease | — | skipped | Go-concurrency cop dropped: borrow checker forbids aliasing a returned reader with a field |
+| exclusive_stream_lease_test.go | TestExclusiveStreamLeaseSkipsTests | — | skipped | Go-concurrency cop dropped: borrow checker forbids aliasing a returned reader with a field |
+| exclusive_stream_lease_test.go | TestExclusiveStreamLeaseResolvesImports | — | skipped | Go-concurrency cop dropped: borrow checker forbids aliasing a returned reader with a field |
+| hook_builtins_documented_test.go | TestHookBuiltinsInSchema | `hook_builtins_in_schema_names` | ported |  |
+| hook_builtins_documented_test.go | TestHookBuiltinsInReference | `hook_builtins_in_reference_names` | ported |  |
+| hook_builtins_registered_test.go | TestHookBuiltinsRegistered | `hook_builtins_registered` | ported |  |
+| http_client_transport_test.go | TestHTTPClientTransportFlagsBareClient | `http_flags_bare_client` | ported |  |
+| http_client_transport_test.go | TestHTTPClientTransportFlagsClientWithTimeoutOnly | `http_flags_default_client_and_shortcut` | adapted | Go: client with only a Timeout; Rust analogue: `Client::default()` / `reqwest::get` |
+| http_client_transport_test.go | TestHTTPClientTransportAllowsClientWithTransport | `http_allows_explicit_builder` | adapted | Go: explicit Transport; Rust analogue: `Client::builder()` chain |
+| http_client_transport_test.go | TestHTTPClientTransportAllowsHTTPClientPackage | `http_allows_httpclient_package` | ported |  |
+| http_client_transport_test.go | TestHTTPClientTransportAllowsTests | `http_allows_tests` | ported |  |
+| http_client_transport_test.go | TestFoo | — | skipped | fixture: Go source inside the TestHTTPClientTransportAllowsTests snippet, not a test |
+| http_client_transport_test.go | TestHTTPClientTransportAllowsFakePackage | `http_allows_fake_package` | ported |  |
+| otel_tracer_name_test.go | TestOTelTracerNameFlagsCagent | — | skipped | cop dropped: no OpenTelemetry tracers in the Rust workspace |
+| otel_tracer_name_test.go | TestOTelTracerNameFlagsLocalAppName | — | skipped | cop dropped: no OpenTelemetry tracers in the Rust workspace |
+| otel_tracer_name_test.go | TestOTelTracerNameAllowsVersionAppName | — | skipped | cop dropped: no OpenTelemetry tracers in the Rust workspace |
+| otel_tracer_name_test.go | TestOTelTracerNameFlagsWrongName | — | skipped | cop dropped: no OpenTelemetry tracers in the Rust workspace |
+| otel_tracer_name_test.go | TestOTelTracerNameRunnerAllowsRootAppName | — | skipped | cop dropped: no OpenTelemetry tracers in the Rust workspace |
+| registrations_test.go | TestCopRegistrations | `registrations_are_unique` | adapted | registry is `lint::cops()` |
+| session_state_accessors_test.go | TestSessionStateAccessors | — | skipped | dropped: Go-visibility rule; Rust field privacy enforces it at compile time |
+| shared_cops_test.go | TestOutsideFrozenConfig | `test_path_detection` | adapted | scope helpers (`is_test_path`, `under_dir`) instead of the frozen-config regexp |
+| silent_limited_read_test.go | TestSilentLimitedRead | — | skipped | dropped: io.LimitReader truncation analysis is inter-procedural Go SSA; no syn equivalent |
+| silent_limited_read_test.go | TestSilentLimitedReadFileCanGrowAfterStat | — | skipped | dropped: io.LimitReader truncation analysis is inter-procedural Go SSA; no syn equivalent |
+| silent_limited_read_test.go | TestSilentLimitedReadResponseBodyHonorsContentLength | — | skipped | dropped: io.LimitReader truncation analysis is inter-procedural Go SSA; no syn equivalent |
+| silent_limited_read_test.go | TestSilentLimitedReadScope | — | skipped | dropped: io.LimitReader truncation analysis is inter-procedural Go SSA; no syn equivalent |
+| silent_limited_read_test.go | TestSilentLimitedReadFetchAndStore | — | skipped | dropped: io.LimitReader truncation analysis is inter-procedural Go SSA; no syn equivalent |
+| silent_limited_read_test.go | TestSilentLimitedReadSuppressions | — | skipped | dropped: io.LimitReader truncation analysis is inter-procedural Go SSA; no syn equivalent |
+| split_goroutine_lifetime_test.go | TestSplitGoroutineLifetime | — | skipped | Go-concurrency cop dropped (disabled in Go too): tokio JoinHandle/Drop own task lifetime |
+| split_goroutine_lifetime_test.go | TestSplitGoroutineLifetimeAcrossFiles | — | skipped | Go-concurrency cop dropped (disabled in Go too): tokio JoinHandle/Drop own task lifetime |
+| split_goroutine_lifetime_test.go | TestSplitGoroutineLifetimeSkipsTestsAndGenerated | — | skipped | Go-concurrency cop dropped (disabled in Go too): tokio JoinHandle/Drop own task lifetime |
+| split_goroutine_lifetime_test.go | TestSplitGoroutineLifetimeSuppressions | — | skipped | Go-concurrency cop dropped (disabled in Go too): tokio JoinHandle/Drop own task lifetime |
+| split_goroutine_lifetime_test.go | TestSplitGoroutineLifetimeResolvesImports | — | skipped | Go-concurrency cop dropped (disabled in Go too): tokio JoinHandle/Drop own task lifetime |
+| split_goroutine_lifetime_test.go | TestSplitGoroutineLifetimeAdversarial | — | skipped | Go-concurrency cop dropped (disabled in Go too): tokio JoinHandle/Drop own task lifetime |
+| split_goroutine_lifetime_test.go | TestSplitGoroutineLifetimeDiamond | — | skipped | Go-concurrency cop dropped (disabled in Go too): tokio JoinHandle/Drop own task lifetime |
+| split_goroutine_lifetime_test.go | TestSplitGoroutineLifetimeReview | — | skipped | Go-concurrency cop dropped (disabled in Go too): tokio JoinHandle/Drop own task lifetime |
+| split_goroutine_lifetime_test.go | TestSplitGoroutineLifetimeReviewPermutation | — | skipped | Go-concurrency cop dropped (disabled in Go too): tokio JoinHandle/Drop own task lifetime |
+| split_goroutine_lifetime_test.go | TestSplitGoroutineLifetimeReviewGenericPermutation | — | skipped | Go-concurrency cop dropped (disabled in Go too): tokio JoinHandle/Drop own task lifetime |
+| state_path_via_paths_package_test.go | TestStatePathViaPathsPackageFlagsHardcodedCagent | `state_path_flags_hardcoded_cagent` | ported |  |
+| state_path_via_paths_package_test.go | TestStatePathViaPathsPackageFlagsDirectDotCagent | `state_path_flags_direct_dot_cagent` | ported |  |
+| state_path_via_paths_package_test.go | TestStatePathViaPathsPackageAllowsPathsPackage | `state_path_allows_paths_package` | ported |  |
+| state_path_via_paths_package_test.go | TestStatePathViaPathsPackageAllowsTests | `state_path_allows_tests` | ported |  |
+| state_path_via_paths_package_test.go | TestStatePathViaPathsPackageIgnoresUnrelatedStrings | `state_path_ignores_unrelated_strings` | ported |  |
+| tool_arguments_via_aijson_test.go | TestToolArgumentsViaAIJSONFlagsJSONUnmarshal | `tool_args_flags_json_unmarshal` | ported |  |
+| tool_arguments_via_aijson_test.go | TestToolArgumentsViaAIJSONFlagsAliasedImports | `tool_args_flags_aliased_imports` | ported |  |
+| tool_arguments_via_aijson_test.go | TestToolArgumentsViaAIJSONAllowsSharedDecoder | `tool_args_allows_shared_decoder` | ported |  |
+| tool_arguments_via_aijson_test.go | TestToolArgumentsViaAIJSONFlagsFunctionArgumentsShape | `tool_args_flags_function_arguments_shape` | ported |  |
+| tool_arguments_via_aijson_test.go | TestToolArgumentsViaAIJSONIgnoresOrdinaryJSON | `tool_args_ignores_ordinary_json` | ported |  |
+| toolset_schema_registry_sync_test.go | TestToolsetSchemaRegistrySyncFlagsMissingSchema | `toolset_sync_flags_both_directions` | adapted | Go only checks "no panic"; Rust checks both directions against a temp schema |
+| toolset_schema_registry_sync_test.go | TestToolsetSchemaRegistrySyncIgnoresOtherFiles | `toolset_sync_ignores_other_files` | ported |  |
+| toolset_schema_registry_sync_test.go | TestToolsetRegistryKeysExtraction | `toolset_registry_keys_extraction` | ported |  |
+| tui_animation_duration_test.go | TestTUIAnimationDuration | — | skipped | dropped: bubbletea tick-counter rule; ratatui port has no equivalent API |
+| tui_key_bindings_test.go | TestTUIKeyBindingsFlagsNamedKeyStringCases | — | skipped | dropped: bubbletea KeyPressMsg.String rule; no equivalent in the crossterm port |
+| tui_key_bindings_test.go | TestTUIKeyBindingsFlagsModifiedNamedKeyStringCases | — | skipped | dropped: bubbletea KeyPressMsg.String rule; no equivalent in the crossterm port |
+| tui_key_bindings_test.go | TestTUIKeyBindingsAllowsRuneKeyStringCases | — | skipped | dropped: bubbletea KeyPressMsg.String rule; no equivalent in the crossterm port |
+| tui_key_bindings_test.go | TestTUIKeyBindingsFlagsNamedKeyComparisons | — | skipped | dropped: bubbletea KeyPressMsg.String rule; no equivalent in the crossterm port |
+| tui_key_bindings_test.go | TestTUIKeyBindingsAllowsRuneKeyComparisons | — | skipped | dropped: bubbletea KeyPressMsg.String rule; no equivalent in the crossterm port |
+| tui_key_bindings_test.go | TestTUIKeyBindingsAllowsNonStringSwitches | — | skipped | dropped: bubbletea KeyPressMsg.String rule; no equivalent in the crossterm port |
+| tui_key_bindings_test.go | TestTUIKeyBindingsIgnoresFilesOutsideTUI | — | skipped | dropped: bubbletea KeyPressMsg.String rule; no equivalent in the crossterm port |
 
-Totals: 36 Go tests ported/adapted, 59 dropped with reason; 43 Rust tests.
+Rust-only tests (no Go counterpart): `atomic_write_binding_is_function_scoped`, `http_ignores_unrelated_client_types`, `config_versions_ignores_other_files`, `hook_builtins_documented_reports_schema_gaps`, `allow_marker_suppresses_offense`, `baseline_filters_known_offenses`, `repo_is_lint_clean` (the Go `task lint` integration run).
+
+Totals: 95 Go funcs (91 `Test*`, 4 `Benchmark*`): 29 ported, 7 adapted, 59 skipped with reason (3 of them are fixture snippets, not tests).
 
 ## Baseline (offenses in other crates, at port time)
 
@@ -121,9 +200,16 @@ or stderr. Errors are joined like Go `errors.Join` (one per line).
 
 ## scripts/wasmpack and scripts/wasmsmall
 
-| Go test | Status | Reason |
-|---|---|---|
-| wasmpack TestPackRebuildsTheTableAtStart, TestPackedModuleInstantiatesToTheSameMemory, TestPackLeavesOtherModulesAlone, TestSplitStaysWithinTheSegmentLimit, TestSplitOfAnEmptyImage, TestLEB128 | dropped | wasmpack removes Go's `runtime.findfunctab` (320 bytes/function, an artefact of the Go wasm linker giving each function 64 KiB of PC space) and re-splits data segments. rustc/LLVM emits no such table; Rust size work is `opt-level="z"`, LTO and `wasm-opt`, all configured in `crates/wasm` |
-| wasmsmall TestSmallProfileDependencies, TestLazySource, TestLazySourceRejectsUnexpectedInit | dropped | wasmsmall writes a `small.mod` with patched copies of the anthropic/openai Go SDKs and ordered-map (lazy union registries, YAML stripped). The Rust small profile is Cargo features on `crates/wasm` (default features off); there are no third-party SDK sources to patch |
+| Go file | Go test | Status | Reason |
+|---|---|---|---|
+| wasmpack/main_test.go | TestPackRebuildsTheTableAtStart | skipped | dropped: removes Go's `runtime.findfunctab` (Go wasm linker artefact); rustc/LLVM emits no such table, size work is opt-level/LTO/wasm-opt |
+| wasmpack/main_test.go | TestPackedModuleInstantiatesToTheSameMemory | skipped | dropped: removes Go's `runtime.findfunctab` (Go wasm linker artefact); rustc/LLVM emits no such table, size work is opt-level/LTO/wasm-opt |
+| wasmpack/main_test.go | TestPackLeavesOtherModulesAlone | skipped | dropped: removes Go's `runtime.findfunctab` (Go wasm linker artefact); rustc/LLVM emits no such table, size work is opt-level/LTO/wasm-opt |
+| wasmpack/main_test.go | TestSplitStaysWithinTheSegmentLimit | skipped | dropped: removes Go's `runtime.findfunctab` (Go wasm linker artefact); rustc/LLVM emits no such table, size work is opt-level/LTO/wasm-opt |
+| wasmpack/main_test.go | TestSplitOfAnEmptyImage | skipped | dropped: removes Go's `runtime.findfunctab` (Go wasm linker artefact); rustc/LLVM emits no such table, size work is opt-level/LTO/wasm-opt |
+| wasmpack/main_test.go | TestLEB128 | skipped | dropped: removes Go's `runtime.findfunctab` (Go wasm linker artefact); rustc/LLVM emits no such table, size work is opt-level/LTO/wasm-opt |
+| wasmsmall/main_test.go | TestSmallProfileDependencies | skipped | dropped: patches Go SDK module sources into a `small.mod`; the Rust small profile is Cargo features on `crates/wasm` |
+| wasmsmall/unions_test.go | TestLazySource | skipped | dropped: patches Go SDK module sources into a `small.mod`; the Rust small profile is Cargo features on `crates/wasm` |
+| wasmsmall/unions_test.go | TestLazySourceRejectsUnexpectedInit | skipped | dropped: patches Go SDK module sources into a `small.mod`; the Rust small profile is Cargo features on `crates/wasm` |
 
 Totals for scripts: 9 Go tests ported (10 Rust tests); 9 dropped with reason.
