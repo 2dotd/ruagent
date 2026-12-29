@@ -92,6 +92,11 @@ pub trait Channel: Send + Sync {
     fn releaser(&self) -> Option<&dyn Releaser> {
         None
     }
+    /// Go's type assertions on a `Channel` (`ch.(*sessionChannel)`):
+    /// features that look up their own channels return `Some(self)`.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 /// Go `Follower`: `Applied` runs right after the action is sent, in the same

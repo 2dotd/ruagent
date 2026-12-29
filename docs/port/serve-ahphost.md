@@ -23,7 +23,8 @@ Protocol revision pinned: **v1.1.0** (`PROTOCOL_VERSION`), supported negotiation
 | `pkg/ahphost/server.go` (JSON-RPC server assembly, httpsec middleware) | `server.rs` | pending (httpsec seam → qw-c3; WS upgrade seam) |
 | `pkg/ahphost/protocol/` (engine: `jsonrpc.go`, `hub.go`, `conn.go`, `server.go`) | `protocol/{jsonrpc,hub,conn,server}.rs` | done |
 | `pkg/ahphost/chats/` (conversation mirror, reducers, chatMirror harness) | `chats.rs` | pending (needs `Conversation` seam over `ruagent_runtime::Runtime`) |
-| `pkg/ahphost/agents/`, `terminals/`, `files/`, `trust/`, `translate/`, `telemetry/` | same-named modules | pending (assignments: qw-f3 `reduce/` → `translate/` → `terminals/` → `agents/` → `chats/` → `server.rs`; qw-f2 `trust/` + `telemetry/`; qw-f4 `files/`) |
+| `pkg/ahphost/translate/` (`turn.go`, `elicitation.go`) | `translate/{mod,turn,elicitation}.rs` + `translate/turn_tests.rs` | done (qw-a4) |
+| `pkg/ahphost/agents/`, `terminals/`, `files/`, `trust/`, `telemetry/` | same-named modules | pending (assignments: qw-f3 `reduce/` → `translate/` → `terminals/` → `agents/` → `chats/` → `server.rs`; qw-f2 `trust/` + `telemetry/`; qw-f4 `files/`) |
 | `pkg/ahphost/ahptest/` harness (in-memory transport) | ported inside `protocol/tests.rs` (`MemTransport` + `TestClient` + `Notes`) — no standalone module; no real network | done |
 
 ## Seam traits / cross-ledger dependencies
@@ -191,6 +192,42 @@ Harness constants mirror `ahptest.go`: `WaitTimeout` 5 s, `Tick` 10 ms,
 `ahp-root://` always present. Go gives every subscription its own event
 queue; the port's tests filter by origin channel, so one queue per client is
 equivalent (documented in `tests.rs` module doc).
+
+### Slice — `translate/` (`turn.go`, `elicitation.go`, `turn_test.go`): **7 Rust fns = 5 Go fns (incl. 3 subtests)**
+
+Rust: `crates/serve/src/ahphost/translate/turn_tests.rs`. Go `TestTranslatorFinish`'s
+three `t.Run` subtests become one Rust fn each.
+
+| Go test (`turn_test.go`) | Rust test |
+|---|---|
+| `TestTranslatorSplitsPartsBySource` | `translate::turn_tests::translator_splits_parts_by_source` |
+| `TestTranslatorTimesReasoningRuns` | `translate::turn_tests::translator_times_reasoning_runs` |
+| `TestTranslatorDeniesCallsRefusedWhileStreaming` | `translate::turn_tests::translator_denies_calls_refused_while_streaming` |
+| `TestTranslatorLeavesConfirmedCallsToTheClient` | `translate::turn_tests::translator_leaves_confirmed_calls_to_the_client` |
+| `TestTranslatorFinish/complete` | `translate::turn_tests::translator_finish_complete` |
+| `TestTranslatorFinish/cancelled wins over errors` | `translate::turn_tests::translator_finish_cancelled_wins_over_errors` |
+| `TestTranslatorFinish/error` | `translate::turn_tests::translator_finish_error` |
+
+`elicitation.go` has no Go test; the form checks reuse the existing
+`crate::agui::elicitationform` port (same crate, Go `pkg/elicitationform`), not a copy.
+
+Deviations (translate):
+
+- **T-1** `Turn::call_id` returns `Option<String>` (Go `(string, bool)`).
+- **T-2** `Event::ElicitationRequest` in `ruagent_runtime` has no `meta` field, so the
+  OAuth-flow refusal always sees `None` (same gap as `agui/elicitation.rs`).
+- **T-3** Go `Elicitation.Content` returns `nil` content for a URL elicitation; the port
+  returns an empty map, and `Elicitation::has_form()` tells the two apart (callers that
+  forward "no content" should check it).
+- **T-4** `input_request` takes `&Event` and errors (`"not an elicitation request"`) on any
+  other variant; on error it returns no partial request (Go returns one alongside the error,
+  and its only caller ignores it).
+- **T-5** Errors are `translate::TranslateError(String)` (Display = Go message); Go `%q`
+  quoting is rendered with Rust `{:?}`.
+- **T-6** Go's `json.Unmarshal` matches field names case-insensitively when reading form
+  fields; serde matches exactly. Real MCP schemas use the canonical spelling.
+- **T-7** Tool-output tail trimming cuts at the next UTF-8 char boundary, which is what Go's
+  byte slice + `strings.ToValidUTF8` yields.
 
 ### Slices 2+ — `pkg/ahphost` (pending)
 
