@@ -1,11 +1,12 @@
 //! Config **schema** for ruagent: port of docker-agent `pkg/config/latest`,
-//! `pkg/config/types`, the frozen `pkg/config/v0..v15`, `pkg/config/legacy`
-//! and `pkg/hooks/events`. Loading/validation pipelines live in
+//! `pkg/config/types`, the frozen `pkg/config/v0..v15`, `pkg/config/legacy`,
+//! `pkg/config/httprelay` and `pkg/hooks/events`. Loading/validation pipelines live in
 //! `ruagent-configload`. See docs/port/config.md.
 
 pub mod error;
 pub mod godur;
 pub mod hook_events;
+pub mod httprelay;
 pub mod latest;
 pub mod legacy;
 pub mod strict;

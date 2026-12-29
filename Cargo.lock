@@ -3351,9 +3351,11 @@ name = "ruagent-config"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "http",
  "jsonschema",
  "pretty_assertions",
  "regex",
+ "reqwest 0.12.28",
  "ruagent-core",
  "ruagent-support",
  "serde",
@@ -3362,8 +3364,10 @@ dependencies = [
  "serde_yaml",
  "tempfile",
  "thiserror 1.0.69",
+ "tokio",
  "tracing",
  "url",
+ "wiremock",
 ]
 
 [[package]]
