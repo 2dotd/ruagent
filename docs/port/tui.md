@@ -1,3 +1,7 @@
+LOGIC: 232/255 = 91.0%
+
+Counting rule (scope `pkg/tui/**`, 255 non-test `.go` files): a file counts as migrated when its main logic has a Rust counterpart; partially ported files count as not migrated. Not migrated: `tui.go (partial)`, `handlers.go (partial)`, `attention.go`, `help.go`, `image_support.go`, `markdown_display.go`, `notification_avoidance.go`, `notification_clipboard.go`, `plans.go`, `plans_sidebar.go`, `program_resume.go`, `program_status.go`, `scrollbar_pointer.go`, `sidebar_resize.go`, `startup.go`, `tour.go`, `visibility.go`, `components/tool/editfile/editfile.go`, `components/tool/editfile/render.go`, `components/tool/editfile/wordiff.go (tokenizer only)`, `components/editor/clipboard_image_darwin.go`, `components/editor/clipboard_image_unix.go`, `components/editor/clipboard_image_windows.go`.
+
 # crates/tui (`ruagent-tui`) — renderers
 
 Owner: `ru-tui`. Scope this round: `pkg/tui/styles`, `components/markdown`,
