@@ -109,6 +109,8 @@ pub(crate) struct AttachmentEntry {
     pub(crate) is_temp: bool,
 }
 
+static NEXT_EDITOR_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// File refs at or above this size are rejected (Go `maxFileSize`).
 const MAX_FILE_SIZE: u64 = 5 * 1024 * 1024;
 
@@ -257,6 +259,9 @@ pub struct EditorModel {
     /// Test seam: Go tests override the global data dir instead, which
     /// would race other parallel Rust tests.
     pub(crate) pastes_dir: Option<std::path::PathBuf>,
+    /// Identifies this editor so clipboard results find it after a tab
+    /// switch (Go compares the `Editor` pointer).
+    pub instance_id: u64,
 
     last_ctrl_c: Option<Instant>,
     last_esc: Option<Instant>,
@@ -318,6 +323,7 @@ pub fn new(opts: Vec<EditorOption>) -> EditorModel {
         attachments: Vec::new(),
         paste_counter: 0,
         pastes_dir: None,
+        instance_id: NEXT_EDITOR_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
 
         last_ctrl_c: None,
         last_esc: None,

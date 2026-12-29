@@ -5,6 +5,7 @@ mod composer;
 mod dispatch;
 mod handlers;
 pub mod model;
+mod routing;
 mod tabs;
 pub mod terminal;
 #[cfg(test)]

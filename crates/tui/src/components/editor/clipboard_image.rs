@@ -12,6 +12,8 @@ pub(crate) type ClipboardFilesReader = Arc<dyn Fn() -> Result<Vec<String>, Strin
 /// Carries a single paste result back to its originating editor (`ClipboardMsg`).
 #[derive(Debug, Clone, Default)]
 pub struct ClipboardMsg {
+    /// Owning editor (`EditorModel::instance_id`); Go routes by `Target`.
+    pub target: u64,
     pub id: u64,
     pub text: String,
     pub files: Vec<String>,

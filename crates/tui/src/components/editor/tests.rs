@@ -367,6 +367,7 @@ async fn clipboard_image_lifecycle_and_restore_pending() {
     // Failed clipboard read preserves draft
     e.set_value("keep draft");
     e.update(Box::new(ClipboardMsg {
+        target: 0,
         id: 99,
         text: String::new(),
         files: Vec::new(),

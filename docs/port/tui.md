@@ -1271,6 +1271,37 @@ dedupe/label. Intentionally not ported: the remaining `clipboard_image_test`
 (OS clipboard readers), `suggestion_test` overlay pixel cases,
 `completion_load_test` timing races, `viewport_test`.
 
+### Root `pkg/tui` routing (code migration, wt/w-tui)
+
+New `tui/routing.rs` (from `tui.go` `update`, `dispatch.go`, `handlers.go`):
+
+- `tea.PasteMsg` → dialog when open, else the inline-edit chat page, else
+  the active editor (previously pastes never reached the editor).
+- `editor.ClipboardMsg` → the editor that started the read, found by
+  `EditorModel::instance_id` / `ClipboardMsg::target` (Go compares the
+  `Editor` pointer); the editor also ignores foreign results.
+- `InsertFileRefMsg`, `AttachFileMsg` (empty path or failure opens the file
+  picker, Go `handleAttachFile`), `RestorePendingMessagesMsg` (refill +
+  focus editor).
+- `CloseTabMsg` (last tab spawns a replacement first; kept when there is
+  no spawner), `ToggleSplitDiffMsg` (session toggle, async userconfig
+  persist, re-render diffs).
+- Dialog openers: model picker (capability + empty checks), cost dialog,
+  session browser (async store read), `LoadSessionMsg` (async load; empty
+  current session replaced in place, otherwise a new tab; already-open
+  session switches tab).
+
+Deviation: `replaceActiveSession` does not respawn the workspace runtime
+when the loaded session's working dir differs (no `ReplaceRunnerApp` in
+the Rust supervisor yet). Still left out at the root: settings dialog
+apply/preview, context breakdown, side query, plans, login/logout dialogs
+wiring, theme preview/auto theme, tmux visibility, program status/resume,
+external editor, shell handoff, tour.
+
+Tests (`tui/tests.rs`, 6): paste routing, clipboard target routing,
+attach-file picker/attach/failure, last-tab close, pending restore,
+unsupported-dialog notices.
+
 ## Deferred (next round / later waves)
 
 `scrollbar`, `scrollview`, `statusbar`,

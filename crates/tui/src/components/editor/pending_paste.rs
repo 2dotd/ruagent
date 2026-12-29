@@ -157,8 +157,10 @@ impl EditorModel {
         let files = self.read_clipboard_files.clone();
         let read_image = self.read_clipboard_image.clone();
         let fallback_str = fallback.to_string();
+        let target = self.instance_id;
         let cmd = Cmd::from_fn(move || {
             let mut result = ClipboardMsg {
+                target,
                 id,
                 text: fallback_str,
                 ..Default::default()
@@ -170,6 +172,9 @@ impl EditorModel {
     }
 
     pub(crate) fn apply_clipboard(&mut self, msg: ClipboardMsg) -> Cmd {
+        if msg.target != 0 && msg.target != self.instance_id {
+            return Cmd::none();
+        }
         let Some(pos) = self.pending_pastes.iter().position(|p| p.id == msg.id) else {
             return Cmd::none();
         };

@@ -153,7 +153,6 @@ impl AppModel {
         self.handle_switch_tab(&SwitchTabMsg { session_id: tab_id })
     }
 
-    #[allow(dead_code)]
     pub(crate) fn handle_close_tab(&mut self, session_id: &str) -> Cmd {
         if self.tabs.len() <= 1 {
             return Cmd::none();

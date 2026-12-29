@@ -13,12 +13,11 @@ use crate::dialog::{
     new_tools_dialog, ExitConfirmedMsg, HelpSection,
 };
 use crate::messages::{
-    AskSideQuestionMsg, AttachFileMsg, BranchFromEditMsg, ChangeModelMsg, ClearQueueMsg,
-    ClearSessionMsg, CompactSessionMsg, CopyLastResponseToClipboardMsg, CopySessionToClipboardMsg,
-    ExitAfterFirstResponseMsg, ExitSessionMsg, FocusPanel, LoadSessionMsg, NewSessionMsg,
-    OpenModelPickerMsg, OpenSessionBrowserMsg, OpenSettingsDialogMsg, OpenURLMsg,
-    RegenerateTitleMsg, RequestFocusMsg, SendMsg, SetSessionTitleMsg, SetThinkingLevelMsg,
-    ShowContextDialogMsg, ShowCostDialogMsg, ShowPermissionsDialogMsg, ShowPlanBrowserMsg,
+    AskSideQuestionMsg, BranchFromEditMsg, ChangeModelMsg, ClearQueueMsg, ClearSessionMsg,
+    CompactSessionMsg, CopyLastResponseToClipboardMsg, CopySessionToClipboardMsg,
+    ExitAfterFirstResponseMsg, ExitSessionMsg, FocusPanel, NewSessionMsg, OpenSettingsDialogMsg,
+    OpenURLMsg, RegenerateTitleMsg, RequestFocusMsg, SendMsg, SetSessionTitleMsg,
+    SetThinkingLevelMsg, ShowContextDialogMsg, ShowPermissionsDialogMsg, ShowPlanBrowserMsg,
     ShowSkillsDialogMsg, ShowSnapshotsDialogMsg, ShowToolsDialogMsg, SpawnSessionMsg,
     StartShellMsg, StartupPromptsMsg, SwitchAgentMsg, ThemeChangedMsg, ToggleSessionStarMsg,
     ToggleYoloMsg,
@@ -287,17 +286,12 @@ impl AppModel {
         }
 
         // Unhandled optional dialogs -> polite info notice rather than silent drop
-        if msg.is::<OpenModelPickerMsg>()
-            || msg.is::<OpenSettingsDialogMsg>()
-            || msg.is::<OpenSessionBrowserMsg>()
-            || msg.is::<LoadSessionMsg>()
+        if msg.is::<OpenSettingsDialogMsg>()
             || msg.is::<ShowContextDialogMsg>()
-            || msg.is::<ShowCostDialogMsg>()
             || msg.is::<ShowPlanBrowserMsg>()
             || msg.is::<AskSideQuestionMsg>()
             || msg.is::<StartShellMsg>()
             || msg.is::<OpenURLMsg>()
-            || msg.is::<AttachFileMsg>()
             || msg.is::<BranchFromEditMsg>()
         {
             return Some(Cmd::none());

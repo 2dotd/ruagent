@@ -291,3 +291,140 @@ fn routed_global_and_action_messages() {
     assert!(!m.open_help_dialog().is_none());
     assert!(!m.open_theme_picker().is_none());
 }
+
+fn routing_model() -> super::AppModel {
+    let app: Arc<dyn TuiApp> = Arc::new(MockTuiApp::default());
+    let mut m = new(&Context::background(), None, app, "/work/app", None, vec![]);
+    let _ = m.update(tea::msg(WindowSizeMsg {
+        width: 100,
+        height: 30,
+    }));
+    m
+}
+
+async fn run_msgs(cmd: tea::Cmd) -> Vec<Msg> {
+    let Some(msg) = cmd.run().await else {
+        return Vec::new();
+    };
+    match msg.downcast::<tea::BatchMsg>() {
+        Ok(batch) => {
+            let mut out = Vec::new();
+            for inner in batch.0 {
+                out.extend(Box::pin(run_msgs(inner)).await);
+            }
+            out
+        }
+        Err(msg) => vec![msg],
+    }
+}
+
+/// Go `case tea.PasteMsg`: a bracketed paste lands in the active editor.
+#[test]
+fn paste_routes_to_active_editor() {
+    let mut m = routing_model();
+    let _ = m.update(tea::msg(tea::PasteMsg {
+        content: "pasted text".to_string(),
+    }));
+    let tab = m.tabs.get(&m.active_tab_id).unwrap();
+    assert_eq!("pasted text", tab.editor.value());
+}
+
+/// Go `routeClipboard`: results only reach the editor that started them.
+#[test]
+fn clipboard_result_routes_by_target_editor() {
+    use crate::components::editor::clipboard_image::ClipboardMsg;
+    let mut m = routing_model();
+    let target = m.tabs.get(&m.active_tab_id).unwrap().editor.instance_id;
+    // Unknown target: dropped without touching the active editor.
+    let _ = m.update(tea::msg(ClipboardMsg {
+        target: target + 1000,
+        id: 1,
+        text: "stray".to_string(),
+        ..Default::default()
+    }));
+    assert_eq!("", m.tabs.get(&m.active_tab_id).unwrap().editor.value());
+}
+
+/// Go `handleAttachFile`: no path opens the file picker; a valid path is
+/// attached and inserted into the draft.
+#[tokio::test]
+async fn attach_file_opens_picker_or_attaches() {
+    use crate::dialog::common::dialog::OpenDialogMsg;
+    use crate::messages::{AttachFileMsg, InsertFileRefMsg};
+
+    let mut m = routing_model();
+    let msgs = run_msgs(m.update(tea::msg(AttachFileMsg {
+        file_path: String::new(),
+    })))
+    .await;
+    assert!(msgs.iter().any(|m| m.is::<OpenDialogMsg>()), "picker opens");
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("photo.png");
+    std::fs::write(&file, "PNG").unwrap();
+    let path = file.to_string_lossy().to_string();
+    let _ = m.update(tea::msg(InsertFileRefMsg {
+        file_path: path.clone(),
+    }));
+    let tab = m.tabs.get(&m.active_tab_id).unwrap();
+    assert!(tab.editor.value().contains(&format!("@{path}")));
+    assert_eq!(tab.editor.attachments.len(), 1);
+
+    // A failing attach reports the error and falls back to the picker.
+    let msgs = run_msgs(m.update(tea::msg(AttachFileMsg {
+        file_path: "/nonexistent/x.png".to_string(),
+    })))
+    .await;
+    assert!(msgs.iter().any(|m| m.is::<OpenDialogMsg>()));
+    assert!(msgs.iter().any(|m| m
+        .downcast_ref::<crate::components::notification::ShowMsg>()
+        .is_some_and(|n| n.text.starts_with("Failed to attach"))));
+}
+
+/// Go `handleCloseTab`: without a spawner the last tab is kept.
+#[test]
+fn closing_last_tab_without_spawner_keeps_it() {
+    use crate::messages::CloseTabMsg;
+    let mut m = routing_model();
+    let active = m.active_tab_id.clone();
+    let _ = m.update(tea::msg(CloseTabMsg {
+        session_id: active.clone(),
+    }));
+    assert!(m.tabs.contains_key(&active));
+}
+
+/// Go `restorePendingDraft`: restored pending messages refill the editor.
+#[test]
+fn restore_pending_refills_editor() {
+    use crate::messages::RestorePendingMessagesMsg;
+    let mut m = routing_model();
+    let _ = m.update(tea::msg(RestorePendingMessagesMsg {
+        content: "first\nsecond".to_string(),
+        attachments: Vec::new(),
+    }));
+    assert_eq!(
+        "first\nsecond",
+        m.tabs.get(&m.active_tab_id).unwrap().editor.value()
+    );
+}
+
+/// Go `handleOpenModelPicker` / `handleOpenSessionBrowser` with a runtime
+/// that supports neither.
+#[tokio::test]
+async fn unsupported_dialogs_explain_why() {
+    use crate::messages::{OpenModelPickerMsg, OpenSessionBrowserMsg};
+    let mut m = routing_model();
+    let texts = |msgs: Vec<Msg>| -> Vec<String> {
+        msgs.iter()
+            .filter_map(|m| m.downcast_ref::<crate::components::notification::ShowMsg>())
+            .map(|n| n.text.clone())
+            .collect()
+    };
+    let t = texts(run_msgs(m.update(tea::msg(OpenModelPickerMsg))).await);
+    assert_eq!(
+        t,
+        vec!["Model switching is not supported with remote runtimes"]
+    );
+    let t = texts(run_msgs(m.update(tea::msg(OpenSessionBrowserMsg))).await);
+    assert_eq!(t, vec!["No session store configured"]);
+}
