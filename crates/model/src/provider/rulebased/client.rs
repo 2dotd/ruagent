@@ -30,7 +30,7 @@ use ruagent_core::tools::Tool;
 use ruagent_core::{Context, Error, Result};
 
 use crate::config::{environment, ModelConfig};
-use crate::modelsdev::{self, Id};
+use crate::modelsdev;
 use crate::provider::contracts::{Config, ModelProvider, RebuildProviderFn};
 use crate::provider::options::{self, Opt};
 use crate::provider::rulebased::matcher::Matcher;
@@ -51,13 +51,7 @@ pub type ProviderFactory = Arc<
         + Sync,
 >;
 
-/// Go `contracts.ServingModel`: identifies the endpoint that produced a
-/// completion stream.
-#[derive(Debug, Clone)]
-pub struct ServingModel {
-    pub id: Id,
-    pub config: Config,
-}
+pub use crate::provider::contracts::ServingModel;
 
 /// Go `routedStream`: the leaf stream plus the serving endpoint the router
 /// selected for it. Each stream carries its own [`ServingModel`], so one

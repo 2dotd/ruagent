@@ -7,17 +7,19 @@
 //! can hand the runtime the exact content blocks for replay.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use futures::StreamExt;
 use ruagent_core::chat::{
     CacheDiagnostics, FinishReason, MessageDelta, MessageStreamChoice, MessageStreamResponse,
-    ProviderState, Usage, PROVIDER_STATE_VERSION,
+    ProviderState, ServerFallback, Usage, PROVIDER_STATE_VERSION,
 };
 use ruagent_core::provider::MessageStream;
 use ruagent_core::tools::{FunctionCall, ToolCall};
 use ruagent_core::{Error, Result};
 use serde_json::{Map, Value};
 
+use super::attribution::{refusal_category, server_fallback_attempts, Refusal, ServedSlot};
 use super::wrap::{wrap_anthropic_error, ApiError};
 use super::PROVIDER_STATE_NAME;
 use crate::provider::oaistream::EventStream;
@@ -329,6 +331,16 @@ pub struct StreamAdapter {
     failure: Option<Error>,
     done: bool,
     method_url: (String, String),
+    attribution: Option<Attribution>,
+}
+
+/// Beta-only server fallback tracking (Go `betaStreamAdapter` fields).
+struct Attribution {
+    slot: Arc<ServedSlot>,
+    dispatched_model: String,
+    fallback_models: Vec<String>,
+    marker_seen: bool,
+    refusals: Vec<Refusal>,
 }
 
 impl StreamAdapter {
@@ -344,7 +356,27 @@ impl StreamAdapter {
             failure: None,
             done: false,
             method_url: (method.to_owned(), url.to_owned()),
+            attribution: None,
         }
+    }
+
+    /// Go `newBetaStreamAdapter` + `fallbackModels`: report the serving
+    /// model into `slot`. `fallback_models` are the targets a sticky route
+    /// may name in `message_start` (configured and replayed ones).
+    pub(crate) fn with_attribution(
+        mut self,
+        slot: Arc<ServedSlot>,
+        dispatched_model: &str,
+        fallback_models: Vec<String>,
+    ) -> Self {
+        self.attribution = Some(Attribution {
+            slot,
+            dispatched_model: dispatched_model.to_owned(),
+            fallback_models,
+            marker_seen: false,
+            refusals: Vec::new(),
+        });
+        self
     }
 
     pub fn into_stream(self) -> MessageStream {
@@ -447,6 +479,19 @@ impl StreamAdapter {
         let index = ev.get("index").and_then(Value::as_i64).unwrap_or(0);
         let delta = &mut response.choices[0].delta;
         match kind {
+            "message_start" => {
+                // Sticky routing has no marker; retain an early candidate if
+                // usage never arrives.
+                let model = str_of(&msg, "model");
+                if let Some(a) = &self.attribution {
+                    if !model.is_empty()
+                        && model != a.dispatched_model
+                        && a.fallback_models.contains(&model)
+                    {
+                        a.slot.set_provisional(&model);
+                    }
+                }
+            }
             "content_block_start" => {
                 let block = ev.get("content_block").cloned().unwrap_or(Value::Null);
                 match str_of(&block, "type").as_str() {
@@ -467,6 +512,22 @@ impl StreamAdapter {
                     "fallback" => {
                         // The declined model's tool calls are superseded.
                         self.tool_call = false;
+                        let from = block.pointer("/from/model").and_then(Value::as_str);
+                        let to = block.pointer("/to/model").and_then(Value::as_str);
+                        let (from, to) = (from.unwrap_or(""), to.unwrap_or(""));
+                        if let Some(a) = self.attribution.as_mut() {
+                            a.marker_seen = true;
+                            a.slot.set_served(to);
+                            a.refusals.push(Refusal {
+                                from: from.to_owned(),
+                                to: to.to_owned(),
+                                category: block.get("trigger").and_then(refusal_category),
+                            });
+                            delta.server_fallback = Some(ServerFallback {
+                                from: from.to_owned(),
+                                to: to.to_owned(),
+                            });
+                        }
                     }
                     "thinking" => {
                         delta.reasoning_content = str_of(&block, "thinking");
@@ -509,8 +570,29 @@ impl StreamAdapter {
                     .to_owned();
                 // The failed response is billed: report its usage first.
                 self.failure = stop_reason_error(&self.stop_reason);
+                if let Some(a) = &self.attribution {
+                    // Confirmed usage supersedes the candidate, but never an
+                    // explicit marker.
+                    if !a.marker_seen {
+                        if let Some(it) = self.message.iterations.iter().rev().find(|it| {
+                            it.get("type").and_then(Value::as_str) == Some("fallback_message")
+                        }) {
+                            a.slot.set_served(&str_of(it, "model"));
+                        }
+                    }
+                    a.slot.settle();
+                }
                 if self.track_usage {
                     response.usage = Some(self.message.usage.to_usage());
+                    if let Some(a) = &self.attribution {
+                        response.usage_attempts = server_fallback_attempts(
+                            &self.message.iterations,
+                            &a.refusals,
+                            &a.dispatched_model,
+                            &self.stop_reason,
+                            refusal_category(&self.message.stop_details),
+                        );
+                    }
                 }
             }
             "message_stop" => {

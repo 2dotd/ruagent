@@ -1,7 +1,7 @@
 //! Port of `anthropic/fallbacks.go`: the request side of server-side
 //! fallbacks (`fallbacks` provider_opt, validation, the `fallbacks` param).
-//! Attribution of the serving model (`ServedBy`, usage attempts) waits for
-//! the matching `chat` fields in core; see docs/port/model.md.
+//! Attribution of the serving model (`ServedBy`, usage attempts) lives in
+//! `attribution.rs`.
 
 use serde_json::{json, Value};
 

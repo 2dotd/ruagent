@@ -5,6 +5,7 @@
 
 pub mod adapter;
 mod attachments;
+pub mod attribution;
 #[cfg(any(test, feature = "anthropictest"))]
 pub mod anthropictest;
 pub mod client;

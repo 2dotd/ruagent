@@ -24,6 +24,14 @@ pub type RebuildProviderFn = Arc<
         + Sync,
 >;
 
+/// Go `contracts.ServingModel`: identifies the endpoint that produced a
+/// completion stream.
+#[derive(Debug, Clone)]
+pub struct ServingModel {
+    pub id: Id,
+    pub config: Config,
+}
+
 /// Common configuration embedded by provider clients (Go `contracts.Config`).
 #[derive(Clone)]
 pub struct Config {

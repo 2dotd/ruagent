@@ -12,11 +12,13 @@ use ruagent_core::{Context, Error, Result};
 use serde_json::{json, Map, Value};
 
 use super::adapter::StreamAdapter;
+use super::attribution::{ServedHandle, ServedStream};
 use super::convert::{
     convert_tools, error_tool_result_ids, extract_system_blocks, without_deferral,
 };
 use super::fallbacks::{
-    parse_fallbacks, validate_fallback_host, without_rejected_sampling, BETA_SERVER_SIDE_FALLBACK,
+    fallback_targets, parse_fallbacks, replayed_fallback_targets, validate_fallback_host,
+    without_rejected_sampling, BETA_SERVER_SIDE_FALLBACK,
 };
 use super::thinking::{
     apply_speed, fast_mode_enabled, rejects_sampling, set_output_config, validate_speed,
@@ -256,6 +258,16 @@ impl Client {
             api_key: String::new(),
             endpoint: DEFAULT_BASE_URL.to_owned(),
         }
+    }
+
+    /// Go `newScriptedClient`: a client aimed at a test server that skips
+    /// construction-time validation (e.g. the Claude-API-only fallback host).
+    #[cfg(test)]
+    pub(crate) fn scripted(cfg: ModelConfig, opts: Vec<Opt>, url: &str) -> Self {
+        let mut c = Self::bare(cfg, options::apply(&opts));
+        c.api_key = "test-key".into();
+        c.endpoint = url.to_owned();
+        c
     }
 
     /// Go `NewClientFromFactoryWithOptions` validation slice: the checks that
@@ -591,7 +603,7 @@ impl Client {
         }
     }
 
-    async fn stream_request(&self, ctx: &Context, req: &BuiltRequest) -> Result<MessageStream> {
+    async fn stream_request(&self, ctx: &Context, req: &BuiltRequest) -> Result<ServedStream> {
         let body = Value::Object(req.body.clone());
         let http_req = self.post("v1/messages", &body, &req.betas, req.beta)?;
         let url = http_req.url().to_string();
@@ -630,7 +642,45 @@ impl Client {
             }
         };
         let events = oaistream::events_from_response(resp);
-        Ok(StreamAdapter::new(events, self.cfg.track_usage_enabled(), "POST", &url).into_stream())
+        let served = ServedHandle::new(self.cfg.clone());
+        let mut adapter = StreamAdapter::new(events, self.cfg.track_usage_enabled(), "POST", &url);
+        // Go: only the Beta adapter is a `ServedStream`.
+        if req.beta {
+            adapter = adapter.with_attribution(
+                served.slot(),
+                &self.cfg.model_config.model,
+                self.fallback_models(req),
+            );
+        }
+        Ok(ServedStream::new(adapter.into_stream(), served))
+    }
+
+    /// Go `ad.fallbackModels`: configured targets plus the models replayed
+    /// fallback markers handed the conversation to.
+    fn fallback_models(&self, req: &BuiltRequest) -> Vec<String> {
+        let mut models = if self.server_side_fallbacks_enabled() {
+            fallback_targets(&self.cfg.model_config.provider_opts)
+        } else {
+            Vec::new()
+        };
+        if let Some(Value::Array(messages)) = req.body.get("messages") {
+            models.extend(replayed_fallback_targets(messages));
+        }
+        models
+    }
+
+    /// Go `CreateChatCompletionStream` with the `ServedStream` seam: the
+    /// stream also reports the model a server fallback handed the turn to.
+    pub async fn create_served_stream(
+        &self,
+        ctx: &Context,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<ServedStream> {
+        tracing::debug!(model = %self.cfg.model_config.model, message_count = messages.len(), tool_count = tools.len(), "Creating Anthropic chat completion stream");
+        let req = self.build_request(messages, tools)?;
+        tracing::debug!(model = %self.cfg.model_config.model, max_tokens = req.max_tokens, beta = req.beta, "Anthropic chat completion stream request");
+        self.stream_request(ctx, &req).await
     }
 }
 
@@ -646,10 +696,9 @@ impl Provider for Client {
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<MessageStream> {
-        tracing::debug!(model = %self.cfg.model_config.model, message_count = messages.len(), tool_count = tools.len(), "Creating Anthropic chat completion stream");
-        let req = self.build_request(messages, tools)?;
-        tracing::debug!(model = %self.cfg.model_config.model, max_tokens = req.max_tokens, beta = req.beta, "Anthropic chat completion stream request");
-        self.stream_request(ctx, &req).await
+        Ok(Box::pin(
+            self.create_served_stream(ctx, messages, tools).await?,
+        ))
     }
 }
 
