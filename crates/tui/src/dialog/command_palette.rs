@@ -48,7 +48,7 @@ pub fn new_command_palette_dialog(categories: Vec<Category>) -> Box<dyn Dialog> 
 
 /// Reports whether `d` is the command palette dialog (`IsCommandPalette`).
 pub fn is_command_palette(d: &mut dyn Dialog) -> bool {
-    d.as_any_mut().is::<CommandPaletteDialog>()
+    d.is_command_palette()
 }
 
 impl CommandPaletteDialog {
@@ -328,6 +328,10 @@ impl Dialog for CommandPaletteDialog {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn is_command_palette(&self) -> bool {
+        true
     }
 
     fn active_scrollview(&mut self) -> Option<&mut scrollview::Model> {

@@ -78,6 +78,10 @@ pub trait Dialog: Model {
         false
     }
 
+    fn is_command_palette(&self) -> bool {
+        false
+    }
+
     fn layer_id(&self) -> Option<&'static str> {
         None
     }

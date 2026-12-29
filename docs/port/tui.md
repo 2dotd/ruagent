@@ -87,6 +87,8 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/components/reasoningblock` | `tui::components::reasoningblock` (`mod.rs` = `reasoningblock.go`, `tests.rs` = `reasoningblock_test.go`; also `layout::Model` optional-view/stop hooks, `image::from_tool_result`, `TickMsg: Default`) |
 | `pkg/tui/components/transcript` | `tui::components::transcript` (`mod.rs` = `transcript.go`, `tests.rs` = `transcript_test.go`) |
 | `pkg/tui/components/workblock` | `tui::components::workblock` (`mod.rs` = `workblock.go`, `disclosure.rs` = `disclosure.go`, `tests/*` = `workblock_test.go` + `compact_preview*_test.go` + `child_body_width_test.go` + `nested_thinking_width_test.go` + `preview_lifecycle_regression_test.go` + `preview_retirement_test.go`) |
+| `pkg/tui/components/tour` | `tui::components::tour` (`mod.rs` = `tour.go`, `steps.rs` = `steps.go`, `tour_test.rs` = `tour_test.go`) |
+| `pkg/tui/recorder` | `tui::recorder` (`mod.rs` = `recorder.go`, `generate.rs` = `generate.go`, `write.rs` = `write.go`, tests in `recorder_test.rs`/`generate_test.rs`/`write_test.rs`) |
 
 ## Patterns and mapping
 
@@ -468,6 +470,19 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     level as `Option<Level>` (`None`) rather than a sentinel string. The
     selection result carries `SetThinkingLevelMsg { level }` with the chosen
     level's `as_str()`.
+
+56. **`components/tour`**: `Model::observe` takes `&Msg` (Go's `tea.Msg` is a
+    shared interface value), so the tour never consumes the message. The
+    command palette check uses a shared `Dialog::is_command_palette(&self)`
+    hook (same pattern as `is_login_dialog`/`is_exit_confirmation`) instead of
+    Go's `IsCommandPalette(dialog)` type assertion, which needs `&mut` to call
+    `as_any_mut`. Go's nil `*Model` receiver test adapts to the zero value
+    (`Model::default()`), which is inactive and safe. The legacy
+    `"approve-session"` resume verb is constructed through
+    `ResumeType::parse` because the Rust `ResumeRequest::kind` is already a
+    typed `ResumeType`. The layer-position test reads the public
+    `Layer::{x,y,content}` fields with `lipgloss::width/height` (Go's
+    `GetX`/`GetY`/`Width`/`Height`).
 
 ## Verification against Go
 
@@ -1028,7 +1043,7 @@ here), marked not-Go-ports: `attachment_default_is_empty`,
 | TestTourOfferDialog_Choices | tour_offer_test::test_tour_offer_dialog_choices | P |
 | TestTourOfferDialog_IgnoresOtherKeys | tour_offer_test::test_tour_offer_dialog_ignores_other_keys | P |
 | TestTourOfferDialog_View | tour_offer_test::test_tour_offer_dialog_view | P |
-| TestIsCommandPalette | — | D (command_palette.rs not ported yet) |
+| TestIsCommandPalette | tour_offer_test::test_is_command_palette | P |
 
 `readonly_scroll_dialog.rs` and `snapshot.rs` have no dedicated Go test
 files; their behavior is covered through the dialogs built on them.
@@ -1084,6 +1099,28 @@ hold a `Mutex` so the fresh-query regression tests can mutate after attach.
 | defaults(mcp) TestMCPPromptItem_ParseNoArgWithRequiredOpensDialog | mcp_prompt_item_parse_no_arg_with_required_opens_dialog | P |
 | defaults(plans) TestParseSlashCommand_Plans | parse_slash_command_plans | P |
 | defaults(plans) TestPlansCommandRegistration | plans_command_registration | P |
+
+### components/tour (`components/tour/tour_test.rs`; 17 tests)
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestNew_Inactive | test_new_inactive | P |
+| TestNilModel_Safe | test_nil_model_safe | A (nil receiver → zero value) |
+| TestStart_ShowsFirstStep | test_start_shows_first_step | P |
+| TestObserve_SendMessageCompletesFirstStep | test_observe_send_message_completes_first_step | P |
+| TestObserve_SlashCommandDoesNotCompleteFirstStep | test_observe_slash_command_does_not_complete_first_step | P |
+| TestObserve_StaleAdvanceIgnored | test_observe_stale_advance_ignored | P |
+| TestObserve_ToolStepChecks | test_observe_tool_step_checks | A (legacy verb via `ResumeType::parse`) |
+| TestObserve_PaletteStep | test_observe_palette_step | P |
+| TestObserve_SlashStep | test_observe_slash_step | P |
+| TestAdvance_SkipsSteps | test_advance_skips_steps | P |
+| TestQuit_ReportsNotCompleted | test_quit_reports_not_completed | P |
+| TestLayer_RequiresRoom | test_layer_requires_room | P |
+| TestLayer_AnchorsBottomRightOfContent | test_layer_anchors_bottom_right_of_content | A (public Layer fields) |
+| TestView_ReadStepShowsContinueHint | test_view_read_step_shows_continue_hint | P |
+| TestView_LastStepShowsFinishHint | test_view_last_step_shows_finish_hint | P |
+| TestProgressLabel | test_progress_label | P |
+| TestRestart_ResetsProgress | test_restart_resets_progress | P |
 
 ## Deferred (next round / later waves)
 
