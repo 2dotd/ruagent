@@ -207,3 +207,47 @@ mod tests {
         assert!(codes.is_empty());
     }
 }
+
+/// Key path for before_llm_call rewrites (Go executeBeforeLLMCallHooks):
+/// the agent's `redact_secrets` flag scrubs secrets from what the model sees.
+#[cfg(test)]
+mod before_llm_call_tests {
+    use ruagent_core::Context;
+
+    use crate::agent::Agent;
+    use crate::runtime::{LocalRuntime, Runtime};
+    use crate::session::Session;
+    use crate::team::Team;
+    use crate::testutil::{FakeProvider, Script, StreamBuilder};
+
+    #[tokio::test]
+    async fn redact_secrets_scrubs_the_outgoing_messages() {
+        let secret = ruagent_hooks::portcullis::fake_github_pat("cxLeRrvbJfmYdUtr70xnNE3Q7Gvli4");
+        let p = FakeProvider::with_scripts(
+            "p/m",
+            vec![Script::Stream(
+                StreamBuilder::new()
+                    .add_content("ok")
+                    .add_stop_with_usage(3, 2),
+            )],
+        );
+        let a = Agent::builder("root", "")
+            .with_model(p.clone())
+            .with_redact_secrets(true)
+            .build();
+        let rt = LocalRuntime::builder(Team::new(vec![a]))
+            .with_session_compaction(false)
+            .build()
+            .unwrap();
+        let sess = Session::new()
+            .with_user_message(format!("my token is {secret}"))
+            .shared();
+        let mut rx = rt.run_stream(&Context::background(), sess);
+        while rx.recv().await.is_some() {}
+
+        let calls = p.calls.lock().unwrap();
+        let sent: String = calls[0].iter().map(|m| m.content.clone()).collect();
+        assert!(sent.contains("my token is"), "{sent}");
+        assert!(!sent.contains(&secret), "secret reached the model: {sent}");
+    }
+}

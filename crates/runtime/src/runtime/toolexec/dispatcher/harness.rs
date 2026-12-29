@@ -898,6 +898,7 @@ pub fn empty_result() -> hooks::HookResult {
         exit_code: 0,
         transition: None,
         instruction_context: Vec::new(),
+        updated_messages: None,
         failed_builtins: Vec::new(),
     }
 }

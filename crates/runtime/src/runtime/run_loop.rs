@@ -844,8 +844,16 @@ impl LocalRuntime {
             self.emit_hook_driven_shutdown(ctx, a, sess, &msg, events).await;
             return Err((TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED));
         }
-        let messages = sess.read().unwrap().get_messages_with_extras(a, &extras);
+        let mut messages = sess.read().unwrap().get_messages_with_extras(a, &extras);
 
+        // Go executeBeforeLLMCallHooks: the conversation snapshot is only
+        // copied when a hook is wired; a hook may rewrite the outgoing
+        // messages (redact_secrets) before the runtime's own transforms.
+        let carries_messages = self
+            .inner
+            .hooks
+            .as_ref()
+            .is_some_and(|h| h.has(a, hooks::EVENT_BEFORE_LLM_CALL));
         let before = self
             .dispatch_hook(
                 ctx,
@@ -853,17 +861,28 @@ impl LocalRuntime {
                 hooks::EVENT_BEFORE_LLM_CALL,
                 hooks::Input {
                     session_id: sid.clone(),
+                    agent_name: a.name().to_string(),
                     model_id: t.model_id.to_string(),
                     iteration: ls.iteration,
+                    messages: if carries_messages {
+                        messages.clone()
+                    } else {
+                        Vec::new()
+                    },
                     ..Default::default()
                 },
             )
             .await;
-        if let Some(r) = before.filter(|r| !r.allowed) {
-            tracing::warn!(agent = a.name(), session_id = %sid, reason = %r.message, "before_llm_call hook signalled run termination");
-            self.emit_hook_driven_shutdown(ctx, a, sess, &r.message, events)
-                .await;
-            return Err((TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED));
+        if let Some(r) = before {
+            if !r.allowed {
+                tracing::warn!(agent = a.name(), session_id = %sid, reason = %r.message, "before_llm_call hook signalled run termination");
+                self.emit_hook_driven_shutdown(ctx, a, sess, &r.message, events)
+                    .await;
+                return Err((TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED));
+            }
+            if let Some(rewritten) = r.updated_messages {
+                messages = rewritten;
+            }
         }
 
         // Go loop.go:1092: the idle-retry admission callback belongs to this

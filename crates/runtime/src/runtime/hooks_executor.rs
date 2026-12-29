@@ -122,6 +122,7 @@ pub(crate) fn to_hooks_input(event: &str, i: Input) -> HInput {
         to_agent: i.to_agent,
         agent_switch_kind: i.agent_switch_kind,
         prompt_file: i.prompt_file,
+        messages: i.messages,
         ..Default::default()
     };
     if !i.tool_response.is_empty() || event == hooks::EVENT_POST_TOOL_USE {
@@ -182,6 +183,7 @@ pub(crate) fn from_hooks_result(r: ruagent_hooks::HookResult) -> HookResult {
             .map(|h| h.command.clone())
             .collect(),
         instruction_context: r.instruction_context,
+        updated_messages: r.updated_messages,
     }
 }
 

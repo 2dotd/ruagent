@@ -97,6 +97,8 @@ pub struct Input {
     pub previous_output: String,
     pub output: String,
     pub conversation: Vec<ruagent_hooks::ConversationMessage>,
+    /// Go `Messages`: the outgoing conversation (before_llm_call only).
+    pub messages: Vec<ruagent_core::chat::Message>,
     /// Go `PromptFile` (prompt_file_guard).
     pub prompt_file: Option<ruagent_hooks::PromptFile>,
     /// Go `FromAgent` / `ToAgent` / `AgentSwitchKind` (on_agent_switch).
@@ -134,6 +136,9 @@ pub struct HookResult {
     /// Go `Result.InstructionContext`: the instruction sources hooks
     /// reported (prompt files, dynamic context).
     pub instruction_context: Vec<ruagent_hooks::InstructionContext>,
+    /// Go `Result.UpdatedMessages`: a before_llm_call rewrite of the
+    /// outgoing messages (e.g. the redact_secrets builtin).
+    pub updated_messages: Option<Vec<ruagent_core::chat::Message>>,
     /// Commands of the builtin hooks that failed (Go `Result.FailedHooks`,
     /// builtin entries only).
     pub failed_builtins: Vec<String>,
@@ -157,6 +162,7 @@ impl Default for HookResult {
             exit_code: 0,
             transition: None,
             instruction_context: Vec::new(),
+            updated_messages: None,
             failed_builtins: Vec::new(),
         }
     }
