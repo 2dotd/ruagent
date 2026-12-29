@@ -1,0 +1,33 @@
+[package]
+name = "ruagent-wasm"
+description = "Browser entry point (port of docker-agent cmd/wasm); builds for wasm32-unknown-unknown with default features off"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["native"]
+# Config parsing through ruagent-configload. Off for wasm32 until the
+# workspace's lower crates build there (see docs/port/wasm.md).
+native = ["dep:ruagent-config", "dep:ruagent-configload", "dep:ruagent-core"]
+
+[dependencies]
+serde_json.workspace = true
+ruagent-config = { workspace = true, optional = true }
+ruagent-configload = { workspace = true, optional = true }
+ruagent-core = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+serde-wasm-bindgen = "0.6"
+serde.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+ruagent-runtime.workspace = true
+ruagent-core.workspace = true
+tokio.workspace = true
