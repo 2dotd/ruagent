@@ -28,5 +28,6 @@ pub mod safety;
 pub mod shellpath;
 pub mod sound;
 pub mod sqliteutil;
+pub mod testutil;
 pub mod userid;
 pub mod version;

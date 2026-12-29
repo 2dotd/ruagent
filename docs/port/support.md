@@ -140,6 +140,23 @@ cargo test   -p ruagent-support fuzzy                              # 44 passed; 
 cargo clippy -p ruagent-support --all-targets --no-deps -- -D warnings   # exit 0, zero warnings
 ```
 
+## `testutil::geminiintegration` (M6)
+
+`pkg/testutil/geminiintegration/gate.go` (33 lines) → `crates/support/src/testutil/geminiintegration.rs`
+(`pub mod testutil;` in `lib.rs`; `testutil/mod.rs` declares only this subpackage — the rest
+of `pkg/testutil` is not ported).
+
+| Go | Rust |
+|---|---|
+| `OptInEnv` | `OPT_IN_ENV` (same value) |
+| `skipReason(githubActions, optIn) string` | `skip_reason(&str, &str) -> Option<String>` (`None` = Go's `""`; same messages) |
+| `Require(t TB)` → `t.Skip(reason)` | `require() -> bool`: prints `skipped: <reason>` to stderr and returns `false`; libtest has no runtime skip, so callers `return` early |
+| `gate_test.go` `TestSkipReason` (8 subtests) | `testutil::geminiintegration::tests::test_skip_reason` (8 rows, same names and assertions) — **1/1** |
+
+Go calls `Require` at 55 sites in 22 test files (gemini provider, runtime, tui, e2e, wasm). Their
+Rust ports so far run against wiremock and are hermetic, so they run ungated; future ports of
+cassette/reviewer fixtures should call `require()` first.
+
 ## De-duplication (coordinator decision)
 
 | Go package | Rust home | Note |
