@@ -922,6 +922,6 @@ Deviations: `TestEvaluateTruncatedResponse` and the cancellation "body" phase us
 |---|---|---|
 | TestValuePreservesTypesAndIsolatesReferences | `deepcopy::tests::value_preserves_types_and_isolates_references` | adapted: the JSON number kinds, null, empty containers and shared sub-trees are checked; Go named types, typed nils and pointer arrays/structs have no JSON form |
 | TestValuePreservesNonFiniteBits | `deepcopy::tests::value_preserves_non_finite_bits` | adapted: only the -0.0 row; JSON numbers cannot hold NaN or Inf |
-| TestValueRejectsUnsupportedValues | — | N/A: a `Value` cannot hold funcs, chans, unsafe pointers or unexported fields |
-| TestValueRejectsCycles | — | N/A: an owned tree cannot be cyclic |
+| TestValueRejectsUnsupportedValues | — | not portable: a `serde_json::Value` cannot contain funcs, channels, pointers or unexported references, so `ErrUnsupported` has no reachable input. The bounded copy is still covered by `value_bounds_depth_and_breadth` and `value_limit_error_carries_path` |
+| TestValueRejectsCycles | — | not portable: an owned JSON tree cannot cycle, so `ErrCycle` has no reachable input. The bounded copy is still covered by `value_bounds_depth_and_breadth` (depth 130 and an 18-level diamond, `LimitError`) and `value_limit_error_carries_path` |
 | TestValueBoundsDepthAndBreadth | `deepcopy::tests::value_bounds_depth_and_breadth` | ported (+ extra `value_limit_error_carries_path`) |

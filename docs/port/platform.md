@@ -534,3 +534,23 @@ Still deferred:
     gets consumers (hubauth exchange.rs/token.rs precedent).
 
 Validation: `cargo test -p ruagent-platform` (never --workspace).
+## modelsdev embedded snapshot + generator (kr-5)
+
+| Go | Rust |
+|---|---|
+| `pkg/modelsdev/types.go` (prerequisite, wire types only) | `modelsdev::types` (`Database`, `Provider`, `Model`, `Cost`, `Rates`, `CostTier`, `TierSpec`, `Limit`, `Modalities`, `CachedData`, `Cost::rates_for`, plus `Database::to_store` bridging to the in-memory `Store`) |
+| `pkg/modelsdev/embedded` | `modelsdev::embedded` (`snapshot()` is a `OnceLock` singleton over `include_str!("embedded/snapshot.json")`; `snapshot_date()` returns `Option<DateTime<Utc>>`, Go's zero time is `None`) |
+| `pkg/modelsdev/internal/gen` (`package main`) | `modelsdev::internal::gen` + bin `modelsdev-gen` (`cargo run -p ruagent-platform --bin modelsdev-gen`, Go `go generate ./pkg/modelsdev/...`) |
+
+Deviations:
+- The snapshot lives at `crates/platform/src/modelsdev/embedded/` (copied from docker-agent at 2026-12-14T06:28:02Z). `snapshot_dir` looks for that path from the workspace root.
+- `snapshot_dir` takes the working dir as an argument instead of reading the process cwd, so its test does not `chdir`.
+- `store.go` (cache, fetcher, `WithFallback`, `NewDatabaseStore`, `Cost.forModel` and the fast multiplier) is still not ported. `Cost`'s unexported `fastMultiplier` is left out of the wire type.
+- The JSON float formatting of a regenerated snapshot can differ from Go's encoder; the values are the same.
+
+| Go test | Rust test | Status |
+|---|---|---|
+| internal/gen `TestSnapshotDir` (3 subtests) | `internal::gen::tests::snapshot_dir_cases` | ported (passes wd instead of `t.Chdir`) |
+| embedded `TestEmbeddedSnapshotIncludesGPT56Family`, `…ClaudeOpus5`, `…Gemini4Family`, `…KeepsLongContextTiers`, `…Parses`, `…Exported`, `TestSnapshotDateParses`, `TestSnapshotDateIsFresh` (opt-in via `CHECK_MODELS_SNAPSHOT_FRESHNESS`), `TestEmbeddedSnapshotHaiku55ContextTier` | `embedded::tests::*` (9, + `malformed_snapshot_yields_empty_database`) | ported |
+| embedded `TestColdCacheFallsBackToSnapshot`, `TestSnapshotFallbackIsNotMemoized` | — | deferred: need `modelsdev.NewStore` with `WithCache`/`WithFetcher`/`WithFallback` (store.go not ported) |
+| embedded catalog_cost_test `TestVercelAstraContextBoundary` | — | deferred: needs `NewDatabaseStore`/`NewStore` + `GetModel`'s `Cost.forModel` rewrite (store.go, catalog_cost.go not ported) |

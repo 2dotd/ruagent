@@ -1,12 +1,17 @@
 //! Subset of docker-agent `pkg/modelsdev`: `ID`, canonical provider IDs and an
 //! in-memory `Store` with alias resolution (the HTTP-fetching catalogue is
-//! deferred).
+//! deferred), plus the catalogue wire types (`types`), the embedded
+//! snapshot (`embedded`) and its generator (`internal::gen`).
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::OnceLock;
 
 use regex::Regex;
+
+pub mod embedded;
+pub mod internal;
+pub mod types;
 
 pub use ruagent_core::provider::ModelId;
 
