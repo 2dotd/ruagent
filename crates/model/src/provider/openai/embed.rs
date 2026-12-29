@@ -5,9 +5,7 @@
 //! Lands as free functions taking a [`Client`]; `client.rs` only exposes the
 //! tiny `build_json_post` helper (the `api_key`/`query` fields are private
 //! there) plus the `as_embedding`/`as_batch_embedding` dispatch. Rerank
-//! (client.go:1262+) is NOT ported: Go routes it through
-//! `pkg/rag/prompts/rerank.go`, which is out of model scope — `as_reranking`
-//! stays `None` (docs/port/model.md).
+//! (client.go:1262+) lives in `rerank.rs`.
 
 use async_trait::async_trait;
 use ruagent_core::provider::{
@@ -466,8 +464,8 @@ mod tests {
         assert!(Provider::as_embedding(&client).is_some());
         assert!(Provider::as_batch_embedding(&client).is_some());
         assert!(
-            Provider::as_reranking(&client).is_none(),
-            "rerank is deferred (pkg/rag/prompts/rerank.go not ported)"
+            Provider::as_reranking(&client).is_some(),
+            "the client also implements RerankingProvider, as in Go"
         );
 
         let batch: &dyn BatchEmbeddingProvider = Provider::as_batch_embedding(&client).unwrap();

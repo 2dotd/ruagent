@@ -8,5 +8,6 @@ pub mod effort;
 pub mod evaluator;
 pub mod modelerrors;
 pub mod provider;
+pub mod rag;
 
 pub use ruagent_platform::{httpclient, modelinfo, modelsdev};

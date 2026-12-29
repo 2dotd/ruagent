@@ -117,8 +117,82 @@ pub fn final_assistant_prefill(messages: &[ruagent_core::chat::Message]) -> bool
         .is_some_and(|m| m.role == MessageRole::Assistant && m.tool_calls.is_empty())
 }
 
+/// Go `ParseRerankScores` (`rerank.go`): parses `{"scores":[...]}` and checks
+/// one score per document. A JSON object embedded in prose is accepted.
+pub fn parse_rerank_scores(raw: &str, expected: usize) -> Result<Vec<f64>, String> {
+    #[derive(serde::Deserialize)]
+    struct RerankResponse {
+        #[serde(default)]
+        scores: Vec<f64>,
+    }
+    let raw = raw.trim();
+    let try_parse = |s: &str| {
+        serde_json::from_str::<RerankResponse>(s)
+            .ok()
+            .map(|r| r.scores)
+    };
+    let validate = |scores: Vec<f64>| {
+        if scores.len() != expected {
+            return Err(format!("expected {expected} scores, got {}", scores.len()));
+        }
+        Ok(scores)
+    };
+    if let Some(scores) = try_parse(raw) {
+        return validate(scores);
+    }
+    // The model may wrap the JSON in prose: try the outermost {...} block.
+    if let (Some(start), Some(end)) = (raw.find('{'), raw.rfind('}')) {
+        if end > start {
+            if let Some(scores) = try_parse(&raw[start..=end]) {
+                return validate(scores);
+            }
+        }
+    }
+    Err(format!("invalid rerank JSON: {raw}"))
+}
+
 #[cfg(test)]
 mod tests {
+    // Go TestParseRerankScores (rerank_test.go), 6 subtests.
+    #[test]
+    fn parse_rerank_scores_cases() {
+        assert_eq!(
+            parse_rerank_scores(r#"{"scores":[0.9,0.1,0.5]}"#, 3).unwrap(),
+            vec![0.9, 0.1, 0.5],
+            "valid JSON"
+        );
+        assert_eq!(
+            parse_rerank_scores("  \n{\"scores\":[1]}\n ", 1).unwrap(),
+            vec![1.0],
+            "surrounding whitespace"
+        );
+        assert_eq!(
+            parse_rerank_scores(
+                r#"Here are the scores: {"scores":[0.3,0.7]} hope that helps"#,
+                2
+            )
+            .unwrap(),
+            vec![0.3, 0.7],
+            "JSON embedded in prose"
+        );
+        assert_eq!(
+            parse_rerank_scores(r#"{"scores":[0.9]}"#, 2).unwrap_err(),
+            "expected 2 scores, got 1",
+            "wrong score count"
+        );
+        assert_eq!(
+            parse_rerank_scores(r#"scores below: {"scores":[0.9]}"#, 2).unwrap_err(),
+            "expected 2 scores, got 1",
+            "wrong score count in prose-embedded JSON"
+        );
+        assert!(
+            parse_rerank_scores("not json at all", 1)
+                .unwrap_err()
+                .contains("invalid rerank JSON"),
+            "invalid payload"
+        );
+    }
+
     use super::*;
     use serde_json::json;
 

@@ -798,10 +798,11 @@ impl Provider for Client {
         self.cfg.id()
     }
 
-    // Go asserts these interfaces where embeddings are consumed
-    // (`p.(EmbeddingProvider)` etc.). Rerank stays None: Go's Rerank routes
-    // through `pkg/rag/prompts/rerank.go`, which is not ported (out of model
-    // scope) — docs/port/model.md.
+    // Go asserts these interfaces where embeddings and reranking are consumed
+    // (`p.(EmbeddingProvider)`, `p.(RerankingProvider)`).
+    fn as_reranking(&self) -> Option<&dyn ruagent_core::provider::RerankingProvider> {
+        Some(self)
+    }
     fn as_embedding(&self) -> Option<&dyn EmbeddingProvider> {
         Some(self)
     }

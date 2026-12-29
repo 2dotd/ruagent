@@ -5,6 +5,7 @@ pub mod chatgpt;
 mod attachments;
 pub mod client;
 mod embed;
+mod rerank;
 #[cfg(test)]
 mod chatgpt_tests;
 #[cfg(test)]
