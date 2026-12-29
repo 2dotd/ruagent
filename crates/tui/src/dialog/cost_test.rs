@@ -327,6 +327,7 @@ fn cost_dialog_total_stats_aligned() {
 
 #[test]
 fn cost_dialog_message_cache_miss() {
+    let _g = styles::test_lock();
     let line = render_usage_line(
         &TotalUsage {
             usage: Usage {
@@ -347,6 +348,7 @@ fn cost_dialog_message_cache_miss() {
 
 #[test]
 fn cost_percentage_style_cases() {
+    let _g = styles::test_lock();
     let st = styles::current();
     for (name, pct, want) in [
         ("neutral", 0.0, st.text_secondary),
@@ -878,4 +880,68 @@ fn cost_dialog_evaluator_partial_cost() {
     assert_eq!(data.evaluators[0].cost_text(true), "$0.25 + unknown");
     assert_eq!(data.total.usage.input_tokens, 30);
     assert!(!d.render_plain_text().contains("avg cost"));
+}
+
+/// Go `TestGatherCostDataConcurrentSessionUsageFallback`: with no
+/// per-message data the totals come from one `usage()` snapshot, so every
+/// writer's (n, 2n) pair is read whole. Go's `SetTokensAndCost` has no
+/// `Session` method here; the writer sets both counters and `cost` under
+/// one lock, as Go's does.
+#[test]
+fn gather_cost_data_concurrent_session_usage_fallback() {
+    let shared = Session::new().shared();
+    let d = Arc::new(CostDialog::new_inner(shared.clone()));
+    std::thread::scope(|scope| {
+        for i in 0..100 {
+            let n = i64::from(i) + 1;
+            let s = shared.clone();
+            scope.spawn(move || s.write().unwrap().set_usage(n, 2 * n));
+            let s = shared.clone();
+            scope.spawn(move || {
+                let mut s = s.write().unwrap();
+                s.set_usage(n, 2 * n);
+                s.cost = n as f64;
+            });
+            let d = d.clone();
+            scope.spawn(move || {
+                let data = d.gather_cost_data();
+                assert_eq!(
+                    data.total.usage.output_tokens,
+                    2 * data.total.usage.input_tokens,
+                    "torn usage pair"
+                );
+            });
+        }
+    });
+}
+
+/// Go `TestCostDialogCacheIncludesUnknownSubSessionEvaluation`.
+#[test]
+fn cost_dialog_cache_includes_unknown_sub_session_evaluation() {
+    let _g = styles::test_lock();
+    let mut parent = Session::new();
+    parent.add_sub_session(Session::new());
+    let shared = parent.shared();
+    let d = CostDialog::new_inner(shared.clone());
+    let before = d.cache_key(120);
+    {
+        let mut parent = shared.write().unwrap();
+        let child = parent
+            .messages
+            .iter_mut()
+            .find_map(|i| i.sub_session.as_deref_mut())
+            .unwrap();
+        child.add_evaluation(&Evaluation {
+            id: "unknown".to_string(),
+            evaluator: "judge".to_string(),
+            model: "judge-model".to_string(),
+            ..Default::default()
+        });
+    }
+    assert_ne!(
+        before,
+        d.cache_key(120),
+        "unknown-cost child usage must invalidate the cached breakdown"
+    );
+    assert!(d.build_lines(120).join("\n").contains("By Evaluator"));
 }

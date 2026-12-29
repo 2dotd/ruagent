@@ -251,10 +251,7 @@ impl SessionState {
         // Go calls the global styles.SetAgentOrder while holding the state;
         // the styles lock is taken inside set_agent_order, so no ordering
         // hazard here (the state mutex is never held across an await).
-        let names: Vec<&str> = available_agents
-            .iter()
-            .map(|a| a.name.as_str())
-            .collect();
+        let names: Vec<&str> = available_agents.iter().map(|a| a.name.as_str()).collect();
         drop(inner);
         styles::set_agent_order(&names);
     }
@@ -384,11 +381,8 @@ impl SessionState {
 /// per-message aggregation: only non-system messages with usage data count
 /// (so an agent that ran at zero cost is attributed $0, distinct from
 /// never-ran), and messages without an agent name stay unattributed.
-///
-/// Go's `item.Evaluation != nil` case has no Rust counterpart yet:
-/// `ruagent-runtime`'s `session::Item` defers the evaluation variant (see
-/// `docs/port/tui.md` Deviation 24), so evaluation costs are unattributed
-/// until it lands.
+/// Persisted evaluator records count for their agent when priced; an
+/// unpriced or agent-less record stays unattributed.
 fn collect_agent_costs(session: &Session, costs: &mut HashMap<String, f64>) {
     for item in &session.messages {
         if let Some(msg) = &item.message {
@@ -399,6 +393,10 @@ fn collect_agent_costs(session: &Session, costs: &mut HashMap<String, f64>) {
                 continue;
             }
             *costs.entry(msg.agent_name.clone()).or_insert(0.0) += msg.message.cost;
+        } else if let Some(e) = &item.evaluation {
+            if let (false, Some(cost)) = (e.agent_name.is_empty(), e.cost) {
+                *costs.entry(e.agent_name.clone()).or_insert(0.0) += cost;
+            }
         } else if let Some(sub) = &item.sub_session {
             collect_agent_costs(sub, costs);
         }

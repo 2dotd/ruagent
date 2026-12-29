@@ -1,16 +1,17 @@
-//! Ports of `docker-agent/pkg/tui/service/sessionstate_test.go`.
+//! Ports of `docker-agent/pkg/tui/service/sessionstate_test.go` and
+//! `evaluation_usage_test.go`.
 //!
-//! `evaluation_usage_test.go` (`TestSessionStateRestoredEvaluatorCosts`)
-//! is skipped: it needs `session.Evaluation`, `AddEvaluation`,
-//! `AddEvaluationUsageRecord` and `runtime.SessionUsage`'s evaluation
-//! plumbing, none of which exist in `ruagent-runtime` yet (the evaluation
-//! variants of `session::Item` are deferred — see `docs/port/tui.md`).
+//! `TestSessionStateRestoredEvaluatorCosts` drops Go's two
+//! `AddEvaluationUsageRecord` calls: `ruagent-runtime` keeps no transient
+//! evaluation-usage history (see `session::Evaluation`). Those records must
+//! not count in Go either, so the assertions are unchanged.
 //! `main_test.go`'s `TestMain` (temp-home wrapper) has no Rust counterpart:
 //! these tests touch no global home state.
 
 use ruagent_core::chat::{Message as ChatMessage, MessageRole, Usage as ChatUsage};
 use ruagent_runtime::runtime::event::Usage;
-use ruagent_runtime::session::{Item, Message as SessionMessage, Session};
+use ruagent_runtime::runtime::local::LocalRuntime;
+use ruagent_runtime::session::{Evaluation, Item, Message as SessionMessage, Session};
 
 use super::SessionState;
 
@@ -367,4 +368,93 @@ fn seed_restored_costs_live_snapshots_add_only_new_spend() {
     );
     let (cost, _) = s.agent_cost("developer");
     assert!((cost - 0.08).abs() < 1e-9);
+}
+
+fn evaluation(id: &str, agent_name: &str, cost: Option<f64>) -> Evaluation {
+    Evaluation {
+        id: id.into(),
+        agent_name: agent_name.into(),
+        cost,
+        ..Default::default()
+    }
+}
+
+/// `TestSessionStateRestoredEvaluatorCosts` (`evaluation_usage_test.go`).
+#[test]
+fn session_state_restored_evaluator_costs() {
+    let (mut root, mut child, mut nested) = (Session::new(), Session::new(), Session::new());
+    root.messages = vec![restored_cost_message("root", 0.5), summary_item(0.125)];
+    child.messages = vec![restored_cost_message("worker", 0.125)];
+    root.add_evaluation(&evaluation("root-evaluation", "root", Some(0.25)));
+    child.add_evaluation(&evaluation("child-evaluation", "worker", Some(0.0625)));
+    nested.add_evaluation(&evaluation("nested-evaluation", "worker", Some(0.0625)));
+    child.add_sub_session(nested);
+    root.add_sub_session(child);
+    root.add_evaluation(&evaluation("free", "free", Some(0.0)));
+    root.add_evaluation(&evaluation("unknown", "unknown", None));
+    root.add_evaluation(&evaluation("unattributed", "", Some(0.125)));
+
+    let state = SessionState::new(Some(&root));
+    for _ in 0..2 {
+        state.seed_restored_costs(Some(&root));
+        for (name, want) in [("root", 0.75), ("worker", 0.25), ("free", 0.0)] {
+            let (cost, ok) = state.agent_cost(name);
+            assert!(ok, "{name}");
+            assert!((want - cost).abs() < 1e-12, "{name}: {cost}");
+            let (_, has_usage) = state.agent_usage(name);
+            assert!(
+                !has_usage,
+                "evaluator tokens must not fabricate chat context"
+            );
+        }
+        for name in ["unknown", "transient", ""] {
+            let (_, ok) = state.agent_cost(name);
+            assert!(!ok, "{name}");
+        }
+    }
+
+    // Restored child costs are already included in the root's snapshot baseline.
+    for _ in 0..2 {
+        state.set_agent_usage(
+            &root.id,
+            "root",
+            LocalRuntime::session_usage(&root, 10000, 0.0),
+        );
+    }
+    let (cost, ok) = state.agent_cost("root");
+    assert!(ok);
+    assert!((0.75 - cost).abs() < 1e-12);
+
+    root.add_evaluation(&evaluation("new-root", "root", Some(0.25)));
+    let mut live = Session::new();
+    live.add_evaluation(&evaluation("new-child", "worker", Some(0.125)));
+    let live_id = live.id.clone();
+    root.add_live_sub_session(live);
+    let live = root
+        .messages
+        .iter()
+        .find_map(|i| i.sub_session.as_deref().filter(|s| s.id == live_id))
+        .unwrap()
+        .clone();
+    for _ in 0..2 {
+        state.set_agent_usage(
+            &root.id,
+            "root",
+            LocalRuntime::session_usage(&root, 10000, 0.0),
+        );
+        state.set_agent_usage(
+            &live.id,
+            "worker",
+            LocalRuntime::session_usage(&live, 10000, 0.0),
+        );
+    }
+    let (cost, ok) = state.agent_cost("root");
+    assert!(ok);
+    assert!((1.0 - cost).abs() < 1e-12);
+    let (cost, ok) = state.agent_cost("worker");
+    assert!(ok);
+    assert!(
+        (0.375 - cost).abs() < 1e-12,
+        "live child cost must not also enter the root snapshot"
+    );
 }
