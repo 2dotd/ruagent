@@ -539,7 +539,7 @@ const SNIFF_SIGNATURES: &[SniffSig<'_>] = &[
 /// given data. It considers at most the first 512 bytes of data. Always
 /// returns a valid MIME type: if it cannot determine a more specific one, it
 /// returns "application/octet-stream".
-pub(crate) fn detect_content_type(data: &[u8]) -> String {
+pub fn detect_content_type(data: &[u8]) -> String {
     let data = if data.len() > SNIFF_LEN {
         &data[..SNIFF_LEN]
     } else {

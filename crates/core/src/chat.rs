@@ -30,8 +30,8 @@ pub use image_metadata::{
     MAX_IMAGE_DIMENSION,
 };
 pub use mime::{
-    detect_mime_type, is_image_file, is_image_mime_type, is_supported_mime_type, is_text_file,
-    read_file_for_inline, ReadFileForInlineError,
+    detect_content_type, detect_mime_type, is_image_file, is_image_mime_type,
+    is_supported_mime_type, is_text_file, read_file_for_inline, ReadFileForInlineError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
