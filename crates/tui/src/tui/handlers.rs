@@ -16,11 +16,10 @@ use crate::messages::{
     AskSideQuestionMsg, BranchFromEditMsg, ChangeModelMsg, ClearQueueMsg, ClearSessionMsg,
     CompactSessionMsg, CopyLastResponseToClipboardMsg, CopySessionToClipboardMsg,
     ExitAfterFirstResponseMsg, ExitSessionMsg, FocusPanel, NewSessionMsg, OpenSettingsDialogMsg,
-    OpenURLMsg, RegenerateTitleMsg, RequestFocusMsg, SendMsg, SetSessionTitleMsg,
-    SetThinkingLevelMsg, ShowContextDialogMsg, ShowPermissionsDialogMsg, ShowPlanBrowserMsg,
-    ShowSkillsDialogMsg, ShowSnapshotsDialogMsg, ShowToolsDialogMsg, SpawnSessionMsg,
-    StartShellMsg, StartupPromptsMsg, SwitchAgentMsg, ThemeChangedMsg, ToggleSessionStarMsg,
-    ToggleYoloMsg,
+    RegenerateTitleMsg, RequestFocusMsg, SendMsg, SetSessionTitleMsg, SetThinkingLevelMsg,
+    ShowContextDialogMsg, ShowPermissionsDialogMsg, ShowPlanBrowserMsg, ShowSkillsDialogMsg,
+    ShowSnapshotsDialogMsg, ShowToolsDialogMsg, SpawnSessionMsg, StartShellMsg, StartupPromptsMsg,
+    SwitchAgentMsg, ThemeChangedMsg, ToggleSessionStarMsg, ToggleYoloMsg,
 };
 use crate::page::chat::ChatApp;
 use crate::service::SessionState;
@@ -291,7 +290,6 @@ impl AppModel {
             || msg.is::<ShowPlanBrowserMsg>()
             || msg.is::<AskSideQuestionMsg>()
             || msg.is::<StartShellMsg>()
-            || msg.is::<OpenURLMsg>()
             || msg.is::<BranchFromEditMsg>()
         {
             return Some(Cmd::none());

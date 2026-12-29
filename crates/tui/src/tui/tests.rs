@@ -29,6 +29,7 @@ use super::{new, with_app_name, with_show_banner_opt};
 struct MockTuiApp {
     sess: SharedSession,
     read_only: bool,
+    elicitations: std::sync::Mutex<Vec<(ElicitationAction, String)>>,
 }
 
 impl Default for MockTuiApp {
@@ -36,6 +37,7 @@ impl Default for MockTuiApp {
         Self {
             sess: Arc::new(std::sync::RwLock::new(Session::default())),
             read_only: false,
+            elicitations: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -158,10 +160,14 @@ impl ElicitationResponder for MockTuiApp {
     fn resume_elicitation(
         &self,
         _ctx: &Context,
-        _action: ElicitationAction,
+        action: ElicitationAction,
         _content: Option<serde_json::Map<String, serde_json::Value>>,
-        _elicitation_id: &str,
+        elicitation_id: &str,
     ) -> Result<(), String> {
+        self.elicitations
+            .lock()
+            .unwrap()
+            .push((action, elicitation_id.to_string()));
         Ok(())
     }
 }
@@ -427,4 +433,23 @@ async fn unsupported_dialogs_explain_why() {
     );
     let t = texts(run_msgs(m.update(tea::msg(OpenSessionBrowserMsg))).await);
     assert_eq!(t, vec!["No session store configured"]);
+}
+
+/// Go `handleElicitationResponse`: the dialog's answer resumes the runtime.
+#[test]
+fn elicitation_response_resumes_runtime() {
+    use crate::messages::ElicitationResponseMsg;
+    let mock = Arc::new(MockTuiApp::default());
+    let app: Arc<dyn TuiApp> = Arc::clone(&mock) as Arc<dyn TuiApp>;
+    let mut m = new(&Context::background(), None, app, "/work/app", None, vec![]);
+    let cmd = m.update(tea::msg(ElicitationResponseMsg {
+        action: ElicitationAction::Accept,
+        content: serde_json::Map::new(),
+        elicitation_id: "el-1".to_string(),
+    }));
+    assert!(cmd.is_none());
+    assert_eq!(
+        *mock.elicitations.lock().unwrap(),
+        vec![(ElicitationAction::Accept, "el-1".to_string())]
+    );
 }

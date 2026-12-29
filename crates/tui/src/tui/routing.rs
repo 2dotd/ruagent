@@ -16,9 +16,9 @@ use crate::dialog::{
     new_cost_dialog, new_file_picker_dialog, new_model_picker_dialog, new_session_browser_dialog,
 };
 use crate::messages::{
-    AttachFileMsg, CloseTabMsg, InsertFileRefMsg, LoadSessionMsg, OpenModelPickerMsg,
-    OpenSessionBrowserMsg, RestorePendingMessagesMsg, SessionToggleChangedMsg, ShowCostDialogMsg,
-    ToggleDiffViewMsg, ToggleSplitDiffMsg,
+    AttachFileMsg, CloseTabMsg, ElicitationResponseMsg, InsertFileRefMsg, LoadSessionMsg,
+    OpenModelPickerMsg, OpenSessionBrowserMsg, OpenURLMsg, RestorePendingMessagesMsg,
+    SessionToggleChangedMsg, ShowCostDialogMsg, ToggleDiffViewMsg, ToggleSplitDiffMsg,
 };
 use crate::service::SessionState;
 use crate::tea::{self, Cmd, Msg};
@@ -66,6 +66,12 @@ impl AppModel {
         }
         if msg.is::<ToggleSplitDiffMsg>() {
             return Ok(self.handle_toggle_split_diff());
+        }
+        if let Some(resp) = msg.downcast_ref::<ElicitationResponseMsg>() {
+            return Ok(self.handle_elicitation_response(resp));
+        }
+        if let Some(open) = msg.downcast_ref::<OpenURLMsg>() {
+            return Ok(self.handle_open_url(&open.url));
         }
         if msg.is::<OpenModelPickerMsg>() {
             return Ok(self.handle_open_model_picker());
@@ -209,6 +215,30 @@ impl AppModel {
             self.update_active_tab(tea::msg(ToggleDiffViewMsg)),
             self.update_active_tab(tea::msg(SessionToggleChangedMsg)),
         ])
+    }
+
+    /// Go `handleElicitationResponse`: resumes the blocked MCP request.
+    fn handle_elicitation_response(&mut self, resp: &ElicitationResponseMsg) -> Cmd {
+        let content = Some(resp.content.clone());
+        if let Err(err) = self.application.resume_elicitation(
+            &self.ctx(),
+            resp.action,
+            content,
+            &resp.elicitation_id,
+        ) {
+            tracing::error!(action = ?resp.action, error = %err, "Failed to resume elicitation");
+            return notification::error_cmd(format!("Failed to complete server request: {err}"));
+        }
+        Cmd::none()
+    }
+
+    /// Go `handleOpenURL` (`browser.Open` validates the scheme).
+    fn handle_open_url(&mut self, url: &str) -> Cmd {
+        if let Err(err) = ruagent_platform::chatgpt::open_browser(&self.ctx(), url) {
+            tracing::warn!(url, error = %err, "Failed to open URL");
+            return notification::error_cmd("Failed to open URL in browser");
+        }
+        Cmd::none()
     }
 
     /// Go `handleOpenModelPicker`.

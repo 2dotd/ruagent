@@ -1286,6 +1286,10 @@ New `tui/routing.rs` (from `tui.go` `update`, `dispatch.go`, `handlers.go`):
 - `CloseTabMsg` (last tab spawns a replacement first; kept when there is
   no spawner), `ToggleSplitDiffMsg` (session toggle, async userconfig
   persist, re-render diffs).
+- `ElicitationResponseMsg` → `TuiApp::resume_elicitation` (error →
+  notification); previously dropped, which left MCP elicitations blocked.
+- `OpenURLMsg` → `ruagent_platform::chatgpt::open_browser` (Go
+  `browser.Open`, scheme-validated).
 - Dialog openers: model picker (capability + empty checks), cost dialog,
   session browser (async store read), `LoadSessionMsg` (async load; empty
   current session replaced in place, otherwise a new tab; already-open
@@ -1298,7 +1302,7 @@ apply/preview, context breakdown, side query, plans, login/logout dialogs
 wiring, theme preview/auto theme, tmux visibility, program status/resume,
 external editor, shell handoff, tour.
 
-Tests (`tui/tests.rs`, 6): paste routing, clipboard target routing,
+Tests (`tui/tests.rs`, 7): elicitation resume, paste routing, clipboard target routing,
 attach-file picker/attach/failure, last-tab close, pending restore,
 unsupported-dialog notices.
 
