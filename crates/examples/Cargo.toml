@@ -1,0 +1,41 @@
+[package]
+name = "ruagent-examples"
+description = "Cargo examples porting docker-agent examples/golibrary, chat, mcp-events and mcp-skills"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ruagent-core.workspace = true
+ruagent-config.workspace = true
+ruagent-configload.workspace = true
+ruagent-model.workspace = true
+ruagent-platform.workspace = true
+ruagent-runtime.workspace = true
+ruagent-tools.workspace = true
+ruagent-mcp.workspace = true
+ruagent-teamloader.workspace = true
+ruagent-serve = { path = "../serve" }
+anyhow.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+sha2 = "0.10"
+hex = "0.4"
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+rmcp = { version = "3.17.0", default-features = false, features = ["base64", "server", "macros", "transport-streamable-http-server"] }
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[[example]]
+name = "leanapi"
+path = "examples/leanapi/main.rs"

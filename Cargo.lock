@@ -3447,6 +3447,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruagent-examples"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures",
+ "hex",
+ "pretty_assertions",
+ "reqwest 0.12.28",
+ "rmcp",
+ "ruagent-config",
+ "ruagent-configload",
+ "ruagent-core",
+ "ruagent-mcp",
+ "ruagent-model",
+ "ruagent-platform",
+ "ruagent-runtime",
+ "ruagent-serve",
+ "ruagent-teamloader",
+ "ruagent-tools",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "ruagent-fake"
 version = "0.1.0"
 dependencies = [
