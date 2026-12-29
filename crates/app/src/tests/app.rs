@@ -169,7 +169,12 @@ fn send_event_delivers_elicitation_without_dedupe() {
     let ctx = Context::background();
     // Go: app := &App{events: make(chan tea.Msg, 16)} — no Start, no
     // runtime interaction; the raw bus is the observation point.
-    let app = App::new(&ctx, Arc::new(MockRuntime::new()), test_session(), Vec::<Opt>::new());
+    let app = App::new(
+        &ctx,
+        Arc::new(MockRuntime::new()),
+        test_session(),
+        Vec::<Opt>::new(),
+    );
 
     let ev = elicitation_request("need input", "eid-dup", "worker");
     app.send_event(&ctx, ev.clone());
@@ -204,15 +209,23 @@ fn resume_elicitation_forwards_id() {
 
     // Go: require.NoError(t, app.ResumeElicitation(t.Context(),
     // tools.ElicitationActionAccept, nil, "eid-clear"))
-    app.resume_elicitation(&ctx, ElicitationAction::Accept, serde_json::Map::new(), Some("eid-clear"))
-        .expect("ResumeElicitation must forward without error");
+    app.resume_elicitation(
+        &ctx,
+        ElicitationAction::Accept,
+        serde_json::Map::new(),
+        Some("eid-clear"),
+    )
+    .expect("ResumeElicitation must forward without error");
 
     let resumed = rt.resumed_calls();
     // Go: require.Len(t, rt.resumedIDs, 1)
     assert_eq!(resumed.len(), 1);
     // Go: assert.Equal(t, "eid-clear", rt.resumedIDs[0]) +
     // assert.Equal(t, tools.ElicitationActionAccept, rt.resumedActions[0])
-    assert_eq!(resumed[0], (ElicitationAction::Accept, "eid-clear".to_string()));
+    assert_eq!(
+        resumed[0],
+        (ElicitationAction::Accept, "eid-clear".to_string())
+    );
 }
 
 #[test]
@@ -251,7 +264,14 @@ fn run_keeps_work_scoped_case(name: &str, invoke: impl Fn(&Arc<App>, &Context)) 
     // release: make(chan struct{})}
     let release = CancellationToken::new();
     let (rt, captured) = MockRuntime::holding(release.clone());
-    let app = App::new(&ctx, Arc::new(rt), Arc::clone(&old_session), Vec::<Opt>::new());
+    // Go builds a raw `&App{}` (nil eventsDone); ReplaceSession cancels the
+    // run ctx, which must not stop the bus.
+    let app = App::new(
+        &Context::background(),
+        Arc::new(rt),
+        Arc::clone(&old_session),
+        Vec::<Opt>::new(),
+    );
 
     invoke(&app, &ctx);
 
@@ -283,7 +303,10 @@ fn run_keeps_work_scoped_case(name: &str, invoke: impl Fn(&Arc<App>, &Context)) 
         panic!("{name}: timed out waiting for the stream stop");
     };
     let Event::StreamStopped { session_id, .. } = &stamped.event else {
-        panic!("{name}: expected a StreamStoppedEvent, got {:?}", stamped.event);
+        panic!(
+            "{name}: expected a StreamStoppedEvent, got {:?}",
+            stamped.event
+        );
     };
     assert_eq!(
         session_id, &old_id,
@@ -292,12 +315,20 @@ fn run_keeps_work_scoped_case(name: &str, invoke: impl Fn(&Arc<App>, &Context)) 
     // Go: assert.Equal(t, 1, oldSession.MessageCount()) +
     // assert.Zero(t, newSession.MessageCount())
     assert_eq!(
-        old_session.read().expect("session lock poisoned").messages.len(),
+        old_session
+            .read()
+            .expect("session lock poisoned")
+            .messages
+            .len(),
         1,
         "{name}: the run's message belongs to the original session"
     );
     assert_eq!(
-        new_session.read().expect("session lock poisoned").messages.len(),
+        new_session
+            .read()
+            .expect("session lock poisoned")
+            .messages
+            .len(),
         0,
         "{name}: the replaced session must stay empty"
     );
@@ -385,11 +416,11 @@ fn new_session_preserves_prior_safety_policy() {
 
     // Go: the preserved memory must actually work — toggling off restores
     // balanced.
-    sess.write()
-        .expect("session lock poisoned")
-        .toggle_yolo();
+    sess.write().expect("session lock poisoned").toggle_yolo();
     assert_eq!(
-        sess.read().expect("session lock poisoned").get_safety_policy(),
+        sess.read()
+            .expect("session lock poisoned")
+            .get_safety_policy(),
         SafetyPolicy::Balanced
     );
 }
@@ -496,8 +527,11 @@ fn undo_last_snapshot() {
     let ctx = Context::background();
     let rt = Arc::new(MockRuntime::new());
     let runtime: Arc<dyn Runtime> = rt.clone();
-    let controller: Arc<dyn SnapshotController> =
-        Arc::new(StubSnapshotController { enabled: true, files: 2, ok: true });
+    let controller: Arc<dyn SnapshotController> = Arc::new(StubSnapshotController {
+        enabled: true,
+        files: 2,
+        ok: true,
+    });
     let app = App::new(
         &ctx,
         runtime,
@@ -515,8 +549,11 @@ fn undo_last_snapshot_no_snapshot() {
     let ctx = Context::background();
     let rt = Arc::new(MockRuntime::new());
     let runtime: Arc<dyn Runtime> = rt.clone();
-    let controller: Arc<dyn SnapshotController> =
-        Arc::new(StubSnapshotController { enabled: true, files: 0, ok: false });
+    let controller: Arc<dyn SnapshotController> = Arc::new(StubSnapshotController {
+        enabled: true,
+        files: 0,
+        ok: false,
+    });
     let app = App::new(
         &ctx,
         runtime,
@@ -553,8 +590,11 @@ fn snapshots_enabled_does_not_require_session() {
     let ctx = Context::background();
     let rt = Arc::new(MockRuntime::new());
     let runtime: Arc<dyn Runtime> = rt.clone();
-    let controller: Arc<dyn SnapshotController> =
-        Arc::new(StubSnapshotController { enabled: true, files: 0, ok: false });
+    let controller: Arc<dyn SnapshotController> = Arc::new(StubSnapshotController {
+        enabled: true,
+        files: 0,
+        ok: false,
+    });
     let app = App::new(
         &ctx,
         runtime,
@@ -660,7 +700,12 @@ fn run_drops_canceled_work_case(name: &str, run: impl Fn(Arc<App>, &Context)) {
     let runtime: Arc<dyn Runtime> = Arc::new(mock);
     let guard = Arc::new(SignalingGuard::new());
     let guard_dyn: Arc<dyn StreamGuard> = guard.clone();
-    let app = App::new(&ctx, runtime, test_session(), vec![Opt::stream_guard(guard_dyn)]);
+    let app = App::new(
+        &ctx,
+        runtime,
+        test_session(),
+        vec![Opt::stream_guard(guard_dyn)],
+    );
     let old_session = app.session();
 
     run(Arc::clone(&app), &ctx);
@@ -675,20 +720,25 @@ fn run_drops_canceled_work_case(name: &str, run: impl Fn(Arc<App>, &Context)) {
     // Go: assert.Zero(t, oldSession.MessageCount());
     // assert.Zero(t, app.Session().MessageCount()); assert.Empty(t, rt.started)
     assert_eq!(
-        old_session.read().expect("session lock poisoned").messages.len(),
+        old_session
+            .read()
+            .expect("session lock poisoned")
+            .messages
+            .len(),
         0,
         "{name}: canceled work must not touch the original session"
     );
     assert_eq!(
-        app.session().read().expect("session lock poisoned").messages.len(),
+        app.session()
+            .read()
+            .expect("session lock poisoned")
+            .messages
+            .len(),
         0,
         "{name}: the replacement session must stay empty"
     );
     assert!(
-        captured
-            .lock()
-            .expect("capture lock poisoned")
-            .is_empty(),
+        captured.lock().expect("capture lock poisoned").is_empty(),
         "{name}: RunStream must never start for canceled work"
     );
 }
@@ -729,13 +779,7 @@ fn background_work_snapshots_session_case(name: &str, entry: impl Fn(Arc<App>, &
     app.replace_session(&Context::background(), Arc::clone(&new_session));
 
     wait_until(
-        || {
-            captured
-                .lock()
-                .expect("capture lock poisoned")
-                .len()
-                == 2
-        },
+        || captured.lock().expect("capture lock poisoned").len() == 2,
         &format!("{name}: both sessions to reach the runtime"),
     );
     // Go: close(rt.release)
@@ -844,7 +888,10 @@ fn app_with_recall_flags_user_messages() {
         "the run thread to add the user message",
     );
     // Go: require.Len(t, msgs, 1); assert.True(t, msgs[0].Message.Recall)
-    let msgs = sess.read().expect("session lock poisoned").get_all_messages();
+    let msgs = sess
+        .read()
+        .expect("session lock poisoned")
+        .get_all_messages();
     assert_eq!(msgs.len(), 1, "Run must add exactly one user message");
     assert!(
         msgs[0].message.recall,
@@ -903,7 +950,10 @@ fn run_with_file_attachment_records_path_and_multicontent() {
         },
         "the run thread to add the attached user message",
     );
-    let msgs = sess.read().expect("session lock poisoned").get_all_messages();
+    let msgs = sess
+        .read()
+        .expect("session lock poisoned")
+        .get_all_messages();
     assert!(
         !msgs[0].message.multi_content.is_empty(),
         "the attached message must carry multi_content"
@@ -911,7 +961,10 @@ fn run_with_file_attachment_records_path_and_multicontent() {
     // The text part carries the message plus the inlined file content
     // (read_file_for_inline wraps it in an <attached_file> tag).
     let text = &msgs[0].message.multi_content[0].text;
-    assert!(text.starts_with("hello"), "the text part must start with the message");
+    assert!(
+        text.starts_with("hello"),
+        "the text part must start with the message"
+    );
     assert!(
         text.contains("attached content"),
         "the text part must carry the inlined file content"
@@ -1126,7 +1179,8 @@ fn agent_tool_surfaces_delegate() {
     let app = new_app(&ctx);
 
     // Go: app.SwitchAgent("worker") → runtime.SetCurrentAgent(a.ctx(), "worker")
-    app.switch_agent("worker").expect("the mock accepts the switch");
+    app.switch_agent("worker")
+        .expect("the mock accepts the switch");
     // Go: app.CurrentAgentTools(ctx)
     let tools = app
         .current_agent_tools(&ctx)
@@ -1169,7 +1223,10 @@ fn plain_text_transcript_and_session_store() {
         transcript.contains("hello transcript"),
         "the transcript must carry the user message (got {transcript:?})"
     );
-    assert!(transcript.contains("## User"), "the transcript renders the role");
+    assert!(
+        transcript.contains("## User"),
+        "the transcript renders the role"
+    );
 
     // Go: a.runtime.SessionStore()
     assert!(
@@ -1223,7 +1280,10 @@ fn app_update_session_title_supersedes_in_flight_title_job() {
     );
     // Go: assert.Equal(t, session.TitleSourceManual, sess.TitleState().Source)
     assert_eq!(
-        sess.read().expect("session lock poisoned").title_state().source,
+        sess.read()
+            .expect("session lock poisoned")
+            .title_state()
+            .source,
         TitleSource::Manual
     );
     // Go: assert.False(t, app.IsTitleGenerating())

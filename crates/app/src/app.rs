@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use ruagent_core::chat::{
     detect_mime_type, format_dimension_note, is_supported_mime_type, is_text_file,
-    process_attachment_with_metadata, read_file_for_inline, Document, DocumentSource,
-    MessageFile, MessagePart, MessagePartType, MAX_INLINE_FILE_SIZE,
+    process_attachment_with_metadata, read_file_for_inline, Document, DocumentSource, MessageFile,
+    MessagePart, MessagePartType, MAX_INLINE_FILE_SIZE,
 };
 use ruagent_core::context::Context;
 use ruagent_core::tools::Tool;
@@ -33,9 +33,11 @@ use ruagent_runtime::runtime::mcp::PromptInfo;
 use ruagent_runtime::runtime::message_queue::{is_recall, QueuedMessage};
 use ruagent_runtime::runtime::modelcatalog;
 use ruagent_runtime::runtime::{
-    ElicitationAction, ERR_UNSUPPORTED, Event, EventSink, PermissionsInfo, Runtime,
+    ElicitationAction, Event, EventSink, PermissionsInfo, Runtime, ERR_UNSUPPORTED,
 };
-use ruagent_runtime::session::{store::Store, Message, Session, SharedSession, TitleSource, TitleState};
+use ruagent_runtime::session::{
+    store::Store, Message, Session, SharedSession, TitleSource, TitleState,
+};
 use ruagent_runtime::sessiontitle;
 use ruagent_support::effort::Level;
 use ruagent_support::shellpath;
@@ -48,10 +50,12 @@ use tokio_util::sync::CancellationToken;
 use crate::bus;
 use crate::eventmerge;
 use crate::stream_guard::{StreamGuard, StreamGuardHandle};
-use crate::undo::{snapshot_result, SharedSnapshotController, UndoSnapshotResult, ERR_NOTHING_TO_UNDO};
 use crate::subscriber::{
     wait_for_shutdown, BestEffortBuffer, EventQueue, EventSubscriber, SubscribeOptions,
     SubscriberRegistry, SUBSCRIBER_BUFFER_SIZE, TICK,
+};
+use crate::undo::{
+    snapshot_result, SharedSnapshotController, UndoSnapshotResult, ERR_NOTHING_TO_UNDO,
 };
 
 /// Go `events` channel capacity (`New`: `make(chan tea.Msg, 128)`).
@@ -134,7 +138,8 @@ impl<T> Channel<T> {
                 self.cv.notify_all();
                 return true;
             }
-            q = self.cv
+            q = self
+                .cv
                 .wait_timeout(q, TICK)
                 .expect("condvar wait poisoned")
                 .0;
@@ -162,7 +167,8 @@ impl<T> Channel<T> {
             if now >= deadline {
                 return Received::Empty;
             }
-            q = self.cv
+            q = self
+                .cv
                 .wait_timeout(q, (deadline - now).min(TICK))
                 .expect("condvar wait poisoned")
                 .0;
@@ -228,10 +234,8 @@ pub struct App {
     bus: Arc<Channel<bus::Stamped>>,
     /// Go `throttleEvents`' output channel (cap 128).
     throttle_out: Arc<Channel<bus::Stamped>>,
-    /// Go `eventsDone`: fires when `stopEvents` runs (Start's AfterFunc or
-    /// Close). Deliberately NOT a child of the New ctx — a Go
-    /// `context.WithCancel(ctx)` child is not cancelled by its parent, so
-    /// cancelling the New ctx must not stop the bus (ledger DEVIATIONS).
+    /// Go `eventsDone`: fires when `stopEvents` runs (Start's AfterFunc),
+    /// or when the New ctx is cancelled (child token).
     stop_token: CancellationToken,
     /// Go `throttleDuration` in milliseconds — atomic so the
     /// `fanout_test.go` port can shorten it through the shared `Arc<App>`.
@@ -350,9 +354,9 @@ impl Opt {
 }
 
 impl App {
-    /// Go `New`. `_ctx` is accepted for signature fidelity only: Go derives
-    /// `eventsCtx` from it, but a Go child context is not cancelled by its
-    /// parent, so the Rust bus stop token stays independent (ledger).
+    /// Go `New`: the bus stop token is a child of `ctx` (Go
+    /// `context.WithCancel(ctx)`), so cancelling the New ctx also stops the
+    /// shared bus and unblocks detached producers.
     pub fn new(
         ctx: &Context,
         runtime: Arc<dyn Runtime>,
@@ -367,7 +371,7 @@ impl App {
             queued_messages: Vec::new(),
             bus: Arc::new(Channel::new(EVENT_BUFFER_SIZE)),
             throttle_out: Arc::new(Channel::new(THROTTLE_BUFFER_SIZE)),
-            stop_token: CancellationToken::new(),
+            stop_token: ctx.cancel.child_token(),
             throttle_duration_ms: AtomicU64::new(DEFAULT_THROTTLE_DURATION.as_millis() as u64),
             exit_after_first_response: false,
             read_only: false,
@@ -445,11 +449,12 @@ impl App {
             // MCP server adds or removes tools outside a RunStream.
             let weak = Arc::downgrade(&this);
             let tools_ctx = ctx.clone();
-            this.runtime.on_tools_changed(Some(Arc::new(move |event: Event| {
-                if let Some(app) = weak.upgrade() {
-                    app.send_event(&tools_ctx, event);
-                }
-            })));
+            this.runtime
+                .on_tools_changed(Some(Arc::new(move |event: Event| {
+                    if let Some(app) = weak.upgrade() {
+                        app.send_event(&tools_ctx, event);
+                    }
+                })));
 
             // Go: background events are forwarded with `backgroundCtx`,
             // which is `eventContext(ctx)` only for runtimes implementing
@@ -458,11 +463,12 @@ impl App {
             // so Go's own fallback applies: the raw Start ctx.
             let weak = Arc::downgrade(&this);
             let bg_ctx = ctx.clone();
-            this.runtime.on_background_event(Some(Arc::new(move |event: Event| {
-                if let Some(app) = weak.upgrade() {
-                    app.send_event(&bg_ctx, event);
-                }
-            })));
+            this.runtime
+                .on_background_event(Some(Arc::new(move |event: Event| {
+                    if let Some(app) = weak.upgrade() {
+                        app.send_event(&bg_ctx, event);
+                    }
+                })));
 
             // Go: forward elicitation requests raised anywhere in the
             // runtime — including background-job sub-sessions whose
@@ -472,11 +478,12 @@ impl App {
             // lacks it), whose fallback is exactly this raw-ctx sink.
             let weak = Arc::downgrade(&this);
             let elicitation_ctx = ctx.clone();
-            this.runtime.on_elicitation_request(Some(Arc::new(move |event: Event| {
-                if let Some(app) = weak.upgrade() {
-                    app.send_event(&elicitation_ctx, event);
-                }
-            })));
+            this.runtime
+                .on_elicitation_request(Some(Arc::new(move |event: Event| {
+                    if let Some(app) = weak.upgrade() {
+                        app.send_event(&elicitation_ctx, event);
+                    }
+                })));
         });
     }
 
@@ -499,9 +506,7 @@ impl App {
             operation: bus::operation_of(ctx, &event),
             event,
         };
-        let _ = self
-            .bus
-            .send(stamped, &[&ctx.cancel, &self.stop_token]);
+        let _ = self.bus.send(stamped, &[&ctx.cancel, &self.stop_token]);
     }
 
     /// Go `SubscribeWith`: best-effort subscription. Deltas may drop on
@@ -657,11 +662,12 @@ impl App {
             // (func(event runtime.Event) { a.sendEvent(ctx, event) })`
             let weak = Arc::downgrade(self);
             let ctx = self.event_context(&self.base_ctx);
-            self.runtime.on_background_event(Some(Arc::new(move |event: Event| {
-                if let Some(app) = weak.upgrade() {
-                    app.send_event(&ctx, event);
-                }
-            })));
+            self.runtime
+                .on_background_event(Some(Arc::new(move |event: Event| {
+                    if let Some(app) = weak.upgrade() {
+                        app.send_event(&ctx, event);
+                    }
+                })));
         }
     }
 
@@ -702,10 +708,7 @@ impl App {
             cancel.cancel();
         }
         let swapped = Arc::clone(&session);
-        *self
-            .session
-            .write()
-            .expect("session lock poisoned") = session;
+        *self.session.write().expect("session lock poisoned") = session;
         *self
             .first_message
             .lock()
@@ -722,7 +725,10 @@ impl App {
     /// without model switching) skip; per-agent failures log a warning
     /// event but keep the session usable with default models.
     fn apply_session_model_overrides(&self, ctx: &Context, sess: &SharedSession) {
-        let (overrides, _) = sess.read().expect("session lock poisoned").model_state_snapshot();
+        let (overrides, _) = sess
+            .read()
+            .expect("session lock poisoned")
+            .model_state_snapshot();
         if overrides.is_empty() {
             // Go: slog.Debug "No model overrides to apply from session".
             return;
@@ -932,7 +938,11 @@ impl App {
     /// fall back to the process working directory so snapshot commands keep
     /// working in setups that don't propagate one.
     fn snapshot_cwd(&self, sess: &SharedSession) -> String {
-        let wd = sess.read().expect("session lock poisoned").working_dir.clone();
+        let wd = sess
+            .read()
+            .expect("session lock poisoned")
+            .working_dir
+            .clone();
         if !wd.is_empty() {
             return wd;
         }
@@ -1059,9 +1069,8 @@ impl App {
         let store = self.runtime.session_store();
         let session = self.session();
         let guard = session.read().expect("session lock poisoned");
-        Self::block_on(store.update_session(&guard)).map_err(|err| {
-            anyhow::anyhow!("failed to persist model override: {err}")
-        })?;
+        Self::block_on(store.update_session(&guard))
+            .map_err(|err| anyhow::anyhow!("failed to persist model override: {err}"))?;
         drop(guard);
         // Re-emit startup info so the sidebar updates with the new model.
         self.re_emit_startup_info(ctx);
@@ -1167,7 +1176,9 @@ impl App {
     /// at app_test.go:110 returns `ErrUnsupported`).
     pub fn set_agent_thinking_level(&self, ctx: &Context, level: Level) -> Result<Level> {
         let agent_name = self.runtime.current_agent_name(ctx);
-        let applied = self.runtime.set_agent_thinking_level(ctx, &agent_name, level)?;
+        let applied = self
+            .runtime
+            .set_agent_thinking_level(ctx, &agent_name, level)?;
         self.refresh_agent_info(ctx);
         Ok(applied)
     }
@@ -1227,7 +1238,12 @@ impl App {
     /// title job runs for the current session. Go's `a.session == nil` guard
     /// is unreachable — the Rust session is non-nullable.
     pub fn is_title_generating(&self) -> bool {
-        let session_id = self.session().read().expect("session lock poisoned").id.clone();
+        let session_id = self
+            .session()
+            .read()
+            .expect("session lock poisoned")
+            .id
+            .clone();
         self.has_active_spinner_title_job(&session_id)
     }
 
@@ -1320,7 +1336,9 @@ impl App {
                     .save_manual_title(Some(store.as_ref()), &title, job.version)
                     .await
             } else {
-                guard.save_auto_title(Some(store.as_ref()), claim, &title).await
+                guard
+                    .save_auto_title(Some(store.as_ref()), claim, &title)
+                    .await
             };
             match result {
                 Ok((new_state, did_apply)) => {
@@ -1350,7 +1368,12 @@ impl App {
             );
             self.maybe_refine_title(ctx, sess);
         } else if job.show_spin
-            && sess.read().expect("session lock poisoned").title_state().version == job.version
+            && sess
+                .read()
+                .expect("session lock poisoned")
+                .title_state()
+                .version
+                == job.version
         {
             // Go: runtime.SessionTitle(sess.ID, "") — clears the spinner.
             self.send_event(
@@ -1528,7 +1551,13 @@ impl App {
     /// title job was still running.
     fn maybe_refine_title(self: &Arc<Self>, ctx: &Context, sess: &SharedSession) {
         // Go: `if sess.TitleState().Source == session.TitleSourceAuto`
-        if sess.read().expect("session lock poisoned").title_state().source == TitleSource::Auto {
+        if sess
+            .read()
+            .expect("session lock poisoned")
+            .title_state()
+            .source
+            == TitleSource::Auto
+        {
             self.maybe_start_auto_title(ctx, sess);
         }
     }
@@ -2104,11 +2133,10 @@ impl App {
                         let writer = Arc::clone(&writer);
                         tokio::spawn(async move {
                             let mut buf = [0u8; 8192];
-                            let mut r: Box<dyn tokio::io::AsyncRead + Unpin + Send> =
-                                match pipe {
-                                    BangPipe::Out(o) => Box::new(o),
-                                    BangPipe::Err(e) => Box::new(e),
-                                };
+                            let mut r: Box<dyn tokio::io::AsyncRead + Unpin + Send> = match pipe {
+                                BangPipe::Out(o) => Box::new(o),
+                                BangPipe::Err(e) => Box::new(e),
+                            };
                             while let Ok(n) = r.read(&mut buf).await {
                                 if n == 0 {
                                     break;
@@ -2209,10 +2237,7 @@ impl App {
     pub fn run(self: &Arc<Self>, ctx: &Context, message: &str, attachments: &[Attachment]) {
         let ctx = self.operation_context(ctx);
         let ctx = self.ensure_event_context(&ctx);
-        *self
-            .run_cancel
-            .lock()
-            .expect("run cancel lock poisoned") = Some(ctx.cancel.clone());
+        *self.run_cancel.lock().expect("run cancel lock poisoned") = Some(ctx.cancel.clone());
         let sess = self.session();
         let this = Arc::clone(self);
         let message = message.to_string();
@@ -2252,7 +2277,8 @@ impl App {
                     let stream = this.runtime.run_stream(&ctx, Arc::clone(&sess));
                     // Go: a.maybeStartAutoTitle(ctx, sess)
                     this.maybe_start_auto_title(&ctx, &sess);
-                    this.forward_run_stream_events(&ctx, sess, stream, None).await;
+                    this.forward_run_stream_events(&ctx, sess, stream, None)
+                        .await;
                 });
             })
             .expect("spawn app run thread");
@@ -2264,10 +2290,7 @@ impl App {
     pub fn run_with_message(self: &Arc<Self>, ctx: &Context, msg: Message) {
         let ctx = self.operation_context(ctx);
         let ctx = self.ensure_event_context(&ctx);
-        *self
-            .run_cancel
-            .lock()
-            .expect("run cancel lock poisoned") = Some(ctx.cancel.clone());
+        *self.run_cancel.lock().expect("run cancel lock poisoned") = Some(ctx.cancel.clone());
         let sess = self.session();
         let this = Arc::clone(self);
         std::thread::Builder::new()
@@ -2288,10 +2311,76 @@ impl App {
                     let stream = this.runtime.run_stream(&ctx, Arc::clone(&sess));
                     // Go: a.maybeStartAutoTitle(ctx, sess)
                     this.maybe_start_auto_title(&ctx, &sess);
-                    this.forward_run_stream_events(&ctx, sess, stream, None).await;
+                    this.forward_run_stream_events(&ctx, sess, stream, None)
+                        .await;
                 });
             })
             .expect("spawn app run-with-message thread");
+    }
+
+    /// Go `CompactSession`: summarizes the session in the background and
+    /// bridges the runtime's compaction events onto the bus. When the
+    /// runtime never reports `completed` (e.g. a pre_compact hook vetoed it)
+    /// a `skipped` completion is synthesized so the TUI unsticks. Go's
+    /// `cancel` parameter folds into `ctx.cancel` (same as [`App::run`]); it
+    /// fires once the compaction ends (Go `defer cancel()`).
+    pub fn compact_session(self: &Arc<Self>, ctx: &Context, additional_prompt: &str) {
+        let ctx = self.operation_context(ctx);
+        let ctx = self.ensure_event_context(&ctx);
+        *self.run_cancel.lock().expect("run cancel lock poisoned") = Some(ctx.cancel.clone());
+        let sess = self.session();
+        let this = Arc::clone(self);
+        let additional_prompt = additional_prompt.to_string();
+        std::thread::Builder::new()
+            .name("app-compact".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("app compact runtime");
+                rt.block_on(async {
+                    let agent_name = this.runtime.current_agent_name(&ctx);
+                    let session_id = sess.read().expect("session lock poisoned").id.clone();
+                    let (sink, mut rx) = EventSink::channel();
+                    let runtime = Arc::clone(&this.runtime);
+                    let summarize_ctx = ctx.clone();
+                    let summarize_sess = Arc::clone(&sess);
+                    // Go: a goroutine runs Summarize and closes `events`; the
+                    // sink drops when the task ends, closing the receiver.
+                    let summarize = tokio::spawn(async move {
+                        runtime
+                            .summarize(&summarize_ctx, &summarize_sess, &additional_prompt, &sink)
+                            .await;
+                    });
+                    let mut completed = false;
+                    // Go: `for event := range events` — keep draining after
+                    // teardown so the producer can finish its cleanup.
+                    while let Some(event) = rx.recv().await {
+                        if ctx.is_cancelled() {
+                            continue;
+                        }
+                        if matches!(&event, Event::SessionCompaction { status, .. } if status == "completed")
+                        {
+                            completed = true;
+                        }
+                        this.send_event(&ctx, event);
+                    }
+                    let _ = summarize.await;
+                    if !completed && !ctx.is_cancelled() {
+                        this.send_event(
+                            &ctx,
+                            Event::session_compaction(
+                                &session_id,
+                                "completed",
+                                ruagent_runtime::runtime::session_compaction::COMPACTION_OUTCOME_SKIPPED,
+                                &agent_name,
+                            ),
+                        );
+                    }
+                });
+                ctx.cancel.cancel();
+            })
+            .expect("spawn app compact thread");
     }
 
     /// Go `Retry`: re-runs the agent loop on the current session without
@@ -2306,10 +2395,7 @@ impl App {
     pub fn retry(self: &Arc<Self>, ctx: &Context) {
         let ctx = self.operation_context(ctx);
         let ctx = self.ensure_event_context(&ctx);
-        *self
-            .run_cancel
-            .lock()
-            .expect("run cancel lock poisoned") = Some(ctx.cancel.clone());
+        *self.run_cancel.lock().expect("run cancel lock poisoned") = Some(ctx.cancel.clone());
         let sess = self.session();
         let this = Arc::clone(self);
         std::thread::Builder::new()
@@ -2526,7 +2612,8 @@ impl App {
         content: serde_json::Map<String, serde_json::Value>,
         elicitation_id: Option<&str>,
     ) -> Result<()> {
-        self.runtime.resume_elicitation(ctx, action, content, elicitation_id)
+        self.runtime
+            .resume_elicitation(ctx, action, content, elicitation_id)
     }
 
     /// Test seam for the `fanout_test.go` / `event_generation_test.go`
@@ -2593,7 +2680,9 @@ impl App {
     /// Go `eventContext`: stamps the current producer generation onto ctx.
     /// `pub(crate)`: the `event_generation_test.go` ports stamp through it.
     pub(crate) fn event_context(&self, ctx: &Context) -> Context {
-        ctx.with_value(bus::Generation(self.event_generation.load(Ordering::SeqCst)))
+        ctx.with_value(bus::Generation(
+            self.event_generation.load(Ordering::SeqCst),
+        ))
     }
 
     /// Go `ensureEventContext`: preserves the identity of work that was
@@ -2628,15 +2717,11 @@ impl App {
     /// after RetireEvents ran; delivering it would only get it discarded
     /// downstream.
     fn cancel_retired_elicitation(&self, ctx: &Context, event: &Event) -> bool {
-        if !bus::is_elicitation_request(event)
-            || self.is_event_generation(self.generation_of(ctx))
+        if !bus::is_elicitation_request(event) || self.is_event_generation(self.generation_of(ctx))
         {
             return false;
         }
-        let Event::ElicitationRequest {
-            elicitation_id, ..
-        } = event
-        else {
+        let Event::ElicitationRequest { elicitation_id, .. } = event else {
             return false;
         };
         // Go answers on context.WithoutCancel(ctx) so the reply survives
@@ -2846,12 +2931,11 @@ mod attachment_tests {
             "msg\n\n<attached_file path=\"paste-1\">\nhello\n</attached_file>"
         );
         // Inline content never attaches a path.
-        assert!(
-            sess.read()
-                .expect("session lock poisoned")
-                .attached_files_snapshot()
-                .is_empty()
-        );
+        assert!(sess
+            .read()
+            .expect("session lock poisoned")
+            .attached_files_snapshot()
+            .is_empty());
     }
 
     #[test]
@@ -2935,11 +3019,10 @@ mod attachment_tests {
         assert_eq!(doc.mime_type, "application/pdf");
         assert_eq!(doc.source.inline_data, b"%PDF-1.4 minimal");
         // Inline data never attaches a path.
-        assert!(
-            sess.read()
-                .expect("session lock poisoned")
-                .attached_files_snapshot()
-                .is_empty()
-        );
+        assert!(sess
+            .read()
+            .expect("session lock poisoned")
+            .attached_files_snapshot()
+            .is_empty());
     }
 }

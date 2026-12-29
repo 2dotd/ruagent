@@ -3,6 +3,7 @@
 
 mod app;
 mod event_generation;
+mod event_lifecycle;
 mod fanout;
 mod model_state;
 mod operation;

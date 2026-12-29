@@ -102,7 +102,11 @@ impl EntryPoint {
 /// Go `elicitationEntryPoints`: the three entry points every #4136/#3584
 /// case is driven through.
 fn entry_points() -> [EntryPoint; 3] {
-    [EntryPoint::Run, EntryPoint::Retry, EntryPoint::RunWithMessage]
+    [
+        EntryPoint::Run,
+        EntryPoint::Retry,
+        EntryPoint::RunWithMessage,
+    ]
 }
 
 /// A session plus its id, for building scripts that must match the App's
@@ -329,7 +333,10 @@ fn real_root_stop_is_not_duplicated() {
             "{}: the real StreamStoppedEvent must not be duplicated",
             ep.name()
         );
-        let Event::StreamStopped { session_id, reason, .. } = stops[0] else {
+        let Event::StreamStopped {
+            session_id, reason, ..
+        } = stops[0]
+        else {
             unreachable!("stream_stops filters for StreamStopped")
         };
         assert_eq!(session_id, &sid);
@@ -416,7 +423,14 @@ fn cancelled_stream_synthesizes_canceled_stop() {
             ],
             Some(ctx.cancel.clone()),
         );
-        let app = App::new(&ctx, Arc::new(rt), sess, Vec::<Opt>::new());
+        // Go builds a raw `&App{}` (nil eventsDone): the bus must not share
+        // the run ctx that the mock cancels.
+        let app = App::new(
+            &Context::background(),
+            Arc::new(rt),
+            sess,
+            Vec::<Opt>::new(),
+        );
 
         ep.invoke(&app, &ctx);
 

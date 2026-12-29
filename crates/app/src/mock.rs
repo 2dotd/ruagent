@@ -17,8 +17,8 @@ use ruagent_core::context::Context;
 use ruagent_core::tools::Tool;
 use ruagent_core::Result;
 use ruagent_runtime::runtime::{
-    CurrentAgentInfo, ElicitationAction, ERR_UNSUPPORTED, Event, EventSink, QueuedMessage,
-    ResumeRequest, Runtime,
+    CurrentAgentInfo, ElicitationAction, Event, EventSink, QueuedMessage, ResumeRequest, Runtime,
+    ERR_UNSUPPORTED,
 };
 use ruagent_runtime::session::{store::InMemorySessionStore, store::Store, Message, SharedSession};
 use tokio::sync::mpsc;
@@ -116,6 +116,10 @@ pub(crate) struct MockRuntime {
     /// no-op and App calls unconditionally, so the base mock counts too.
     cancel_elicits: AtomicUsize,
     resumed_tool_calls: Mutex<Vec<ResumeRequest>>,
+    /// Go `teardownEventsRuntime`: `(started, drained)` signals for
+    /// EmitStartupInfo / Summarize producers that keep emitting after ctx
+    /// cancellation.
+    teardown: Option<(CancellationToken, CancellationToken)>,
 }
 
 impl MockRuntime {
@@ -136,7 +140,39 @@ impl MockRuntime {
             mirrors_elicitation: false,
             cancel_elicits: AtomicUsize::new(0),
             resumed_tool_calls: Mutex::new(Vec::new()),
+            teardown: None,
         }
+    }
+
+    /// Go `teardownEventsRuntime`: EmitStartupInfo and Summarize signal
+    /// `started`, wait for ctx cancellation, then emit 256 cleanup events
+    /// and signal `drained`.
+    pub fn teardown_events(started: CancellationToken, drained: CancellationToken) -> Self {
+        Self {
+            teardown: Some((started, drained)),
+            ..Self::new()
+        }
+    }
+
+    /// Go `teardownEventsRuntime.emit`.
+    async fn teardown_emit(&self, ctx: &Context, sess: &SharedSession, sink: &EventSink) -> bool {
+        let Some((started, drained)) = &self.teardown else {
+            return false;
+        };
+        started.cancel();
+        ctx.cancelled().await;
+        let id = sess.read().expect("session lock poisoned").id.clone();
+        for _ in 0..256 {
+            sink.emit(Event::SessionTitle {
+                ctx: ruagent_runtime::runtime::event::AgentContext::new(""),
+                session_id: id.clone(),
+                title: "cleanup".into(),
+                version: 0,
+                source: String::new(),
+            });
+        }
+        drained.cancel();
+        true
     }
 
     /// Go `scriptedStreamMockRuntime`: replays `events` on RunStream then
@@ -361,14 +397,17 @@ impl Runtime for MockRuntime {
         match self.pause_mode {
             PauseMode::Inert => Ok(false),
             PauseMode::Flipping => Ok(!self.toggle_paused.fetch_xor(true, Ordering::SeqCst)),
-            PauseMode::Unsupported => Err(ruagent_core::Error::Other(anyhow::anyhow!(
-                ERR_UNSUPPORTED
-            ))),
+            PauseMode::Unsupported => {
+                Err(ruagent_core::Error::Other(anyhow::anyhow!(ERR_UNSUPPORTED)))
+            }
         }
     }
-    async fn emit_startup_info(&self, ctx: &Context, sess: &SharedSession, _events: &EventSink) {
+    async fn emit_startup_info(&self, ctx: &Context, sess: &SharedSession, events: &EventSink) {
         // Go's mock emits nothing; the counter keeps the call observable.
         self.startup_emits.fetch_add(1, Ordering::SeqCst);
+        if self.teardown_emit(ctx, sess, events).await {
+            return;
+        }
         if let Some((captures, release)) = &self.startup_capture {
             // Go: r.started <- sess; <-r.release
             captures
@@ -453,10 +492,7 @@ impl Runtime for MockRuntime {
                     .spawn(move || {
                         // Go: `r.started <- sess` (capture) then
                         // `<-r.release`, then `defer close(ch)`.
-                        captured
-                            .lock()
-                            .expect("captured lock poisoned")
-                            .push(sess);
+                        captured.lock().expect("captured lock poisoned").push(sess);
                         let _tx = tx;
                         while !release.is_cancelled() && !run_cancel.is_cancelled() {
                             std::thread::sleep(Duration::from_millis(1));
@@ -521,11 +557,12 @@ impl Runtime for MockRuntime {
     }
     async fn summarize(
         &self,
-        _ctx: &Context,
-        _sess: &SharedSession,
+        ctx: &Context,
+        sess: &SharedSession,
         _additional_prompt: &str,
-        _events: &EventSink,
+        events: &EventSink,
     ) {
+        self.teardown_emit(ctx, sess, events).await;
     }
     async fn update_session_title(
         &self,
