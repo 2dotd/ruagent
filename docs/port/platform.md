@@ -17,7 +17,7 @@ module.
 | `pkg/promptattach` (`promptattach.go`) | `promptattach` | done; Go stdlib `mime` parse/format hand-ported in `mediatype.rs` |
 | `pkg/chatgpt` (`chatgpt.go`, `token.go`, `login.go`, `lock*.go`) | `chatgpt` | done — production + all test files ported (`login_test.go` 23/23, `chatgpt_test.go` 25/25, `lock_process_test.go` 1/1); ledger below |
 | `pkg/hubauth` | `hubauth` | done (slices 1/2a/2b) — see [hubauth.md](hubauth.md) |
-| `pkg/telemetry` | `telemetry` | slices 1-3 done (`types.go`/`utils.go`/`context.go` + the `Record*` bookkeeping from `events.go`; slice 2: `client.go` → `client.rs`, `global.go` → `global.rs`; slice 3: `events.go` → `events.rs` (track machinery), `http.go` → `http.rs` (create/send)); deferred: `genai/`, `mcp/` — see the telemetry ledger below |
+| `pkg/telemetry` | `telemetry` | slices 1-3 done (`types.go`/`utils.go`/`context.go` + the `Record*` bookkeeping from `events.go`; slice 2: `client.go` → `client.rs`, `global.go` → `global.rs`; slice 3: `events.go` → `events.rs` (track machinery), `http.go` → `http.rs` (create/send)); `genai/` ported (kr-5, see `### telemetry/genai` below); deferred: `mcp/` — see the telemetry ledger below |
 | `pkg/js` command evaluator (`expand.go`, `braces.go`) | `js::Evaluator` | command-evaluation slice done for `runtime/jscommands`: `${...}` expressions, `args`, tool bindings, per-expression failure fallback |
 | `pkg/desktop` | pending | |
 | `pkg/environment/expand.go` (+ `pkg/path` subset: `NormalizeEnvRefs`, `ExpandHomeDir`, `ValidatePathInDirectory`) | `environment::{expand, path_util}` | done; `normalize_env_refs`/`expand_home_dir` re-exported from `ruagent_support::path` (DEDUPE 2026-12-26) |
@@ -556,3 +556,35 @@ Deviations:
 | embedded `TestEmbeddedSnapshotIncludesGPT56Family`, `…ClaudeOpus5`, `…Gemini4Family`, `…KeepsLongContextTiers`, `…Parses`, `…Exported`, `TestSnapshotDateParses`, `TestSnapshotDateIsFresh` (opt-in via `CHECK_MODELS_SNAPSHOT_FRESHNESS`), `TestEmbeddedSnapshotHaiku55ContextTier` | `embedded::tests::*` (9, + `malformed_snapshot_yields_empty_database`) | ported |
 | embedded `TestColdCacheFallsBackToSnapshot`, `TestSnapshotFallbackIsNotMemoized` | — | deferred: need `modelsdev.NewStore` with `WithCache`/`WithFetcher`/`WithFallback` (store.go not ported) |
 | embedded catalog_cost_test `TestVercelAstraContextBoundary` | — | deferred: needs `NewDatabaseStore`/`NewStore` + `GetModel`'s `Cost.forModel` rewrite (store.go, catalog_cost.go not ported) |
+
+### telemetry/genai (kr-5)
+
+`pkg/telemetry/genai` → `telemetry::genai` (all 14 source files): semconv
+attribute names, `ProviderNameForConfig`, conversation ID, content capture
+switches, `ClassifyError`, the client metrics, the `chat`/`embeddings` CLIENT
+spans, structured input/output messages, the stream wrapper, and the runtime
+spans (fallback, retrieval, cache, sandbox exec), trace-context env injection,
+the evaluation-result event and the semconv stability switch. Built on the
+`opentelemetry` 0.27 API only; spans and metrics are no-ops until the process
+installs an SDK provider.
+
+Deviations:
+- The conversation ID is a typed `Context` value, not OTel baggage, and the
+  active span rides the `Context` as `OtelParent` (the Rust `Context` is not
+  an OTel context).
+- Streams have no `Close`: the wrapped stream ends its span when exhausted,
+  on an error item, or on drop. Go's optional `StreamAttributer` has no
+  implementer and is not ported.
+- Metric instruments bind on first use (Go's global meter delegates).
+- `EmitEvaluationResult` emits a `tracing` INFO event on target
+  `gen_ai.evaluation.result` (0.27 has no global logger provider; logs are
+  bridged from `tracing`).
+- `ClassifyError` reads `ruagent_core::Error` (`Cancelled`, `CallTimeout`,
+  `Status`), `reqwest` and `io` errors through the source chain.
+
+Tests (key paths, `telemetry::genai::tests`, 5): the chat span over a wrapped
+stream (usage incl. Anthropic cached input, finish reasons, TTFC, single end),
+content capture opt-in and forced off (error text kept off the span), span
+nesting with a stream error, the embedding span, and error classification.
+`telemetry::genai::testing` is an in-memory tracer provider other crates use
+to assert spans.

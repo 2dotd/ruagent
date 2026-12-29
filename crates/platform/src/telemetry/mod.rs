@@ -9,13 +9,14 @@
 //! `track`) and `http.go` (`createEvent`/`printEvent`/`sendEvent`/
 //! `performHTTPRequest`). The `Client.Record*` bookkeeping Go keeps in
 //! events.go stays in `types.rs` (slice-1 placement — `context.rs` reaches
-//! it). Still deferred: the `genai/`, `mcp/` subtrees.
+//! it). `genai/` is ported (kr-5); still deferred: `mcp/`.
 //!
 //! Test ledger + deviations: docs/port/platform.md.
 
 pub mod client;
 pub mod context;
 pub mod events;
+pub mod genai;
 pub mod global;
 pub mod http;
 pub mod types;
