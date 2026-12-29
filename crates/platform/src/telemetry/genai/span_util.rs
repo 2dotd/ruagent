@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::error::Error as StdError;
 
-use opentelemetry::global::{self, BoxedTracer};
+use opentelemetry::global;
 use opentelemetry::trace::{SpanKind, Status, TraceContextExt, Tracer};
 use opentelemetry::{Array, KeyValue, StringValue, Value};
 use ruagent_core::Context;
@@ -15,10 +15,6 @@ use super::errors::classify_error;
 
 /// Go `instrumentationName`.
 pub const INSTRUMENTATION_NAME: &str = "github.com/docker/docker-agent/pkg/telemetry/genai";
-
-pub(crate) fn tracer() -> BoxedTracer {
-    global::tracer(INSTRUMENTATION_NAME)
-}
 
 /// Go `attribute.StringSlice`.
 pub fn string_slice(key: &'static str, values: &[String]) -> KeyValue {
@@ -43,8 +39,18 @@ pub(crate) fn start(
     kind: SpanKind,
     attrs: Vec<KeyValue>,
 ) -> (Context, Handle) {
+    start_with_tracer(ctx, INSTRUMENTATION_NAME, name, kind, attrs)
+}
+
+pub(crate) fn start_with_tracer(
+    ctx: &Context,
+    tracer_name: &'static str,
+    name: impl Into<Cow<'static, str>>,
+    kind: SpanKind,
+    attrs: Vec<KeyValue>,
+) -> (Context, Handle) {
     let parent_cx = parent(ctx);
-    let tracer = tracer();
+    let tracer = global::tracer(tracer_name);
     let span = tracer
         .span_builder(name)
         .with_kind(kind)

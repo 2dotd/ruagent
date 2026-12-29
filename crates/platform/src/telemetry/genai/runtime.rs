@@ -443,3 +443,46 @@ pub fn legacy_tool_attributes(
     }
     attrs
 }
+
+/// Go `pkg/model/provider` `rerankSpan`'s tracer name.
+pub const PROVIDER_INSTRUMENTATION_NAME: &str = "github.com/docker/docker-agent/pkg/model/provider";
+
+/// The `rerank` CLIENT span of Go `instrument.go` (`rerankSpan` +
+/// `wrapRerank`), here so the model crate needs no OTel dependency.
+#[derive(Debug)]
+pub struct RerankSpan {
+    span: Handle,
+}
+
+/// Go `tracedChat.rerankSpan`.
+pub fn start_rerank(
+    ctx: &Context,
+    provider: &str,
+    model: &str,
+    document_count: usize,
+) -> (Context, RerankSpan) {
+    let mut attrs = vec![
+        KeyValue::new(ATTR_PROVIDER_NAME, provider.to_owned()),
+        KeyValue::new(ATTR_REQUEST_MODEL, model.to_owned()),
+        KeyValue::new("cagent.rerank.document_count", document_count as i64),
+    ];
+    attrs.extend(conversation_attribute(ctx));
+    let (ctx, span) = super::span_util::start_with_tracer(
+        ctx,
+        PROVIDER_INSTRUMENTATION_NAME,
+        "rerank",
+        SpanKind::Client,
+        attrs,
+    );
+    (ctx, RerankSpan { span })
+}
+
+impl RerankSpan {
+    pub fn record_error(&self, err: &(dyn StdError + 'static)) {
+        self.span.record_error(err, "", false);
+    }
+
+    pub fn end(&self) {
+        self.span.end();
+    }
+}
