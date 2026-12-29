@@ -1,0 +1,25 @@
+[package]
+name = "xtask"
+description = "Repo automation (cargo xtask): ports docker-agent lint/ and scripts/*"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+syn = { version = "2", features = ["full", "visit", "visit-mut", "extra-traits"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+walkdir = "2"
+regex = "1"
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tempfile.workspace = true

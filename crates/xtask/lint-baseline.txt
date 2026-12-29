@@ -1,0 +1,13 @@
+# Known lint offenses in crates owned by other agents (cop path).
+# Fix in the owning crate, then delete the line. See docs/port/xtask.md.
+Lint/HTTPClientTransport crates/hooks/src/builtins/unload.rs
+Lint/HTTPClientTransport crates/platform/src/modelsdev/internal/gen.rs
+Lint/HTTPClientTransport crates/platform-ext/src/remote/mod.rs
+Lint/HTTPClientTransport crates/server/src/remote/client.rs
+Lint/AtomicStateWrite crates/platform/src/modelsdev/internal/gen.rs
+Lint/StatePathViaPathsPackage crates/leantui/src/shims/history.rs
+Lint/StatePathViaPathsPackage crates/tui/src/history.rs
+Lint/ToolArgumentsViaAIJSON crates/runtime/src/runtime/toolexec/dispatcher.rs
+# background_jobs, datetime, git, lsp, mcp, open_url, rag, script,
+# session_context are in the schema but not yet in default_toolset_creators().
+Lint/ToolsetSchemaRegistrySync crates/teamloader/src/toolsets/creators.rs

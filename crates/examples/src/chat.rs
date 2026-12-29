@@ -42,6 +42,7 @@ impl Client {
     pub fn new(base_url: &str) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
+            // A loopback demo client for a local server. lint:allow(Lint/HTTPClientTransport)
             http: reqwest::Client::new(),
         }
     }
