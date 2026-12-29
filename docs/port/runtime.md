@@ -1,5 +1,9 @@
 # ruagent-runtime port
 
+LOGIC: 939/1506 Go funcs = 62% (2026-12-30 kr-1; heuristic: a Go func counts as migrated when its snake_case name appears in crates/runtime or tools/builtin/agent; renamed ports such as `prepareMessagesForModel` → `prepare_for_model` are not counted, so this is a floor. By file: 77/121 Go source files ≥ 50% migrated.)
+
+Remaining important logic (not yet migrated): `elicitation.go` (MCP elicitation bridge), `durable.go` + `session/run.go` + `toolexec` journal (durable runs / resume journal), `model_switcher.go` + `model_picker.go` (model refs need a provider-factory seam; also blocks the per-tool and skill `model:` overrides), `harness.go` / `harness_provider.go` (coding-harness agents), `live_sessions.go`, `background_runtime.go` / `background_worktree.go` / `background_compaction.go` / `native_compaction.go`, `side_query.go`, `context_breakdown.go`, `mcp_apps.go`, `toolset_events.go`, `sessioncontext_handlers.go`, `modelcatalog` discovery (`dmr_models.go`, `gateway_models.go`, `discovery_cache.go`), `Runtime::read_skill_content` (frozen sync trait vs async skills read).
+
 Owner: `ru-runtime-loop` (loop, fallback, LocalRuntime, toolexec, delegation, sessiontitle, toolapproval, modelpicker). Crate: `crates/runtime`.
 Deps: core, support, config, hooks, tools. Not yet wired: `crates/tools`, `crates/memory`, `crates/configload` (see "Seams").
 
