@@ -504,6 +504,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     parent_id TEXT,
     agent_model_overrides TEXT NOT NULL DEFAULT '{}',
     custom_models_used TEXT NOT NULL DEFAULT '[]',
+    -- Go migration 010: session-level permission overrides as JSON; '' = none.
+    permissions TEXT DEFAULT '',
     -- Go migration 026 adds the column nullable (`TEXT DEFAULT '{}'`), so
     -- legacy rows may carry NULL; readers decode NULL/blank as empty.
     attributes TEXT DEFAULT '{}'
@@ -618,6 +620,7 @@ fn migrate_title_and_model_state(conn: &Connection) -> Result<()> {
         ("title_refined", "BOOLEAN NOT NULL DEFAULT 0"),
         ("agent_model_overrides", "TEXT NOT NULL DEFAULT '{}'"),
         ("custom_models_used", "TEXT NOT NULL DEFAULT '[]'"),
+        ("permissions", "TEXT DEFAULT ''"),
     ];
     for (col, decl) in NEW_COLUMNS {
         if !columns.iter().any(|c| c == col) {
@@ -652,6 +655,11 @@ fn upsert_meta(conn: &Connection, s: &Session, parent: Option<&str>) -> Result<(
     let attrs = serde_json::to_string(&s.attributes)?;
     let overrides = serde_json::to_string(&s.agent_model_overrides)?;
     let custom = serde_json::to_string(&s.custom_models_used)?;
+    // Go sessionPersistedFieldsOf: nil permissions persist as ''.
+    let permissions = match &s.permissions {
+        Some(p) => serde_json::to_string(p)?,
+        None => String::new(),
+    };
     // Go addSessionTx persists Session.ParentID; add_sub_session passes the
     // parent row explicitly.
     let parent_id = parent
@@ -663,8 +671,8 @@ fn upsert_meta(conn: &Connection, s: &Session, parent: Option<&str>) -> Result<(
         "INSERT INTO sessions (id, origin, title, title_source, title_version, title_auto_attempts, title_refined,
                                created_at, tools_approved, hide_tool_results, working_dir,
                                max_iterations, starred, input_tokens, output_tokens, cost, parent_id,
-                               agent_model_overrides, custom_models_used, attributes)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                               agent_model_overrides, custom_models_used, attributes, permissions)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
          ON CONFLICT(id) DO UPDATE SET
            title = CASE
              WHEN sessions.title_source = 'manual' AND excluded.title_source != 'manual' THEN sessions.title
@@ -692,7 +700,8 @@ fn upsert_meta(conn: &Connection, s: &Session, parent: Option<&str>) -> Result<(
            cost=excluded.cost,
            agent_model_overrides=excluded.agent_model_overrides,
            custom_models_used=excluded.custom_models_used,
-           attributes=excluded.attributes",
+           attributes=excluded.attributes,
+           permissions=excluded.permissions",
         params![
             s.id,
             s.origin,
@@ -713,7 +722,8 @@ fn upsert_meta(conn: &Connection, s: &Session, parent: Option<&str>) -> Result<(
             parent_id,
             overrides,
             custom,
-            attrs
+            attrs,
+            permissions
         ],
     )
     .map_err(sql_err)?;
@@ -970,7 +980,7 @@ fn load_session(conn: &Connection, id: &str) -> Result<Session> {
             "SELECT origin, title, created_at, tools_approved, hide_tool_results, working_dir, max_iterations,
                     starred, input_tokens, output_tokens, cost, COALESCE(parent_id, ''), attributes,
                     title_source, title_version, title_auto_attempts, title_refined,
-                    agent_model_overrides, custom_models_used
+                    agent_model_overrides, custom_models_used, permissions
              FROM sessions WHERE id = ?1",
             params![id],
             |r| {
@@ -994,6 +1004,7 @@ fn load_session(conn: &Connection, id: &str) -> Result<Session> {
                     r.get::<_, bool>(16)?,
                     r.get::<_, String>(17)?,
                     r.get::<_, String>(18)?,
+                    r.get::<_, Option<String>>(19)?,
                 ))
             },
         )
@@ -1026,6 +1037,13 @@ fn load_session(conn: &Connection, id: &str) -> Result<Session> {
     s.title_refined = row.16;
     s.agent_model_overrides = serde_json::from_str(&row.17).unwrap_or_default();
     s.custom_models_used = serde_json::from_str(&row.18).unwrap_or_default();
+    // Go loadSession: a non-empty column decodes into permissions; malformed
+    // JSON is an error.
+    if let Some(text) = row.19.as_deref().filter(|t| !t.is_empty()) {
+        s.permissions = Some(serde_json::from_str(text).map_err(|e| {
+            CoreError::Other(anyhow::anyhow!("unmarshaling session permissions: {e}"))
+        })?);
+    }
 
     s.messages = load_items(conn, id)?;
     Ok(s)
@@ -2262,6 +2280,57 @@ CREATE TABLE IF NOT EXISTS sessions (
             let got = st.get_session(&a2a_session.id).await.unwrap();
             assert_eq!(got.origin, "a2a", "{name}");
             assert_eq!(got.title_snapshot(), "updated", "{name}");
+        }
+    }
+
+    // Go TestStorePermissions.
+    #[tokio::test]
+    async fn store_permissions() {
+        for (name, st) in stores() {
+            let mut session = Session::new().with_id("permissions-session");
+            session.permissions = Some(crate::session::PermissionsConfig {
+                allow: vec!["read_*".into(), "think".into()],
+                deny: vec!["shell:cmd=rm*".into(), "dangerous_tool".into()],
+                ..Default::default()
+            });
+            st.add_session(&session).await.unwrap();
+
+            let retrieved = st.get_session("permissions-session").await.unwrap();
+            let perms = retrieved.permissions.expect("permissions");
+            assert_eq!(perms.allow, ["read_*", "think"], "{name}");
+            assert_eq!(perms.deny, ["shell:cmd=rm*", "dangerous_tool"], "{name}");
+        }
+    }
+
+    // Go TestStorePermissions_NilPermissions.
+    #[tokio::test]
+    async fn store_permissions_nil_permissions() {
+        for (name, st) in stores() {
+            let session = Session::new().with_id("no-permissions-session");
+            st.add_session(&session).await.unwrap();
+            let retrieved = st.get_session("no-permissions-session").await.unwrap();
+            assert!(retrieved.permissions.is_none(), "{name}");
+        }
+    }
+
+    // Go TestUpdateSession_Permissions.
+    #[tokio::test]
+    async fn update_session_permissions() {
+        for (name, st) in stores() {
+            let mut session = Session::new().with_id("update-permissions-session");
+            st.add_session(&session).await.unwrap();
+
+            session.permissions = Some(crate::session::PermissionsConfig {
+                allow: vec!["safe_*".into()],
+                deny: vec!["dangerous_*".into()],
+                ..Default::default()
+            });
+            st.update_session(&session).await.unwrap();
+
+            let retrieved = st.get_session("update-permissions-session").await.unwrap();
+            let perms = retrieved.permissions.expect("permissions");
+            assert_eq!(perms.allow, ["safe_*"], "{name}");
+            assert_eq!(perms.deny, ["dangerous_*"], "{name}");
         }
     }
 

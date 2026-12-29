@@ -24,6 +24,8 @@
 pub mod a2astore;
 pub mod ctx;
 pub mod approval;
+#[cfg(test)]
+mod approval_flow_test;
 pub mod adapter;
 pub mod error;
 pub mod executor_wrapper;

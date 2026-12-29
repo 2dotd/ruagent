@@ -118,11 +118,15 @@ impl InvocationBind {
         let invocation_task = invocation.clone();
         let detach_task = detach.clone();
         let handle = tokio::spawn(async move {
+            // A detach that happened first must win even when the
+            // invocation ended before this task was polled (Go's AfterFunc
+            // never fires once stopped).
             tokio::select! {
+                biased;
+                _ = detach_task.cancelled() => {}
                 _ = invocation_task.cancelled() => {
                     run.cancel();
                 }
-                _ = detach_task.cancelled() => {}
             }
         });
         Self {

@@ -11,7 +11,10 @@ module 4 (`approval`), module 5 (`executor_wrapper`), module 6 (`adapter`), modu
 (`server` — slices 1–4: `routable_addr`, `corsMiddlewareConfig`, `bearerAuthMiddleware`,
 `RunOptions`/`TaskDeps`, `run`, `recoverInterruptedTasks`, `failAbandonedTask`, agent-card
 build, `newServer`).
-Pending: POST `/invoke` JSON-RPC dispatch (a2asrv handler slice).
+module 8 (`handler` — POST `/invoke` JSON-RPC dispatch: a2asrv handler + taskexec +
+taskupdate subset, with the tool-approval interceptor wired; end-to-end approval flows in
+`approval_flow_test.rs`).
+Pending: the 8 `server_invoke_test.go` funcs (Module 7 ledger).
 
 ## Go → Rust mapping
 
@@ -30,7 +33,8 @@ Pending: POST `/invoke` JSON-RPC dispatch (a2asrv handler slice).
 | `pkg/a2a/approval*.go` (`approval.go`, `approval_reply.go`, `approval_extension.go`) | `approval.rs` | done (registry, reply validation, extension metadata; hooks invoked by executor_wrapper/adapter when they land) |
 | `pkg/a2a/executor_wrapper.go` | `executor_wrapper` | pending |
 | `pkg/a2a/adapter*.go` | `adapter` | pending |
-| `pkg/a2a/server*.go` + a2asrv handler | `server` | in progress — slices 1–4: `routable_addr` (+ private `split_host_port` mirroring `net.SplitHostPort`), `corsMiddlewareConfig` (tower-http `CorsLayer`), `bearerAuthMiddleware` (axum guard over `httpsec::request_authorized`), `RunOptions`, `TaskDeps`, `run` (serveteam.Load inlined: source resolve + `load_with_config` + agent selection + `servesafety::resolve`; store open/recover/serve/shutdown), `recoverInterruptedTasks`, `failAbandonedTask` (abandon handler), agent-card build, `newServer` (Echo → axum `Router`, card route + middleware stack); POST `/invoke` JSON-RPC dispatch (a2asrv handler) pending |
+| a2a-go `a2asrv` (`handler.go`, `intercepted_handler.go`, `jsonrpc.go`, `agentexec.go`) + `internal/taskexec` (local manager, promise, execution handler, subscription) + `internal/taskupdate` + `internal/eventpipe` + `a2aevent` apply | `handler.rs` | done (subset `pkg/a2a` uses — Module 8) |
+| `pkg/a2a/server*.go` + a2asrv handler | `server` | done for `newServer` (POST `/invoke` wired to `handler`); — slices 1–4: `routable_addr` (+ private `split_host_port` mirroring `net.SplitHostPort`), `corsMiddlewareConfig` (tower-http `CorsLayer`), `bearerAuthMiddleware` (axum guard over `httpsec::request_authorized`), `RunOptions`, `TaskDeps`, `run` (serveteam.Load inlined: source resolve + `load_with_config` + agent selection + `servesafety::resolve`; store open/recover/serve/shutdown), `recoverInterruptedTasks`, `failAbandonedTask` (abandon handler), agent-card build, `newServer` (Echo → axum `Router`, card route + middleware stack); POST `/invoke` JSON-RPC dispatch (a2asrv handler) pending |
 | testdata YAMLs | `crates/a2a/tests/testdata/*.yaml` | copied byte-identical (md5 verified) |
 
 ## Test ledger (gate rule: Go `func Test` + subcases → matching Rust tests)
@@ -113,12 +117,12 @@ Extra (no Go counterpart): none — every Go test maps 1:1.
 Validation state: `cargo test -p ruagent-a2a` → **87 passed, 0 failed** (72 prior +
 15 pushsender); `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
 
-### Module 4 — `approval` (6 Rust vs 15 Go funcs + subcases; 19 flow tests deferred to server)
+### Module 4 — `approval` (8 Rust vs 15 Go funcs + subcases; 4 server flows + 19 flow tests → Module 8)
 
 Go sources: `pkg/a2a/approval.go` (590L), `approval_reply.go` (131L),
 `approval_extension.go` (64L). Test sources: `approval_test.go` (522L, exactly 15
 `func Test`) + `approval_flow_test.go` (19 `func Test`, all end-to-end
-`TestServer_ToolApproval_*` → server module harness, nothing ported here). All 6 Rust
+`TestServer_ToolApproval_*` → Module 8 harness). The 8 Rust unit
 tests are inline in `crates/a2a/src/approval.rs` (`mod tests`).
 
 | Go (`pkg/a2a/approval_test.go`) | Rust (`crates/a2a/src/approval.rs` `mod tests`) |
@@ -131,12 +135,13 @@ tests are inline in `crates/a2a/src/approval.rs` (`mod tests`).
 | `TestResumeDecision` (3 table + 1 explicit `t.Run` = 4 subcases) | `tests::resume_decision_cases` (same 4; `#[test]`, sync) |
 | `TestDecodeToolArgs` (7 table cases) | covered by reference: `crates/runtime/src/toolapproval.rs` `tests::decode_args_cases` (not duplicated; `""` shares the trim→empty branch its `"  "` case asserts) |
 | `TestInputRequiredEvent`, `TestInputRequiredEvent_MalformedArgsStillSurfacesCall` | deferred → `adapter` (re-mapped during the Module 5 port: `inputRequiredEvent` is `approval.go:554`, an ADK-shaped event yielded at `adapter.go:280` — the wrapper never builds INPUT_REQUIRED events. Assertions land on the adapter's emitted event: author, long-running call IDs, function-call part with decoded / nil args) |
-| `TestApprovalInterceptor_ActivatesExtensionOnlyWhenEnabled`, `TestApprovalInterceptor_CancelResult` | deferred → `server` (interceptor wiring) |
-| `TestServer_ToolApproval_{Approve,Reject,Cancel,DisabledDeniesInsteadOfParking}` | deferred → `server` + `adapter` harness (live client↔server round trips) |
-| `approval_flow_test.go` ×19 `TestServer_ToolApproval_*` | deferred → `server` (end-to-end flows: approve/reject/cancel, expiry, shutdown-during-pause, restart, invalid decision, null part, unscopable grant) |
+| `TestApprovalInterceptor_ActivatesExtensionOnlyWhenEnabled` | `tests::approval_interceptor_activates_extension_only_when_enabled` (both `enabled` values; the interceptor is wired into `new_server` via `handler::A2aHandler`) |
+| `TestApprovalInterceptor_CancelResult` | `tests::approval_interceptor_cancel_result` (genuine failure, shared fallback for 2 requests on not-cancelable + queue-closed errors, fallback dropped, later cancel not reusing it) |
+| `TestServer_ToolApproval_{Approve,Reject,Cancel,DisabledDeniesInsteadOfParking}` | Module 8 (`approval_flow_test.rs`) |
+| `approval_flow_test.go` ×19 `TestServer_ToolApproval_*` | Module 8 (`approval_flow_test.rs`) |
 
 Extra (no Go counterpart): none — every Go test maps 1:1, is covered by reference, or is
-a documented deferral above (6 + 1 + 8 = 15).
+a documented deferral above (8 + 1 + 6 = 15; the 4 server flows are Module 8).
 
 Validation state: `cargo test -p ruagent-a2a` → **93 passed, 0 failed** (87 prior +
 6 approval); `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
@@ -231,14 +236,14 @@ Validation state: `cargo test -p ruagent-a2a` → **119 passed, 0 failed** (103 
 | — (no Go counterpart) | extra: `tests::routable_addr_empty_string` (`""` → `""`) |
 | — (no Go counterpart) | extra: `tests::routable_addr_ipv6_loopback_unchanged` (`[::1]:80` — bracketed but not wildcard) |
 | `TestCorsMiddlewareConfigRejectsInvalidOrigin` | `tests::cors_middleware_config_rejects_invalid_origin` |
-| `TestCorsMiddlewareConfigMixedLiteralAndPattern` (2 origins × preflight + actual) | `tests::cors_middleware_config_mixed_literal_and_pattern` (real `newServer` on a live server; preflight status 200 not Go's 204 — deviation below; POST `/invoke` deferred → 404, Go asserts only the ACAO header on the actual request) |
+| `TestCorsMiddlewareConfigMixedLiteralAndPattern` (2 origins × preflight + actual) | `tests::cors_middleware_config_mixed_literal_and_pattern` (real `newServer` on a live server; preflight status 200 not Go's 204 — deviation below; Go asserts only the ACAO header on the actual POST `/invoke`) |
 | `TestServerSecurity` (401 + `WWW-Authenticate: Bearer` on both endpoints, 200 with token, OPTIONS preflight + ACAO + Allow-Headers) | `tests::server_security_unauthenticated_and_preflight` (real `newServer` harness: Go `newTestTaskDeps`/`serveTeam` equivalents — test team, in-memory session store, SQLite task deps, `Resolved{}`-zero policy) |
-| `bearerAuthMiddleware` OPTIONS skip when no CORS middleware configured | extra: `tests::options_skips_auth_without_cors_layer` (OPTIONS reaches routing, not 401; 404 until the dispatch slice registers `/invoke`, Go's Echo answers 405) |
+| `bearerAuthMiddleware` OPTIONS skip when no CORS middleware configured | extra: `tests::options_skips_auth_without_cors_layer` (OPTIONS reaches routing, not 401: 405 like Echo, only POST `/invoke` is registered) |
 | `newServer` agent-card build (`strings.TrimSuffix(filepath.Base(...), filepath.Ext(...))` name, description fallback, skill, capabilities, invoke URL) | extra: `tests::agent_card_name_is_file_stem` + `tests::agent_card_contents` + `tests::agent_card_advertises_tool_approval_extension` (Go covers the card only implicitly via `TestServerSecurity`'s 200) |
 | `server_invoke_test.go` `TestServer_InFlightTaskFailedAfterRestart` (drives the whole server; calls `recoverInterruptedTasks` directly) | extra adaptation: `tests::recover_interrupted_tasks_fails_in_flight_and_notifies` (unit level: Working task + push config → reopen store → recover → task Failed with the restart reason + webhook got the failed-status event; Go's `waitPushState` ≙ `Sender::close` drain) |
 | `server_test.go` `TestRun_RejectsAutonomousYAMLSafety` | `tests::run_rejects_autonomous_yaml_safety` (drives the real `run`: `OPENAI_API_KEY=DUMMY`, v15 `testdata/autonomous.yaml` via the legacy config-version registrar, error contains `--safety autonomous`) |
 | `server_test.go` `TestRun_StopsOnContextCancel` | `tests::run_stops_on_context_cancel` (drives the real `run` on a bound `TcpListener`: serves `testdata/basic.yaml`, polls the card URL until 200, cancels the token, asserts `run` returns nil; Go's goroutine ≙ `spawn_local` in a `LocalSet` — `load_with_config`'s future is not `Send`, teamloader-internal) |
-| `server_invoke_test.go` remaining 8 funcs (`TestServer_ToolPolicyOverInvoke`, `TestServer_RejectsNonA2AContextCollision`, `TestServer_PushNotificationDelivered`, `TestServer_PushConfigSurvivesRestart`, `TestRun_SecondServerOnSameSessionDBLeavesLiveTasks`, `TestServer_TaskStoreScopedToSessionDB`, `TestServer_CompletesBeforeBackgroundAgentCleanup` + `startLiveTask`/`serveA2A` harnesses) | deferred — all need the POST `/invoke` JSON-RPC dispatch (a2asrv handler slice) |
+| `server_invoke_test.go` remaining 8 funcs (`TestServer_ToolPolicyOverInvoke`, `TestServer_RejectsNonA2AContextCollision`, `TestServer_PushNotificationDelivered`, `TestServer_PushConfigSurvivesRestart`, `TestRun_SecondServerOnSameSessionDBLeavesLiveTasks`, `TestServer_TaskStoreScopedToSessionDB`, `TestServer_CompletesBeforeBackgroundAgentCleanup` + `startLiveTask`/`serveA2A` harnesses) | deferred — the dispatch they drive landed (Module 8); not ported in this slice |
 
 Deviations: Go's `net.SplitHostPort` is re-implemented as a private `split_host_port`
 helper covering the documented shapes (`[ipv6]:port`, `host:port`, `:port`); missing port
@@ -262,20 +267,79 @@ Validation state: `cargo test -p ruagent-a2a` → **139 passed, 0 failed** (137 
 2 un-deferred: `run_rejects_autonomous_yaml_safety`, `run_stops_on_context_cancel`);
 `cargo clippy -p ruagent-a2a --all-targets --no-deps -- -D warnings` → clean.
 
+### Module 8 — `handler` + end-to-end approval flows (23 Rust vs 4 + 19 Go funcs + 10 subcases)
+
+Go sources: a2a-go v2.6.0 `a2asrv/{handler,intercepted_handler,jsonrpc,agentexec}.go`,
+`internal/taskexec/{local_manager,execution_handler,promise,subscription}.go`,
+`internal/taskupdate/{manager,final}.go`, `internal/eventpipe/local.go`,
+`a2aevent/event.go` → `crates/a2a/src/handler.rs` (module doc maps each). Tests:
+`pkg/a2a/approval_test.go` (4 server flows + `startApprovalServer*`/`approvalTeam`/
+`requireInputRequired`/`answerToolCall` harness) and `approval_flow_test.go` (19) →
+`crates/a2a/src/approval_flow_test.rs` (`#[cfg(test)]` module), all on a live
+`new_server` + axum listener driven by a JSON-RPC client.
+
+| Go | Rust (`approval_flow_test.rs`) |
+|---|---|
+| `TestServer_ToolApproval_Approve` | `server_tool_approval_approve` |
+| `TestServer_ToolApproval_Reject` | `server_tool_approval_reject` |
+| `TestServer_ToolApproval_Cancel` | `server_tool_approval_cancel` |
+| `TestServer_ToolApproval_DisabledDeniesInsteadOfParking` | `server_tool_approval_disabled_denies_instead_of_parking` |
+| `TestServer_ToolApproval_OtherTaskInContextCannotTakeApproval` | `server_tool_approval_other_task_in_context_cannot_take_approval` |
+| `TestServer_ToolApproval_LateReplyFailsWithoutModelCall` | `server_tool_approval_late_reply_fails_without_model_call` |
+| `TestServer_ToolApproval_ExpiredApprovalFailsTask` | `server_tool_approval_expired_approval_fails_task` |
+| `TestServer_ToolApproval_ShutdownFailsPausedTask` | `server_tool_approval_shutdown_fails_paused_task` |
+| `TestServer_ToolApproval_ShutdownDuringPauseHandoff` (2 subcases) | `server_tool_approval_shutdown_during_pause_handoff` (same 2: before/after park; `ReleasedTaskStore`/`ReleasedPushSender` wrap the deps) |
+| `TestServer_ToolApproval_CancelStopsApprovedTool` | `server_tool_approval_cancel_stops_approved_tool` |
+| `TestServer_ToolApproval_ApproveInContextPersistsAcrossTurns` | `server_tool_approval_approve_in_context_persists_across_turns` |
+| `TestServer_ToolApproval_ApproveIsOneShot` | `server_tool_approval_approve_is_one_shot` |
+| `TestServer_ToolApproval_ApproveInContextScopesShellToCommand` (5 subcases) | `server_tool_approval_approve_in_context_scopes_shell_to_command` (same 5) |
+| `TestServer_ToolApproval_TextBeforeApprovalIsKept` | `server_tool_approval_text_before_approval_is_kept` |
+| `TestServer_ToolApproval_InvalidDecisionKeepsTaskWaiting` | `server_tool_approval_invalid_decision_keeps_task_waiting` |
+| `TestServer_ToolApproval_Extension` (disabled + enabled) | `server_tool_approval_extension` (both subcases) |
+| `TestServer_ToolApproval_MalformedArgsAreShown` | `server_tool_approval_malformed_args_are_shown` |
+| `TestServer_ToolApproval_RawArgsNotCarriedToNextPause` | `server_tool_approval_raw_args_not_carried_to_next_pause` |
+| `TestServer_ToolApproval_ApproveToolSurvivesRestart` | `server_tool_approval_approve_tool_survives_restart` |
+| `TestServer_ToolApproval_CancelDuringPauseHandoff` (3 subcases) | `server_tool_approval_cancel_during_pause_handoff` (same 3: before park / after park / after publish) |
+| `TestServer_ToolApproval_CancelAfterPublishReportsCanceled` (3 subcases) | `server_tool_approval_cancel_after_publish_reports_canceled` (same 3: closed pipe ×1, shared ×2, shared on closed pipe ×2) |
+| `TestServer_ToolApproval_NullPartKeepsTaskWaiting` | `server_tool_approval_null_part_keeps_task_waiting` |
+| `TestServer_ToolApproval_UnscopableCommandLeavesNoToolGrant` | `server_tool_approval_unscopable_command_leaves_no_tool_grant` |
+
+Supporting changes:
+- `approval.rs`: `track` relays through a one-slot channel and stays live until the last
+  event is taken (Go's unbuffered relay blocks on an unread event, which keeps shutdown
+  waiting for a pause still being handed off — `ShutdownDuringPauseHandoff` depends on
+  it); `PausedRun.events` is the resulting `EventStream`. A disabled registry relays too,
+  uncounted. `#[cfg(test)]` accessors stand in for Go tests reading `reg.settled`,
+  `reg.idle`, `reg.done`, `reg.cancelCalls`, `reg.canceled`.
+- `executor_wrapper.rs` / `adapter.rs`: `cleanup` takes `Option<SendMessageResult>` (Go's
+  nil result when the execution or cancel failed).
+- `server.rs`: `TaskDeps` holds `Arc<dyn TaskStoreBackend>` / `Arc<dyn PushSenderBackend>`
+  (tests wrap them, as Go embeds the interfaces); the task-store authenticator accepts the
+  anonymous user `""` (Go's unauthenticated `a2asrv.User`), only a missing call context is
+  unauthenticated; `failAbandonedTask` builds an anonymous call context like Go.
+- `crates/runtime/src/session/store.rs`: the SQLite store now persists
+  `Session.permissions` (Go migration 010 column `permissions TEXT DEFAULT ''`,
+  `sessionPersistedFieldsOf` / `loadSession`); approve-in-context grants depend on it.
+  Ported Go `TestStorePermissions`, `TestStorePermissions_NilPermissions`,
+  `TestUpdateSession_Permissions` (run against both stores).
+
+Deviations: the handler ports only what `pkg/a2a` exercises (blocking `SendMessage`,
+`GetTask`, `ListTasks`, `CancelTask`, push-config methods); streaming, resubscribe, the
+distributed manager, limiter, inactivity watcher and extended card answer
+MethodNotFound. One subscriber per execution (no event-queue fan-out). Push sends are
+fire-and-forget, so Go's push-error → failed-task path has no trigger. Go's `a2aclient`
+is a minimal JSON-RPC test client; hooks block via `block_in_place` on multi-thread test
+runtimes.
+
 ## Deviations
 
 - **CORS preflight answers 200, not 204**: tower-http's `CorsLayer` responds to every
   OPTIONS preflight with `200` + the CORS headers (Echo answers `204`). Both are success
   statuses for a preflight; the ported tests assert `StatusCode::OK` where Go asserts
   `http.StatusNoContent`.
-- **`newServer` serves the agent card only until the dispatch slice lands**: Go registers
-  GET `/.well-known/agent-card.json` + POST `/invoke` (JSON-RPC) on the same Echo; the Rust
-  `new_server` registers the card route and the full middleware stack (CORS outermost,
-  bearer inside — Echo `e.Use` order) but defers POST `/invoke` to the a2asrv handler
-  slice, so unregistered paths answer 404 (Go's Echo answers 405 for a known path with an
-  unregistered method). Bearer auth still fires before routing, so the security tests are
-  unaffected. Go's request logger + otelhttp instrumentation have no counterpart (the
-  tracing subscriber covers them).
+- **`newServer` instrumentation**: Go's request logger + otelhttp instrumentation have no
+  counterpart (the tracing subscriber covers them). Routes and middleware order match Go
+  (CORS outermost, bearer inside — Echo `e.Use` order).
 - **`Access-Control-Allow-Headers` is lower-cased**: Go configures `"Authorization"`,
   `"Content-Type"`, `"Accept"` and `a2a.SvcParamExtensions` (`"A2A-Extensions"`) and Echo
   echoes them with the configured casing; the `http` crate stores `HeaderName` lower-cased,
