@@ -2757,6 +2757,12 @@ impl App {
         self.runtime.session_store()
     }
 
+    /// Go `IsRemoteRuntime`: true when the runtime executes on a remote
+    /// server. Go's nil-App/nil-runtime guard has no Rust counterpart.
+    pub fn is_remote_runtime(&self) -> bool {
+        self.runtime.is_remote_runtime()
+    }
+
     /// Go `WithExitAfterFirstResponse` state.
     pub fn exit_after_first_response(&self) -> bool {
         self.exit_after_first_response

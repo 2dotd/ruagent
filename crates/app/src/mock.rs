@@ -114,6 +114,8 @@ pub(crate) struct MockRuntime {
     /// marker — Start's sink is the exactly-once elicitation delivery and the
     /// RunStream copy is a best-effort mirror (#3584).
     mirrors_elicitation: bool,
+    /// Go `remoteRuntimeMarker.IsRemoteRuntime` for remote-shaped mocks.
+    remote: bool,
     /// Go `cancelingElicitationRuntime.cancelAll`: counts `CancelElicitations`
     /// calls. DEVIATION (ledger): Go splits this into a separate mock (the
     /// probe fails for the base `mockRuntime`); the Rust trait default is a
@@ -144,10 +146,18 @@ impl MockRuntime {
             pause_mode: PauseMode::default(),
             toggle_paused: AtomicBool::new(false),
             mirrors_elicitation: false,
+            remote: false,
             cancel_elicits: AtomicUsize::new(0),
             resumed_tool_calls: Mutex::new(Vec::new()),
             teardown: None,
         }
+    }
+
+    /// Marks the mock as a remote runtime (Go `remote.Runtime`'s
+    /// `IsRemoteRuntime` marker).
+    pub fn remote(mut self) -> Self {
+        self.remote = true;
+        self
     }
 
     /// Go `teardownEventsRuntime`: EmitStartupInfo and Summarize signal
@@ -567,6 +577,9 @@ impl Runtime for MockRuntime {
     // and `remoteLikeMockRuntime` deliberately lack the marker.
     fn mirrors_elicitation_on_run_stream(&self) -> bool {
         self.mirrors_elicitation
+    }
+    fn is_remote_runtime(&self) -> bool {
+        self.remote
     }
     // Go `cancelingElicitationRuntime.CancelElicitations`: counts the calls
     // (the base mockRuntime lacks the method; see the field's DEVIATION).

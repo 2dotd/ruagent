@@ -597,3 +597,72 @@ fn mirrored_elicitation_is_delivered_once_across_entry_points() {
         ctx.cancel.cancel();
     }
 }
+
+/// Go `TestReview_RemoteRuntimeElicitationIsStillDelivered` (Run entry):
+/// a remote/no-sink runtime's RunStream elicitation still reaches the app.
+#[test]
+fn review_remote_runtime_elicitation_is_still_delivered() {
+    let ctx = Context::background();
+    let (sess, sid) = session_with_id();
+    let rt = MockRuntime::scripted(remote_like_script(&sid), None).remote();
+    let app = App::new(
+        &Context::background(),
+        Arc::new(rt),
+        sess,
+        Vec::<Opt>::new(),
+    );
+    app.start(&ctx);
+    let run_ctx = ctx.child();
+    app.run(&run_ctx, "hello", &[]);
+    assert_eq!(
+        count_elicitation_deliveries(&app),
+        1,
+        "a remote/no-sink runtime's elicitation must still reach the app via RunStream"
+    );
+    ctx.cancel.cancel();
+}
+
+/// Go `TestReview_ForegroundElicitationIsNotDeliveredTwice` (Run entry).
+#[test]
+fn review_foreground_elicitation_is_not_delivered_twice() {
+    let ctx = Context::background();
+    let (sess, sid) = session_with_id();
+    let rt = Arc::new(MockRuntime::composed_elicitation(remote_like_script(&sid)));
+    let runtime: Arc<dyn Runtime> = rt.clone();
+    let app = App::new(&Context::background(), runtime, sess, Vec::<Opt>::new());
+    app.start(&ctx);
+    assert!(
+        rt.elicitation_handler().is_some(),
+        "Start must register the OnElicitationRequest handler"
+    );
+    let run_ctx = ctx.child();
+    app.run(&run_ctx, "hello", &[]);
+    assert_eq!(
+        count_elicitation_deliveries(&app),
+        1,
+        "a single foreground elicitation must open exactly one dialog"
+    );
+    ctx.cancel.cancel();
+}
+
+/// Go `TestApp_IsRemoteRuntime_ConcreteClassification`, adapted: the
+/// concrete `LocalRuntime` / `remote.Runtime` types live in crates the app
+/// cannot import here, so marker-shaped mocks stand in.
+#[test]
+fn app_is_remote_runtime_classification() {
+    let ctx = Context::background();
+    let local = App::new(
+        &ctx,
+        Arc::new(MockRuntime::new()),
+        test_session(),
+        Vec::<Opt>::new(),
+    );
+    let remote = App::new(
+        &ctx,
+        Arc::new(MockRuntime::new().remote()),
+        test_session(),
+        Vec::<Opt>::new(),
+    );
+    assert!(!local.is_remote_runtime());
+    assert!(remote.is_remote_runtime());
+}
