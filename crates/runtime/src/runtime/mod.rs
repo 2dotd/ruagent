@@ -306,6 +306,15 @@ pub trait Runtime: Send + Sync {
     /// preserving the originating run's context. Default: no-op,
     /// consistent with [`Runtime::on_elicitation_request`].
     fn on_elicitation_request_with_context(&self, _handler: Option<ContextSinkHandler>) {}
+    /// Go `agentConfigProvider.AgentConfigInfo` (pkg/app/app.go): the
+    /// static + live inspector view of one agent; `None` = capability absent.
+    async fn agent_config_info(
+        &self,
+        _ctx: &Context,
+        _agent_name: &str,
+    ) -> Option<inspection::AgentConfigInfo> {
+        None
+    }
     /// Go `CurrentAgentSkillsToolset`: the active agent's skills toolset,
     /// `None` when skills are disabled or the runtime has none (remote).
     fn current_agent_skills_toolset(
