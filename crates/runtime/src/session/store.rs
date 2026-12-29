@@ -25,6 +25,7 @@ use super::generated_media_manifest::{
     GeneratedFile, GeneratedMediaBlobStore, GeneratedMediaManifest,
 };
 use super::think_scratchpad::{ScratchpadState, ThinkScratchpadStore};
+use super::todo_lists::{TodoListState, TodoListStore};
 use super::{Error as SessionError, Evaluation, Item, Message, Session, Termination};
 
 /// Go `session.Summary`.
@@ -180,6 +181,10 @@ pub trait Store: Send + Sync {
     fn think_scratchpad_store(&self) -> Option<&dyn ThinkScratchpadStore> {
         None
     }
+    /// Go `store.(session.TodoListStore)`.
+    fn todo_list_store(&self) -> Option<&dyn TodoListStore> {
+        None
+    }
 }
 
 fn summarize(s: &Session) -> Summary {
@@ -201,6 +206,8 @@ pub struct InMemorySessionStore {
     sessions: Mutex<HashMap<String, Session>>,
     /// Go `scratchpadMu` + `scratchpads` + `scratchpadOwners`.
     pub(super) scratchpad: Mutex<ScratchpadState>,
+    /// Go `todoListMu` + `todoLists` + `todoListOwners`.
+    pub(super) todo_lists: Mutex<TodoListState>,
     next_msg_id: Mutex<i64>,
     /// Keyed by `generated_file_key`.
     pub(super) generated_files: Mutex<HashMap<String, GeneratedFile>>,
@@ -237,6 +244,9 @@ impl Store for InMemorySessionStore {
         Some(self)
     }
     fn think_scratchpad_store(&self) -> Option<&dyn ThinkScratchpadStore> {
+        Some(self)
+    }
+    fn todo_list_store(&self) -> Option<&dyn TodoListStore> {
         Some(self)
     }
     async fn add_session(&self, s: &Session) -> Result<()> {
@@ -298,8 +308,10 @@ impl Store for InMemorySessionStore {
         if id.is_empty() {
             return Err(err_empty_id());
         }
-        // Lock order matches append_thought: scratchpad, then sessions.
+        // Lock order matches append_thought and update_todo_list:
+        // scratchpad, todo lists, then sessions.
         let mut pad = self.scratchpad.lock().unwrap();
+        let mut todos = self.todo_lists.lock().unwrap();
         let mut g = self.sessions.lock().unwrap();
         if !g.contains_key(id) {
             return Err(err_not_found(id));
@@ -307,8 +319,8 @@ impl Store for InMemorySessionStore {
         // Go InMemorySessionStore.DeleteSession (store.go:251-320): map
         // parent_id links and embedded sub-session links over every stored
         // session, then BFS-delete the target's subtree, pruning each deleted
-        // session's generated-media records and think scratchpads. Todo-list
-        // pruning is N/A — that store is not ported.
+        // session's generated-media records, think scratchpads and todo
+        // lists.
         let mut children: HashMap<String, Vec<String>> = HashMap::new();
         let mut stack: Vec<&Session> = g.values().collect();
         let mut visited: HashSet<String> = HashSet::new();
@@ -343,6 +355,7 @@ impl Store for InMemorySessionStore {
             self.delete_generated_media(&cur);
         }
         pad.prune(&seen);
+        todos.prune(&seen);
         Ok(())
     }
     async fn update_session(&self, s: &Session) -> Result<()> {
@@ -591,6 +604,17 @@ CREATE TABLE IF NOT EXISTS think_scratchpad (
     PRIMARY KEY (session_id, agent_name, toolset_key, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_think_scratchpad_root ON think_scratchpad(root_id);
+-- Go migration 033.
+CREATE TABLE IF NOT EXISTS todo_lists (
+    root_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    agent_name TEXT NOT NULL,
+    toolset_key TEXT NOT NULL,
+    last_id INTEGER NOT NULL,
+    todos TEXT NOT NULL,
+    PRIMARY KEY (session_id, agent_name, toolset_key)
+);
+CREATE INDEX IF NOT EXISTS idx_todo_lists_root ON todo_lists(root_id);
 "#;
 
 /// Go `SQLiteSessionStore`.
@@ -1181,6 +1205,9 @@ impl Store for SqliteSessionStore {
     fn think_scratchpad_store(&self) -> Option<&dyn ThinkScratchpadStore> {
         Some(self)
     }
+    fn todo_list_store(&self) -> Option<&dyn TodoListStore> {
+        Some(self)
+    }
     async fn add_session(&self, s: &Session) -> Result<()> {
         self.run(|c| {
             let existing: Option<String> = c
@@ -1286,9 +1313,9 @@ impl Store for SqliteSessionStore {
             // session_items rows cascade through their own FK. The
             // generated-media tables carry no FK (records may precede the
             // session row), so they are pruned explicitly first, followed by
-            // the think scratchpads keyed by or rooted at the subtree (their
-            // root_id FK does not cascade when foreign keys are off). Todo
-            // pruning is N/A — that table is not ported.
+            // the think scratchpads and todo lists keyed by or rooted at the
+            // subtree (their root_id FK does not cascade when foreign keys
+            // are off).
             let tx = c.transaction().map_err(sql_err)?;
             for table in ["generated_media_blobs", "generated_media_manifest"] {
                 tx.execute(
@@ -1305,18 +1332,22 @@ impl Store for SqliteSessionStore {
                 )
                 .map_err(sql_err)?;
             }
-            tx.execute(
-                "WITH RECURSIVE subtree(id) AS (
-                     SELECT id FROM sessions WHERE id = ?1
-                   UNION
-                     SELECT sessions.id FROM sessions
-                     JOIN subtree ON sessions.parent_id = subtree.id
-                 )
-                 DELETE FROM think_scratchpad
-                 WHERE session_id IN (SELECT id FROM subtree) OR root_id IN (SELECT id FROM subtree)",
-                params![id],
-            )
-            .map_err(sql_err)?;
+            for table in ["think_scratchpad", "todo_lists"] {
+                tx.execute(
+                    &format!(
+                        "WITH RECURSIVE subtree(id) AS (
+                             SELECT id FROM sessions WHERE id = ?1
+                           UNION
+                             SELECT sessions.id FROM sessions
+                             JOIN subtree ON sessions.parent_id = subtree.id
+                         )
+                         DELETE FROM {table}
+                         WHERE session_id IN (SELECT id FROM subtree) OR root_id IN (SELECT id FROM subtree)"
+                    ),
+                    params![id],
+                )
+                .map_err(sql_err)?;
+            }
             let n = tx
                 .execute(
                     "WITH RECURSIVE subtree(id) AS (
@@ -1859,9 +1890,9 @@ mod tests {
         }
     }
 
-    // Ports of `pkg/session/delete_subtree_test.go`. The generated-media
-    // manifest/blob pruning and the scratchpad/todo pruning are N/A: those
-    // stores are not ported (ledger: docs/port/runtime.md). Go's
+    // Ports of `pkg/session/delete_subtree_test.go`. Subtree pruning of the
+    // think scratchpads and todo lists is covered by their own deletion
+    // tests (think_scratchpad_test.rs, todo_lists_test.rs). Go's
     // `TestDeleteSessionCanceledBeforeMutation` is N/A too — the Rust `Store`
     // trait has no context parameter, so there is no cancellation point.
 

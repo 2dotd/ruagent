@@ -17,6 +17,7 @@ pub mod instruction_context;
 pub mod safety;
 pub mod store;
 pub mod think_scratchpad;
+pub mod todo_lists;
 pub mod title;
 pub mod working_dir;
 
