@@ -812,3 +812,24 @@ Gate green 2026-12-26 (`cargo test --offline -p ruagent-app` + `cargo clippy --o
   block, test map, counts 92 → 94. Gate:
   `cargo test --offline -p ruagent-app` 94 passed / 0 failed; clippy
   `-D warnings` clean. Uncommitted per instruction; READY sent to `mgr-a`.
+
+## `pkg/app/export` → `crates/app/src/export/`
+
+`html.go` → `export/html.rs`; the embedded `export.css`/`export.html`/`export.js`
+are vendored verbatim beside it (`include_str!`). Go tests 3/3 in `html.rs`
+(`render_markdown_escapes_raw_html` (5 cases), `generate_escapes_assistant_html`,
+`sanitize_filename_keeps_valid_utf8`), plus port additions for the hand-written
+template, date formatting, `to_file`, and the Markdown renderer (`markdown.rs`, 4).
+
+Deviations:
+- **Markdown**: goldmark (+GFM, safe mode) has no workspace counterpart and no
+  Markdown crate is a dependency, so `export/markdown.rs` renders the CommonMark/GFM
+  subset assistant replies use, with goldmark's safe-mode behaviour (raw HTML →
+  `<!-- raw HTML omitted -->`, dangerous link destinations emptied). Edge cases of
+  CommonMark's delimiter and list rules are simplified.
+- **Templates**: `html/template` is written out directly; substituted values get
+  `html/template`'s text/RCDATA escaping (`& ' < > " +`, NUL).
+- **Dates** are formatted in UTC (`SessionData::created_at` is a `SystemTime`): the
+  crate has no chrono/time-zone dependency; Go formats in the time's own location.
+- `App::export_html` (Go `app.go:2075`) is not wired: the App export method is part of
+  the remaining session-lifecycle slice.

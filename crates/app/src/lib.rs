@@ -7,6 +7,7 @@
 
 pub mod bus;
 pub mod eventmerge;
+pub mod export;
 pub mod side_query;
 pub mod subscriber;
 pub mod stream_guard;
