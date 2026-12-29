@@ -514,6 +514,25 @@ impl Drop for ReplayGuard {
     }
 }
 
+/// Go `rt.OnBackgroundEvent(acpSess.retainUsage)` (agent.go:486): usage
+/// from background work still counts toward the session. Weak: the runtime
+/// holding the handler is owned by the session.
+fn attach_background_usage(s: &Arc<Session>) {
+    let Some(rt) = s.runtime.as_ref() else {
+        return;
+    };
+    let weak = Arc::downgrade(s);
+    rt.on_background_event(Some(Arc::new(move |event| {
+        if let Some(s) = weak.upgrade() {
+            let sess = s.shared_session.read().ok();
+            s.usage
+                .lock()
+                .unwrap()
+                .retain_usage(&event, sess.as_deref());
+        }
+    })));
+}
+
 /// Go `newRuntime` adds the stable client-MCP view to every loaded agent,
 /// filtered by that agent's read-only setting.
 fn attach_client_mcp(team: &Team, client_mcp: &Arc<crate::mcp::ClientMCPTools>) {
@@ -713,6 +732,9 @@ pub struct Agent {
     /// Go `a.owned` minus the registered sessions: closed sessions whose
     /// cleanup is still running, counted per id.
     pub(crate) closing: Arc<Mutex<HashMap<String, usize>>>,
+    /// Go `a.loadGate` (lifecycle.go:122): one team load at a time, so a
+    /// source read and its encrypted config belong to the same load.
+    load_gate: tokio::sync::Mutex<()>,
 }
 
 impl Agent {
@@ -748,6 +770,7 @@ impl Agent {
             operations: Mutex::new(HashMap::new()),
             deletion: Mutex::new(None),
             closing: Arc::new(Mutex::new(HashMap::new())),
+            load_gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -888,7 +911,8 @@ impl Agent {
             .get()
             .ok_or_else(|| NewSessionError::Runtime("team loading not configured".to_string()))?;
         let load_ctx = ctx.clone().with_value(self.runtime_config(ctx));
-        let load_result = load_team(load_ctx, cwd.clone())
+        let load_result = self
+            .load_team_serialized(load_team, load_ctx, cwd.clone())
             .await
             .map_err(|e| NewSessionError::Runtime(format!("failed to load session team: {e}")))?;
 
@@ -994,6 +1018,7 @@ impl Agent {
                     )
                 }),
             });
+            attach_background_usage(&acp_sess);
             sessions.insert(session_id.clone(), acp_sess);
         }
 
@@ -1153,6 +1178,24 @@ impl Agent {
         }
     }
 
+    /// Go `loadTeamSerialized` (lifecycle.go:122-134): wait for the load
+    /// gate (or cancellation), then load.
+    async fn load_team_serialized(
+        &self,
+        load_team: &LoadTeam,
+        ctx: Context,
+        working_dir: String,
+    ) -> anyhow::Result<LoadResult> {
+        let _gate = tokio::select! {
+            gate = self.load_gate.lock() => gate,
+            _ = ctx.cancelled() => anyhow::bail!("context canceled"),
+        };
+        if ctx.is_cancelled() {
+            anyhow::bail!("context canceled");
+        }
+        load_team(ctx, working_dir).await
+    }
+
     /// Go `a.stopped`.
     pub(crate) fn is_stopped(&self) -> bool {
         *self.stopped.lock().unwrap()
@@ -1231,15 +1274,16 @@ impl Agent {
         ctx: &Context,
         params: &InitializeRequest,
     ) -> Result<InitializeResponse, RequestError> {
-        // Go: loadTeamSerialized(ctx, a.defaultWorkingDir()) — the gate that
-        // serializes concurrent loads is unported (docs/port/acp.md).
+        // Go: loadTeamSerialized(ctx, a.defaultWorkingDir()).
         let load_team = self
             .load_team
             .get()
             .ok_or_else(|| internal_error("team loading not configured"))?;
         let working_dir = default_working_dir(&self.run_config.working_dir);
         let load_ctx = ctx.clone().with_value(self.runtime_config(ctx));
-        let loaded = load_team(load_ctx, working_dir).await;
+        let loaded = self
+            .load_team_serialized(load_team, load_ctx, working_dir)
+            .await;
 
         // Go: a load error is tolerated only when it is auth-required; then
         // the agent initializes with authBlocked set (agent.go:361-364).
@@ -1346,7 +1390,9 @@ impl Agent {
         // Go: ctx = context.WithValue(ctx, authRuntimeConfigKey{}, rc).
         let ctx = ctx.clone().with_value(rc.clone());
         let working_dir = default_working_dir(&self.run_config.working_dir);
-        let loaded = load_team(ctx.clone(), working_dir).await;
+        let loaded = self
+            .load_team_serialized(load_team, ctx.clone(), working_dir)
+            .await;
         let loaded = match loaded {
             Ok(lr) => lr,
             Err(err) => {
@@ -1549,7 +1595,9 @@ impl Agent {
             .get()
             .ok_or_else(|| internal_error("team loading not configured"))?;
         let load_ctx = ctx.clone().with_value(self.runtime_config(ctx));
-        let load_result = load_team(load_ctx, working_dir.clone()).await;
+        let load_result = self
+            .load_team_serialized(load_team, load_ctx, working_dir.clone())
+            .await;
         let load_result = match load_result {
             Ok(lr) => lr,
             Err(err) => {
@@ -1799,6 +1847,7 @@ impl Agent {
         *acp_sess.additional_dirs.lock().unwrap() = additional_dirs.clone();
         acp_sess.shared_session = Arc::new(RwLock::new(stored));
         let acp_sess = Arc::new(acp_sess);
+        attach_background_usage(&acp_sess);
 
         // Go's replay reservation (agent.go:721-734): take the turn permit
         // and hold the loading flag for the replay's duration; the guard's
