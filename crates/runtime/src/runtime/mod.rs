@@ -26,6 +26,7 @@ pub mod pricing;
 pub mod resume;
 pub mod run_loop;
 pub mod session_compaction;
+pub(crate) mod skill_runner;
 pub mod streaming;
 pub mod structured_output;
 pub mod toolexec;
@@ -111,7 +112,7 @@ pub type ContextSinkHandler = Arc<dyn Fn(&Context, Event) + Send + Sync>;
 /// OnElicitationRequestWithContext, OnBackgroundEventWithContext,
 /// agentThinkingLevelsProvider/Resolver, liveSessionLister,
 /// liveSessionCompactor, generatedFileResolver (for app).
-/// CurrentAgentSkillsToolset (default None, for app). Deferred: RunSkillFork — the needed types have landed as
+/// CurrentAgentSkillsToolset (default None, for app). RunSkillFork runs through the `run_skill` handler (runtime::skill_runner); the types landed as
 /// `builtin::skills::{SkillsToolSet, RunSkillArgs, PreparedSkillFork}`;
 /// what remains is the Runtime-side fork launch (child-session dispatch).
 #[async_trait]

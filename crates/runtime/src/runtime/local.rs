@@ -843,6 +843,12 @@ pub(crate) fn format_tool_warning(a: &Agent, warnings: &[String]) -> String {
 
 #[async_trait]
 impl Runtime for LocalRuntime {
+    /// Go `CurrentAgentSkillsToolset`.
+    fn current_agent_skills_toolset(
+        &self,
+    ) -> Option<Arc<ruagent_tools::builtin::skills::SkillsToolSet>> {
+        super::skill_runner::agent_skills_toolset(&self.current_agent())
+    }
     fn current_agent_info(&self, _ctx: &Context) -> CurrentAgentInfo {
         let a = self.current_agent();
         CurrentAgentInfo {

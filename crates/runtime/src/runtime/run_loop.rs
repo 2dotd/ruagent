@@ -25,6 +25,8 @@ use super::agent_delegation::{
     HandoffHandler, TransferTaskHandler, TOOL_NAME_HANDOFF, TOOL_NAME_TRANSFER_TASK,
 };
 use super::conversation_state::{ConversationTodoLists, ThoughtAppender};
+use super::skill_runner::RunSkillHandler;
+use ruagent_tools::builtin::skills::TOOL_NAME_RUN_SKILL;
 use super::structured_output::{
     append_structured_output_tool, reminder_messages, structured_output_enabled,
 };
@@ -277,7 +279,9 @@ impl LocalRuntime {
         };
         // Go getTools: the structured-output tool rides on the same error
         // path, so a reserved-name collision or bad schema fails the turn.
-        let tools = append_structured_output_tool(filter_excluded_tools(r?, &excluded), sess, a)?;
+        let tools = filter_excluded_tools(r?, &excluded);
+        let tools = self.skill_sub_session_tools(ctx, sess, a, tools).await;
+        let tools = append_structured_output_tool(tools, sess, a)?;
         Ok(append_client_tools(tools, client))
     }
 
@@ -1045,6 +1049,14 @@ impl LocalRuntime {
         // the per-batch dispatcher.
         let store = self.inner.session_store.clone();
         let recall_rt = self.clone();
+        handlers.insert(
+            TOOL_NAME_RUN_SKILL.into(),
+            Arc::new(RunSkillHandler {
+                rt: self.clone(),
+                caller: caller.clone(),
+                events: events.clone(),
+            }),
+        );
         let d = Dispatcher {
             agent: caller.clone(),
             emitter: Arc::new(SinkEmitter {

@@ -126,6 +126,14 @@ pub struct SubSessionConfig {
     pub implicit_user_message: String,
     pub excluded_tools: Vec<String>,
     pub delegation_lineage: Option<Vec<String>>,
+    /// Go `AllowHandoffs`: the child may route handoffs locally (skill forks).
+    pub allow_handoffs: bool,
+    /// Go `AllowedTools`: restricts the child's inherited agent tools.
+    pub allowed_tools: Vec<String>,
+    /// Go `ExtraToolSets`: toolsets the child gets on top of its agent's.
+    pub extra_tool_sets: crate::session::ExtraToolSets,
+    /// Go `DisableStructuredOutput`: the child answers in free-form text.
+    pub disable_structured_output: bool,
 }
 
 /// Go `newSubSession`.
@@ -164,6 +172,14 @@ pub fn new_sub_session(parent: &Session, cfg: &SubSessionConfig, child: &Agent) 
         s.agent_name = cfg.agent_name.clone();
     }
     s.excluded_tools = merge_excluded_tools(&parent.excluded_tools, &cfg.excluded_tools);
+    // Go passes ToolsApproved: parent.IsToolsApproved() from every caller.
+    s.tools_approved = parent.tools_approved;
+    s.disable_structured_output = cfg.disable_structured_output;
+    if cfg.allow_handoffs {
+        s = s.with_agent_handoffs();
+    }
+    s.allowed_tools = cfg.allowed_tools.clone();
+    s.extra_tool_sets = cfg.extra_tool_sets.clone();
     s
 }
 

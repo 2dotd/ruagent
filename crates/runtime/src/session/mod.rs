@@ -384,6 +384,11 @@ pub struct Session {
     /// that declare assistive toolsets. Not copied by a branch or fork.
     #[serde(skip)]
     pub extra_tool_sets: ExtraToolSets,
+    /// Go `AllowedTools` (`json:"-"`, session.go:452-457): when non-empty,
+    /// restricts the agent's tools to names matching an entry (glob or
+    /// exact); extra toolsets are always kept.
+    #[serde(skip)]
+    pub allowed_tools: Vec<String>,
     /// Go `ClientTools` (`json:"-"`, session.go:465-468): tools the client
     /// application runs, offered to the agents of this session only
     /// (sub-sessions do not inherit them). An agent tool of the same name
@@ -483,6 +488,7 @@ impl Session {
             delegation_lineage: Vec::new(),
             disable_structured_output: false,
             extra_tool_sets: ExtraToolSets::default(),
+            allowed_tools: Vec::new(),
             client_tools: Vec::new(),
             instruction_context: None,
         }
@@ -575,6 +581,11 @@ impl Session {
     /// agent's own. Set extras before execution.
     pub fn with_extra_tool_sets(mut self, tool_sets: Vec<Arc<dyn ToolSet>>) -> Self {
         self.extra_tool_sets = ExtraToolSets(tool_sets);
+        self
+    }
+    /// Go `WithAllowedTools`.
+    pub fn with_allowed_tools(mut self, allowed: Vec<String>) -> Self {
+        self.allowed_tools = allowed;
         self
     }
     pub fn with_parent_id(mut self, id: impl Into<String>) -> Self {
