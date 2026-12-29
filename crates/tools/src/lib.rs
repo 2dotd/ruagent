@@ -6,6 +6,7 @@ pub mod aijson;
 pub mod builtin;
 pub mod capabilities;
 pub mod catalog;
+pub mod codemode;
 pub mod deferrals;
 pub mod description;
 pub mod disposal;

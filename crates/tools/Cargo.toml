@@ -47,6 +47,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # tasks toolset: task IDs (Go uuid.NewV4, github.com/google/uuid). Version
 # already in Cargo.lock (offline-safe).
 uuid = { version = "1", features = ["v4"] }
+# codemode JS VM; same version ruagent-platform builds for `js`.
+boa_engine = "0.20"
 # openapi toolset: spec parsing (Go goccy/go-yaml ordered maps) and URL
 # query/path escaping (Go url.Values.Encode / url.PathEscape). All three
 # versions already resolve in Cargo.lock (offline-safe, no new packages).
