@@ -11,7 +11,8 @@ use super::*;
 const ETAG_V1: &str = "\"v1\"";
 const ETAG_V2: &str = "\"v2\"";
 const BODY_V1: &str = r#"{"registry":{"fetch":{"type":"server"}}}"#;
-const BODY_V2: &str = r#"{"registry":{"fetch":{"type":"server"},"github-official":{"type":"server"}}}"#;
+const BODY_V2: &str =
+    r#"{"registry":{"fetch":{"type":"server"},"github-official":{"type":"server"}}}"#;
 
 fn srv(kind: &str) -> Server {
     Server {
@@ -23,7 +24,11 @@ fn v1() -> Catalog {
     [("fetch".to_string(), srv("server"))].into()
 }
 fn v2() -> Catalog {
-    [("fetch".to_string(), srv("server")), ("github-official".to_string(), srv("server"))].into()
+    [
+        ("fetch".to_string(), srv("server")),
+        ("github-official".to_string(), srv("server")),
+    ]
+    .into()
 }
 
 fn test_catalog() -> Catalog {
@@ -76,13 +81,26 @@ async fn required_env_vars_local_and_remote() {
 async fn server_spec_cases() {
     assert_eq!(server_spec(&ctx(), "fetch").await.unwrap().kind, "server");
     let r = server_spec(&ctx(), "apify").await.unwrap();
-    assert_eq!((r.kind.as_str(), r.remote.url.as_str(), r.remote.transport_type.as_str()), ("remote", "https://mcp.apify.com", "streamable-http"));
-    assert!(server_spec(&ctx(), "nonexistent").await.unwrap_err().contains("not found in MCP catalog"));
+    assert_eq!(
+        (
+            r.kind.as_str(),
+            r.remote.url.as_str(),
+            r.remote.transport_type.as_str()
+        ),
+        ("remote", "https://mcp.apify.com", "streamable-http")
+    );
+    assert!(server_spec(&ctx(), "nonexistent")
+        .await
+        .unwrap_err()
+        .contains("not found in MCP catalog"));
 }
 
 #[test]
 fn parse_server_ref_strips_prefix() {
-    assert_eq!(parse_server_ref("docker:github-official"), "github-official");
+    assert_eq!(
+        parse_server_ref("docker:github-official"),
+        "github-official"
+    );
     assert_eq!(parse_server_ref("github-official"), "github-official");
 }
 
@@ -97,7 +115,10 @@ fn save_and_load_round_trip() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }
 
@@ -112,7 +133,13 @@ fn load_from_disk_missing_or_malformed_is_empty() {
 
 async fn run(server: &MockServer, cache: &Path) -> Result<Option<Catalog>, String> {
     let client = reqwest::Client::new();
-    fetch_and_cache_from(&Context::background(), &client, &format!("{}/catalog.json", server.uri()), cache).await
+    fetch_and_cache_from(
+        &Context::background(),
+        &client,
+        &format!("{}/catalog.json", server.uri()),
+        cache,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -120,14 +147,21 @@ async fn initial_fetch_persists_catalog_and_etag() {
     let s = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/catalog.json"))
-        .respond_with(ResponseTemplate::new(200).insert_header("ETag", ETAG_V1).set_body_string(BODY_V1))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ETag", ETAG_V1)
+                .set_body_string(BODY_V1),
+        )
         .mount(&s)
         .await;
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join(CATALOG_CACHE_FILE_NAME);
     assert_eq!(run(&s, &cache).await.unwrap(), Some(v1()));
     let reqs = s.received_requests().await.unwrap();
-    assert!(reqs[0].headers.get("If-None-Match").is_none(), "unconditional first fetch");
+    assert!(
+        reqs[0].headers.get("If-None-Match").is_none(),
+        "unconditional first fetch"
+    );
     let c = load_from_disk(&cache);
     assert_eq!((c.catalog, c.etag.as_str()), (Some(v1()), ETAG_V1));
 }
@@ -148,7 +182,11 @@ async fn not_modified_reuses_cache_and_refresh_updates_it() {
 
     let s = MockServer::start().await;
     Mock::given(header("If-None-Match", ETAG_V1))
-        .respond_with(ResponseTemplate::new(200).insert_header("ETag", ETAG_V2).set_body_string(BODY_V2))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ETag", ETAG_V2)
+                .set_body_string(BODY_V2),
+        )
         .mount(&s)
         .await;
     assert_eq!(run(&s, &cache).await.unwrap(), Some(v2()));
@@ -161,12 +199,22 @@ async fn stale_cache_survives_failed_refresh() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join(CATALOG_CACHE_FILE_NAME);
     save_to_disk(&cache, &v1(), ETAG_V1);
-    for resp in [ResponseTemplate::new(500), ResponseTemplate::new(200).set_body_string("{not json")] {
+    for resp in [
+        ResponseTemplate::new(500),
+        ResponseTemplate::new(200).set_body_string("{not json"),
+    ] {
         let s = MockServer::start().await;
-        Mock::given(method("GET")).respond_with(resp).mount(&s).await;
+        Mock::given(method("GET"))
+            .respond_with(resp)
+            .mount(&s)
+            .await;
         assert_eq!(run(&s, &cache).await.unwrap(), Some(v1()));
         let c = load_from_disk(&cache);
-        assert_eq!((c.catalog, c.etag.as_str()), (Some(v1()), ETAG_V1), "cache untouched");
+        assert_eq!(
+            (c.catalog, c.etag.as_str()),
+            (Some(v1()), ETAG_V1),
+            "cache untouched"
+        );
     }
 }
 
@@ -175,12 +223,21 @@ async fn failure_without_cache_errors_and_304_without_cache_is_none() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join(CATALOG_CACHE_FILE_NAME);
     let s = MockServer::start().await;
-    Mock::given(method("GET")).respond_with(ResponseTemplate::new(503)).mount(&s).await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&s)
+        .await;
     let e = run(&s, &cache).await.unwrap_err();
-    assert!(e.contains("fetching MCP catalog") && e.contains("no cached copy available"), "{e}");
+    assert!(
+        e.contains("fetching MCP catalog") && e.contains("no cached copy available"),
+        "{e}"
+    );
 
     let s = MockServer::start().await;
-    Mock::given(method("GET")).respond_with(ResponseTemplate::new(304)).mount(&s).await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(304))
+        .mount(&s)
+        .await;
     assert_eq!(run(&s, &cache).await.unwrap(), None);
 }
 
@@ -229,5 +286,49 @@ async fn loader_detaches_caller_cancellation() {
 
 #[test]
 fn default_loader_when_none_injected() {
-    assert!(Arc::ptr_eq(&loader_from(&Context::background()), &default_loader()));
+    assert!(Arc::ptr_eq(
+        &loader_from(&Context::background()),
+        &default_loader()
+    ));
+}
+
+#[test]
+fn load_from_disk_valid_cache() {
+    // Go TestLoadFromDisk/"valid cache".
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join(CATALOG_CACHE_FILE_NAME);
+    std::fs::write(
+        &p,
+        r#"{"catalog":{"fetch":{"type":"server"}},"etag":"\"v1\""}"#,
+    )
+    .unwrap();
+    let c = load_from_disk(&p);
+    assert_eq!(c.catalog, Some(v1()));
+    assert_eq!(c.etag, ETAG_V1);
+}
+
+#[test]
+fn save_to_disk_creates_directory_and_writes_valid_cache() {
+    // Go TestSaveToDisk_createsDirectoryAndWritesValidCache.
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir
+        .path()
+        .join("nested")
+        .join("cache")
+        .join(CATALOG_CACHE_FILE_NAME);
+    save_to_disk(&p, &v1(), ETAG_V1);
+
+    let c = load_from_disk(&p);
+    assert_eq!(c.catalog, Some(v1()));
+    assert_eq!(c.etag, ETAG_V1);
+
+    // The temp file used for the atomic rename must not linger.
+    let entries: Vec<_> = std::fs::read_dir(p.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        entries,
+        vec![std::ffi::OsString::from(CATALOG_CACHE_FILE_NAME)]
+    );
 }

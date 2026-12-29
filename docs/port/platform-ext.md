@@ -24,7 +24,7 @@ Also owned: `crates/platform/src/httpclient/ssrf.rs` (SSRF dial guard, 9 tests).
 | Module | Tests | Notes |
 |---|---|---|
 | `content` | 10 | Go `store_test.go` cases |
-| `gateway` | 12 | ETag cache, stale cache on failed refresh, server lookup |
+| `gateway` | 14 | ETag cache, stale cache on failed refresh, server lookup. Go's 21 tests are merged into fewer Rust tests; added this round: `load_from_disk_valid_cache` (`TestLoadFromDisk/valid cache`), `save_to_disk_creates_directory_and_writes_valid_cache`. Skipped: `TestCatalogFetchScenarioHelper` (tests the Go scenario helper itself), `TestLoader_zeroValueUsesProductionFetch` (Rust has no zero-value `Loader`; `Loader::new` is the production fetch) |
 | `remote` | 13 (11 in `tests.rs`, 2 in `registry.rs`) | wiremock fake registry |
 | `platform::httpclient::ssrf` | 9 | in `crates/platform` |
 
