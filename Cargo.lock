@@ -3839,6 +3839,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruagent-sdk-gen"
+version = "0.1.0"
+dependencies = [
+ "pretty_assertions",
+ "regex",
+ "ruagent-runtime",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "ruagent-serve"
 version = "0.1.0"
 dependencies = [
