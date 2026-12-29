@@ -5,6 +5,7 @@
 //! ported, so `sudo_askpass` is accepted and ignored; process-group
 //! termination shells out to `kill`/`taskkill` instead of syscalls.
 
+pub mod script_shell;
 pub mod types;
 
 use std::any::{Any, TypeId};
@@ -25,6 +26,7 @@ use crate::elicitation::ElicitationHandler;
 use crate::handler::new_runtime_handler;
 use crate::support::shellpath::{detect_shell, shell_base_name};
 
+pub use script_shell::ScriptToolSet;
 pub use types::RunShellArgs;
 
 /// Go `ToolNameShell`.
