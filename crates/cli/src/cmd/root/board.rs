@@ -1,4 +1,4 @@
-//! Port of `cmd/root/board.go`. The Kanban TUI is a later wave.
+//! Port of `cmd/root/board.go`: runs the Kanban TUI (`ruagent-board`).
 
 use clap::Args;
 
@@ -20,10 +20,13 @@ Projects and column prompts are stored in the global config file
 pub struct BoardCmd {}
 
 impl BoardCmd {
-    pub fn run(self, _ctx: &mut Ctx<'_, '_>) -> Result<()> {
-        Err(CliError::not_implemented(
-            "board",
-            "the board TUI is a later porting wave",
-        ))
+    pub fn run(self, ctx: &mut Ctx<'_, '_>) -> Result<()> {
+        super::run::apply_theme("");
+        let context = ctx.context.clone();
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(ruagent_board::tui::run(context))
+            .map_err(CliError::Other)
     }
 }

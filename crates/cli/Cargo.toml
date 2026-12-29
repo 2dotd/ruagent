@@ -19,6 +19,8 @@ ruagent-core.workspace = true
 ruagent-app.workspace = true
 ruagent-leantui = { path = "../leantui" }
 ruagent-tui = { path = "../tui" }
+# board (cmd/root/board.rs): the Kanban TUI.
+ruagent-board = { path = "../board" }
 ruagent-teamloader.workspace = true
 ruagent-tools.workspace = true
 # debug oauth (cmd/root/debug_oauth.rs): token store + standalone login.

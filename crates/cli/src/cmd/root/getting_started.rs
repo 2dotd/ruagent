@@ -1,11 +1,13 @@
 //! Port of `cmd/root/getting_started.go`: requires a TTY, then dispatches to
-//! `run --tour` (the TUI is a later wave).
+//! `run --tour`.
 
 use std::io::IsTerminal;
 
 use clap::Args;
 
-use super::Ctx;
+use clap::FromArgMatches;
+
+use super::{Changed, Ctx};
 use crate::error::{CliError, Result};
 
 #[derive(Args, Debug, Clone)]
@@ -22,16 +24,24 @@ skippable at any point with Esc. Replay it anytime with this command or the
 pub struct GettingStartedCmd {}
 
 impl GettingStartedCmd {
-    pub fn run(self, _ctx: &mut Ctx<'_, '_>) -> Result<()> {
+    pub fn run(self, ctx: &mut Ctx<'_, '_>) -> Result<()> {
         if !std::io::stdout().is_terminal() {
             return Err(CliError::Runtime(
                 "the getting-started tour is interactive and needs a terminal".into(),
             ));
         }
-        Err(CliError::not_implemented(
-            "getting-started",
-            "the TUI is a later porting wave",
-        ))
+        // Go: runCmd.PersistentFlags().Set("tour", "true"), then the run
+        // command's pre-run and RunE.
+        let m = super::run_cmd_matches(&["--tour"]).map_err(|e| CliError::usage(e.to_string()))?;
+        let run =
+            super::run::RunCmd::from_arg_matches(&m).map_err(|e| CliError::usage(e.to_string()))?;
+        let mut run_ctx = Ctx {
+            io: &mut *ctx.io,
+            root: ctx.root.clone(),
+            changed: Changed(Some(&m)),
+            context: ctx.context.clone(),
+        };
+        run.run(&mut run_ctx)
     }
 }
 

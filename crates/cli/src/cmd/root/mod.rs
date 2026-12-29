@@ -27,6 +27,7 @@ pub mod models;
 pub mod new;
 pub mod plans;
 pub mod record;
+pub mod resume_preflight;
 pub mod run;
 #[cfg(test)]
 mod run_config_propagation_test;
