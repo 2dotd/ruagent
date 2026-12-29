@@ -115,3 +115,53 @@ fn find_url_spans_rune_prefix_equivalence() {
         );
     }
 }
+
+/// `TestFindURLSpansRunePrefixEquivalenceRandom`. Rust strings are always
+/// valid UTF-8, so Go's raw invalid-byte entries become what Go decodes
+/// them to (U+FFFD), via `from_utf8_lossy`.
+#[test]
+fn find_url_spans_rune_prefix_equivalence_random() {
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    let raw: [&[u8]; 28] = [
+        b"h",
+        b"t",
+        b"p",
+        b"s",
+        b":",
+        b"/",
+        b".",
+        b"(",
+        b")",
+        b",",
+        b" ",
+        b"a",
+        b"Z",
+        b"9",
+        b"_",
+        "日".as_bytes(),
+        "🎉".as_bytes(),
+        b"\xff",
+        b"\xc3",
+        b"\xed\xa0\x80",
+        b"\x1b",
+        b"]",
+        b"8",
+        b";",
+        b"\\",
+        b"http://",
+        b"https://",
+        b"https:/",
+    ];
+    let alphabet: Vec<String> = raw
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .collect();
+    let mut r = StdRng::seed_from_u64((7 << 32) | 11);
+    for _ in 0..20000 {
+        let mut text = String::new();
+        for _ in 0..r.gen_range(0..24) {
+            text.push_str(&alphabet[r.gen_range(0..alphabet.len())]);
+        }
+        assert_eq!(find_url_spans(&text), find_url_spans_oracle(&text), "{text:?}");
+    }
+}

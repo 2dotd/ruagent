@@ -63,8 +63,10 @@ fn banner_page() -> (ChatPage, Arc<AnimationRuntime>) {
     (p, ar)
 }
 
+#[allow(clippy::await_holding_lock)] // view comparisons read the global theme
 #[tokio::test]
 async fn startup_banner_animation_finishes_and_unregisters() {
+    let _g = styles::test_lock();
     let (mut p, ar) = banner_page();
     let sl = p.compute_sidebar_layout();
     let static_view = p.view();
@@ -97,8 +99,10 @@ async fn startup_banner_animation_finishes_and_unregisters() {
 
 type PageCase<'a> = (&'a str, Box<dyn FnOnce(&mut ChatPage)>);
 
+#[allow(clippy::await_holding_lock)] // view comparisons read the global theme
 #[tokio::test]
 async fn startup_banner_animation_cancels_on_hide() {
+    let _g = styles::test_lock();
     let cases: Vec<PageCase<'_>> = vec![
         ("setting", Box::new(|p| p.set_show_banner(false))),
         (
@@ -164,6 +168,7 @@ async fn startup_banner_animation_cancels_on_hide() {
 
 #[test]
 fn startup_banner_not_started_when_not_visible() {
+    let _g = styles::test_lock();
     let cases: Vec<PageCase<'_>> = vec![
         ("hidden", Box::new(|p| p.set_show_banner(false))),
         (
@@ -202,8 +207,10 @@ fn startup_banner_not_started_when_not_visible() {
     }
 }
 
+#[allow(clippy::await_holding_lock)] // view comparisons read the global theme
 #[tokio::test]
 async fn banner_pointer_interaction() {
+    let _g = styles::test_lock();
     for position in [
         SidebarPosition::Left,
         SidebarPosition::Right,
@@ -264,8 +271,10 @@ async fn banner_pointer_interaction() {
     }
 }
 
+#[allow(clippy::await_holding_lock)] // view comparisons read the global theme
 #[tokio::test]
 async fn banner_snow_ticks_only_while_banner_on_screen() {
+    let _g = styles::test_lock();
     let winter = UNIX_EPOCH + Duration::from_secs(1734652800); // 2024-12-20 (December)
     let summer = UNIX_EPOCH + Duration::from_secs(1719792000); // 2024-07-01 (July)
 
@@ -321,6 +330,7 @@ async fn banner_snow_ticks_only_while_banner_on_screen() {
 
 #[test]
 fn banner_snow_stops_when_cancelled() {
+    let _g = styles::test_lock();
     let winter = UNIX_EPOCH + Duration::from_secs(1734652800);
     let (mut p, ar) = banner_page();
     p.banner_snow_enabled = true;
@@ -592,6 +602,7 @@ async fn banner_snow_parallax_follows_pointer() {
 /// non-rendering `messages.empty()` check.
 #[test]
 fn banner_snow_sync_skips_transcript_render() {
+    let _g = styles::test_lock();
     let winter = UNIX_EPOCH + WINTER;
     let (mut p, ar) = banner_page();
     p.banner_snow_enabled = true;

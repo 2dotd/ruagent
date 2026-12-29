@@ -1204,6 +1204,20 @@ remain non-blocking. Tests that render global styles hold
 | TestEvaluationUsageSnapshotsKeepChatHistoryAndChildContextSeparate | — | S (transient usage histories absent; Deviation 58) |
 | TestImageOutputGuard_RuntimeToTUI_RejectsBeforeDispatchAndClearsSpinner | — | S (`ruagent-model` dependency required; Deviation 59) |
 
+### Gap pass (wt/w-tui): sidebar, messages, message, notification
+
+| Go test | Rust | Status |
+|---|---|---|
+| sidebar TestSidebar_TitleEditStateTransitions … TestSidebar_TitleEditRollbackAndManualProtection (14) | `components::sidebar::tests::title_edit_test::test_sidebar_*` (same names, snake_case) | P |
+| sidebar TestAnimationFastPathMatchesFullRebuild | streaming_perf_test::test_animation_fast_path_matches_full_rebuild | P (deterministic `animationtest` clock replaces `immediateScheduler`) |
+| sidebar TestAnimationFastPathTracksSpinnerFrame | streaming_perf_test::test_animation_fast_path_tracks_spinner_frame | P |
+| sidebar BenchmarkStreamingView* (2) | — | S (benchmarks) |
+| messages TestFindURLSpansRunePrefixEquivalenceRandom | urldetect_rune_prefix_test::find_url_spans_rune_prefix_equivalence_random | A (seeded `StdRng` instead of PCG(7,11); invalid-UTF-8 alphabet entries become U+FFFD as Go decodes them) |
+| messages TestMaxBottomSlackScalesWithViewportHeight | slack_test::max_bottom_slack_scales_with_viewport_height | P |
+| notification TestNotification_ClipsToTerminal | notification::tests::notification_clips_to_terminal | A (layer content checked instead of `Compositor.Render`, which the lipgloss subset lacks) |
+| message TestStyledAssistantLinesTransformRunsOnce | — | S (lipgloss subset has no `Style.Transform`) |
+| message TestStyledAssistantLinesEvaluatesBorderColorPerLine | — | S (lipgloss colours are values, no dynamic `color.Color` interface) |
+
 ## Deferred (next round / later waves)
 
 `scrollbar`, `scrollview`, `statusbar`,

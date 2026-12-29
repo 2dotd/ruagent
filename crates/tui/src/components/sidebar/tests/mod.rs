@@ -35,6 +35,7 @@ mod layout_test;
 mod plans_test;
 mod queue_test;
 mod section_visibility_test;
+mod streaming_perf_test;
 mod title_edit_test;
 mod token_usage_test;
 mod usage_click_test;

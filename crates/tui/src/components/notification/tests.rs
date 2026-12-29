@@ -570,3 +570,37 @@ fn notification_avoidance_clips_overflow_and_hit_targets() {
         assert_eq!(n.items.len(), count, "{name}");
     }
 }
+
+#[test]
+fn notification_clips_to_terminal() {
+    let _g = styles::test_lock();
+    let mut n = Manager::new();
+    n.set_size(3, 2);
+    n.update(msg(ShowMsg {
+        text: "界".into(),
+        ..Default::default()
+    }));
+    n.update(msg(ShowMsg {
+        text: "語".into(),
+        ..Default::default()
+    }));
+    let layers = n.get_layers();
+    assert_eq!(layers.len(), 1, "the second item has no visible rows");
+    assert_eq!(Rect::new(0, 0, 3, 2), new_compositor(&layers).bounds());
+    assert!(
+        !ansi::strip(&layers[0].content).contains(CLOSE_GLYPH),
+        "the close glyph is beyond the right edge"
+    );
+    assert!(
+        n.body_hit(2, 1).is_some(),
+        "the clipped item still covers its visible cells"
+    );
+    let first = n.item_bounds()[0].clone();
+    let (x, y) = close_button_position(&styles::current(), &first);
+    assert!(x >= 3);
+    assert!(n.handle_click(x, y).is_none());
+    assert!(
+        n.body_hit(1, 2).is_none(),
+        "the bottom of the item is not visible"
+    );
+}

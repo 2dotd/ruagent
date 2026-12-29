@@ -825,7 +825,7 @@ impl Model {
         }
     }
 
-    fn max_bottom_slack(&self) -> usize {
+    pub(crate) fn max_bottom_slack(&self) -> usize {
         (self.height / 3).clamp(1, 5)
     }
 

@@ -250,3 +250,13 @@ fn adjust_bottom_slack_respects_cap_and_floor() {
     m.adjust_bottom_slack(0);
     assert_eq!(m.bottom_slack, 2);
 }
+
+#[test]
+fn max_bottom_slack_scales_with_viewport_height() {
+    // (height, want): tiny → at least 1, height/3, capped at 5.
+    for (height, want) in [(3, 1), (12, 4), (24, 5), (100, 5)] {
+        let mut m = new_model(80, height);
+        m.set_size(80, height);
+        assert_eq!(want, m.max_bottom_slack(), "maxBottomSlack(height={height})");
+    }
+}
