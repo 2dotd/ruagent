@@ -1,9 +1,10 @@
 //! Port of `pkg/model/provider/anthropic`: the Claude Messages API client
 //! (standard and Beta paths over SSE). See docs/port/model.md for what is
 //! pending (conversation updates, native compaction,
-//! fallback attribution, federation, documents, rerank).
+//! fallback attribution, federation, rerank).
 
 pub mod adapter;
+mod attachments;
 #[cfg(any(test, feature = "anthropictest"))]
 pub mod anthropictest;
 pub mod client;

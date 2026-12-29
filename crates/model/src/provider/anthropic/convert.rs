@@ -156,39 +156,6 @@ fn has_rich_tool_result(parts: &[MessagePart]) -> bool {
     })
 }
 
-fn drop_document(part: &MessagePart) {
-    if let Some(d) = &part.document {
-        tracing::warn!(doc = %d.name, "anthropic: document attachments are not supported yet, dropping");
-    }
-}
-
-/// Go `convertToolResultBlock`: images ride inside the tool_result.
-fn tool_result_block(msg: &Message) -> Value {
-    if !has_rich_tool_result(&msg.multi_content) {
-        return json!({
-            "type": "tool_result",
-            "tool_use_id": msg.tool_call_id,
-            "content": [text_block(tool_result_text(&msg.content))],
-            "is_error": msg.is_error,
-        });
-    }
-    let mut content = Vec::new();
-    for part in &msg.multi_content {
-        match part.kind {
-            Some(MessagePartType::Text) if !part.text.trim().is_empty() => {
-                content.push(text_block(&part.text))
-            }
-            Some(MessagePartType::ImageUrl) => content.extend(tool_result_image(part)),
-            Some(MessagePartType::Document) => drop_document(part),
-            _ => {}
-        }
-    }
-    if content.is_empty() {
-        content.push(text_block(tool_result_text(&msg.content)));
-    }
-    json!({"type": "tool_result", "tool_use_id": msg.tool_call_id, "content": content, "is_error": msg.is_error})
-}
-
 /// Deferred tool loads become `tool_reference` content (tool search).
 fn tool_reference_result(msg: &Message, names: &[String]) -> Value {
     let content: Vec<Value> = names
@@ -196,35 +163,6 @@ fn tool_reference_result(msg: &Message, names: &[String]) -> Value {
         .map(|n| json!({"type": "tool_reference", "tool_name": n}))
         .collect();
     json!({"type": "tool_result", "tool_use_id": msg.tool_call_id, "is_error": msg.is_error, "content": content})
-}
-
-/// Go `convertUserMultiContent` / `convertBetaUserMultiContent`.
-fn user_multi_content(parts: &[MessagePart], beta: bool) -> Vec<Value> {
-    let mut blocks = Vec::with_capacity(parts.len());
-    for part in parts {
-        match part.kind {
-            Some(MessagePartType::Text) => blocks.push(text_block(&part.text)),
-            Some(MessagePartType::ImageUrl) => {
-                let Some(img) = &part.image_url else { continue };
-                if img.url.starts_with("data:") {
-                    if let Some((data, mt)) = parse_image_data_url(&img.url) {
-                        blocks.push(base64_image(data, mt));
-                    }
-                } else if img.url.starts_with("http://") || img.url.starts_with("https://") {
-                    blocks
-                        .push(json!({"type": "image", "source": {"type": "url", "url": img.url}}));
-                }
-            }
-            Some(MessagePartType::File) => {
-                if let (Some(f), false) = (&part.file, beta) {
-                    tracing::warn!(path = %f.path, "anthropic: dropping legacy file attachment; use document attachments instead");
-                }
-            }
-            Some(MessagePartType::Document) => drop_document(part),
-            None => {}
-        }
-    }
-    blocks
 }
 
 /// Go `deferredToolNamesByCallID`.
@@ -242,6 +180,72 @@ fn deferred_tool_names_by_call_id(tools: &[Tool]) -> HashMap<&str, Vec<String>> 
 }
 
 impl Client {
+    /// Go `convertToolResultBlock`: images and documents ride inside the
+    /// tool_result.
+    pub(crate) fn tool_result_block(&self, msg: &Message) -> Value {
+        if !has_rich_tool_result(&msg.multi_content) {
+            return json!({
+                "type": "tool_result",
+                "tool_use_id": msg.tool_call_id,
+                "content": [text_block(tool_result_text(&msg.content))],
+                "is_error": msg.is_error,
+            });
+        }
+        let mut content = Vec::new();
+        for part in &msg.multi_content {
+            match part.kind {
+                Some(MessagePartType::Text) if !part.text.trim().is_empty() => {
+                    content.push(text_block(&part.text))
+                }
+                Some(MessagePartType::ImageUrl) => content.extend(tool_result_image(part)),
+                Some(MessagePartType::Document) => {
+                    if let Some(doc) = &part.document {
+                        content.extend(self.convert_doc(doc));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if content.is_empty() {
+            content.push(text_block(tool_result_text(&msg.content)));
+        }
+        json!({"type": "tool_result", "tool_use_id": msg.tool_call_id, "content": content, "is_error": msg.is_error})
+    }
+
+    /// Go `convertUserMultiContent` / `convertBetaUserMultiContent`.
+    pub(crate) fn user_multi_content(&self, parts: &[MessagePart], beta: bool) -> Vec<Value> {
+        let mut blocks = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part.kind {
+                Some(MessagePartType::Text) => blocks.push(text_block(&part.text)),
+                Some(MessagePartType::ImageUrl) => {
+                    let Some(img) = &part.image_url else { continue };
+                    if img.url.starts_with("data:") {
+                        if let Some((data, mt)) = parse_image_data_url(&img.url) {
+                            blocks.push(base64_image(data, mt));
+                        }
+                    } else if img.url.starts_with("http://") || img.url.starts_with("https://") {
+                        blocks.push(
+                            json!({"type": "image", "source": {"type": "url", "url": img.url}}),
+                        );
+                    }
+                }
+                Some(MessagePartType::File) => {
+                    if let (Some(f), false) = (&part.file, beta) {
+                        tracing::warn!(path = %f.path, "anthropic: dropping legacy file attachment; use document attachments instead");
+                    }
+                }
+                Some(MessagePartType::Document) => {
+                    if let Some(doc) = &part.document {
+                        blocks.extend(self.convert_doc(doc));
+                    }
+                }
+                None => {}
+            }
+        }
+        blocks
+    }
+
     /// Go `requiresRecordedThinking`: the active tool loop of a thinking request.
     pub(crate) fn requires_recorded_thinking(&self, i: usize, loop_start: usize) -> bool {
         i >= loop_start && self.request_thinks()
@@ -327,7 +331,7 @@ impl Client {
                 MessageRole::System => {}
                 MessageRole::User => {
                     if !msg.multi_content.is_empty() {
-                        let blocks = user_multi_content(&msg.multi_content, beta);
+                        let blocks = self.user_multi_content(&msg.multi_content, beta);
                         if !blocks.is_empty() {
                             out.push(message("user", blocks));
                         }
@@ -349,7 +353,7 @@ impl Client {
                         let m = &messages[j];
                         blocks.push(match deferred.get(m.tool_call_id.as_str()) {
                             Some(names) if !names.is_empty() => tool_reference_result(m, names),
-                            _ => tool_result_block(m),
+                            _ => self.tool_result_block(m),
                         });
                         j += 1;
                     }

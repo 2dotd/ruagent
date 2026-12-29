@@ -1,7 +1,6 @@
 //! Ports of the converter rows of `client_test.go`, `cache_control_test.go`,
 //! `tool_deferrals_test.go`, `schema_order_test.go` (root `$defs`) and
-//! `tool_result_attachments_test.go` (image rows; document rows wait for
-//! `pkg/attachment`).
+//! image-only tool result rows (document rows live in `attachments/tests.rs`).
 
 use super::*;
 use crate::config::{ModelConfig, ModelConfigExt};
@@ -263,7 +262,7 @@ fn tool_result_wire_shape() {
 }
 
 #[test]
-fn test_parallel_tool_attachments_stay_in_native_results() {
+fn parallel_tool_result_images_and_text_fallback() {
     let mut r1 = Message::tool_result("c1", "shot", false);
     r1.multi_content = vec![
         text_part("see image"),
