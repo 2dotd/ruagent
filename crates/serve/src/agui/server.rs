@@ -36,6 +36,11 @@ use super::input::{decode_run_input, RunInput};
 use super::sse::SseWriter;
 use super::translator::Translator;
 
+mod context;
+mod frontend_tools;
+mod state;
+mod usage;
+
 #[cfg(test)]
 #[allow(clippy::unnecessary_sort_by)]
 mod test_helpers;
@@ -373,6 +378,9 @@ pub(crate) struct RunOwnership {
     pub(crate) session: SharedSession,
     pub(crate) cancel: CancellationToken,
     pub(crate) disconnect: StreamDisconnect,
+    pub(crate) state: state::RunState,
+    // Retained with a parked run; runtime transforms are not wired yet.
+    pub(crate) _context: context::PerRunContext,
     server: Arc<Server>,
     session_id: String,
     thread_id: String,
@@ -471,6 +479,29 @@ async fn handle_run(
             )
         }
     };
+    if let Err(error) = state::validate_input_size(state.options.shared_state, input.state_size) {
+        return with_cors(
+            error_response(StatusCode::BAD_REQUEST, &error),
+            &state.options,
+            &headers,
+        );
+    }
+    let check_context = Context::background();
+    if let Err(error) = frontend_tools::check_tool_names(
+        &check_context,
+        &state.server.team,
+        &state.server.agent_name,
+        &input.tools,
+        state.options.shared_state,
+    )
+    .await
+    {
+        return with_cors(
+            error_response(error.status, &error.message),
+            &state.options,
+            &headers,
+        );
+    }
     if !input.resume.is_empty() && !state.options.tool_approval && !state.options.elicitation {
         return with_cors(
             error_response(
@@ -567,12 +598,20 @@ async fn handle_run(
     let mut run_context = Context::background();
     run_context.cancel = cancel.clone();
     let events = runner.run_stream(&run_context, session.clone());
+    let run_state = state::RunState::new(
+        state.options.shared_state,
+        input.state.clone(),
+        input.state_unset,
+    );
+    let app_context = context::PerRunContext::new(input.context.clone());
     let disconnect = StreamDisconnect::new(cancel.clone());
     let ownership = RunOwnership {
         runner,
         session,
         cancel,
         disconnect: disconnect.clone(),
+        state: run_state,
+        _context: app_context,
         server: Arc::clone(&state.server),
         session_id,
         thread_id: input.thread_id.clone(),
@@ -580,6 +619,15 @@ async fn handle_run(
     let (tx, rx) = mpsc::channel(16);
     let run_id = input.run_id.clone();
     let input_warnings = input.warnings.clone();
+    let input_warnings = {
+        let mut warnings = input_warnings;
+        if let Some(warning) =
+            state::disabled_state_warning(state.options.shared_state, &input.state)
+        {
+            warnings.list.push(warning.into());
+        }
+        warnings
+    };
     tokio::spawn(async move {
         stream_run(tx, events, ownership, run_id, input_warnings).await;
     });
@@ -610,6 +658,7 @@ async fn stream_run(
     warnings: super::input::InputWarnings,
 ) {
     let mut translator = Translator::new(&ownership.session_id, &ownership.thread_id, &run_id);
+    ownership.state.attach(&mut translator);
     for warning in warnings.list {
         translator.add_input_warning(&warning);
     }
