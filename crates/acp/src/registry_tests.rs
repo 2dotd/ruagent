@@ -35,25 +35,35 @@ async fn has_claims_filesystem_and_defers_rest() {
     assert!(!registry.has("think"));
 }
 
-/// Go registry.go:41: the filesystem branch is ACP-contained (unported
-/// `FilesystemToolset`), so it must error rather than delegate to the bare
-/// default registry.
+/// Go registry.go:41-54: the filesystem branch builds the ACP-contained
+/// toolset; without client fs capabilities it hides the client-backed
+/// tools and keeps the local ones.
 #[tokio::test]
-async fn create_tool_filesystem_is_staged() {
+async fn create_tool_filesystem_is_acp_contained() {
     let agent = agent_with_terminal(false);
     let registry = create_toolset_registry(&agent);
-    let err = registry
+    let dir = tempfile::tempdir().unwrap();
+    let mut run_config = RuntimeConfig::default();
+    run_config.config.working_dir = dir.path().to_str().unwrap().to_string();
+    let ts = registry
         .create_tool(
             &Context::background(),
             &toolset("filesystem"),
             "",
-            &RuntimeConfig::default(),
+            &run_config,
             "root",
         )
         .await
-        .err()
-        .expect("expected a toolset error");
-    assert!(err.to_string().contains("not ported"), "{err}");
+        .expect("filesystem toolset");
+    let names: Vec<String> = ts
+        .tools(&Context::background())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert!(!names.iter().any(|n| n == "read_file"), "{names:?}");
+    assert!(names.iter().any(|n| n == "list_directory"), "{names:?}");
 }
 
 /// Go registry.go:34-40: with the client terminal advertised, shell and

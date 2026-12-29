@@ -3,11 +3,12 @@
 //! ACP-specific branches (client-terminal shell/environment toolsets and the
 //! ACP-contained filesystem toolset).
 //!
-//! Staged: `newTerminalToolset`, `terminalEnvironment` and the
-//! `FilesystemToolset` wrapper (filesystem.go's `filesystem.NewFromConfig`
-//! with agent/session containment) are unported layers (docs/port/acp.md),
-//! so their branches answer with a typed "not ported" error instead of
-//! constructing toolsets. `Has` and the fallback delegation are 1:1. Go has
+//! The filesystem branch builds the ACP [`FilesystemToolset`]
+//! (filesystem_toolset.rs). Staged: `newTerminalToolset` and
+//! `terminalEnvironment` (docs/port/acp.md) answer with a typed "not
+//! ported" error instead of constructing toolsets.
+//!
+//! [`FilesystemToolset`]: crate::filesystem_toolset::FilesystemToolset `Has` and the fallback delegation are 1:1. Go has
 //! no registry tests; the tests here are additive edge coverage (crate
 //! convention).
 //!
@@ -76,11 +77,29 @@ impl ToolsetRegistry for AcpToolsetRegistry {
             return Err(not_ported("environment", "client-terminal environment"));
         }
         if toolset.r#type == "filesystem" {
-            // Go: filesystem.NewFromConfig + the FilesystemToolset wrap
-            // (agent/session containment) — unported. Delegating to the
-            // inner registry instead would serve an UNcontained filesystem
-            // toolset, a security deviation, so the branch errors.
-            return Err(not_ported("filesystem", "ACP-contained filesystem toolset"));
+            // Go registry.go:39-54: the builtin toolset wrapped so text
+            // operations go through the client, contained to the session.
+            let working_dir = if run_config.working_dir.is_empty() {
+                std::env::current_dir()
+                    .map_err(|e| Error::Other(e.into()))?
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                run_config.working_dir.clone()
+            };
+            let base = ruagent_tools::builtin::filesystem::FilesystemToolSet::new_from_config(
+                toolset,
+                &run_config.working_dir,
+            )
+            .map_err(|message| Error::Tool {
+                name: "filesystem".into(),
+                message,
+            })?;
+            return Ok(crate::filesystem_toolset::FilesystemToolset::new(
+                base,
+                Arc::downgrade(&agent),
+                working_dir,
+            ));
         }
         self.registry
             .create_tool(ctx, toolset, parent_dir, run_config, agent_name)

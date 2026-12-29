@@ -519,7 +519,11 @@ impl Agent {
             tracing::debug!(%err, "ACP available commands emission failed");
         }
         self.refresh_configuration(ctx, sess).await;
-        let run_ctx = ctx.child();
+        // Go runTurn's `withSessionID`: the ACP filesystem/terminal tools
+        // find their session through the run context.
+        let run_ctx = ctx
+            .child()
+            .with_value(crate::filesystem_toolset::AcpSessionId(sess.id.clone()));
         let Some(rt) = sess.runtime.as_ref() else {
             return Err(wire_error("session has no runtime"));
         };
@@ -928,6 +932,17 @@ impl Agent {
         }
     }
 
+    /// Go `supportsClientReadTextFile` (content.go:95-97):
+    /// `a.clientFS.ReadTextFile && a.conn != nil`.
+    pub(crate) fn supports_client_read(&self) -> bool {
+        self.client_fs.lock().unwrap().read_text_file && self.connection_opt().is_some()
+    }
+
+    /// Go `supportsClientWriteTextFile`: `a.clientFS.WriteTextFile && a.conn != nil`.
+    pub(crate) fn supports_client_write(&self) -> bool {
+        self.client_fs.lock().unwrap().write_text_file && self.connection_opt().is_some()
+    }
+
     /// Go's `a.conn == nil` probe: the live connection, if any.
     pub(crate) fn connection_opt(&self) -> Option<Arc<AgentSideConnection>> {
         self.conn.lock().unwrap().as_ref().and_then(Weak::upgrade)
@@ -1282,13 +1297,7 @@ impl ResourceLinkClient for Agent {
     /// Go `(a *Agent).supportsClientReadTextFile` (content.go:95-97):
     /// `a.clientFS.ReadTextFile && a.conn != nil`.
     fn supports_client_read_text_file(&self) -> bool {
-        self.client_fs.lock().unwrap().read_text_file
-            && self
-                .conn
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|w| w.upgrade().is_some())
+        self.supports_client_read()
     }
 
     /// Go `(a *Agent).resolveSessionPath` (agent.go:1140-1160).

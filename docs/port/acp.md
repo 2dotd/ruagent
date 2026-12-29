@@ -33,7 +33,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | `commands.go` (`supportedCommand`, `availableCommands`, `parseSlashCommand`, `dispatchCommand` wired into `Prompt`: `/new` rejection, `/usage`, `/compact` over `Runtime::summarize`, configured commands with agent switching) | `commands` | done (10 pure + 5 dispatch tests); remaining commands_test.go cases intentionally not ported (25% test policy) |
 | `content.go` (resource-link helpers + `buildUserMessage`/`readResourceLink` over a `ResourceLinkClient` seam) | `content` | done (7 tests) — `Agent` method wiring (promptInput/runTurn) + content_test.go ledger rows pending |
 | `mcp.go` (validation helpers + `clientMCPTools`/`clientMCPGeneration`/`prepareClientMCP`, wired into NewSession/Load/Resume/close) | `mcp` | done (9 tests; LoadSession client-MCP test in `load_tests.rs`) — mcp_test.go lifecycle tests pending; Go's experimental events/tasks switches and scoped elicitation handler not applied |
-| `filesystem.go` (pure path functions only) | `filesystem` | done (10 tests) — `FilesystemToolset` agent/session layer + tool wiring pending |
+| `filesystem.go` (path containment + `FilesystemToolset`: read_file/read_multiple_files/write_file/edit_file through `fs/read_text_file`/`fs/write_text_file`, capability-gated exposure, session-root containment, post-edit commands; `withSessionID` → `AcpSessionId` context value set by `runAgent`) | `filesystem`, `filesystem_toolset`, `registry` | done (10 path tests + 4 toolset tests) — not ported: the `fileChange` diff metadata for edit completions (`toolcall` diff branch) |
 | `tool_name.go` | `tool_name` | done (3 tests) |
 | `message_ids.go` | `message_ids` | done (7 tests) |
 | `pathcase_caseinsensitive.go`, `pathcase_unix.go` | `pathcase` | done (2 tests) |
@@ -357,7 +357,7 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | filediff_test.go | TestEditDiffSizeBudget | | pending |
 | filediff_test.go | TestLargeEditCompletesWithoutDiff | | pending |
 | filediff_test.go | TestRuntimeEditSnapshotSurvivesOutputTransform | | pending |
-| filesystem_capabilities_test.go | TestFilesystemCapabilities | | pending |
+| filesystem_capabilities_test.go | TestFilesystemCapabilities | `prompt::prompt_tests::filesystem_toolset_tests::capabilities_gate_client_tools` | ported |
 | filesystem_capabilities_test.go | TestFilesystemCapabilitiesSessionDiscovery | | pending |
 | filesystem_capabilities_test.go | TestFilesystemUnsupportedHandlersDoNotFallback | | pending |
 | filesystem_capabilities_test.go | TestFilesystemIndependentReadAndWriteCapabilities | | pending |
@@ -368,7 +368,7 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | filesystem_multiple_test.go | TestReadMultipleFilesRechecksAdditionalRoots | | pending |
 | filesystem_multiple_test.go | TestReadMultipleFilesClientFailureNeverReadsDisk | | pending |
 | filesystem_multiple_test.go | TestReadMultipleFilesSessionIsolation | | pending |
-| filesystem_policy_test.go | TestFilesystemPolicyRejectsBeforeRPC | | pending |
+| filesystem_policy_test.go | TestFilesystemPolicyRejectsBeforeRPC | `prompt::prompt_tests::filesystem_toolset_tests::rejects_escapes_and_invalid_ranges_before_rpc` | adapted (escape + invalid-range cases; ignore-rule rows not repeated) |
 | filesystem_policy_test.go | TestFilesystemPolicyAdditionalRoots | | pending |
 | filesystem_policy_test.go | TestFilesystemPolicySymlinks | | pending |
 | filesystem_policy_test.go | TestFilesystemPolicyRechecksEditBeforeWrite | | pending |
@@ -385,10 +385,10 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | filesystem_test.go | TestResolvePath_SymlinkEscape | `filesystem::filesystem_tests::resolve_path_symlink_escape` | ported (cfg(unix), mirrors the Go windows skip) |
 | filesystem_test.go | TestResolvePath_SymlinkWithinWorkingDir | `filesystem::filesystem_tests::resolve_path_symlink_within_working_dir` | ported (cfg(unix)) |
 | filesystem_test.go | TestResolvePath_NonExistentPathWithSymlinkAncestor | `filesystem::filesystem_tests::resolve_path_non_existent_path_with_symlink_ancestor` | ported (cfg(unix)) |
-| filesystem_test.go | TestFilesystemToolset_ReadFileForwardsLineRange | | pending |
-| filesystem_test.go | TestFilesystemToolset_ReadFileRejectsInvalidRange | | pending |
-| filesystem_test.go | TestFilesystemToolset_EditFileRejectsEmptyOldText | | pending |
-| filesystem_test.go | TestFilesystemToolset_EditFileAppliesNonEmptyEdit | | pending |
+| filesystem_test.go | TestFilesystemToolset_ReadFileForwardsLineRange | `prompt::prompt_tests::filesystem_toolset_tests::read_file_forwards_line_range` | ported |
+| filesystem_test.go | TestFilesystemToolset_ReadFileRejectsInvalidRange | `prompt::prompt_tests::filesystem_toolset_tests::rejects_escapes_and_invalid_ranges_before_rpc` | ported |
+| filesystem_test.go | TestFilesystemToolset_EditFileRejectsEmptyOldText | `prompt::prompt_tests::filesystem_toolset_tests::edit_file_round_trip_and_empty_old_text` | ported |
+| filesystem_test.go | TestFilesystemToolset_EditFileAppliesNonEmptyEdit | `prompt::prompt_tests::filesystem_toolset_tests::edit_file_round_trip_and_empty_old_text` | ported |
 | lifecycle_test.go | TestCloseWaitsForRuntimeAndToolsets | | pending |
 | lifecycle_test.go | TestCanceledCloseWaiterDoesNotReopenSession | | pending |
 | lifecycle_test.go | TestCloseCachesCleanupFailures | | pending |

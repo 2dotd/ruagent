@@ -1597,3 +1597,6 @@ async fn steer_while_idle_with_prompt_required() {
 
 #[path = "commands_dispatch_tests.rs"]
 mod commands_dispatch_tests;
+
+#[path = "filesystem_toolset_tests.rs"]
+mod filesystem_toolset_tests;
