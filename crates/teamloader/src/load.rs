@@ -883,3 +883,6 @@ mod load_external_tests;
 #[cfg(test)]
 #[path = "load_skills_tests.rs"]
 mod load_skills_tests;
+#[cfg(test)]
+#[path = "load_strict_tests.rs"]
+mod load_strict_tests;
