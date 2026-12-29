@@ -312,7 +312,14 @@ pub struct App {
     pub(crate) registry: Arc<SubscriberRegistry>,
     /// Go `fanoutOnce`.
     fanout_started: AtomicBool,
+    /// Receiver of [`App::inject_user_message`] (the TUI adapter). Go sends
+    /// the TUI `SendMsg` over the event bus, which in Rust carries only
+    /// runtime events (ledger DEVIATIONS).
+    user_message_sink: Mutex<Option<UserMessageSink>>,
 }
+
+/// Receives TUI `SendMsg`s injected by [`App::inject_user_message`].
+pub type UserMessageSink = Arc<dyn Fn(ruagent_tui::messages::SendMsg) + Send + Sync>;
 
 /// Option for creating a new App (Go `Opt`). The title-generator option
 /// lands with the title slice (ledger).
@@ -423,6 +430,7 @@ impl App {
             start_once: Once::new(),
             registry: Arc::new(SubscriberRegistry::default()),
             fanout_started: AtomicBool::new(false),
+            user_message_sink: Mutex::new(None),
         };
         for opt in opts {
             opt.apply(&mut app);
@@ -1017,7 +1025,7 @@ impl App {
     fn block_on_snapshot(
         result: impl std::future::Future<Output = anyhow::Result<(usize, bool)>>,
     ) -> anyhow::Result<UndoSnapshotResult> {
-        snapshot_result(Self::block_on(result))
+        snapshot_result(Self::block_on_local(result))
     }
 
     // --- permissions (Go app.go PermissionsInfo / HasPermissions) ---------
@@ -1236,6 +1244,51 @@ impl App {
         agent_name: &str,
     ) -> ruagent_runtime::runtime::inspection::AgentConfigInfo {
         Self::block_on(self.runtime.agent_config_info(ctx, agent_name)).unwrap_or_default()
+    }
+
+    /// Go `InjectUserMessage`: delivers `content` to the TUI as a `SendMsg`
+    /// so it runs through the normal send path (shown in the transcript,
+    /// queued if busy, run immediately if idle). The recall flag comes from
+    /// `ctx`. No-op until a sink is registered.
+    pub fn inject_user_message(&self, ctx: &Context, content: &str) {
+        let sink = self
+            .user_message_sink
+            .lock()
+            .expect("user message sink lock poisoned")
+            .clone();
+        if let Some(sink) = sink {
+            sink(ruagent_tui::messages::SendMsg {
+                content: content.to_string(),
+                recall: is_recall(ctx),
+                ..Default::default()
+            });
+        }
+    }
+
+    /// Registers (or clears) the [`App::inject_user_message`] receiver.
+    pub fn set_user_message_sink(&self, sink: Option<UserMessageSink>) {
+        *self
+            .user_message_sink
+            .lock()
+            .expect("user message sink lock poisoned") = sink;
+    }
+
+    /// Go `RefreshModelsCatalog`: refetches the models.dev catalog backing
+    /// model discovery; `ErrUnsupported` on runtimes without one.
+    pub fn refresh_models_catalog(&self, ctx: &Context) -> Result<()> {
+        Self::block_on(self.runtime.refresh_models_catalog(ctx))
+    }
+
+    /// Go `ResolveInputForSession`. Commands resolve against the current
+    /// agent (session-scoped lookup not ported), so `sess` only documents
+    /// the caller's intent.
+    pub fn resolve_input_for_session(
+        &self,
+        ctx: &Context,
+        _sess: &SharedSession,
+        input: &str,
+    ) -> String {
+        self.resolve_input(ctx, input)
     }
 
     /// Go `CurrentAgentSkills`: the available skills when skills are enabled
@@ -2498,14 +2551,32 @@ impl App {
 
     /// Bridges an async call into the synchronous App surface (ledger
     /// DEVIATIONS): drives the future on a dedicated current-thread runtime.
-    /// Calling from inside an existing tokio runtime context would panic —
-    /// same constraint as the run threads' embedded runtimes.
-    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
-        let rt = tokio::runtime::Builder::new_current_thread()
+    /// Inside an existing tokio runtime it runs on a scoped helper thread.
+    /// [`App::block_on`] for non-`Send` futures: always a current-thread
+    /// runtime on the calling thread (panics inside a tokio worker).
+    fn block_on_local<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("build bridge runtime");
-        rt.block_on(future)
+            .expect("build bridge runtime")
+            .block_on(future)
+    }
+
+    fn block_on<T: Send>(future: impl std::future::Future<Output = T> + Send) -> T {
+        let run = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build bridge runtime")
+                .block_on(future)
+        };
+        // Building a runtime inside a tokio worker panics; TUI callers can be
+        // on one, so hop to a scoped thread there.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|scope| scope.spawn(run).join().expect("bridge thread panicked"))
+        } else {
+            run()
+        }
     }
 
     /// Go `acquireStreamGuard`: locks the attached guard and returns the

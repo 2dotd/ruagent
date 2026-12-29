@@ -1,3 +1,5 @@
+LOGIC: 163/168 Go funcs (pkg/app/**, pkg/replay; non-test) = 97%. Not migrated: SendFirstMessage (needs pkg/cli PrepareSessionUserMessage, which lives in the higher crates/cli), CurrentModelConfigs, ContextBreakdown, PrepareSideQuery (stub only), RunSkillFork (runtime-side capabilities not ported).
+
 # Port ledger: `pkg/app` → `crates/app`
 
 Owner agent: `qw-a2`. Source of truth: `../docker-agent/pkg/app/**` (read-only).
@@ -885,6 +887,7 @@ Migrated in this pass (Go `pkg/app/app.go` → `src/app.rs`):
 
 Deliberately left out (no Rust counterpart yet, or owned elsewhere):
 - Skills: `RunSkillFork` (+ `skills_fork_test.go`). The fork launch (child-session dispatch) belongs to the runtime lane. `CurrentAgentSkills`, `ResolveSkillCommand` (Go's exact `<skill name=…>` wrapping) and `SkillCommandFork` are now migrated on top of the new `Runtime::current_agent_skills_toolset` capability. `resolve_input` tries skills first, as Go does. Tested in `tests/commands.rs`, including the two `TestApp_ResolveSkillCommand_*` cases.
-- `InjectUserMessage`, `SendFirstMessage`: these emit TUI `messages.SendMsg`, but the Rust bus carries only `runtime::Event`. They belong with the TUI integration.
+- `InjectUserMessage` migrated. The Rust bus carries only `runtime::Event`, so the TUI `SendMsg` goes through a sink the TUI adapter registers (`set_user_message_sink`) rather than the bus. It is therefore not ordered relative to bus events; Go's SSE consumers ignored it anyway. `SendFirstMessage` is left out: it calls `cli.PrepareSessionUserMessage` (`crates/cli`, above app in the DAG).
+- `RefreshModelsCatalog` and `ResolveInputForSession` migrated. The TUI adapter's stubs (commands, skills, attached files, thinking levels, compaction, input resolution, skill-fork routing) are now wired to the real App methods. `App::block_on` hops to a scoped thread when called from inside a tokio runtime, because the TUI calls the sync surface from async code.
 - `AgentConfigInfo` migrated (delegate over the new `Runtime::agent_config_info` capability; default view when absent). Still left out: `PrepareSideQuery`, `ContextBreakdown`, `RefreshModelsCatalog`, `CurrentModelConfigs`: these need runtime capabilities (side-query runner, context breakdown, model catalog refresh, agent config) that are not ported in `crates/runtime`.
 - Session-scoped command resolution (`ResolveInputForSession`, Go `SessionAgentCommands`/`SessionAgentTools` with todo-list binding): commands always resolve against the current agent.

@@ -124,3 +124,19 @@ fn skill_commands_wrap_content_and_route_forks() {
     );
     assert_eq!(app.skill_command_fork("/lint"), None);
 }
+
+/// Go `TestApp_InjectUserMessage`: the injected text reaches the TUI as a
+/// `SendMsg` carrying the ctx's recall flag.
+#[test]
+fn inject_user_message_emits_send_msg() {
+    let app = app_with_commands();
+    let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink_got = Arc::clone(&got);
+    app.set_user_message_sink(Some(Arc::new(move |m| sink_got.lock().unwrap().push(m))));
+    let ctx = ruagent_runtime::runtime::message_queue::with_recall(&Context::background(), true);
+    app.inject_user_message(&ctx, "do the thing");
+    let got = got.lock().unwrap();
+    assert_eq!(got.len(), 1, "should emit a SendMsg");
+    assert_eq!(got[0].content, "do the thing");
+    assert!(got[0].recall);
+}

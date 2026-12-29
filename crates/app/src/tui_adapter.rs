@@ -76,6 +76,11 @@ impl AppHandle for AppTuiAdapter {
             })),
         };
 
+        // InjectUserMessage reaches the TUI through the same send path.
+        let inject_send = Arc::clone(&send);
+        self.0
+            .set_user_message_sink(Some(Arc::new(move |m| inject_send(tea::msg(m)))));
+
         std::thread::Builder::new()
             .name("tui-app-subscribe".into())
             .spawn(move || {
@@ -126,20 +131,20 @@ impl ToolsetStatusSource for AppTuiAdapter {
 }
 
 impl EffortLevelsSource for AppTuiAdapter {
-    fn current_agent_thinking_levels(&self, _ctx: &Context) -> Vec<Level> {
-        Vec::new()
+    fn current_agent_thinking_levels(&self, ctx: &Context) -> Vec<Level> {
+        self.0.current_agent_thinking_levels(ctx)
     }
 }
 
 impl AttachedFilesSource for AppTuiAdapter {
     fn attached_files(&self) -> Vec<String> {
-        Vec::new()
+        self.0.attached_files()
     }
 }
 
 impl AgentCommandsSource for AppTuiAdapter {
-    fn current_agent_commands(&self, _ctx: &Context) -> Commands {
-        Commands::default()
+    fn current_agent_commands(&self, ctx: &Context) -> Commands {
+        self.0.current_agent_commands(ctx)
     }
 }
 
@@ -151,7 +156,7 @@ impl McpPromptsSource for AppTuiAdapter {
 
 impl AgentSkillsSource for AppTuiAdapter {
     fn current_agent_skills(&self, _ctx: &Context) -> Vec<Skill> {
-        Vec::new()
+        self.0.current_agent_skills()
     }
 }
 
@@ -198,29 +203,31 @@ impl ChatApp for AppTuiAdapter {
         self.0.retry(ctx);
     }
 
-    fn compact_session(&self, _ctx: &Context, _additional_prompt: &str) {
-        // Compaction is not yet exposed on `ruagent_app::App`.
+    fn compact_session(&self, ctx: &Context, additional_prompt: &str) {
+        self.0.compact_session(ctx, additional_prompt);
     }
 
     fn run_bang_command(&self, ctx: &Context, command: &str) -> String {
         Arc::clone(&self.0).run_bang_command(ctx, command)
     }
 
-    fn resolve_input(&self, _ctx: &Context, content: &str) -> String {
-        content.to_string()
+    fn resolve_input(&self, ctx: &Context, content: &str) -> String {
+        self.0.resolve_input(ctx, content)
     }
 
+    // Commands resolve against the current agent (session-scoped lookup is
+    // not ported — ledger), so the session is not consulted.
     fn resolve_input_for_session(
         &self,
-        _ctx: &Context,
+        ctx: &Context,
         _sess: Option<&SharedSession>,
         content: &str,
     ) -> String {
-        content.to_string()
+        self.0.resolve_input(ctx, content)
     }
 
-    fn skill_command_fork(&self, _ctx: &Context, _content: &str) -> Option<(String, String)> {
-        None
+    fn skill_command_fork(&self, _ctx: &Context, content: &str) -> Option<(String, String)> {
+        self.0.skill_command_fork(content)
     }
 
     fn run_skill_fork(
@@ -232,12 +239,12 @@ impl ChatApp for AppTuiAdapter {
     ) {
     }
 
-    fn current_agent_commands(&self, _ctx: &Context) -> HashMap<String, Command> {
-        HashMap::new()
+    fn current_agent_commands(&self, ctx: &Context) -> HashMap<String, Command> {
+        self.0.current_agent_commands(ctx).0.into_iter().collect()
     }
 
     fn current_agent_skills(&self, _ctx: &Context) -> Vec<Skill> {
-        Vec::new()
+        self.0.current_agent_skills()
     }
 
     fn queue_steering_message_for_session(
