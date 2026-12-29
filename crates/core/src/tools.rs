@@ -191,6 +191,60 @@ pub struct SkillContent {
 pub type ConfirmedExec =
     Box<dyn FnOnce(Context, ConfirmedRun) -> BoxFuture<'static, Result<String>> + Send>;
 
+/// Go `pkg/tools/builtin/todo/types`: the todo wire contracts shared by the
+/// todo toolset and the hosts that keep its lists with the conversation.
+pub mod todo {
+    use std::any::Any;
+
+    use async_trait::async_trait;
+    use serde::{Deserialize, Serialize};
+
+    use crate::context::Context;
+    use crate::Result;
+
+    /// Go `types.Todo`.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Todo {
+        /// Go jsonschema tag: `ID of the todo item`.
+        pub id: String,
+        /// Go jsonschema tag: `Description of the todo item`.
+        pub description: String,
+        /// Go jsonschema tag: `Status of the todo item (pending, in-progress, completed)`.
+        pub status: String,
+    }
+
+    /// Go `types.List`: a todo list as a host stores it. `last_id` is the
+    /// highest ID number handed out, so an ID is never reused.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct List {
+        pub todos: Vec<Todo>,
+        pub last_id: i64,
+    }
+
+    /// The `update` argument of [`ConversationLists::update_todo_list`].
+    pub type ListUpdate<'a> = Box<dyn FnOnce(List) -> Result<List> + Send + 'a>;
+
+    /// Go `types.ConversationLists`: the host-owned store of a
+    /// conversation's todo lists. `owner` identifies the calling toolset
+    /// instance, not a caller-supplied name.
+    #[async_trait]
+    pub trait ConversationLists: Send + Sync {
+        /// Atomically replaces owner's list with what `update` returns.
+        async fn update_todo_list(
+            &self,
+            ctx: &Context,
+            owner: &(dyn Any + Send + Sync),
+            update: ListUpdate<'_>,
+        ) -> Result<List>;
+        /// Owner's list; one never written is empty.
+        async fn read_todo_list(
+            &self,
+            ctx: &Context,
+            owner: &(dyn Any + Send + Sync),
+        ) -> Result<List>;
+    }
+}
+
 /// Go `tools.ScratchpadAppender`: an optional host-owned, conversation-scoped
 /// think store. `owner` identifies the calling toolset instance, not a
 /// caller-supplied namespace. Returns every thought kept so far, in order.
@@ -239,6 +293,11 @@ pub trait ToolRuntime: Send + Sync {
     /// returned). A borrowed handle cannot live that long, so such work asks
     /// for a shared handle; `None` keeps the runtime request-scoped.
     fn shared(&self) -> Option<Arc<dyn ToolRuntime>> {
+        None
+    }
+    /// Go type-asserts the runtime to `types.ConversationLists` once
+    /// `supports(Capability::TodoLists)` holds.
+    fn todo_lists(&self) -> Option<&dyn todo::ConversationLists> {
         None
     }
     /// Go type-asserts the runtime to `tools.ScratchpadAppender`.
