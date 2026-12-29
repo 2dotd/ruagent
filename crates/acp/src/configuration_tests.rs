@@ -425,3 +425,38 @@ async fn new_session_validates_workspace() {
     let s = agent.get_session(&created.session_id).unwrap();
     assert_eq!(*s.additional_dirs.lock().unwrap(), vec![path_str(&extra)]);
 }
+
+/// Go `TestACPLogoutRetiresMCPAndDrainsForeground` (authentication_test.go),
+/// core path: Logout closes the loaded sessions and blocks prompts and new
+/// sessions until Authenticate succeeds.
+#[tokio::test]
+async fn logout_closes_sessions_and_blocks_work() {
+    let (agent, _capture) = configuration_agent(Arc::new(InMemorySessionStore::new()), None).await;
+    *agent.initialized.lock().unwrap() = true;
+    let (created, wd) = create(&agent).await;
+    agent
+        .logout(Context::background(), LogoutRequest::default())
+        .await
+        .expect("logout");
+    assert!(agent.sessions.lock().unwrap().is_empty());
+    let err = agent
+        .prompt(
+            Context::background(),
+            prompt_request(&created.session_id, "hi"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, -32000, "{err}");
+    let err = SdkAgent::new_session(
+        &*agent,
+        Context::background(),
+        NewSessionRequest {
+            cwd: path_str(&wd),
+            mcp_servers: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, -32000, "{err}");
+}

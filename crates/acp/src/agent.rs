@@ -1364,9 +1364,24 @@ impl Agent {
             }
         };
 
-        // Go authentication.go:162-176: the previous team is discarded
-        // (cleanup staged — no session was constructed by this port yet),
-        // then the stopped/logout/cancelled guard.
+        // Go authentication.go:162-170: discard the previous validation
+        // team (stop its toolsets) before adopting the reloaded one.
+        let previous = self.team.lock().unwrap().take();
+        if let Some(previous) = previous {
+            if previous
+                .stop_tool_sets(&ctx.without_cancel())
+                .await
+                .is_err()
+            {
+                if let Some(team) = &loaded.team {
+                    let _ = team.stop_tool_sets(&ctx.without_cancel()).await;
+                }
+                return Err(RequestError::internal_error(Some(json!({
+                    "error": "connection cleanup failed",
+                }))));
+            }
+        }
+        // Go authentication.go:171-176: the stopped/logout/cancelled guard.
         {
             let stopped = *self.stopped.lock().unwrap();
             let logging_out = *self.logging_out.lock().unwrap();
@@ -1964,6 +1979,12 @@ impl SdkAgent for Agent {
                 }))));
             }
         }
+        // Go authentication.go:108-113: a session operation in flight.
+        if self.has_pending_construction_except("") {
+            return Err(RequestError::invalid_request(Some(json!({
+                "error": "session operation in progress",
+            }))));
+        }
         // Go authentication.go:130-137: block before the reload starts and
         // drop the logout marker (a subsequent Authenticate is allowed),
         // then run it under the authenticating flag.
@@ -1987,8 +2008,8 @@ impl SdkAgent for Agent {
     ///   a second call sees `logging_out` and skips straight to the return,
     ///   observationally equivalent once the first finished.
     /// - Go closes owned + lifecycle sessions (`closeSessionLocked`); this
-    ///   Logout does not close them yet, so sessions stay registered
-    ///   (prompts are blocked by `authBlocked` regardless).
+    ///   Logout closes the registered sessions and cancels the in-flight
+    ///   session operations, joining both before it returns.
     /// - `cleanupErr` stickiness (authentication.go:236-238) is staged.
     /// - A ctx cancelled mid-cleanup: Go's `waitForCleanup` returns
     ///   `ctx.Err()` while the drain continues in the background; the
@@ -2021,9 +2042,18 @@ impl SdkAgent for Agent {
         if first {
             let validation_team = self.team.lock().unwrap().clone();
             *self.team.lock().unwrap() = None;
-            // Go: pending-operation cancel/join and the session closes are
-            // staged (module docs); the drain left is the team's toolsets.
             let mut cleanup_err = None;
+            // Go authentication.go:205-214: cancel in-flight session
+            // operations and close every session, then join their drains.
+            let mut sids: HashSet<String> = self.sessions.lock().unwrap().keys().cloned().collect();
+            sids.extend(self.operations.lock().unwrap().keys().cloned());
+            let drain_ctx = ctx.without_cancel();
+            for sid in sids {
+                if let Err(err) = self.close_session_inner(&drain_ctx, &sid).await {
+                    tracing::warn!(%err, session_id = %sid, "logout session cleanup failed");
+                    cleanup_err = Some(true);
+                }
+            }
             if let Some(team) = validation_team {
                 let cleanup_ctx = ctx.without_cancel();
                 match tokio::time::timeout(

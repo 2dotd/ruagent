@@ -28,7 +28,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | `agent.go` NewSession request validation (`resolveWorkingDir`/`validateWorkingDir`/`resolveAdditionalDirectories` → -32602, construction admission via `beginSessionConstruction` + a cancellable operation) | `agent` | done (`configuration_tests::new_session_validates_workspace`) |
 | `tracing.go` (`startACPRequest` on the session RPCs, `traceMeta` on `session/update`, `fs/*`, `terminal/*`) | `trace_context` | done (2 tests) — no OpenTelemetry SDK: W3C traceparent/tracestate pass-through with a fresh child span ID; baggage never forwarded |
 | `elicitation.go`, `elicitation_transport.go` | — | blocked: the Rust `LocalRuntime` has no elicitation-handler option / elicitation bridge, and `elicitationform` lives in `crates/serve` (above acp in the DAG) |
-| `authentication.go` lifecycle (credential refresh waiting for live sessions, Logout retiring client MCP and draining foreground work, sticky cleanup errors) | `agent` | partial — `Initialize`/`Authenticate`/minimal `Logout` ported; the lifecycle-aware parts are intentionally left out for now |
+| `authentication.go` lifecycle (credential refresh waiting for live sessions, Logout retiring client MCP and draining foreground work, sticky cleanup errors) | `agent` | mostly done — Logout closes registered sessions and cancels/joins session operations; Authenticate refuses during session operations and discards the previous validation team. Left out: the asynchronous logout handle (Logout drains synchronously) and the sticky `cleanupErr` |
 | `runagent.go`, `prompt.go`, `turn.go`, `usage`/`outcome`/`toolcall` wiring of the `Prompt` RPC (`runAgent`/`runAgentEvent` turn machinery, `session/update` emission, tool-call wire layer) | `prompt` | done (10 tests in `prompt_tests.rs`) — steering, elicitation, MCP process lifecycle pending |
 | `toolcall.go` (pure wire content builders: start/complete/update payloads, title+detail, tool kind, locations, argument parsing, todo plan-update trio) | `toolcall` | done (19 tests) — `*fileChange` diff branch of `buildToolCallComplete` pending with filesystem.go |
 | `steering.go`, `extensions.go` (`Agent.Steer` RPC via `_session/steering`, `runSteeredTurn`, `Session.steer`/`settleSteering`, `turnSteering`) | `steering`, `prompt` | done (21 pure tests + steering_test.go 5/5 in `prompt_tests.rs`) |
@@ -256,7 +256,7 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | authentication_test.go | TestACPAuthenticationFailedReloadStaysBlocked | | pending |
 | authentication_test.go | TestACPAuthenticationRefreshWaitsForLiveSessions | | pending |
 | authentication_test.go | TestACPAuthenticationWire | `prompt::prompt_tests::acp_authentication_wire` | ported |
-| authentication_test.go | TestACPLogoutRetiresMCPAndDrainsForeground | | pending |
+| authentication_test.go | TestACPLogoutRetiresMCPAndDrainsForeground | `agent::load_tests::configuration_tests::logout_closes_sessions_and_blocks_work` | adapted (session close + prompt/new-session blocking; client-MCP retirement not asserted) |
 | authentication_test.go | TestACPLogoutJoinsAdmittedDeletion | | pending |
 | authentication_test.go | TestACPAuthenticationStopAndDeadline | | pending |
 | authentication_test.go | TestACPAuthenticationRestoredOverrideRefresh | | pending |
