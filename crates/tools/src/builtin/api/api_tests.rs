@@ -15,8 +15,9 @@
 //!   prior.
 //! - `TestCreatorWithoutJavaScript` (creator_test.go) ports into the
 //!   teamloader creator tests, where the real `EnvExpander` is wired.
-//! - `TestLegacyUpstreamHeaders` (api_test.go) has no counterpart: the
-//!   upstream `${headers.X}` resolver is JavaScript-driven and unported.
+//! - `TestLegacyUpstreamHeaders` (api_test.go) → `legacy_upstream_headers`:
+//!   Go's "New" subcase is `ApiToolSet::new` with the upstream resolver
+//!   option (Go's `api.New`), the "Creator" subcase `create_tool_set`.
 //! - `TestCreatorValidatesBeforeBuildingExpander` cannot observe "expander
 //!   not constructed" (the port receives a ready expander); it pins the
 //!   error instead.
@@ -126,6 +127,7 @@ fn new_api_tool_for_test(config: APIToolConfig) -> Arc<ApiToolSet> {
         ApiOptions {
             timeout: None,
             allow_private_ips: true,
+            ..Default::default()
         },
     )
 }
@@ -435,6 +437,7 @@ async fn api_tool_allow_private_ips_restores_legacy_behaviour() {
         ApiOptions {
             timeout: None,
             allow_private_ips: true,
+            ..Default::default()
         },
     );
 
@@ -470,6 +473,7 @@ async fn api_tool_timeout_honoured() {
         ApiOptions {
             timeout: Some(Duration::from_millis(50)),
             allow_private_ips: true,
+            ..Default::default()
         },
     );
 
@@ -533,6 +537,7 @@ async fn api_tool_lazy_replace_headers() {
         ApiOptions {
             timeout: None,
             allow_private_ips: true,
+            ..Default::default()
         },
     );
 
@@ -567,4 +572,73 @@ fn create_tool_set_requires_endpoint() {
         .err()
         .expect("empty endpoint must fail");
     assert!(err.contains("requires an endpoint"), "{err}");
+}
+
+/// Go `TestLegacyUpstreamHeaders`: `${headers.Authorization}` resolves from
+/// the upstream request headers on the call context, through both the
+/// `New` and the registry (`Creator`) constructors.
+#[tokio::test]
+async fn legacy_upstream_headers() {
+    for constructor in ["New", "Creator"] {
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&srv)
+            .await;
+        let config = APIToolConfig {
+            method: "GET".into(),
+            endpoint: srv.uri(),
+            headers: [(
+                "Authorization".to_string(),
+                "${headers.Authorization}".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let set = if constructor == "New" {
+            ApiToolSet::new(
+                config,
+                test_expander(),
+                ApiOptions {
+                    allow_private_ips: true,
+                    header_resolver: Some(upstream_header_resolver()),
+                    ..Default::default()
+                },
+            )
+        } else {
+            let toolset = Toolset {
+                api_config: config,
+                allow_private_ips: Some(true),
+                ..Default::default()
+            };
+            ApiToolSet::create_tool_set(&toolset, test_expander()).expect(constructor)
+        };
+
+        let defs = set.tools(&Context::background()).await.expect("tools");
+        let mut upstream = reqwest::header::HeaderMap::new();
+        upstream.insert(
+            reqwest::header::AUTHORIZATION,
+            reqwest::header::HeaderValue::from_static("Bearer upstream"),
+        );
+        let ctx = ruagent_platform::upstream::with_headers(&Context::background(), upstream);
+        defs[0]
+            .handler
+            .as_ref()
+            .expect("handler")
+            .call(&ctx, &ToolCall::default(), &NoopRuntime)
+            .await
+            .unwrap_or_else(|e| panic!("{constructor}: {e}"));
+
+        let reqs = srv.received_requests().await.expect("recording enabled");
+        assert_eq!(
+            reqs.last()
+                .expect("recorded")
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer upstream"),
+            "{constructor}"
+        );
+    }
 }

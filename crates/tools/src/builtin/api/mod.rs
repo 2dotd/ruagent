@@ -10,9 +10,10 @@
 //!
 //! - Go's `Expander` interface is synchronous (the environment provider is);
 //!   ruagent environment lookups are async, so [`ApiExpander`] is async too.
-//! - Go's `WithHeaderResolver(upstream.ResolveHeaders)` powers the upstream
-//!   `${headers.X}` JavaScript templates; neither the JS engine nor the
-//!   upstream header plumbing is ported, so the option does not exist.
+//! - Go's `WithHeaderResolver` → [`ApiOptions::header_resolver`]; the
+//!   `api` package's registry constructor ([`ApiToolSet::create_tool_set`])
+//!   installs [`upstream_header_resolver`] (`upstream.ResolveHeaders`, the
+//!   engine-less `${headers.X}` variant `ruagent_platform::upstream` ports).
 //! - Go's `Creator` takes a `newExpander` factory so an invalid declaration
 //!   fails *before* the expander is built; the port receives a ready
 //!   expander and validates the declaration first anyway — the observable
@@ -80,8 +81,20 @@ pub trait ApiExpander: Send + Sync {
     ) -> HashMap<String, String>;
 }
 
+/// Go's `WithHeaderResolver` callback: rewrites the expanded headers on
+/// every request, reading request-scoped values from the context.
+pub type HeaderResolver =
+    Arc<dyn Fn(&Context, &HashMap<String, String>) -> HashMap<String, String> + Send + Sync>;
+
+/// Go `upstream.ResolveHeaders`, as the resolver the `api` package passes.
+pub fn upstream_header_resolver() -> HeaderResolver {
+    Arc::new(|ctx: &Context, headers: &HashMap<String, String>| {
+        ruagent_platform::upstream::resolve_headers(ctx, headers)
+    })
+}
+
 /// Go's `New(apiConfig, expander, opts...)` plus the `With*` options, as a
-/// struct. Go's `WithHeaderResolver` has no counterpart (see module docs).
+/// struct.
 #[derive(Default)]
 pub struct ApiOptions {
     /// Go `WithTimeout` (unset keeps `httpclient.DefaultToolHTTPTimeout`).
@@ -91,6 +104,8 @@ pub struct ApiOptions {
     /// opt in via `allow_private_ips: true`; tests use it to talk to local
     /// mock servers.
     pub allow_private_ips: bool,
+    /// Go `WithHeaderResolver`: applied after template expansion.
+    pub header_resolver: Option<HeaderResolver>,
 }
 
 /// Go `client.ToolSet` state.
@@ -99,6 +114,7 @@ struct ApiState {
     expander: Arc<dyn ApiExpander>,
     timeout: Duration,
     allow_private_ips: bool,
+    header_resolver: Option<HeaderResolver>,
 }
 
 /// Go `client.ToolSet`: an HTTP API tool with template-expanded endpoint
@@ -120,12 +136,13 @@ impl ApiToolSet {
                 expander,
                 timeout: options.timeout.unwrap_or(ssrf::DEFAULT_TOOL_HTTP_TIMEOUT),
                 allow_private_ips: options.allow_private_ips,
+                header_resolver: options.header_resolver,
             }),
         })
     }
 
-    /// Go `client.CreateToolSet` (the `api` package's `CreateToolSet` adds
-    /// the JS expander and the upstream header resolver). Deviation: Go
+    /// Go `api.CreateToolSet` (the registry constructor): `client.CreateToolSet`
+    /// plus `WithHeaderResolver(upstream.ResolveHeaders)`. Deviation: Go
     /// builds the expander from a factory inside the constructor; the port
     /// receives it from the caller and validates first (see module docs).
     pub fn create_tool_set(
@@ -141,6 +158,7 @@ impl ApiToolSet {
             ApiOptions {
                 timeout: (toolset.timeout > 0).then(|| Duration::from_secs(toolset.timeout as u64)),
                 allow_private_ips: toolset.allow_private_ips_enabled(),
+                header_resolver: Some(upstream_header_resolver()),
             },
         ))
     }
@@ -178,10 +196,13 @@ impl ApiState {
             .expander
             .expand(ctx, &config.endpoint, &HashMap::new())
             .await;
-        let headers = self
+        let mut headers = self
             .expander
             .expand_map(ctx, &to_string_map(&config.headers))
             .await;
+        if let Some(resolve) = &self.header_resolver {
+            headers = resolve(ctx, &headers);
+        }
 
         let client = self.build_client()?;
 
