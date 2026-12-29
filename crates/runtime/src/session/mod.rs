@@ -34,7 +34,7 @@ use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use ruagent_core::chat::{Message as ChatMessage, MessagePartType, MessageRole, Usage};
-use ruagent_core::tools::ToolCall;
+use ruagent_core::tools::{Tool, ToolCall, ToolSet};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::Agent;
@@ -368,6 +368,39 @@ pub struct Session {
     /// session starts with enforcement re-enabled.
     #[serde(skip)]
     pub disable_structured_output: bool,
+    /// Go `ExtraToolSets` (`json:"-"`, session.go:459-463): toolsets
+    /// injected on top of the agent's own, for fork-mode skill sub-sessions
+    /// that declare assistive toolsets. Not copied by a branch or fork.
+    #[serde(skip)]
+    pub extra_tool_sets: ExtraToolSets,
+    /// Go `ClientTools` (`json:"-"`, session.go:465-468): tools the client
+    /// application runs, offered to the agents of this session only
+    /// (sub-sessions do not inherit them). An agent tool of the same name
+    /// wins. Not persisted: set per run.
+    #[serde(skip)]
+    pub client_tools: Vec<Tool>,
+}
+
+/// Go `[]tools.ToolSet` for [`Session::extra_tool_sets`]. Toolsets have no
+/// value equality, so two lists are equal when they hold the same toolsets.
+#[derive(Clone, Default)]
+pub struct ExtraToolSets(pub Vec<Arc<dyn ToolSet>>);
+
+impl std::fmt::Debug for ExtraToolSets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ExtraToolSets({} toolsets)", self.0.len())
+    }
+}
+
+impl PartialEq for ExtraToolSets {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(&other.0)
+                .all(|(a, b)| std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)))
+    }
 }
 
 fn is_zero_i32(n: &i32) -> bool {
@@ -421,6 +454,8 @@ impl Session {
             parent_id: String::new(),
             delegation_lineage: Vec::new(),
             disable_structured_output: false,
+            extra_tool_sets: ExtraToolSets::default(),
+            client_tools: Vec::new(),
         }
     }
 
@@ -505,6 +540,12 @@ impl Session {
     }
     pub fn with_send_user_message(mut self, v: bool) -> Self {
         self.send_user_message = v;
+        self
+    }
+    /// Go `WithExtraToolSets`: injects additional toolsets on top of the
+    /// agent's own. Set extras before execution.
+    pub fn with_extra_tool_sets(mut self, tool_sets: Vec<Arc<dyn ToolSet>>) -> Self {
+        self.extra_tool_sets = ExtraToolSets(tool_sets);
         self
     }
     pub fn with_parent_id(mut self, id: impl Into<String>) -> Self {

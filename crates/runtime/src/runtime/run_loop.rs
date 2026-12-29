@@ -117,6 +117,26 @@ pub fn filter_excluded_tools(tools: Vec<Tool>, excluded: &[String]) -> Vec<Tool>
         .collect()
 }
 
+/// Go `appendClientTools`: offers the session's client-executed tools. A
+/// tool of the agent keeps its name: a client tool never shadows it.
+fn append_client_tools(mut agent_tools: Vec<Tool>, client: Vec<Tool>) -> Vec<Tool> {
+    if client.is_empty() {
+        return agent_tools;
+    }
+    let taken: HashSet<String> = agent_tools.iter().map(|t| t.name.clone()).collect();
+    for mut t in client {
+        if taken.contains(&t.name) {
+            continue;
+        }
+        t.client_executed = true;
+        if t.parameters.is_null() {
+            t.parameters = serde_json::json!({"type": "object", "properties": {}});
+        }
+        agent_tools.push(t);
+    }
+    agent_tools
+}
+
 /// Go `awaitsClient`.
 fn awaits_client(sess: &SharedSession, calls: &[ToolCall], tools: &[Tool], since: usize) -> bool {
     let client: HashSet<&str> = tools
@@ -240,8 +260,11 @@ impl LocalRuntime {
                 ctx: super::event::AgentContext::new(a.name()),
             });
         }
-        let excluded = sess.read().unwrap().excluded_tools.clone();
-        Ok(filter_excluded_tools(r?, &excluded))
+        let (excluded, client) = {
+            let s = sess.read().unwrap();
+            (s.excluded_tools.clone(), s.client_tools.clone())
+        };
+        Ok(append_client_tools(filter_excluded_tools(r?, &excluded), client))
     }
 
     /// Go `emitHookDrivenShutdown`.

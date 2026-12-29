@@ -1741,3 +1741,139 @@ async fn record_assistant_message_seals_provider_state() {
     restored.content = "Hello, edited".into();
     assert!(replayable_provider_state(&restored, "anthropic").is_none());
 }
+
+// Go client_tools_test.go TestRunStream_ClientToolCallsEndTheRun: a turn
+// that calls a client tool and a server tool runs the server tool, records
+// no result for the client call and stops for the client to answer; the
+// next run sends the model the answer it was given.
+#[tokio::test]
+async fn run_stream_client_tool_calls_end_the_run() {
+    let (mut server_tool, ran) = echo_tool("lookup", false);
+    server_tool.parameters = serde_json::json!({"type": "object"});
+    let p = FakeProvider::with_scripts(
+        "test/mock-model",
+        vec![
+            Script::Stream(
+                StreamBuilder::new()
+                    .add_tool_call_name("c1", "pick_date")
+                    .add_tool_call_arguments("c1", "{}")
+                    .add_tool_call_name("s1", "lookup")
+                    .add_tool_call_arguments("s1", "{}")
+                    .add_tool_call_stop_with_usage(1, 1),
+            ),
+            Script::Stream(StreamBuilder::new().add_content("done").add_stop_with_usage(1, 1)),
+        ],
+    );
+    let a = Agent::builder("root", "test")
+        .with_model(p.clone())
+        .with_tools([server_tool])
+        .build();
+    let rt = LocalRuntime::builder(Team::new(vec![a]))
+        .with_session_compaction(false)
+        .with_model_store(Arc::new(Store(100_000)))
+        .build()
+        .unwrap();
+
+    let mut s = Session::new().with_user_message("when?");
+    s.non_interactive = true;
+    s.tools_approved = true;
+    s.client_tools = vec![
+        Tool {
+            name: "pick_date".into(),
+            description: "Ask the user for a date".into(),
+            ..Default::default()
+        },
+        Tool {
+            name: "lookup".into(),
+            description: "shadowed by the agent tool".into(),
+            ..Default::default()
+        },
+    ];
+    let sess = s.shared();
+
+    let evs = run(&rt, &sess).await;
+    let mut stopped = None;
+    let mut client_calls = Vec::new();
+    for e in &evs {
+        match e {
+            Event::Error { .. } => panic!("unexpected error event: {e:?}"),
+            Event::ToolCall {
+                tool_call,
+                tool_definition,
+                ..
+            } if tool_definition.client_executed => client_calls.push(tool_call.id.clone()),
+            Event::ToolCallResponse { tool_call_id, .. } => {
+                assert_ne!(tool_call_id, "c1", "the client answers its call")
+            }
+            Event::StreamStopped { reason, .. } => stopped = Some(reason.clone()),
+            _ => {}
+        }
+    }
+
+    assert_eq!(stopped.as_deref(), Some(super::super::loop_steps::TURN_END_REASON_CLIENT_TOOL_CALLS));
+    assert_eq!(client_calls, ["c1"]);
+    assert_eq!(ran.calls.lock().unwrap().len(), 1, "the server tool of the batch runs");
+    {
+        let offered = p.tools_seen.lock().unwrap();
+        assert_eq!(offered.len(), 1);
+        let names: Vec<_> = offered[0].iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["lookup", "pick_date"]);
+        assert!(offered[0][0].handler.is_some(), "the agent tool keeps its name");
+        assert_eq!(
+            offered[0][1].parameters,
+            serde_json::json!({"type": "object", "properties": {}})
+        );
+    }
+
+    let results: Vec<String> = sess
+        .read()
+        .unwrap()
+        .get_all_messages()
+        .into_iter()
+        .filter(|m| m.message.role == MessageRole::Tool)
+        .map(|m| m.message.tool_call_id)
+        .collect();
+    assert_eq!(results, ["s1"]);
+
+    sess.write()
+        .unwrap()
+        .add_message(crate::session::Message::agent(
+            "root",
+            ChatMessage {
+                role: MessageRole::Tool,
+                tool_call_id: "c1".into(),
+                content: "2026-12-25".into(),
+                ..Default::default()
+            },
+        ));
+    let evs = run(&rt, &sess).await;
+    let stopped = evs.iter().rev().find_map(|e| match e {
+        Event::StreamStopped { reason, .. } => Some(reason.clone()),
+        _ => None,
+    });
+    assert_eq!(stopped.as_deref(), Some(super::super::loop_steps::TURN_END_REASON_NORMAL));
+    let calls = p.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    let mut answer = None;
+    for m in &calls[1] {
+        if m.role == MessageRole::Tool && m.tool_call_id == "c1" {
+            answer = Some(m.clone());
+        }
+        assert_ne!(m.content, "No result provided");
+    }
+    assert_eq!(answer.expect("the client's answer is sent").content, "2026-12-25");
+}
+
+// Go client_tools_test.go TestClientTools_NotOfferedToSubSessions: client
+// tools are offered to the session they were given to only.
+#[test]
+fn client_tools_not_offered_to_sub_sessions() {
+    let mut parent = Session::new();
+    parent.client_tools = vec![Tool {
+        name: "pick_date".into(),
+        ..Default::default()
+    }];
+    let child = Session::new().with_parent_id(parent.id.clone());
+    assert!(child.client_tools.is_empty());
+    assert!(super::append_client_tools(Vec::new(), child.client_tools.clone()).is_empty());
+}

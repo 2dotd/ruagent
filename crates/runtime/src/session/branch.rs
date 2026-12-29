@@ -672,4 +672,34 @@ mod tests {
         let forked = fork_session(&parent, 0).unwrap();
         assert_eq!(forked.title_state().source, TitleSource::Manual);
     }
+
+    // Port-added (no Go test): Go's copySessionMetadata (branch.go:228)
+    // copies neither ExtraToolSets nor ClientTools, so a branch or fork
+    // starts without them; Session.Clone (branch.go:115-116) keeps both.
+    #[test]
+    fn branch_drops_client_tools_and_extra_tool_sets_but_clone_keeps_them() {
+        use crate::testutil::StaticToolSet;
+        use ruagent_core::tools::{Tool, ToolSet};
+        use std::sync::Arc;
+
+        let extra: Arc<dyn ToolSet> = StaticToolSet::new(Vec::new());
+        let mut parent = Session::new().with_extra_tool_sets(vec![extra.clone()]);
+        parent.client_tools = vec![Tool {
+            name: "pick_date".into(),
+            ..Default::default()
+        }];
+        parent.add_message(user_msg("hello"));
+
+        for branched in [
+            branch_session(&parent, 1).unwrap(),
+            fork_session(&parent, 1).unwrap(),
+        ] {
+            assert!(branched.client_tools.is_empty());
+            assert!(branched.extra_tool_sets.0.is_empty());
+        }
+
+        let cloned = parent.clone();
+        assert_eq!(cloned.client_tools.len(), 1);
+        assert_eq!(cloned.extra_tool_sets, parent.extra_tool_sets);
+    }
 }
