@@ -258,6 +258,9 @@ pub trait ScratchpadAppender: Send + Sync {
     ) -> Result<Vec<String>>;
 }
 
+/// Error text of the default [`ToolRuntime::run_tool`].
+pub const NESTED_TOOL_RUNS_UNSUPPORTED: &str = "nested tool runs are not supported by this runtime";
+
 /// Go `tools.Runtime`. Implementations must stay valid after the handler returns.
 #[async_trait]
 pub trait ToolRuntime: Send + Sync {
@@ -281,9 +284,11 @@ pub trait ToolRuntime: Send + Sync {
     /// recording a model-facing response. Runtimes without the dispatcher
     /// lane keep the default error.
     async fn run_tool(&self, _ctx: &Context, _tc: ToolCall, _tool: Tool) -> Result<ToolCallResult> {
-        Err(Error::Other(anyhow::anyhow!(
-            "nested tool runs are not supported by this runtime"
-        )))
+        Err(Error::Other(anyhow::anyhow!(NESTED_TOOL_RUNS_UNSUPPORTED)))
+    }
+    /// Go `rt.(tools.ToolRunner)`: whether [`Self::run_tool`] is wired.
+    fn supports_tool_runner(&self) -> bool {
+        false
     }
     fn supports(&self, _capability: Capability) -> bool {
         false

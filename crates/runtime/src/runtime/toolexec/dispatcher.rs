@@ -1998,6 +1998,9 @@ impl ToolRuntime for CallRuntime<'_> {
     async fn run_tool(&self, ctx: &Context, tc: ToolCall, tool: Tool) -> Result<ToolCallResult> {
         self.c.run_nested_tool(ctx, tc, tool).await
     }
+    fn supports_tool_runner(&self) -> bool {
+        true
+    }
     fn supports(&self, capability: Capability) -> bool {
         match capability {
             Capability::Output => true,
