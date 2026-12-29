@@ -886,3 +886,6 @@ mod load_skills_tests;
 #[cfg(test)]
 #[path = "load_strict_tests.rs"]
 mod load_strict_tests;
+#[cfg(test)]
+#[path = "load_model_resolution_tests.rs"]
+mod load_model_resolution_tests;

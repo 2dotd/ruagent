@@ -41,8 +41,8 @@ use ruagent_configload::config::{
     apply_model_override_policy, apply_model_overrides, check_required_env_vars,
     load as load_config, merge_agent_hooks, merge_global_providers, merge_hooks,
     prefer_local_dmr_models, resolve_first_available_models, resolve_model_aliases,
-    validate_context_window_caps, validate_context_windows, DmrModelLister, DynSource,
-    LoadOptions as ConfigLoadOptions, RuntimeConfig,
+    validate_context_window_caps, validate_context_windows, AutoModelFallbackError, DmrModelLister,
+    DynSource, LoadOptions as ConfigLoadOptions, RuntimeConfig,
 };
 use ruagent_core::tools::ToolSet;
 use ruagent_core::{Context, Result};
@@ -1209,10 +1209,10 @@ async fn build_model_provider(
 /// list for the agent's comma-separated `model` refs. `auto` (via
 /// `auto_model_fn`) is a best-effort selection.
 ///
-/// Staged port: `pub(crate)` + `#[allow(dead_code)]` until the `Load` body
-/// calls it. `dmr_fallback_selectors` (the first-available selectors that
-/// fell back to Docker Model Runner) marks best-effort selections in Go —
-/// it feeds only the `AutoModelFallbackError` wrapping noted below.
+/// `dmr_fallback_selectors` (the first-available selectors that fell back
+/// to Docker Model Runner) marks best-effort selections like `auto`; provider
+/// construction failures on either path become [`AutoModelFallbackError`]
+/// values that retain the underlying cause.
 ///
 /// The 8-parameter signature mirrors Go `getModelsForAgent` 1:1; the
 /// `too_many_arguments` lint is suppressed the same way as
@@ -1231,30 +1231,37 @@ pub(crate) async fn get_models_for_agent(
     let mut models: Vec<Arc<dyn ModelProvider>> = Vec::new();
 
     for name in agent.model.split(',') {
+        let mut is_auto_model = false;
         let mut model_cfg = match cfg.models.get(name) {
             Some(m) => m.clone(),
             None => {
                 if name == "auto" {
+                    is_auto_model = true;
                     auto_model_fn()
                 } else {
                     anyhow::bail!("model '{name}' not found in configuration");
                 }
             }
         };
+        if dmr_fallback_selectors.contains(name) {
+            is_auto_model = true;
+        }
         model_cfg.name = name.to_string();
         apply_model_override_policy(cfg, &agent.name, name, &mut model_cfg);
-        // TODO(port): Go wraps failures of `auto` and dmr-fallback selectors
-        // (`isAutoModel`) in `config.AutoModelFallbackError`
-        // (pkg/config/auto.go — not ported yet; it shows concise
-        // "no model is currently available" guidance from the cloud-provider
-        // hints). The cause propagates unchanged until it lands.
-        let _ = dmr_fallback_selectors;
-        models.push(
-            build_model_provider(
-                ctx, cfg, agent, run_config, registry, model_opts, &model_cfg,
-            )
-            .await?,
-        );
+
+        match build_model_provider(
+            ctx, cfg, agent, run_config, registry, model_opts, &model_cfg,
+        )
+        .await
+        {
+            Ok(model) => models.push(model),
+            Err(cause) if is_auto_model => {
+                return Err(anyhow::Error::new(AutoModelFallbackError {
+                    cause: Some(cause.into_boxed_dyn_error()),
+                }));
+            }
+            Err(cause) => return Err(cause),
+        }
     }
 
     Ok(models)
