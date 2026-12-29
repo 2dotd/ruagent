@@ -215,6 +215,25 @@ pub trait DeferredToolSet: ToolSet {
 /// that list.
 pub type DeferredFactory = Arc<dyn Fn() -> Arc<dyn DeferredToolSet> + Send + Sync>;
 
+impl DeferredToolSet for ruagent_tools::builtin::deferred::DeferredToolSet {
+    fn add_source(&self, toolset: Arc<dyn ToolSet>, defer_all: bool, tool_names: Vec<String>) {
+        ruagent_tools::builtin::deferred::DeferredToolSet::add_source(
+            self, toolset, defer_all, tool_names,
+        );
+    }
+
+    fn has_sources(&self) -> bool {
+        ruagent_tools::builtin::deferred::DeferredToolSet::has_sources(self)
+    }
+}
+
+/// Go `loaderdefaults.LoaderOpts`' `WithDeferredTools(deferred.New)`.
+pub fn default_deferred_factory() -> DeferredFactory {
+    Arc::new(|| {
+        ruagent_tools::builtin::deferred::DeferredToolSet::new() as Arc<dyn DeferredToolSet>
+    })
+}
+
 /// Port of Go `loadOptions` (teamloader.go:46).
 ///
 /// Deviation: Go uses functional options (`Opt func(*loadOptions) error`);
