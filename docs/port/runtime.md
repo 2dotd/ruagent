@@ -1,6 +1,6 @@
 # ruagent-runtime port
 
-LOGIC: 939/1506 Go funcs = 62% (2026-12-30 kr-1; heuristic: a Go func counts as migrated when its snake_case name appears in crates/runtime or tools/builtin/agent; renamed ports such as `prepareMessagesForModel` → `prepare_for_model` are not counted, so this is a floor. By file: 77/121 Go source files ≥ 50% migrated.)
+LOGIC: 1157/1531 Go funcs = 75.6% (2027-01-02 kr-2; `python3 crates/runtime/logic_metric.py [x [y]]`: a Go func of the owned packages, `pkg/runtime/remote` excluded, counts as migrated when its snake_case name appears in crates/runtime or tools/builtin/agent, or its Go name is cited in backticks on a Rust line that does not say it is left out/deferred/missing. `x` lists per-file gaps, `y` adds the missing names.)
 
 ## Handoff (2026-12-30, kr-1 → next runtime session)
 
