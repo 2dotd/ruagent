@@ -29,14 +29,14 @@ pub const BETA_FAST_MODE: &str = "fast-mode-2026-02-01";
 
 /// Go `claudeModel`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ClaudeModel {
+pub(crate) struct ClaudeModel {
     family: String,
     major: i64,
     minor: i64,
 }
 
 impl ClaudeModel {
-    fn at_least(&self, family: &str, major: i64, minor: i64) -> bool {
+    pub(crate) fn at_least(&self, family: &str, major: i64, minor: i64) -> bool {
         self.family == family
             && (self.major > major || (self.major == major && self.minor >= minor))
     }
@@ -49,7 +49,7 @@ fn leading_digits(s: &str) -> (i64, usize) {
 
 /// Go `parseClaudeModel`: `claude-<family>-<major>[-<minor>][-<date>]` from
 /// bare, gateway-qualified, Bedrock and Vertex ids.
-fn parse_claude_model(id: &str) -> Option<ClaudeModel> {
+pub(crate) fn parse_claude_model(id: &str) -> Option<ClaudeModel> {
     let lower = id.trim().to_lowercase();
     let mut m = lower.rsplit('/').next().unwrap_or("");
     if let Some(i) = m.find("anthropic.") {

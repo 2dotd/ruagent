@@ -13,6 +13,9 @@ use serde_json::{json, Map, Value};
 
 use super::adapter::StreamAdapter;
 use super::attribution::{ServedHandle, ServedStream};
+use super::conversation_updates::{
+    apply_conversation_updates, cache_preserving_updates_enabled, validate_cache_preserving_updates,
+};
 use super::convert::{
     convert_tools, error_tool_result_ids, extract_system_blocks, without_deferral,
 };
@@ -85,6 +88,8 @@ pub struct BuiltRequest {
     pub betas: Vec<String>,
     pub beta: bool,
     pub max_tokens: i64,
+    /// Go `requestContext`: the conversation update this turn recorded.
+    pub request_context: Option<Value>,
 }
 
 /// Go `clampMaxTokens`: cap to the remaining window minus 1024 tokens, at least 1.
@@ -95,11 +100,6 @@ pub fn clamp_max_tokens(limit: i64, used: i64, configured: i64) -> i64 {
 
 fn cache_diagnostics_enabled(c: &ModelConfig) -> bool {
     providerutil::get_provider_opt_bool(&c.provider_opts, "cache_diagnostics").unwrap_or(false)
-}
-
-fn cache_preserving_updates_enabled(c: &ModelConfig) -> bool {
-    providerutil::get_provider_opt_bool(&c.provider_opts, "cache_preserving_updates")
-        .unwrap_or(false)
 }
 
 fn native_compaction_enabled(c: &ModelConfig) -> bool {
@@ -141,12 +141,7 @@ impl Client {
         let global = options::apply(&opts);
         let cfg = without_rejected_sampling(cfg, global.auxiliary_no_thinking());
         validate_thinking_options(&cfg)?;
-        if cache_preserving_updates_enabled(&cfg) {
-            // Go `validateCachePreservingUpdates` + conversation_updates.go; tracked in docs/port/model.md.
-            return Err(Error::Provider(
-                "anthropic: cache_preserving_updates is not supported yet".into(),
-            ));
-        }
+        validate_cache_preserving_updates(&cfg)?;
         validate_speed(&cfg)?;
         validate_fallback_host(&cfg, global.gateway())?;
 
@@ -275,12 +270,7 @@ impl Client {
     /// errors surface without requiring provider credentials.
     pub(crate) fn validate_for_factory(cfg: &ModelConfig) -> Result<()> {
         validate_thinking_options(cfg)?;
-        if cache_preserving_updates_enabled(cfg) {
-            // Go `validateCachePreservingUpdates` + conversation_updates.go; tracked in docs/port/model.md.
-            return Err(Error::Provider(
-                "anthropic: cache_preserving_updates is not supported yet".into(),
-            ));
-        }
+        validate_cache_preserving_updates(cfg)?;
         validate_speed(cfg)?;
         Ok(())
     }
@@ -361,6 +351,7 @@ impl Client {
             || self.thinking_binding_behavior().is_some()
             || self.progress_updates_enabled()
             || cache_diagnostics_enabled(c)
+            || cache_preserving_updates_enabled(&c.provider_opts)
             || self.server_side_fallbacks_enabled()
             || fast_mode_enabled(&c.provider_opts)
     }
@@ -425,7 +416,11 @@ impl Client {
                 "no messages to send after conversion: all messages were filtered out".into(),
             ));
         }
-        let system = extract_system_blocks(messages);
+        let (system, transient) = if beta {
+            self.beta_system_context(messages)
+        } else {
+            (extract_system_blocks(messages), Vec::new())
+        };
 
         let mut body = Map::new();
         body.insert("model".into(), json!(c.model));
@@ -455,6 +450,7 @@ impl Client {
                 betas,
                 beta,
                 max_tokens,
+                request_context: None,
             });
         }
 
@@ -502,11 +498,18 @@ impl Client {
         if native_compaction_enabled(c) && messages.iter().any(|m| m.compaction.is_some()) {
             tracing::warn!("Anthropic: native compaction replay is not supported yet; sending the summary text");
         }
+        let mut request_context = None;
+        if self.records_conversation_updates(messages) {
+            request_context =
+                apply_conversation_updates(&c.model, &mut body, &mut betas, messages, transient)?
+                    .request_context;
+        }
         Ok(BuiltRequest {
             body,
             betas,
             beta,
             max_tokens,
+            request_context,
         })
     }
 
@@ -643,7 +646,8 @@ impl Client {
         };
         let events = oaistream::events_from_response(resp);
         let served = ServedHandle::new(self.cfg.clone());
-        let mut adapter = StreamAdapter::new(events, self.cfg.track_usage_enabled(), "POST", &url);
+        let mut adapter = StreamAdapter::new(events, self.cfg.track_usage_enabled(), "POST", &url)
+            .with_request_context(req.request_context.clone());
         // Go: only the Beta adapter is a `ServedStream`.
         if req.beta {
             adapter = adapter.with_attribution(

@@ -240,8 +240,11 @@ async fn construction_validation_rows() {
             "speed must be fast or standard",
         ),
         (
-            with_opts("claude-opus-4-8", json!({"cache_preserving_updates": true})),
-            "cache_preserving_updates is not supported yet",
+            with_opts(
+                "claude-sonnet-4-6",
+                json!({"cache_preserving_updates": true}),
+            ),
+            r#"model "claude-sonnet-4-6" does not support cache_preserving_updates"#,
         ),
         (
             with_opts("claude-sonnet-4-6", json!({"thinking_prefix_mismatch": 1})),

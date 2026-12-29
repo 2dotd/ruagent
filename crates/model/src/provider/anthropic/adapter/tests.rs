@@ -151,14 +151,18 @@ pub(crate) fn interleaved_thinking_wire() -> Value {
 
 /// Aggregates chunks like `pkg/runtime/streaming.go` and seals the state.
 pub(crate) async fn drain(sse: &str) -> Message {
-    let mut a = adapter(sse, true);
+    assemble(adapter(sse, true).into_stream()).await
+}
+
+/// Go `drainStream`: one assistant message from a completion stream.
+pub(crate) async fn assemble(mut a: MessageStream) -> Message {
     let mut msg = Message {
         role: MessageRole::Assistant,
         ..Default::default()
     };
     let mut state = None;
     let mut index: HashMap<String, usize> = HashMap::new();
-    while let Some(r) = a.recv().await {
+    while let Some(r) = a.next().await {
         let r = r.unwrap();
         let Some(choice) = r.choices.first() else {
             continue;

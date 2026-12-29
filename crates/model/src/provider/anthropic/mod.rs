@@ -9,6 +9,7 @@ pub mod attribution;
 #[cfg(any(test, feature = "anthropictest"))]
 pub mod anthropictest;
 pub mod client;
+pub mod conversation_updates;
 pub mod convert;
 pub mod fallbacks;
 pub mod federation;
@@ -22,6 +23,8 @@ pub mod wrap;
 mod features_integration_tests;
 #[cfg(test)]
 mod opencode_tests;
+#[cfg(test)]
+mod system_context_tests;
 
 pub use client::Client;
 pub use convert::convert_parameters_to_schema;

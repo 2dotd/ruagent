@@ -20,6 +20,7 @@ use ruagent_core::{Error, Result};
 use serde_json::{Map, Value};
 
 use super::attribution::{refusal_category, server_fallback_attempts, Refusal, ServedSlot};
+use super::conversation_updates::with_request_context;
 use super::wrap::{wrap_anthropic_error, ApiError};
 use super::PROVIDER_STATE_NAME;
 use crate::provider::oaistream::EventStream;
@@ -332,6 +333,7 @@ pub struct StreamAdapter {
     done: bool,
     method_url: (String, String),
     attribution: Option<Attribution>,
+    request_context: Option<Value>,
 }
 
 /// Beta-only server fallback tracking (Go `betaStreamAdapter` fields).
@@ -357,7 +359,14 @@ impl StreamAdapter {
             done: false,
             method_url: (method.to_owned(), url.to_owned()),
             attribution: None,
+            request_context: None,
         }
+    }
+
+    /// Go `ad.requestContext`: sealed onto the reply's provider state.
+    pub(crate) fn with_request_context(mut self, request_context: Option<Value>) -> Self {
+        self.request_context = request_context;
+        self
     }
 
     /// Go `newBetaStreamAdapter` + `fallbackModels`: report the serving
@@ -598,11 +607,12 @@ impl StreamAdapter {
             "message_stop" => {
                 response.choices[0].finish_reason =
                     Some(finish_reason(&self.stop_reason, self.tool_call));
-                let mut state = if self.raw_lost {
+                let state = if self.raw_lost {
                     None
                 } else {
                     new_provider_state(&self.message.id, &self.message.model, &self.message.content)
                 };
+                let mut state = with_request_context(state, self.request_context.as_ref());
                 let diagnosis = cache_diagnostics(self.message.diagnostics.as_ref());
                 if state.is_none() && diagnosis.is_some() {
                     state = Some(ProviderState {
