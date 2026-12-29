@@ -102,7 +102,7 @@ pub struct ReasoningBlock {
     animation_sub: Subscription,
     tool_rows: Vec<ToolRow>,
     work_owner: Option<u64>,
-    now: Arc<dyn Fn() -> Instant + Send + Sync>,
+    pub(crate) now: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
 impl ReasoningBlock {

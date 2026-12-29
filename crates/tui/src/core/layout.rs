@@ -1,5 +1,7 @@
 //! Port of `pkg/tui/core/layout`: component contracts.
 
+use std::any::Any;
+
 use crate::bubbles::help::KeyMap;
 use crate::bubbles::key::Binding;
 use crate::tea::{Cmd, Msg};
@@ -27,7 +29,7 @@ pub trait Help {
 
 /// Base interface of TUI components (Go `layout.Model`). Update mutates in
 /// place; `view` renders an ANSI string.
-pub trait Model: Sizeable + Send {
+pub trait Model: Sizeable + Send + Any {
     fn init(&mut self) -> Cmd;
     fn update(&mut self, msg: Msg) -> Cmd;
     fn view(&mut self) -> String;
