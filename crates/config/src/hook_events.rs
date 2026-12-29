@@ -208,11 +208,15 @@ mod tests {
     // name, order, or the Sequential/CanBlock/FailClosed/Context/Rewrite
     // flags breaks this test.
     #[test]
-    fn documented_event_contract_table() {
+    fn documented_event_contracts() {
         let mut table =
             String::from("| Event | Execution | Can block | Failure default | Context | Rewrite |\n| --- | --- | --- | --- | --- | --- |\n");
         for c in all() {
-            let execution = if c.sequential() { "sequential" } else { "parallel" };
+            let execution = if c.sequential() {
+                "sequential"
+            } else {
+                "parallel"
+            };
             let block = if c.can_block { "yes" } else { "no" };
             let failure = if c.fail_closed { "block" } else { "warn" };
             let context = if c.context { "yes" } else { "no" };

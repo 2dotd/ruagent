@@ -182,7 +182,7 @@ Owner: `w-config` (previously `qw-g4` parity audit). Ports docker-agent `pkg/con
 | TestGoogleEvaluatorPreflightRejectsBlankKeys | configload `tests/root_parity.rs` | assigned to configload (same; mgr-g decision 2026-12-26) |
 | TestToolsetMaxOutputBytesValidation | `latest::validate::tests::toolset_max_output_bytes_validation` | ported (all 7 rows; adapted: Rust derived Toolset decoder does not validate — errors surface from `Toolset::validate`/`validate_decoded`/`Config::validate`) |
 | TestToolsetMaxOutputBytesRoundTrip | `latest::flex::tests::toolset_max_output_bytes_round_trip` | ported (3 rows × json/yaml) |
-| TestDocumentedEventContracts (`pkg/hooks/events/contracts_test.go`) | `hook_events::tests::documented_event_contract_table` | adapted (Go asserts docker-agent's docs table matches `All()`; ruagent has no user-facing hooks doc, so the rendered table is pinned against a golden string transcribed from contracts.go — same drift protection for name/order/Sequential/CanBlock/FailClosed/Context/Rewrite; pre-existing `lookup_known_and_unknown` pins count=32 + flags) |
+| TestDocumentedEventContracts (`pkg/hooks/events/contracts_test.go`) | `hook_events::tests::documented_event_contracts` | adapted (Go asserts docker-agent's docs table matches `All()`; ruagent has no user-facing hooks doc, so the rendered table is pinned against a golden string transcribed from contracts.go and re-verified by w-config to be contained in docker-agent `docs/configuration/hooks/index.md` (the Go assertion) — same drift protection for name/order/Sequential/CanBlock/FailClosed/Context/Rewrite; pre-existing `lookup_known_and_unknown` pins count=32 + flags) |
 | TestParseExamples (`examples_test.go`) | `tests/examples_schema.rs::every_example_parses_against_latest` | partial (all checks over `examples/`: parse, agents non-empty, first-agent description, harness→model, instruction/instruction_file, models provider/model skipping first_available; modelsdev catalog-ref check not portable — config has no store; the Load-level version is tracked in the configload area; root `golang_developer.yaml` keeps the lighter original checks — its `extramax` is a Load-time model composition Go's collectExamples never sees) |
 | TestParseExamplesAfterMarshalling | `tests/examples_schema.rs::examples_round_trip_through_yaml` | ported (serde_yaml round-trip equality per example) |
 | TestExamplesAgainstLiveModelsDev | — | skipped (live network; Go skips unless `CHECK_MODELS_DEV_LIVE=1`) |
@@ -226,5 +226,23 @@ Owner: `w-config` (previously `qw-g4` parity audit). Ports docker-agent `pkg/con
 | TestHandlerRefusesRedirects | `httprelay::tests::handler_refuses_redirects` | adapted (deviation 8: caller builder enables following; relay still never hits `/target`) |
 | TestHandlerMethodAndOptions | `httprelay::tests::handler_method_and_options` | ported (error texts pinned) |
 | — (edge cases) | `httprelay::tests::handler_rejects_invalid_targets` | added (userinfo/ftp/file targets, failing source) |
+
+## Frozen versions audit (v0..v15 vs latest) — w-config
+
+Source: `reports/go-ref-config.tsv` (Go `go test -json` reference run), top-level test names per package.
+
+| Go package | Go tests | Names also in `latest` | Rust coverage |
+|---|---|---|---|
+| `pkg/config/v0..v8` | 0 | — | `legacy::tests` + configload migration tests |
+| `pkg/config/v9` | 3 | 3 | via `latest` rows |
+| `pkg/config/v10` | 3 | 3 | via `latest` rows |
+| `pkg/config/v11` | 10 | 10 | via `latest` rows |
+| `pkg/config/v12` | 42 | 42 | via `latest` rows |
+| `pkg/config/v13` | 42 | 42 | via `latest` rows |
+| `pkg/config/v14` | 43 | 43 | via `latest` rows |
+| `pkg/config/v15` | 48 | 48 | via `latest` rows |
+| `pkg/config/latest` | 93 | — | 93/93 rows above |
+
+Every one of the 119 distinct top-level Go test names in `pkg/config/**` and `pkg/hooks/events` has a row in the Tests table (checked by script against the TSV). The real gap is structural, not missing rows: the 191 v9–v15 test functions exercise each frozen package's own typed `Validate`/methods/YAML codecs, while the Rust port keeps frozen versions as key-checked YAML documents migrated to `latest` (see `legacy/mod.rs` and docs/port/configload.md). Those tests have no per-version Rust target; their behavior is asserted once, on `latest`. A config that a frozen version's `Validate` accepts but `latest::Config::validate` rejects (or vice versa) would not be caught — no such divergence is known, and porting typed v9–v15 schemas would be a redesign, so it stays a documented deviation.
 
 Totals: 171 Go tests ported/adapted (`latest/*` ×126 as listed above, `pkg/config/types` ×3, `pkg/hooks/events` ×1, `pkg/config/httprelay` ×4, `pkg/config/hcl` ×21, `examples_test.go` ×3, `schema_test.go` ×11, `evaluators_test.go` ×2). Deferred per mgr-g 2026-12-26: `examples_test.go` ×1 (canonical-providers), `examples_test.go` ×1 skipped (live models.dev, same as Go default). `pkg/config/legacy` has no Go tests; `legacy::tests` (10) pins the document-based port and the Go migration/versions tests are tracked in the configload area. Config-root schema tests (`types_test`, `hooks_yaml_test`, `evaluators_test`, `lifecycle_test`) are tracked in this ledger per mgr-g 2026-12-26 assignment; `hooks_yaml_test.go`'s `TestMergeHooksIncludesEveryEvent` targets root-pkg `MergeHooks` (ported as configload `merge_hooks`) and is tracked as adapted in the configload ledger. Resolution of the remaining cross-crate tests (mgr-g decisions 2026-12-26): `types_test.go` ×2 Load-level tests and `evaluators_test.go` ×3 root-pkg gather tests port into `crates/configload/tests/root_parity.rs` (ledger in `docs/port/configload.md`); the `schema_test.go` ×9 schema-level tests and `evaluators_test.go` ×2 JSON-schema tests ported into `crates/config/tests/schema_test.rs` on 2026-12-26 (`agent-schema.json` copied unchanged to the repo root, `jsonschema` 0.33 dev-dep — deviations 5–7).
