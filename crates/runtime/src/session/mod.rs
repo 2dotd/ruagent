@@ -462,6 +462,10 @@ pub struct Session {
     /// usage for remote mode, where messages are not stored locally.
     #[serde(skip)]
     pub message_usage_history: Vec<MessageUsageRecord>,
+    /// Go `EvaluationUsageHistory` (`json:"-"`): evaluator records that
+    /// include remote child usage before its session is available locally.
+    #[serde(skip)]
+    pub evaluation_usage_history: Vec<Evaluation>,
     #[serde(skip)]
     pub agent_name: String,
     /// Go `allowAgentHandoffs` (session.go:491, unexported): skill forks
@@ -596,6 +600,7 @@ impl Session {
             custom_models_used: Vec::new(),
             attached_files: Vec::new(),
             message_usage_history: Vec::new(),
+            evaluation_usage_history: Vec::new(),
             excluded_tools: Vec::new(),
             agent_name: String::new(),
             allow_agent_handoffs: false,
@@ -703,6 +708,41 @@ impl Session {
         self
     }
     /// Go `WithAllowedTools`.
+    /// Go `WithDelegationLineage`: the agents that delegated to produce this
+    /// sub-session, root caller first.
+    pub fn with_delegation_lineage(mut self, names: Vec<String>) -> Self {
+        self.delegation_lineage = names;
+        self
+    }
+    /// Go `WithExcludedTools`: tool names filtered out of the agent's list
+    /// (prevents recursive calls in skill sub-sessions).
+    pub fn with_excluded_tools(mut self, names: Vec<String>) -> Self {
+        self.excluded_tools = names;
+        self
+    }
+    /// Go `AllItemCount`: items counted recursively, accounting records
+    /// included.
+    pub fn all_item_count(&self) -> usize {
+        self.messages.len()
+            + self
+                .messages
+                .iter()
+                .filter_map(|i| i.sub_session.as_ref())
+                .map(|s| s.all_item_count())
+                .sum::<usize>()
+    }
+    /// Go `MessagesSnapshot`: an independent copy of the session's items.
+    pub fn messages_snapshot(&self) -> Vec<Item> {
+        self.messages.clone()
+    }
+    /// Go `ClonePermissions`.
+    pub fn clone_permissions(&self) -> Option<PermissionsConfig> {
+        self.permissions.clone()
+    }
+    /// Go `GetPriorSafetyPolicy`: the yolo-toggle memory.
+    pub fn get_prior_safety_policy(&self) -> SafetyPolicy {
+        self.prior_safety_policy
+    }
     pub fn with_allowed_tools(mut self, allowed: Vec<String>) -> Self {
         self.allowed_tools = allowed;
         self
@@ -800,6 +840,7 @@ impl Session {
     /// record once, even when the runtime and an in-memory store share this
     /// session. The scalar cost follows the item tree, like Go's
     /// `s.Cost = s.totalCostLocked()`.
+    /// (Go `cloneEvaluation` is the owned clone below.)
     pub fn add_evaluation(&mut self, e: &Evaluation) {
         if self
             .messages
@@ -810,6 +851,58 @@ impl Session {
         }
         self.messages.push(Item::evaluation(e.clone()));
         self.cost = self.total_cost();
+    }
+
+    /// Go `persistenceCostLocked`: legacy scalar costs are kept unless
+    /// evaluator items are present.
+    pub fn persistence_cost(&self) -> f64 {
+        if self.has_evaluations() {
+            self.total_cost()
+        } else {
+            self.cost
+        }
+    }
+
+    /// Go `hasEvaluationsLocked` (auxiliary-usage items are not ported).
+    pub fn has_evaluations(&self) -> bool {
+        self.messages.iter().any(|i| {
+            i.evaluation.is_some() || i.sub_session.as_ref().is_some_and(|s| s.has_evaluations())
+        })
+    }
+
+    /// Go `syncEvaluationCosts`: normalises imported trees.
+    pub fn sync_evaluation_costs(&mut self) {
+        for item in &mut self.messages {
+            if let Some(sub) = item.sub_session.as_mut() {
+                sub.sync_evaluation_costs();
+            }
+        }
+        self.cost = self.persistence_cost();
+    }
+
+    /// Go `AddEvaluationUsageRecord`: retained once per evaluation ID,
+    /// independently of persisted items.
+    pub fn add_evaluation_usage_record(&mut self, e: &Evaluation) {
+        if self.evaluation_usage_history.iter().any(|r| r.id == e.id) {
+            return;
+        }
+        self.evaluation_usage_history.push(e.clone());
+    }
+
+    /// Go `EvaluationUsageHistorySnapshot`.
+    pub fn evaluation_usage_history_snapshot(&self) -> Vec<Evaluation> {
+        self.evaluation_usage_history.clone()
+    }
+
+    /// Go `EvaluationUsageHistoryCount`: transient records across the tree.
+    pub fn evaluation_usage_history_count(&self) -> usize {
+        self.evaluation_usage_history.len()
+            + self
+                .messages
+                .iter()
+                .filter_map(|i| i.sub_session.as_ref())
+                .map(|s| s.evaluation_usage_history_count())
+                .sum::<usize>()
     }
 
     pub fn termination(&self) -> Option<&Termination> {
@@ -1215,6 +1308,7 @@ impl Session {
         n
     }
 
+    /// Go `GetLastAssistantMessageContent` (via `getLastMessageContentByRole`).
     pub fn get_last_assistant_message_content(&self) -> String {
         self.last_content_by_role(MessageRole::Assistant)
             .unwrap_or_default()
@@ -1323,6 +1417,8 @@ impl Session {
         }
     }
 
+    /// Go `buildSessionSummaryMessages` index half: the last summary and
+    /// where conversation messages start (its FirstKeptEntry when earlier).
     fn summary_start(items: &[Item]) -> (Option<usize>, usize) {
         let last = items.iter().rposition(|i| !i.summary.is_empty());
         let mut start = last.map_or(0, |i| i + 1);
@@ -1485,6 +1581,7 @@ impl Session {
     }
 }
 
+/// Go `markLastMessageAsCacheControl`.
 fn mark_last_cache_control(messages: &mut [ChatMessage]) {
     if let Some(last) = messages.last_mut() {
         last.cache_control = true;

@@ -30,6 +30,34 @@ impl ResumeType {
     pub fn is_approval(self) -> bool {
         !matches!(self, ResumeType::Reject)
     }
+    /// Go `ResumeType` wire string (current, non-legacy spelling).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResumeType::Approve => "approve",
+            ResumeType::ApproveBalanced => "approve-balanced",
+            ResumeType::ApproveAutonomous => "approve-autonomous",
+            ResumeType::ApproveTool => "approve-tool",
+            ResumeType::Reject => "reject",
+        }
+    }
+}
+
+/// Go `IsValidResumeType`: confirmation values from /resume, legacy verbs
+/// (approve-session, approve-safe, approve-safer) included.
+pub fn is_valid_resume_type(s: &str) -> bool {
+    ResumeType::parse(s).is_some()
+}
+
+/// Go `ValidResumeTypes`: the current (non-legacy) values in declaration
+/// order.
+pub fn valid_resume_types() -> [ResumeType; 5] {
+    [
+        ResumeType::Approve,
+        ResumeType::ApproveBalanced,
+        ResumeType::ApproveAutonomous,
+        ResumeType::ApproveTool,
+        ResumeType::Reject,
+    ]
 }
 
 /// Go `toolexec.ResumeRequest`.
@@ -50,21 +78,26 @@ impl ResumeRequest {
             tool_name: String::new(),
         }
     }
+    /// Go `ResumeApprove`.
     pub fn approve() -> Self {
         Self::of(ResumeType::Approve)
     }
+    /// Go `ResumeApproveBalanced`.
     pub fn approve_balanced() -> Self {
         Self::of(ResumeType::ApproveBalanced)
     }
+    /// Go `ResumeApproveAutonomous` (and its deprecated alias `ResumeApproveSession`).
     pub fn approve_autonomous() -> Self {
         Self::of(ResumeType::ApproveAutonomous)
     }
+    /// Go `ResumeApproveTool`.
     pub fn approve_tool(tool_name: impl Into<String>) -> Self {
         Self {
             tool_name: tool_name.into(),
             ..Self::of(ResumeType::ApproveTool)
         }
     }
+    /// Go `ResumeReject`.
     pub fn reject(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
