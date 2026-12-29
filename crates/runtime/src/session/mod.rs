@@ -8,6 +8,11 @@
 //! - Stream-retry bookkeeping (`RetryOf`, `StreamRetryHistory`) needs chat
 //!   fields absent from `ruagent-core`; [`conversation_items`] is therefore
 //!   the identity for now.
+//! - Go's defensive deep copies (`snapshotItems`, `cloneMessage`,
+//!   `cloneChatMessage`, `cloneToolResultMeta`, `cloneToolDefinitions`,
+//!   `cloneToolAnnotations`, `cloneSchemaValue`, `cloneInstructionContext`)
+//!   are `#[derive(Clone)]` on owned values; the `MarshalJSON` snapshot and
+//!   `UnmarshalJSON` legacy-key handling are serde impls.
 //! - Toolset instructions (`tools.GetInstructions`) are a `ruagent-tools`
 //!   capability and are not yet added to the invariant system messages.
 
@@ -109,6 +114,40 @@ impl Message {
     pub fn implicit_user(content: impl Into<String>) -> Self {
         Self::new_user(content.into(), true)
     }
+    /// Go `UserMessageAt`: explicit creation time and optional multi-content.
+    pub fn user_message_at(
+        created_at: DateTime<Utc>,
+        content: impl Into<String>,
+        multi_content: Vec<ruagent_core::chat::MessagePart>,
+    ) -> Self {
+        new_user_message_at(created_at, content.into(), false, multi_content)
+    }
+    /// Go `ImplicitUserMessageAt`.
+    pub fn implicit_user_message_at(created_at: DateTime<Utc>, content: impl Into<String>) -> Self {
+        new_user_message_at(created_at, content.into(), true, Vec::new())
+    }
+    /// Go `SystemMessageAt`.
+    pub fn system_message_at(created_at: DateTime<Utc>, content: impl Into<String>) -> Self {
+        Self {
+            message: ChatMessage {
+                created_at: created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+                ..ChatMessage::system(content)
+            },
+            ..Default::default()
+        }
+    }
+    /// Go `withPromptID`: a new explicit prompt gets a stable identity while
+    /// rows loaded from older transcripts keep theirs.
+    pub fn with_prompt_id(mut self) -> Self {
+        if !self.implicit
+            && self.message.role == MessageRole::User
+            && self.message.message_id.is_empty()
+            && self.id == 0
+        {
+            self.message.message_id = uuid::Uuid::new_v4().to_string();
+        }
+        self
+    }
     fn new_user(content: String, implicit: bool) -> Self {
         let message_id = if implicit {
             String::new()
@@ -136,12 +175,39 @@ impl Message {
             ..Default::default()
         }
     }
+    /// Go `NewAgentMessage`.
     pub fn agent(agent_name: impl Into<String>, message: ChatMessage) -> Self {
         Self {
             agent_name: agent_name.into(),
             message,
             ..Default::default()
         }
+    }
+}
+
+/// Go `newUserMessageAt`.
+fn new_user_message_at(
+    created_at: DateTime<Utc>,
+    content: String,
+    implicit: bool,
+    multi_content: Vec<ruagent_core::chat::MessagePart>,
+) -> Message {
+    let message_id = if implicit {
+        String::new()
+    } else {
+        uuid::Uuid::new_v4().to_string()
+    };
+    Message {
+        implicit,
+        message: ChatMessage {
+            role: MessageRole::User,
+            message_id,
+            content,
+            multi_content,
+            created_at: created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+            ..Default::default()
+        },
+        ..Default::default()
     }
 }
 
@@ -233,24 +299,28 @@ pub struct Item {
 }
 
 impl Item {
+    /// Go `NewMessageItem`.
     pub fn message(m: Message) -> Self {
         Self {
             message: Some(m),
             ..Default::default()
         }
     }
+    /// Go `NewSubSessionItem`.
     pub fn sub_session(s: Session) -> Self {
         Self {
             sub_session: Some(Box::new(s)),
             ..Default::default()
         }
     }
+    /// Go `NewErrorItem`.
     pub fn error(e: Error) -> Self {
         Self {
             error: Some(e),
             ..Default::default()
         }
     }
+    /// Go `NewTerminationItem`.
     pub fn termination(t: Termination) -> Self {
         Self {
             termination: Some(t),
@@ -273,6 +343,39 @@ impl Item {
     pub fn is_message(&self) -> bool {
         self.message.is_some()
     }
+    /// Go `IsError`.
+    pub fn is_error(&self) -> bool {
+        self.error.is_some()
+    }
+    /// Go `IsTermination`.
+    pub fn is_termination(&self) -> bool {
+        self.termination.is_some()
+    }
+    /// Go `IsSubSession`.
+    pub fn is_sub_session(&self) -> bool {
+        self.sub_session.is_some()
+    }
+}
+
+/// Go `isNonSystemMessage`.
+pub(crate) fn is_non_system_message(item: &Item) -> bool {
+    item.message
+        .as_ref()
+        .is_some_and(|m| m.message.role != MessageRole::System)
+}
+
+/// Go `acceptedPromptAttributePrefix`.
+pub const ACCEPTED_PROMPT_ATTRIBUTE_PREFIX: &str = "runtime.model_admitted_prompt.";
+
+/// Go `promptIdentity`: message IDs win, legacy row IDs are the fallback.
+pub fn prompt_identity(m: &Message) -> String {
+    if !m.message.message_id.is_empty() {
+        return format!("message:{}", m.message.message_id);
+    }
+    if m.id != 0 {
+        return format!("row:{}", m.id);
+    }
+    String::new()
 }
 
 /// Go `ConversationItems` (identity until retry history is ported).
@@ -461,6 +564,7 @@ impl Session {
     /// Go `session.New()` with no options: origin "run", SendUserMessage true.
     pub fn new() -> Self {
         Self {
+            // Go `defaultNewID`.
             id: uuid::Uuid::new_v4().to_string(),
             origin: "run".into(),
             title: String::new(),
@@ -660,14 +764,9 @@ impl Session {
 
     /// Appends a message, capping oversized tool results and stripping
     /// request-assembly marks. Returns the item index.
-    pub fn add_message(&mut self, mut msg: Message) -> usize {
-        if !msg.implicit
-            && msg.message.role == MessageRole::User
-            && msg.message.message_id.is_empty()
-            && msg.id == 0
-        {
-            msg.message.message_id = uuid::Uuid::new_v4().to_string();
-        }
+    /// Go `AddMessage` / `addMessageLocked`.
+    pub fn add_message(&mut self, msg: Message) -> usize {
+        let mut msg = msg.with_prompt_id();
         cap_tool_result_content(&mut msg.message, self.max_tool_result_tokens);
         // Go addMessageLocked: transcripts never carry request-assembly
         // marks; one slipping in (e.g. echoed back by an API client) would
@@ -780,11 +879,111 @@ impl Session {
         self.message_usage_history.clone()
     }
 
-    /// Go `ApplyCompaction`: records the summary item and resets usage.
+    /// Go `ApplyCompaction`: resets usage, derives the scalar cost from the
+    /// item history including the new summary, and appends it.
     pub fn apply_compaction(&mut self, input: i64, output: i64, item: Item) {
+        let cost = self.total_cost() + item.cost;
+        self.apply_compaction_locked(input, output, cost, item);
+    }
+
+    /// Go `applyCompactionLocked`.
+    pub(crate) fn apply_compaction_locked(
+        &mut self,
+        input: i64,
+        output: i64,
+        resulting_cost: f64,
+        item: Item,
+    ) {
         self.input_tokens = input;
         self.output_tokens = output;
+        self.cost = resulting_cost;
         self.messages.push(item);
+    }
+
+    /// Go `SyncCost`: stores the total cost (sub-sessions included) in the
+    /// session-level field so rows written from it carry the same cost.
+    pub fn sync_cost(&mut self) -> f64 {
+        self.cost = self.total_cost();
+        self.cost
+    }
+
+    /// Go `MarkPromptAccepted`: records that the runtime admitted a user
+    /// prompt to the model; false when unidentifiable or already marked.
+    pub fn mark_prompt_accepted(&mut self, msg: &Message) -> bool {
+        let id = prompt_identity(msg);
+        if id.is_empty() {
+            return false;
+        }
+        let key = format!("{ACCEPTED_PROMPT_ATTRIBUTE_PREFIX}{id}");
+        if self.attributes.get(&key).is_some_and(|v| v == "true") {
+            return false;
+        }
+        self.attributes.insert(key, "true".into());
+        true
+    }
+
+    /// Go `PromptAccepted`.
+    pub fn prompt_accepted(&self, msg: &Message) -> bool {
+        let id = prompt_identity(msg);
+        !id.is_empty()
+            && self
+                .attributes
+                .get(&format!("{ACCEPTED_PROMPT_ATTRIBUTE_PREFIX}{id}"))
+                .is_some_and(|v| v == "true")
+    }
+
+    /// Go `normalizePromptIDs`.
+    pub fn normalize_prompt_ids(&mut self) {
+        for item in &mut self.messages {
+            if let Some(m) = item.message.take() {
+                item.message = Some(m.with_prompt_id());
+            }
+        }
+    }
+
+    /// Go `PromptItem`: the newest explicit user prompt with its position,
+    /// normalised to carry a prompt ID; anything newer means no prompt.
+    pub fn prompt_item(&mut self) -> Option<(Message, usize)> {
+        // Go also skips auxiliary-usage items, which this port does not carry.
+        let position = self.messages.len().checked_sub(1)?;
+        let item = &mut self.messages[position];
+        let m = item.message.as_ref()?;
+        if m.implicit || m.message.role != MessageRole::User {
+            return None;
+        }
+        let normalized = item.message.take()?.with_prompt_id();
+        item.message = Some(normalized.clone());
+        Some((normalized, position))
+    }
+
+    /// Go `Prompt`.
+    pub fn prompt(&mut self) -> Option<(ChatMessage, usize)> {
+        self.prompt_item().map(|(m, p)| (m.message, p))
+    }
+
+    /// Go `DelegationLineageSnapshot`.
+    pub fn delegation_lineage_snapshot(&self) -> Vec<String> {
+        self.delegation_lineage.clone()
+    }
+
+    /// Go `Routed`.
+    pub fn is_routed(&self) -> bool {
+        self.routed
+    }
+
+    /// Go `SetRouted`: opts the session into hook routing for its lifetime.
+    pub fn set_routed(&mut self) {
+        self.routed = true;
+    }
+
+    /// Go `RouteAgent`.
+    pub fn current_route_agent(&self) -> &str {
+        &self.route_agent
+    }
+
+    /// Go `SetRouteAgent`: "" returns to the entry agent.
+    pub fn set_route_agent(&mut self, name: impl Into<String>) {
+        self.route_agent = name.into();
     }
 
     /// Go `SetAttribute` (session.go:1648-1660): empty keys are ignored —
@@ -938,6 +1137,20 @@ impl Session {
                         out.extend(s.get_all_messages());
                     }
                 }
+            }
+        }
+        out
+    }
+
+    /// Go `GetAllConversationMessages`: like [`Self::get_all_messages`] with
+    /// superseded attempts filtered (identity until retry history lands).
+    pub fn get_all_conversation_messages(&self) -> Vec<Message> {
+        let mut out = Vec::new();
+        for item in conversation_items(&self.messages) {
+            if is_non_system_message(item) {
+                out.extend(item.message.clone());
+            } else if let Some(s) = &item.sub_session {
+                out.extend(s.get_all_conversation_messages());
             }
         }
         out

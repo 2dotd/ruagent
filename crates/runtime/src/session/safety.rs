@@ -60,6 +60,7 @@ impl SafetyPolicy {
         *self == SafetyPolicy::Legacy
     }
 
+    /// Go `safetyPolicyRank`.
     fn rank(self) -> u8 {
         match self {
             SafetyPolicy::Balanced => 1,

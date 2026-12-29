@@ -33,6 +33,7 @@ impl PartialEq for AgentContext {
 }
 
 impl AgentContext {
+    /// Go `newAgentContext`: stamps the current time.
     pub fn new(agent_name: impl Into<String>) -> Self {
         Self {
             agent_name: agent_name.into(),
@@ -587,7 +588,7 @@ fn is_zero_f64(n: &f64) -> bool {
 }
 
 impl Event {
-    /// Go `Event.GetAgentName`.
+    /// Go `Event.GetAgentName` (`AgentContext.GetAgentName`).
     pub fn agent_name(&self) -> &str {
         match self {
             Event::Error { .. } | Event::MaxIterationsReached { .. } => "",
@@ -638,6 +639,40 @@ impl Event {
             | Event::SessionTitle { ctx, .. }
             | Event::ShellOutput { ctx, .. }
             | Event::SubSessionCompleted { ctx, .. } => &ctx.agent_name,
+        }
+    }
+
+    /// Go `SessionScoped.GetSessionID`: the session an event concerns; ""
+    /// for untagged events, which consumers treat as root-scoped.
+    pub fn get_session_id(&self) -> &str {
+        match self {
+            Event::UserMessage { session_id, .. }
+            | Event::StreamStarted { session_id, .. }
+            | Event::AgentChoice { session_id, .. }
+            | Event::AgentChoiceReasoning { session_id, .. }
+            | Event::Error { session_id, .. }
+            | Event::Warning { session_id, .. }
+            | Event::TokenUsage { session_id, .. }
+            | Event::SessionCompaction { session_id, .. }
+            | Event::SessionSummary { session_id, .. }
+            | Event::StreamStopped { session_id, .. }
+            | Event::AgentInfo { session_id, .. }
+            | Event::MessageAdded { session_id, .. }
+            | Event::AgentChoiceReasoningReset { session_id, .. }
+            | Event::AgentRoute { session_id, .. }
+            | Event::BackgroundAgentStatus { session_id, .. }
+            | Event::BudgetExceeded { session_id, .. }
+            | Event::BudgetUsage { session_id, .. }
+            | Event::ElicitationClosed { session_id, .. }
+            | Event::EvaluationUsage { session_id, .. }
+            | Event::HookStarted { session_id, .. }
+            | Event::HookFinished { session_id, .. }
+            | Event::RoutingDecision { session_id, .. }
+            | Event::Paused { session_id, .. }
+            | Event::SessionRecovered { session_id, .. }
+            | Event::SessionTitle { session_id, .. } => session_id,
+            Event::SubSessionCompleted { parent_session_id, .. } => parent_session_id,
+            _ => "",
         }
     }
 
@@ -851,6 +886,84 @@ impl Event {
             message_id: message_id.into(),
         }
     }
+    /// Go `Error`.
+    pub fn error(msg: &str) -> Self {
+        Self::error_for_session("", "", msg)
+    }
+    /// Go `ErrorWithCode`.
+    pub fn error_with_code(code: &str, msg: &str) -> Self {
+        Self::error_for_session("", code, msg)
+    }
+    /// Go `ErrorWithCodeForSession` (Go `ErrorForSession` passes "" as code).
+    pub fn error_with_code_for_session(session_id: &str, code: &str, msg: &str) -> Self {
+        Self::error_for_session(session_id, code, msg)
+    }
+    /// Go `ShellOutput`: a one-shot, finished shell output.
+    pub fn shell_output(output: &str) -> Self {
+        Self::shell_event("", "", output, "", true)
+    }
+    /// Go `ShellCommandStarted`.
+    pub fn shell_command_started(id: &str, command: &str) -> Self {
+        Self::shell_event(id, command, "", "", false)
+    }
+    /// Go `ShellCommandOutput`: an incremental output chunk.
+    pub fn shell_command_output(id: &str, output: &str) -> Self {
+        Self::shell_event(id, "", output, "", false)
+    }
+    /// Go `ShellCommandFinished`: `err` becomes the event's error text.
+    pub fn shell_command_finished(id: &str, command: &str, output: &str, err: Option<&str>) -> Self {
+        Self::shell_event(id, command, output, err.unwrap_or_default(), true)
+    }
+    fn shell_event(id: &str, command: &str, output: &str, error: &str, done: bool) -> Self {
+        Event::ShellOutput {
+            ctx: AgentContext::new(""),
+            command_id: id.into(),
+            command: command.into(),
+            output: output.into(),
+            error: error.into(),
+            done,
+        }
+    }
+    /// Go `WarningForSession`: tags a sub-session's warning with its session.
+    pub fn warning_for_session(session_id: &str, message: &str, agent: &str) -> Self {
+        Event::Warning {
+            ctx: AgentContext::new(agent),
+            message: message.into(),
+            session_id: session_id.into(),
+        }
+    }
+    /// Go `SessionCompactionCompleted`: the terminal counterpart of a
+    /// "started" compaction event, carrying the outcome.
+    pub fn session_compaction_completed(session_id: &str, outcome: &str, agent: &str) -> Self {
+        Self::session_compaction(session_id, "completed", outcome, agent)
+    }
+    /// Go `SessionTitle`.
+    pub fn session_title(session_id: &str, title: &str) -> Self {
+        Self::session_title_versioned(session_id, title, 0, "")
+    }
+    /// Go `SessionTitleVersioned`: carries the title version and provenance
+    /// so consumers drop stale automatic titles.
+    pub fn session_title_versioned(session_id: &str, title: &str, version: i64, source: &str) -> Self {
+        Event::SessionTitle {
+            ctx: AgentContext::new(""),
+            session_id: session_id.into(),
+            title: title.into(),
+            version,
+            source: source.into(),
+        }
+    }
+    /// Go `userMessageEvent`: a user-message event carrying the chat message ID.
+    pub fn user_message_event(
+        msg: &ruagent_core::chat::Message,
+        session_id: &str,
+        position: i64,
+    ) -> Self {
+        let mut e = Self::user_message(&msg.content, session_id, msg.multi_content.clone(), position);
+        if let Event::UserMessage { message_id, .. } = &mut e {
+            message_id.clone_from(&msg.message_id);
+        }
+        e
+    }
     pub fn error_for_session(session_id: &str, code: &str, msg: &str) -> Self {
         Event::Error {
             session_id: session_id.into(),
@@ -882,6 +995,7 @@ impl Event {
             max_attempts: max,
         }
     }
+    /// Go `NewTokenUsageEvent`.
     pub fn token_usage(session_id: &str, agent: &str, usage: Usage) -> Self {
         Event::TokenUsage {
             ctx: AgentContext::new(agent),

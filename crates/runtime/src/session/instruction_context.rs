@@ -151,6 +151,7 @@ impl Session {
             match &previous {
                 Some(p) if p.hash == current.hash => continue,
                 None => {
+                    // Go `appendMissing`.
                     if !state.order.contains(&source.key) {
                         state.order.push(source.key.clone());
                     }
