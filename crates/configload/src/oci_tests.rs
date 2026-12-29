@@ -201,3 +201,39 @@ async fn test_package_into_content_store() {
     let meta = store.get_artifact_metadata("test-app:v1").unwrap();
     assert_eq!(meta.annotations["org.opencontainers.image.description"], "OCI artifact containing test.yaml");
 }
+
+/// Go `TestPackageFileAsOCIToStore_HCLInlinesLocalFiles`: HCL resolves
+/// instruction_file and file() locally, so the artifact is always the
+/// resolved YAML and loads without the original directory.
+#[tokio::test]
+async fn test_package_file_as_oci_to_store_hcl_inlines_local_files() {
+    let d = TempDir::new().unwrap();
+    std::fs::create_dir_all(d.path().join("prompts")).unwrap();
+    std::fs::write(d.path().join("prompts/root.md"), "You are the root.").unwrap();
+    std::fs::write(d.path().join("prompts/helper.md"), "You are the helper.").unwrap();
+    let content = r#"agent "root" {
+  model            = "auto"
+  description      = "Root agent"
+  instruction_file = "prompts/root.md"
+  sub_agents       = ["helper"]
+}
+
+agent "helper" {
+  model       = "auto"
+  description = "Helper agent"
+  instruction = file("prompts/helper.md")
+}
+"#;
+    let (store, res) = package(d.path(), "agent.hcl", content, "test-hcl-instruction-file:v1.0.0", PackageOptions::new()).await;
+    res.unwrap();
+    let layer = store.get("test-hcl-instruction-file:v1.0.0").layer;
+    let text = String::from_utf8(layer.clone()).unwrap();
+    assert!(text.contains("You are the root."), "{text}");
+    assert!(text.contains("You are the helper."), "{text}");
+    assert!(!text.contains("instruction_file"), "{text}");
+    assert!(!text.contains("file("), "{text}");
+
+    let pulled = crate::config::new_bytes_source("pulled.yaml", layer);
+    let cfg = load(&ctx(), &*pulled, LoadOptions::new()).await.unwrap();
+    assert_eq!(cfg.agents.first().instruction, "You are the root.");
+}

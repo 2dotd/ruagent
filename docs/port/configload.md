@@ -74,7 +74,7 @@ Also: `new_file_source`, `new_bytes_source`, `new_url_source`, `EncryptedConfigS
 | `pkg/remote.Pull` | `ocisource::Puller`; `FullyQualifiedReference`/`IsDigestReference` via `name` | trait only |
 | `pkg/protect.Key` | `ocisource::VerificationKey`, `oci::Protector` | trait only |
 | `pkg/userconfig` aliases | `sources::{Alias, AliasStore}` | trait only (`platform::userconfig` is not compiled in) |
-| `pkg/config/hcl` | none | not ported: `.hcl` sources are read as raw bytes, packaging treats all sources as YAML |
+| `pkg/config/hcl` (`NewSource` decorator) | `config::hcl_source` | `new_hcl_source` wraps file/URL/OCI sources in `sources::resolve_one` (as Go `resolveOne`/`ociSource`); converter in `ruagent_config::hcl`; `package_file_as_oci_to_store` skips the version sniff for HCL and always pushes the resolved YAML (Go `isHCL`) |
 
 Without a backend, OCI reads fail with "OCI content store is not available in this build".
 
@@ -159,7 +159,7 @@ pass, support configsize/reference/memoize 17 pass, 0 ignored.
 | `config/gather_auth_test.go`, `gather_alias_env_test.go`, `gather_mcp_env_test.go`, `gather_vertex_test.go` | 2 + 2 + 1 + 1 | `config::gather::tests` | P; `TestGoogleVertexFlag` `AvailableProviders` half D (auto.go now ported — flipping this half rides with the next gather batch) |
 | `config/hooks_test.go` | 13 | `config::hooks::tests` | P; `SkipsEmptyCommands` A (merged into `test_hooks_from_cli_empty_and_blank`); `DoesNotMutateOriginals` A (merged into `test_merge_hooks_both_non_nil`); `MergesEveryHookField` A (reflection → EVENTS const); `RuntimeConfig_CLIHooks` + `Clone_CopiesHooks` A (merged into `test_runtime_config_cli_hooks_and_clone`) |
 | `config/hooks_dropin_test.go`, `hooks_dropin_strict_test.go` | 8 + 1 | `config::hooks::tests` | P; `UsesConfigDir` takes the `testutil::GLOBAL` lock (Go marks it non-parallel) |
-| `config/routing_test.go` | 5 | `config::hooks::tests`, `config::requirements::tests` | `MergeHooksKeepsControlEvents` A (merged into `test_merge_hooks_merges_every_hook_field`); `InheritedControlHooksAreNotSilentlyDropped` P; `RoutingRequirements` P; YAML+HCL and HCL-block-form D (pkg/config/hcl not ported) |
+| `config/routing_test.go` | 5 | `config::hooks::tests`, `config::requirements::tests` | `MergeHooksKeepsControlEvents` A (merged into `test_merge_hooks_merges_every_hook_field`); `InheritedControlHooksAreNotSilentlyDropped` P; `RoutingRequirements` P; YAML+HCL and HCL-block-form P (merged into `config::hooks::tests::test_routing_loads_from_yaml_and_hcl`) |
 | `config/requirements_test.go` | 3 | `config::requirements::tests` | P |
 | `config/runtime_test.go`, `runtime_clone_test.go`, `runtime_env_override_test.go` | 3 + 5 + 5 | `config::runtime::tests` (13) | P; env-file tests take the `testutil::GLOBAL` lock |
 | `config/compaction_test.go` | 4 | `config::first_available::tests` | `TestEffectiveCompactionModelRef` P (`config::hooks::tests`), `TestGatherEnvVarsForModels_CompactionModel` P (`config::gather::tests`); `ResolveFirstAvailableModels_ProviderCompactionModel` + `_AgentCompactionModel` P |
@@ -178,7 +178,7 @@ pass, support configsize/reference/memoize 17 pass, 0 ignored.
 | `config/toolset_validate_test.go` | 8 | `config::resolve_tests` | A (decoded through `latest::parse`) |
 | `config/sources/sources_test.go` | 36 | `config::sources::tests` | P; alias tests A (`AliasStore` fake instead of userconfig on disk; option variants reduce to `has_options`); `TestDefaultAgent_ClaudeCandidate` D (first_available.go) |
 | `config/ocisource/ocisource_test.go` | 10 | `config::ocisource::tests` | A (fake store/puller/key replace content/remote/protect) |
-| `oci/package_test.go` | 10 | `oci::tests` | A (fake store/protector; legacy-version fixtures use v16; HCL test D; protect envelope assertions D (protect)) |
+| `oci/package_test.go` | 10 | `oci::tests` | A (fake store/protector; legacy-version fixtures use v16; HCL test P (`test_package_file_as_oci_to_store_hcl_inlines_local_files`); protect envelope assertions D (protect)) |
 | `memoize/memoize_test.go` | 11 | `ruagent_support::memoize::tests` | P (paused tokio time replaces synctest) |
 | `reference/reference_test.go` | 1 + fuzz | `ruagent_support::reference::tests` | P (fuzz → invariant test over seeds) |
 | `config/auto_test.go` | 18 of 19 top-level tests | `config::auto::auto_tests` (20 Rust fns) | P; `TestDefaultModelsExistInModelsDev` D (Rust modelsdev Store has no embedded snapshot) |

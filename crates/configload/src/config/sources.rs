@@ -17,6 +17,7 @@ use ruagent_platform::userconfig;
 use ruagent_support::reference::oci_ref_to_filename;
 use tracing::{debug, warn};
 
+use super::hcl_source::new_hcl_source;
 use super::ocisource::{self, VerificationKey};
 use super::references::{file_name_without_ext, is_local_file, is_oci_reference, query_escape};
 use super::source::{is_url_reference, new_bytes_source, new_file_source, new_url_source, DynSource, Sources};
@@ -182,20 +183,27 @@ fn resolve_one(resolved: &str, env: Option<DynProvider>, opts: &ResolveOptions) 
     }
     if is_url_reference(resolved) {
         // Query-escaped so the URL is safe as a map key.
-        return (query_escape(resolved), new_url_source(resolved, env));
+        return (
+            query_escape(resolved),
+            new_hcl_source(new_url_source(resolved, env)),
+        );
     }
     if is_local_file(resolved) {
-        return (file_name_without_ext(resolved), new_file_source(resolved));
+        return (
+            file_name_without_ext(resolved),
+            new_hcl_source(new_file_source(resolved)),
+        );
     }
     (oci_ref_to_filename(resolved), oci_source(resolved, opts))
 }
 
+/// Go `ociSource`: artifacts may carry HCL as well as YAML.
 fn oci_source(r: &str, opts: &ResolveOptions) -> DynSource {
     let mut s = ocisource::new(r);
     if let Some(k) = &opts.verification_key {
         s = s.with_verification_key(k.clone());
     }
-    Arc::new(s)
+    new_hcl_source(Arc::new(s))
 }
 
 /// Go `resolveDirectory`: every `.yaml`/`.yml`/`.hcl` file, keyed by stem.

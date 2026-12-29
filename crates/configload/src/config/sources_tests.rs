@@ -350,3 +350,25 @@ async fn test_user_config_aliases_default_store() {
     assert_eq!(snap_src.name(), "docker/coder:latest");
     assert!(snap_alias.is_some());
 }
+
+// Go resolveOne wraps file/URL/OCI sources in hcl.NewSource: a local `.hcl`
+// agent loads like its YAML equivalent, with file() resolved next to it.
+#[tokio::test]
+async fn test_resolve_local_hcl_file_loads() {
+    let d = TempDir::new().unwrap();
+    std::fs::write(d.path().join("prompt.md"), "Be ${tone}.").unwrap();
+    let f = d.path().join("agent.hcl");
+    std::fs::write(
+        &f,
+        "agent \"root\" {\n  model = \"openai/gpt-4o\"\n  description = \"HCL agent\"\n  instruction = file(\"prompt.md\", { tone = \"brief\" })\n}\n",
+    )
+    .unwrap();
+    let src = resolve(&f.to_string_lossy(), None, &none()).unwrap();
+    assert_eq!(src.name(), abs(&f));
+    let cfg = load(&Context::background(), src.as_ref(), LoadOptions::new())
+        .await
+        .unwrap();
+    let root = cfg.agents.lookup("root").unwrap();
+    assert_eq!(root.description, "HCL agent");
+    assert_eq!(root.instruction, "Be brief.");
+}

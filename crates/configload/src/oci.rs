@@ -116,13 +116,19 @@ pub async fn package_file_as_oci_to_store(
         .map_err(|e| e.wrap("reading file"))?;
     // Match load's BOM handling without changing the preserved bytes.
     let parse_data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data).to_vec();
-    // HCL is not ported, so every source is treated as YAML.
-    let version = crate::config::sniff_version(&parse_data)
-        .map_err(|e| Error::msg(format!("looking for version in config file\n{e}")))?;
+    let is_hcl = ruagent_config::hcl::is_hcl_source(&agent_source.name(), &parse_data);
+    let version = if is_hcl {
+        String::new()
+    } else {
+        crate::config::sniff_version(&parse_data)
+            .map_err(|e| Error::msg(format!("looking for version in config file\n{e}")))?
+    };
 
     // Push a self-contained artifact: keep the author's bytes unless the
-    // version was injected or instruction_file contents were inlined.
-    if version.is_empty() || config_uses_instruction_file(&parse_data) {
+    // version was injected, the config is HCL (its file() calls resolve
+    // locally and artifacts are always YAML) or instruction_file contents
+    // were inlined.
+    if version.is_empty() || is_hcl || config_uses_instruction_file(&parse_data) {
         data = serde_yaml::to_string(&cfg)
             .map_err(|e| Error::msg(format!("marshaling config: {e}")))?
             .into_bytes();

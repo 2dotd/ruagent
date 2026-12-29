@@ -11,6 +11,7 @@ mod field_names;
 pub mod first_available;
 mod flavors;
 pub mod gather;
+pub mod hcl_source;
 pub mod hooks;
 mod load;
 pub mod max_tokens_warning;
@@ -47,6 +48,7 @@ pub use auto::{
 };
 pub use context_window::{validate_context_window_caps, validate_context_windows};
 pub use gather::{check_required_env_vars, gather_env_vars_for_models, gather_env_vars_for_tools, model_env_requirements, required_evaluator_env_vars, required_model_env_vars};
+pub use hcl_source::new_hcl_source;
 pub use hooks::{hooks_from_cli, load_hook_drop_ins, load_hook_drop_ins_strict, merge_agent_hooks, merge_hooks};
 pub use overrides::{apply_model_override_policy, apply_model_overrides};
 pub use references::{

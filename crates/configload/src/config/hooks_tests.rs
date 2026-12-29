@@ -398,3 +398,73 @@ async fn test_inherited_control_hooks_are_not_silently_dropped() {
     let err = plain.validate_evaluators().unwrap_err();
     assert!(err.contains("require routing.allowed_agents"), "{err}");
 }
+
+/// Go `routingHCL` fixture: the HCL twin of [`ROUTING_YAML`].
+const ROUTING_HCL: &str = r#"
+evaluator "task_route" {
+  provider     = "typesafe"
+  model        = "jev-latest"
+  type         = "choice"
+  instructions = "Classify the request in input."
+  choices = {
+    simple  = "Direct."
+    complex = "Hard."
+  }
+}
+
+agent "root" {
+  model       = "openai/gpt-5-mini"
+  instruction = "route"
+  routing = {
+    allowed_agents = ["quick", "specialist"]
+    default_agent  = "quick"
+  }
+  hooks {
+    before_agent_run {
+      type      = "evaluator"
+      evaluator = "task_route"
+      routing_policy {
+        routes         = { simple = "quick", complex = "specialist" }
+        min_probability = 0.9
+      }
+    }
+  }
+}
+
+agent "quick" {
+  model       = "openai/gpt-5-mini"
+  instruction = "quick"
+}
+
+agent "specialist" {
+  model       = "openai/gpt-5"
+  instruction = "specialist"
+}
+"#;
+
+/// Go `TestRoutingLoadsFromYAMLAndHCL` + `TestRoutingHCLBlockFormIsRejectedNotDiscarded`:
+/// HCL must not discard agent routing, and the `routing {}` block form (model
+/// routing rules) must fail rather than be silently dropped.
+#[tokio::test]
+async fn test_routing_loads_from_yaml_and_hcl() {
+    use crate::config::new_hcl_source;
+    let ctx = Context::background();
+    let from_yaml = load(&ctx, &*new_bytes_source("routing.yaml", ROUTING_YAML), LoadOptions::new())
+        .await
+        .unwrap();
+    let hcl_src = new_hcl_source(new_bytes_source("routing.hcl", ROUTING_HCL));
+    let from_hcl = load(&ctx, &*hcl_src, LoadOptions::new()).await.unwrap();
+
+    let (y, h) = (from_yaml.agents.first(), from_hcl.agents.first());
+    assert!(h.routing.is_some(), "HCL must not discard routing");
+    assert_eq!(y.routing, h.routing);
+    assert_eq!(
+        y.hooks.as_ref().map(|x| &x.before_agent_run),
+        h.hooks.as_ref().map(|x| &x.before_agent_run)
+    );
+    assert_eq!(from_yaml.evaluators, from_hcl.evaluators);
+
+    let block = "agent \"root\" {\n  model = \"openai/gpt-5-mini\"\n  instruction = \"route\"\n  routing {\n    allowed_agents = [\"quick\"]\n  }\n}\n";
+    let src = new_hcl_source(new_bytes_source("routing.hcl", block));
+    assert!(load(&ctx, &*src, LoadOptions::new()).await.is_err());
+}
