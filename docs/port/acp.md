@@ -40,6 +40,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | `resume.go`, `replay.go`, `agent.go` LoadSession/ResumeSession/CloseSession | `resume`, `replay`, `agent` | done (11 + load_test.go 22/22) — configuration snapshot and model-override restore staged |
 | `outcome.go` (pure prompt-outcome helper only) | `outcome` | done (15 tests) — `Prompt` wiring pending |
 | `usage.go` (usage accounting of the acp `Session`) | `usage` | done (7 tests) — `Session`/`Prompt` wiring pending |
+| `delete.go` (`UnstableDeleteSession` RPC: single in-flight deletion, descendant guard, close+drain, stored-subtree delete; Stop joins it; session cleanup now calls `Runtime::close` and drains detached) | `delete` | done (13 of 15 Go tests in `delete_tests.rs`) |
 | `list.go` (`ListSessions` RPC + pagination/cursor/path-validation core) | `list`, `agent` | done (8 + 5 RPC tests in `list_rpc_tests.rs`) |
 
 ## Patterns
@@ -304,21 +305,21 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | content_test.go | TestPromptParameterizedBinaryMIME | | pending |
 | content_test.go | TestPromptImageUsesActualMIME | | pending |
 | content_test.go | TestToolCompletionDoesNotBypassTextTransformsWithAttachments | | pending |
-| delete_test.go | TestDeleteSessionSQLiteTreeAndIdempotency | | pending |
-| delete_test.go | TestDeleteWaitsForDrainAndBlocksReconnectionThroughStoreCall | | pending |
-| delete_test.go | TestDeleteCancelsPromptAndDrainsBeforeDeletion | | pending |
-| delete_test.go | TestDeleteCanceledOwnerDrainsButRetainsHistory | | pending |
-| delete_test.go | TestDeleteWaiterCancellationDoesNotCancelOwner | | pending |
-| delete_test.go | TestStopJoinsDeletionStoreCall | | pending |
-| delete_test.go | TestDeleteFailuresPreserveHistory | | pending |
-| delete_test.go | TestDeleteRejectsLoadedDescendantsAndDirectChildren | | pending |
-| delete_test.go | TestDeleteCancelsSameSessionConstructor | | pending |
-| delete_test.go | TestDeleteRejectsUnknownConcurrentConstructor | | pending |
-| delete_test.go | TestDeleteWireAndCapability | | pending |
-| delete_test.go | TestDeleteIgnoresFailedUnpersistedNewRoot | | pending |
-| delete_test.go | TestDeleteJoinsLoadReplay | | pending |
-| delete_test.go | TestDeleteRejectsClosingDescendant | | pending |
-| delete_test.go | TestDeleteStopsClientMCPBackgroundWork | | pending |
+| delete_test.go | TestDeleteSessionSQLiteTreeAndIdempotency | `agent::load_tests::delete_tests::delete_session_sqlite_tree_and_idempotency` | ported |
+| delete_test.go | TestDeleteWaitsForDrainAndBlocksReconnectionThroughStoreCall | `agent::load_tests::delete_tests::delete_waits_for_drain_and_blocks_reconnection_through_store_call` | ported |
+| delete_test.go | TestDeleteCancelsPromptAndDrainsBeforeDeletion | `agent::load_tests::delete_tests::delete_cancels_prompt_and_drains_before_deletion` | ported |
+| delete_test.go | TestDeleteCanceledOwnerDrainsButRetainsHistory | `agent::load_tests::delete_tests::delete_canceled_owner_drains_but_retains_history` | ported |
+| delete_test.go | TestDeleteWaiterCancellationDoesNotCancelOwner | `agent::load_tests::delete_tests::delete_waiter_cancellation_does_not_cancel_owner` | ported |
+| delete_test.go | TestStopJoinsDeletionStoreCall | `agent::load_tests::delete_tests::stop_joins_deletion_store_call` | adapted (store has no ctx: Stop's cancel abandons the parked store call; Canceled + history kept + Stop ok asserted, "Stop pending until release" dropped) |
+| delete_test.go | TestDeleteFailuresPreserveHistory | `agent::load_tests::delete_tests::delete_failures_preserve_history` | adapted (store subtest 1:1; cleanup subtest without the sticky lifecycle error on the second delete/Stop — lifecycle map unported) |
+| delete_test.go | TestDeleteRejectsLoadedDescendantsAndDirectChildren | `agent::load_tests::delete_tests::delete_rejects_loaded_descendants_and_direct_children` | ported |
+| delete_test.go | TestDeleteCancelsSameSessionConstructor | `agent::load_tests::delete_tests::delete_cancels_same_session_constructor` | ported (toolset stop counter not asserted, like load_tests) |
+| delete_test.go | TestDeleteRejectsUnknownConcurrentConstructor | `agent::load_tests::delete_tests::delete_rejects_unknown_concurrent_constructor` | ported (`start_operation` stands in for `beginSessionConstruction`) |
+| delete_test.go | TestDeleteWireAndCapability | `agent::load_tests::delete_tests::delete_wire_and_capability` | ported |
+| delete_test.go | TestDeleteIgnoresFailedUnpersistedNewRoot |  | skipped (sticky lifecycle cleanup errors unported) |
+| delete_test.go | TestDeleteJoinsLoadReplay | `agent::load_tests::delete_tests::delete_joins_load_replay` | ported |
+| delete_test.go | TestDeleteRejectsClosingDescendant | `agent::load_tests::delete_tests::delete_rejects_closing_descendant` | ported |
+| delete_test.go | TestDeleteStopsClientMCPBackgroundWork |  | skipped (background sub-agent + client MCP marker helper not available) |
 | elicitation_bridge_test.go | TestElicitationNegotiationAndActions | | pending |
 | elicitation_bridge_test.go | TestElicitationRejectsUnsafeOrLossyRequests | | pending |
 | elicitation_bridge_test.go | TestElicitationResponseSchemaValidation | | pending |

@@ -148,3 +148,180 @@ pub(crate) async fn next_response(reader: &mut BufReader<DuplexStream>, id: i64)
         }
     }
 }
+
+/// A one-shot gate usable from async code and from blocking code (Go's
+/// `close(ch)` / `<-ch` on a `chan struct{}`).
+#[derive(Default)]
+pub(crate) struct Latch {
+    open: Mutex<bool>,
+    cv: std::sync::Condvar,
+    notify: tokio::sync::Notify,
+}
+
+impl Latch {
+    pub fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::default())
+    }
+
+    /// Go `close(ch)`.
+    pub fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_open(&self) -> bool {
+        *self.open.lock().unwrap()
+    }
+
+    /// Go `<-ch` from async code, bounded by [`LINE_TIMEOUT`].
+    pub async fn wait(&self) {
+        tokio::time::timeout(LINE_TIMEOUT, async {
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.is_open() {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("latch opened within timeout");
+    }
+
+    /// Go `<-ch` from a blocking context (sync trait methods).
+    pub fn wait_blocking(&self) {
+        let guard = self.open.lock().unwrap();
+        let (_guard, timeout) = self
+            .cv
+            .wait_timeout_while(guard, LINE_TIMEOUT, |open| !*open)
+            .unwrap();
+        assert!(!timeout.timed_out(), "latch opened within timeout");
+    }
+}
+
+/// Go `deletionStore` (delete_test.go:38-58): counts `DeleteSession`
+/// calls, optionally parks the first one (`started` opens, then it waits
+/// for `release`) and can fail it.
+pub(crate) struct DeletionStore {
+    pub inner: std::sync::Arc<dyn Store>,
+    pub started: Option<std::sync::Arc<Latch>>,
+    pub release: Option<std::sync::Arc<Latch>>,
+    pub calls: std::sync::atomic::AtomicI32,
+    pub failure: Mutex<Option<String>>,
+}
+
+impl DeletionStore {
+    pub fn new(inner: std::sync::Arc<dyn Store>) -> Self {
+        Self {
+            inner,
+            started: None,
+            release: None,
+            calls: Default::default(),
+            failure: Mutex::new(None),
+        }
+    }
+
+    /// The parked variant: `(store, started, release)`.
+    pub fn gated(inner: std::sync::Arc<dyn Store>) -> Self {
+        Self {
+            started: Some(Latch::new()),
+            release: Some(Latch::new()),
+            ..Self::new(inner)
+        }
+    }
+
+    pub fn calls(&self) -> i32 {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Store for DeletionStore {
+    async fn add_session(&self, s: &Session) -> Result<()> {
+        self.inner.add_session(s).await
+    }
+    async fn get_session(&self, id: &str) -> Result<Session> {
+        self.inner.get_session(id).await
+    }
+    async fn get_sessions(&self) -> Result<Vec<Session>> {
+        self.inner.get_sessions().await
+    }
+    async fn get_session_summaries(&self) -> Result<Vec<Summary>> {
+        self.inner.get_session_summaries().await
+    }
+    async fn delete_session(&self, id: &str) -> Result<()> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let (Some(started), Some(release)) = (&self.started, &self.release) {
+            started.open();
+            release.wait().await;
+        }
+        if let Some(err) = self.failure.lock().unwrap().clone() {
+            return Err(CoreError::Other(anyhow::anyhow!("{err}")));
+        }
+        self.inner.delete_session(id).await
+    }
+    async fn update_session(&self, s: &Session) -> Result<()> {
+        self.inner.update_session(s).await
+    }
+    async fn set_session_starred(&self, id: &str, starred: bool) -> Result<()> {
+        self.inner.set_session_starred(id, starred).await
+    }
+    async fn add_message(&self, session_id: &str, msg: &Message) -> Result<i64> {
+        self.inner.add_message(session_id, msg).await
+    }
+    async fn update_message(&self, session_id: &str, message_id: i64, msg: &Message) -> Result<()> {
+        self.inner.update_message(session_id, message_id, msg).await
+    }
+    async fn add_sub_session(&self, parent_id: &str, sub: &Session) -> Result<()> {
+        self.inner.add_sub_session(parent_id, sub).await
+    }
+    async fn add_summary(&self, session_id: &str, item: &Item) -> Result<()> {
+        self.inner.add_summary(session_id, item).await
+    }
+    async fn persist_compaction(
+        &self,
+        s: &Session,
+        input: i64,
+        output: i64,
+        item: &Item,
+    ) -> Result<()> {
+        self.inner.persist_compaction(s, input, output, item).await
+    }
+    async fn add_error(&self, session_id: &str, e: &SessionError) -> Result<()> {
+        self.inner.add_error(session_id, e).await
+    }
+    async fn add_termination(&self, session_id: &str, t: &Termination) -> Result<()> {
+        self.inner.add_termination(session_id, t).await
+    }
+    async fn add_evaluation(&self, session_id: &str, e: &Evaluation) -> Result<()> {
+        self.inner.add_evaluation(session_id, e).await
+    }
+    async fn update_session_tokens(
+        &self,
+        session_id: &str,
+        input: i64,
+        output: i64,
+        cost: f64,
+    ) -> Result<()> {
+        self.inner
+            .update_session_tokens(session_id, input, output, cost)
+            .await
+    }
+    async fn update_session_title(&self, session_id: &str, title: &str) -> Result<()> {
+        self.inner.update_session_title(session_id, title).await
+    }
+    async fn get_session_by_origin(&self, id: &str, origin: &str) -> Result<Session> {
+        self.inner.get_session_by_origin(id, origin).await
+    }
+    async fn update_title_state(
+        &self,
+        id: &str,
+        origin: &str,
+        change: ruagent_runtime::session::title::TitleChange,
+    ) -> Result<(ruagent_runtime::session::TitleState, bool)> {
+        self.inner.update_title_state(id, origin, change).await
+    }
+}

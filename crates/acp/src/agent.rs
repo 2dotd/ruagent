@@ -418,6 +418,14 @@ impl Session {
         });
         let _token = self.turns.acquire().await;
         let mut errors = Vec::new();
+        if let Some(rt) = self.runtime.clone() {
+            // Go `s.rt.Close()`; a test runtime may block in it.
+            match tokio::task::spawn_blocking(move || rt.close()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => errors.push(format!("closing ACP runtime: {err}")),
+                Err(err) => errors.push(format!("closing ACP runtime: {err}")),
+            }
+        }
         if let Some(close) = mcp_close {
             match close.await {
                 Ok(Ok(())) => {}
@@ -544,7 +552,7 @@ impl SessionOperations {
 
 /// Go's `defer a.finishOperation(op)` (lifecycle.go:47-60): the drop
 /// unregisters the operation and wakes a joining close.
-struct OperationGuard {
+pub(crate) struct OperationGuard {
     ops: Arc<SessionOperations>,
     id: u64,
 }
@@ -557,6 +565,11 @@ impl Drop for OperationGuard {
             self.ops.idle.notify_waiters();
         }
     }
+}
+
+/// Go beginSessionConstruction's deletion refusal (lifecycle.go:92).
+pub(crate) fn deletion_in_progress() -> RequestError {
+    internal_error("session deletion in progress; retry after it finishes")
 }
 
 /// Go `errSessionClosed` (agent.go:104): a plain error — the Go SDK's
@@ -679,6 +692,12 @@ pub struct Agent {
     /// Go `a.lifecycles[sid].pending` (lifecycle.go): per-session
     /// in-flight reconnects, cancelled and joined by close/Stop.
     operations: Mutex<HashMap<String, Arc<SessionOperations>>>,
+    /// Go `a.deletion` (delete.go): the single in-flight session deletion
+    /// every other admission refuses behind. Crate-visible for delete.rs.
+    pub(crate) deletion: Mutex<Option<Arc<crate::delete::SessionDeletion>>>,
+    /// Go `a.owned` minus the registered sessions: closed sessions whose
+    /// cleanup is still running, counted per id.
+    pub(crate) closing: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl Agent {
@@ -712,6 +731,8 @@ impl Agent {
             logging_out: Mutex::new(false),
             auth_run_config: Mutex::new(None),
             operations: Mutex::new(HashMap::new()),
+            deletion: Mutex::new(None),
+            closing: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -801,6 +822,11 @@ impl Agent {
         servers: &[crate::mcp::ClientMCPServer],
     ) -> Result<NewSessionResponse, NewSessionError> {
         tracing::debug!(cwd = %cwd, "ACP NewSession called");
+        if self.deletion.lock().unwrap().is_some() {
+            return Err(NewSessionError::Runtime(
+                "session deletion in progress; retry after it finishes".to_string(),
+            ));
+        }
 
         // Go: resolveWorkingDir(params.Cwd) + validateWorkingDir — staged:
         // the normalizer is ported but NewSession still passes cwd through
@@ -896,6 +922,11 @@ impl Agent {
         if *self.stopped.lock().unwrap() {
             return Err(NewSessionError::Runtime("agent stopped".to_string()));
         }
+        if self.deletion.lock().unwrap().is_some() {
+            return Err(NewSessionError::Runtime(
+                "session deletion in progress; retry after it finishes".to_string(),
+            ));
+        }
         if let Err(auth_err) = self.authentication_error_locked() {
             return Err(NewSessionError::AuthRequired(auth_err));
         }
@@ -965,6 +996,12 @@ impl Agent {
             }
             *stopped = true;
         }
+        // Go Stop cancels every pending operation, the deletion included,
+        // and `a.operations.Wait()` joins it.
+        let deletion = self.deletion.lock().unwrap().clone();
+        if let Some(deletion) = &deletion {
+            deletion.cancel();
+        }
         let mut sids: HashSet<String> = self.sessions.lock().unwrap().keys().cloned().collect();
         sids.extend(self.operations.lock().unwrap().keys().cloned());
         let ctx = ctx.without_cancel();
@@ -974,6 +1011,9 @@ impl Agent {
                 tracing::warn!(%err, session_id = %sid, "ACP session cleanup failed");
                 failed = true;
             }
+        }
+        if let Some(deletion) = deletion {
+            let _ = deletion.wait().await;
         }
         let validation_team = self.team.lock().unwrap().take();
         if let Some(team) = validation_team {
@@ -991,7 +1031,7 @@ impl Agent {
     /// Go `startOperationLocked` scoped to a session lifecycle
     /// (lifecycle.go:31-45, 86-124): the reconnect's context, cancelled
     /// by a close of `sid`, and the guard whose drop finishes it.
-    fn start_operation(&self, ctx: &Context, sid: &str) -> (Context, OperationGuard) {
+    pub(crate) fn start_operation(&self, ctx: &Context, sid: &str) -> (Context, OperationGuard) {
         let ops = Arc::clone(
             self.operations
                 .lock()
@@ -1014,25 +1054,78 @@ impl Agent {
     /// unregister and mark the session closed, cancel the session's
     /// in-flight reconnects, then join them and the session cleanup. A
     /// cancelled `ctx` stops the wait (Go's `ctx.Err()`), not the drain.
-    async fn close_session_inner(&self, ctx: &Context, sid: &str) -> Result<(), RequestError> {
+    pub(crate) async fn close_session_inner(
+        &self,
+        ctx: &Context,
+        sid: &str,
+    ) -> Result<(), RequestError> {
         let s = self.sessions.lock().unwrap().remove(sid);
         if let Some(s) = &s {
             s.mark_closed();
+            *self
+                .closing
+                .lock()
+                .unwrap()
+                .entry(sid.to_string())
+                .or_insert(0) += 1;
         }
         let ops = self.operations.lock().unwrap().get(sid).cloned();
-        let drain = async {
+        // Go runs the drain in a goroutine: a cancelled waiter stops
+        // waiting, the cleanup still completes (and the session stays
+        // "owned" for deletion's descendant check until it does).
+        let closing = Arc::clone(&self.closing);
+        let drain_ctx = ctx.clone();
+        let sid = sid.to_string();
+        let drain = tokio::spawn(async move {
             if let Some(ops) = ops {
                 ops.cancel_and_join().await;
             }
-            match s {
-                Some(s) => s.cleanup(ctx).await,
-                None => Ok(()),
+            let Some(s) = s else {
+                return Ok(());
+            };
+            let result = s.cleanup(&drain_ctx).await;
+            let mut closing = closing.lock().unwrap();
+            if let Some(count) = closing.get_mut(&sid) {
+                *count -= 1;
+                if *count == 0 {
+                    closing.remove(&sid);
+                }
             }
-        };
+            result
+        });
         tokio::select! {
-            result = drain => result.map_err(|e| internal_error(&e)),
+            result = drain => match result {
+                Ok(result) => result.map_err(|e| internal_error(&e)),
+                Err(err) => Err(internal_error(&err.to_string())),
+            },
             _ = ctx.cancel.cancelled() => Err(crate::prompt::cancel_error()),
         }
+    }
+
+    /// Go `a.stopped`.
+    pub(crate) fn is_stopped(&self) -> bool {
+        *self.stopped.lock().unwrap()
+    }
+
+    /// Go `a.team != nil`: Initialize (or a test) set the validation team.
+    pub(crate) fn is_initialized_team(&self) -> bool {
+        self.team.lock().unwrap().is_some()
+    }
+
+    /// Go's `a.pending` scan in UnstableDeleteSession (delete.go:46-52): a
+    /// session-scoped operation for another id is in flight.
+    pub(crate) fn has_pending_construction_except(&self, sid: &str) -> bool {
+        self.operations
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, ops)| id != sid && !ops.inner.lock().unwrap().tokens.is_empty())
+    }
+
+    /// Install the weak self handle detached work (deletion, steered
+    /// turns) spawns through; `set_agent_connection` also installs it.
+    pub fn bind_self(self: &Arc<Self>) {
+        let _ = self.self_weak.set(Arc::downgrade(self));
     }
 
     /// Go `beginOperation` (lifecycle.go:63-76) admission checks: stopped
@@ -1251,6 +1344,9 @@ impl Agent {
     fn begin_session_construction(&self, ctx: &Context, _sid: &str) -> Result<(), RequestError> {
         if *self.stopped.lock().unwrap() {
             return Err(internal_error("agent stopped"));
+        }
+        if self.deletion.lock().unwrap().is_some() {
+            return Err(deletion_in_progress());
         }
         self.authentication_error_locked()?;
         if self.team.lock().unwrap().is_none() {
@@ -1986,6 +2082,15 @@ impl SdkAgent for Agent {
             config_options: Vec::new(),
             modes: None,
         })
+    }
+
+    /// Go `(*Agent).UnstableDeleteSession` (delete.go:20).
+    async fn unstable_delete_session(
+        &self,
+        ctx: Context,
+        params: UnstableDeleteSessionRequest,
+    ) -> Result<UnstableDeleteSessionResponse, RequestError> {
+        self.delete_session_rpc(ctx, params).await
     }
 
     /// Staged: configuration.go is pending.

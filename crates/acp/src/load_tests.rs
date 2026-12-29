@@ -334,6 +334,41 @@ struct CommandRuntime {
     runs: AtomicI64,
     tool_lists: AtomicI64,
     drain: Option<Drain>,
+    /// Go `barrierRuntime` (lifecycle_test.go:54): `Close` opens
+    /// `started`, blocks on `release`, then returns `err`.
+    close: Option<CloseBarrier>,
+}
+
+struct CloseBarrier {
+    started: Arc<crate::test_support::Latch>,
+    release: Arc<crate::test_support::Latch>,
+    calls: AtomicI64,
+    err: Option<&'static str>,
+}
+
+impl CloseBarrier {
+    fn new() -> Self {
+        Self {
+            started: crate::test_support::Latch::new(),
+            release: crate::test_support::Latch::new(),
+            calls: AtomicI64::new(0),
+            err: None,
+        }
+    }
+}
+
+impl CommandRuntime {
+    /// Go `&barrierRuntime{started, release}`.
+    fn barrier() -> Self {
+        Self {
+            close: Some(CloseBarrier::new()),
+            ..Default::default()
+        }
+    }
+
+    fn barrier_ref(&self) -> &CloseBarrier {
+        self.close.as_ref().expect("barrier runtime")
+    }
 }
 
 struct Drain {
@@ -407,6 +442,18 @@ impl Runtime for CommandRuntime {
         _: &str,
     ) -> ruagent_core::Result<()> {
         Ok(())
+    }
+    fn close(&self) -> ruagent_core::Result<()> {
+        let Some(barrier) = &self.close else {
+            return Ok(());
+        };
+        barrier.calls.fetch_add(1, Ordering::SeqCst);
+        barrier.started.open();
+        barrier.release.wait_blocking();
+        match barrier.err {
+            Some(err) => Err(ruagent_core::Error::Other(anyhow::anyhow!(err))),
+            None => Ok(()),
+        }
     }
 }
 
@@ -522,11 +569,21 @@ impl LoadFixture {
 
     /// `extra` additional root tempdirs; `self.dir(0)` is the working dir.
     fn with_roots(rt: Arc<dyn Runtime>, hook: Option<WriteHook>, extra: usize) -> Self {
+        Self::with_store(rt, hook, extra, Arc::new(InMemorySessionStore::new()))
+    }
+
+    /// Like [`LoadFixture::with_roots`] over a caller-built store (Go tests
+    /// swap `a.sessionStore` after the fixture is built).
+    fn with_store(
+        rt: Arc<dyn Runtime>,
+        hook: Option<WriteHook>,
+        extra: usize,
+        store: Arc<dyn Store>,
+    ) -> Self {
         let dirs: Vec<_> = (0..=extra).map(|_| tempfile::tempdir().unwrap()).collect();
         let wd = path_str(&dirs[0]);
         let roots: Vec<String> = dirs[1..].iter().map(path_str).collect();
         let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
-        let store: Arc<dyn Store> = Arc::new(InMemorySessionStore::new());
         let (agent, load_team) = new_agent(Arc::clone(&store));
         let shared = RuntimeSession::new().with_working_dir(&wd).shared();
         let s = acp_session(shared, rt, &wd, &roots);
@@ -1823,3 +1880,6 @@ async fn load_cold_replay_failure_closes_candidate() {
     fx.close().await.expect("close");
     assert!(fx.sessions_empty());
 }
+
+#[path = "delete_tests.rs"]
+mod delete_tests;
