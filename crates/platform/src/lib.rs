@@ -37,7 +37,7 @@ pub(crate) mod test_lock {
         LOCK.try_lock().ok()
     }
 }
-// pub mod desktop;
+pub mod desktop;
 pub mod environment;
 pub mod evaluator;
 // pub mod harness;

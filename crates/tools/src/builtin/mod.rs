@@ -13,6 +13,7 @@ pub mod file;
 pub mod filesystem;
 pub mod git;
 pub mod handoff;
+pub mod internal;
 pub mod lsp;
 pub mod memory;
 pub mod modelpicker;
