@@ -1,8 +1,5 @@
-//! Port of the local-sandbox tests in `cmd/root/sandbox_cloud_test.go`. The
-//! `--cloud` tests (`TestCloudAgentArgs`, `TestCloudAliasSafety`,
-//! `TestCloudLifecycle`, `TestCloudAliasSafetyAndFlagValues`,
-//! `TestCloudRejectsInvalidUserConfigBeforeProvisioning`,
-//! `TestCloudBuiltinsRequireExplicitModel`) wait for `runInCloudSandbox`.
+//! Ports the local-sandbox cases in `cmd/root/sandbox_cloud_test.go`.
+//! Cloud-path cases live in `sandbox_cloud_port_tests.rs`.
 
 use std::path::Path;
 use std::time::Duration;
@@ -312,6 +309,7 @@ esac
         &Context::background(),
         &RunFlagSet::new(Some(&m)),
         &mut std::io::sink(),
+        &mut std::io::sink(),
         &strings(&["selected"]),
         &rc,
         true,
@@ -352,6 +350,7 @@ async fn run_once(
     run_in_sandbox(
         &Context::background(),
         flags,
+        &mut std::io::sink(),
         &mut std::io::sink(),
         args,
         rc,
@@ -676,6 +675,7 @@ esac
         let err = run_in_sandbox(
             &Context::background(),
             &RunFlagSet::new(Some(&m)),
+            &mut std::io::sink(),
             &mut cmd_stderr,
             &[agent_path.to_string_lossy().into_owned()],
             &rc,
@@ -760,6 +760,7 @@ esac
     let err = run_in_sandbox(
         &Context::background(),
         &RunFlagSet::new(Some(&m)),
+        &mut std::io::sink(),
         &mut std::io::sink(),
         &[agent_path.to_string_lossy().into_owned()],
         &rc,

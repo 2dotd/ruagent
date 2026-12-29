@@ -118,10 +118,12 @@ impl RunCmd {
                 opts.template = f.template.clone();
             }
             let run_config = loader_runtime_config(rc)?;
+            let io = &mut *ctx.io;
             return tokio_rt.block_on(run_in_sandbox(
                 &Context::background(),
                 &flag_set,
-                &mut *ctx.io.stderr,
+                &mut *io.stdout,
+                &mut *io.stderr,
                 &args,
                 &run_config,
                 f.no_kit,

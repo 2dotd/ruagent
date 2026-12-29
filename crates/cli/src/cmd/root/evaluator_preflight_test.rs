@@ -124,6 +124,7 @@ esac
             &Context::background(),
             &RunFlagSet::new(Some(&m)),
             &mut std::io::sink(),
+            &mut std::io::sink(),
             &[agent_path.to_string_lossy().into_owned()],
             &rc,
             true,

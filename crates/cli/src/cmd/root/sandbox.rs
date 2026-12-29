@@ -203,7 +203,6 @@ impl<'a> RunFlagSet<'a> {
     }
 
     /// Go `cmd.Flags().GetStringArray(name)`.
-    #[cfg(test)]
     pub(super) fn get_strings(&self, long: &str) -> Vec<String> {
         self.arg(long)
             .filter(|a| self.arg_changed(a))
@@ -264,6 +263,7 @@ pub(super) fn csv_field(item: &str) -> String {
 pub(super) async fn run_in_sandbox(
     ctx: &Context,
     flags: &RunFlagSet<'_>,
+    stdout: &mut dyn Write,
     stderr: &mut dyn Write,
     args: &[String],
     run_config: &LoaderRuntimeConfig,
@@ -283,8 +283,10 @@ pub(super) async fn run_in_sandbox(
     let agent_ref = args.first().map(String::as_str).unwrap_or("");
 
     if opts.cloud {
-        // Go runInCloudSandbox (sandbox_cloud.go).
-        return Err(CliError::not_implemented("run --cloud", "not ported yet"));
+        return super::sandbox_cloud::run_in_cloud_sandbox(
+            ctx, flags, stdout, stderr, args, &backend, opts,
+        )
+        .await;
     }
 
     let user_cfg =
@@ -867,7 +869,7 @@ pub(super) fn print_user_sandbox_allowlist(w: &mut dyn Write, hosts: &[String]) 
 }
 
 /// Go `sandboxTTY`.
-fn sandbox_tty(flags: &RunFlagSet<'_>) -> bool {
+pub(super) fn sandbox_tty(flags: &RunFlagSet<'_>) -> bool {
     !flags.get_bool("exec")
         && !flags.get_bool("json")
         && std::io::stdin().is_terminal()
