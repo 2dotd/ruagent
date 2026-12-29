@@ -646,3 +646,7 @@ impl ToolSet for WorkspaceToolSet {
 #[cfg(test)]
 #[path = "plan_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "plan_change_tests.rs"]
+mod plan_change_tests;
