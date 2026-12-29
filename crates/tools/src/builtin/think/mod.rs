@@ -63,6 +63,12 @@ impl ThinkToolSet {
     pub fn create() -> Result<Arc<Self>> {
         Ok(Self::new())
     }
+
+    /// The owner token this toolset hands to the scratchpad appender; a
+    /// host maps it back to the toolset (Go keys on the `*ToolSet` itself).
+    pub fn scratchpad_owner(&self) -> &ScratchpadOwner {
+        &self.owner
+    }
 }
 
 impl Default for ThinkToolSet {

@@ -516,6 +516,13 @@ impl TodoToolSet {
         self.handler.own_storage
     }
 
+    /// The owner token this toolset hands to
+    /// [`ConversationLists`]; a host maps it back to the toolset (Go keys
+    /// the lists on the `*ToolSet` itself).
+    pub fn list_owner(&self) -> &ListOwner {
+        &self.handler.owner
+    }
+
     /// Go `CreateToolSet`.
     pub fn create(toolset: &Toolset) -> Result<Arc<Self>> {
         if toolset.shared {
