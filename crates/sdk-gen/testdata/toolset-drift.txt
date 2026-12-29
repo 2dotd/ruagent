@@ -1,0 +1,35 @@
+# Known argument-schema drift between ruagent builtin tools and the published
+# TypeScript SDK (crates/tools owns the schemas). Kinds seen at port time:
+#  - Rust omits additionalProperties:false (Go reflection always sets it), so
+#    regenerating from the registry would turn z.strictObject into z.looseObject;
+#  - Go slices are type ["null","array"], Rust uses "array";
+#  - open_url: Rust emits empty "properties", Go omits it.
+# Fix the tool schema, then delete its line. See docs/port/sdk-gen.md.
+arguments create_directory
+arguments create_todo
+arguments create_todos
+arguments delete_plan
+arguments edit_file
+arguments export_plan_to_file
+arguments get_plan_status
+arguments list_background_jobs
+arguments list_plans
+arguments lsp_references
+arguments lsp_workspace
+arguments open_url
+arguments read_multiple_files
+arguments read_plan
+arguments read_skill
+arguments read_skill_file
+arguments remove_directory
+arguments run_background_job
+arguments run_skill
+arguments set_plan_status
+arguments shell
+arguments stop_background_job
+arguments think
+arguments update_plan_from_file
+arguments update_todos
+arguments view_background_job
+arguments wait_background_job
+arguments write_plan

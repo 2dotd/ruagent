@@ -8,6 +8,37 @@ cargo run -p ruagent-sdk-gen -- --dir path/to/sdk/typescript [--toolsets toolset
 ```
 
 Writes `src/generated/*.ts` and `schemas/*.json` like `go run ./sdk/typescript/gen`.
+`--from-registry` builds ruagent's builtin toolsets (Go `collectToolsets`) for the
+tool lists and argument schemas instead of reading them from the package.
+
+## Migrated vs left out
+
+Migrated: every emitter (TypeScript, Zod, index, both JSON Schema documents,
+`jsonschema-go` encoding), naming rules, collision checks, `writeDir`, and
+`collectToolsets` over the ruagent toolset registry (same specs as Go,
+including the Recall variant of background_jobs, the fork skill, the
+mcp_catalog extras and the dynamic-toolset exclusions).
+
+Left out on purpose: the reflection builder over Go types (`schema.go`,
+`gosrc.go`, `overrides.go`, `toolsetconfig.go`). The API/event/config defs come
+from the published `docker-agent.schema.json` until Rust wire types derive
+`schemars::JsonSchema`.
+
+## Toolset drift (Rust tools vs the published SDK)
+
+`rust_toolsets_match_the_published_sdk` builds every builtin toolset and
+compares it with the published `toolsets.ts`/`tool-args.schema.json`. All
+toolset and tool names match. 28 argument schemas differ and are listed in
+`testdata/toolset-drift.txt` (the test fails on anything new):
+
+- Rust tool schemas omit `"additionalProperties": false`; Go reflection always
+  sets it. Regenerating from the registry would turn the SDK's
+  `z.strictObject` into `z.looseObject` for those tools, so the published
+  package is still generated from the published schemas.
+- Go slices are `"type": ["null", "array"]`; Rust uses `"array"`.
+- `open_url`: Rust emits an empty `properties`, Go omits it.
+
+These are wire-schema fixes for the `crates/tools` owner, not sdk-gen logic.
 
 ## Module map
 
@@ -17,7 +48,8 @@ Writes `src/generated/*.ts` and `schemas/*.json` like `go run ./sdk/typescript/g
 | `typescript.go` | `typescript.rs` |
 | `zod.go` | `zod.rs` |
 | `toolsets.go` naming (`pascalName`, `camelName`, `initialisms`) + `typescript.go` (`literal`, `propertyKey`, `jsDoc`) | `names.rs` |
-| `schema.go` (reflection builder), `gosrc.go` (Go source loader), `config.go`, `overrides.go`, `toolsetconfig.go`, `toolsets.go` (`collectToolsets`) | replaced by `schema.rs` (`defs_from_document`, `toolsets_with_args`, `parse_toolsets_ts`) — see Deviations |
+| `toolsets.go` (`collectToolsets`, `paramsSchema`, `stripProse`, `addDescriptionParam`) + `config.go` toolset specs | `toolsets.rs` (`collect_toolsets`, `default_specs`, `drift`) |
+| `schema.go` (reflection builder), `gosrc.go` (Go source loader), `config.go` roots/enums/names, `overrides.go`, `toolsetconfig.go` | replaced by `schema.rs` (`defs_from_document`, `toolsets_with_args`, `parse_toolsets_ts`) — see Deviations |
 
 ## Patterns
 
@@ -59,7 +91,7 @@ Writes `src/generated/*.ts` and `schemas/*.json` like `go run ./sdk/typescript/g
 | schema_test.go | TestEveryEventIsInTheUnion | `every_rust_event_is_in_the_union` | adapted | checked against `ruagent_runtime` `EVENT_TYPES` |
 | schema_test.go | TestSchemasMatchEncodedValues | `regenerates_published_package_byte_for_byte` | adapted | Go encodes sample Go values and validates them; Rust has no reflected Go values, so compatibility is the byte-exact schema/TS regeneration |
 | schema_test.go | TestStreamIdleTimeoutSchema | — | skipped | tests the Go `overrides.go` entry for `StreamIdleTimeout`; Rust reads the schema from the published document, no override layer |
-| toolsets_test.go | TestEveryToolsetTypeIsBuiltOrDynamic | — | skipped | tests Go `collectToolsets` building each Go toolset; Rust takes toolset lists as input (registry sync is xtask `Lint/ToolsetSchemaRegistrySync`) |
+| toolsets_test.go | TestEveryToolsetTypeIsBuiltOrDynamic | `rust_toolsets_match_the_published_sdk` | adapted | every published toolset must be built from the Rust registry/constructors (missing-toolset drift fails) |
 | toolsets_test.go | TestValidateCasesAreToolsetTypes | — | skipped | parses Go `latest.Toolset.validate()` source with go/ast; no Go source in Rust |
 | toolsets_test.go | TestToolsetUnionHasAVariantPerType | — | skipped | tests Go `toolsetconfig.go` union construction from Go types; the Rust input already carries the union |
 | toolsets_test.go | TestToolsetRestrictionsMatchValidate | — | skipped | compares Go `toolsetFields` with Go validate() source; no reflection front end |
@@ -79,4 +111,6 @@ Writes `src/generated/*.ts` and `schemas/*.json` like `go run ./sdk/typescript/g
 
 Rust-only tests: `emit_typescript_imports_cross_module_refs_and_wraps_long_unions`, `canonical_encoding_matches_jsonschema_go`, `write_dir_replaces_stale_files`.
 
-Totals: 22 Go funcs: 9 ported, 7 adapted, 6 skipped with reason; 17 Rust tests.
+Rust-only (added with collectToolsets): `rust_toolsets_match_the_published_sdk`, `params_schema_strips_prose_and_defaults_to_no_arguments`.
+
+Totals: 22 Go funcs: 9 ported, 8 adapted, 5 skipped with reason; 19 Rust tests.

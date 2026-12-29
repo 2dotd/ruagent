@@ -2,8 +2,10 @@
 //! (`src/generated/*.ts`) and JSON Schemas (`schemas/*.json`) from the
 //! package's JSON Schemas (Go: `go run ./sdk/typescript/gen`).
 //!
-//! Toolset tool lists come from `--toolsets FILE` (JSON: camelCase toolset
-//! name → tool names), defaulting to the package's `src/generated/toolsets.ts`.
+//! Toolset tool lists come from `--from-registry` (build ruagent's builtin
+//! toolsets, Go `collectToolsets`), `--toolsets FILE` (JSON: camelCase
+//! toolset name → tool names), or default to the package's
+//! `src/generated/toolsets.ts`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,8 +25,13 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut dir = PathBuf::from("sdk/typescript");
     let mut toolsets_file: Option<PathBuf> = None;
+    let mut from_registry = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
+        if a.trim_start_matches('-') == "from-registry" {
+            from_registry = true;
+            continue;
+        }
         let flag = a.trim_start_matches('-');
         let (name, inline) = match flag.split_once('=') {
             Some((n, v)) => (n.to_string(), Some(v.to_string())),
@@ -42,7 +49,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(format!("flag provided but not defined: -{name}").into()),
         }
     }
-    let input = ruagent_sdk_gen::schema::Input::read(&dir, toolsets_file.as_deref())?;
+    let mut input = ruagent_sdk_gen::schema::Input::read(&dir, toolsets_file.as_deref())?;
+    if from_registry {
+        let work = std::env::temp_dir().join(format!("ruagent-ts-sdk-{}", std::process::id()));
+        std::fs::create_dir_all(&work)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let ctx = ruagent_core::Context::background();
+        let collected = rt.block_on(ruagent_sdk_gen::toolsets::collect_toolsets(
+            &ctx,
+            &ruagent_sdk_gen::toolsets::default_specs(),
+            &work,
+        ));
+        let _ = std::fs::remove_dir_all(&work);
+        input.toolsets = collected?;
+    }
     let out = generate(&input.defs, &input.toolsets)?;
     write_dir(&dir.join("src").join("generated"), ".ts", &out.sources)?;
     write_dir(&dir.join("schemas"), ".json", &out.schemas)?;

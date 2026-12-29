@@ -4339,9 +4339,18 @@ version = "0.1.0"
 dependencies = [
  "pretty_assertions",
  "regex",
+ "ruagent-config",
+ "ruagent-configload",
+ "ruagent-core",
+ "ruagent-mcp",
+ "ruagent-memory",
+ "ruagent-platform",
  "ruagent-runtime",
+ "ruagent-teamloader",
+ "ruagent-tools",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

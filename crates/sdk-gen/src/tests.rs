@@ -436,3 +436,65 @@ fn write_dir_replaces_stale_files() {
     )
     .is_err());
 }
+
+// ---- toolsets.go collectToolsets, against the Rust toolsets ----
+
+/// Known differences between ruagent's builtin toolsets and the published
+/// SDK (owned by the tools crates); see docs/port/sdk-gen.md. Anything not
+/// listed fails the test, so new drift is caught.
+fn known_drift() -> Vec<String> {
+    std::fs::read_to_string(testdata("toolset-drift.txt"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect()
+}
+
+fn drift_key(d: &crate::toolsets::Drift) -> String {
+    use crate::toolsets::Drift::*;
+    match d {
+        MissingToolset(n) => format!("missing-toolset {n}"),
+        ExtraToolset(n) => format!("extra-toolset {n}"),
+        ToolNames { toolset, .. } => format!("tool-names {toolset}"),
+        Arguments { tool } => format!("arguments {tool}"),
+    }
+}
+
+#[tokio::test]
+async fn rust_toolsets_match_the_published_sdk() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ruagent_core::Context::background();
+    let rust =
+        crate::toolsets::collect_toolsets(&ctx, &crate::toolsets::default_specs(), dir.path())
+            .await
+            .unwrap();
+    let (_, published) = published();
+    let known = known_drift();
+    let fresh: Vec<String> = crate::toolsets::drift(&rust, &published)
+        .iter()
+        .filter(|d| !known.contains(&drift_key(d)))
+        .map(|d| format!("{} ({d:?})", drift_key(d)))
+        .collect();
+    assert!(
+        fresh.is_empty(),
+        "new toolset drift vs the published SDK:\n{}",
+        fresh.join("\n")
+    );
+}
+
+#[test]
+fn params_schema_strips_prose_and_defaults_to_no_arguments() {
+    let p = crate::toolsets::params_schema(
+        &json!({"type": "object", "description": "x", "properties": {"a": {"type": "string", "description": "d", "items": {"title": "t"}}}}),
+    );
+    assert_eq!(
+        p,
+        json!({"type": "object", "properties": {"a": {"type": "string", "items": {}}}})
+    );
+    assert_eq!(
+        crate::toolsets::params_schema(&Value::Null),
+        json!({"type": "object", "properties": {}, "additionalProperties": false})
+    );
+}
