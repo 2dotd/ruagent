@@ -1,3 +1,5 @@
+LOGIC: 198/211 Go funcs = 94% (unported: elicitation.go 2 + elicitation_transport.go 6 — blocked on runtime elicitation bridge; modelAuthenticationError, rememberModelSelection, selectableConfiguredModel — blocked on runtime model switcher; capturedFileChange, consumeJSONStringBudget — left out, see Migration status)
+
 ﻿# `crates/acp` (`ruagent-acp`)
 
 Owner: `ru-eval`. Ports docker-agent `pkg/acp` (6.2k LOC, 40 test files, 361 test funcs) and the transport layer of `github.com/coder/acp-go-sdk` that it is built on.
