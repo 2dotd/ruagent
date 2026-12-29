@@ -8,13 +8,13 @@
 //!   same names and defaults.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use rand::Rng;
 use ruagent_core::provider::Provider;
-use ruagent_core::tools::{Tool, ToolSet};
+use ruagent_core::tools::{Tool, ToolSet, as_cap};
 use ruagent_core::{Context, Result};
 use ruagent_platform::evaluator::Evaluator;
 
@@ -24,9 +24,23 @@ use ruagent_config::latest::{
 };
 use ruagent_config::types::Commands;
 use ruagent_platform::cache::Cache;
-use ruagent_tools::startable::StartableToolSet;
+use ruagent_tools::builtin::structuredoutput::OutputTool;
+use ruagent_tools::capabilities::Catalog;
+use ruagent_tools::graph::as_;
+use ruagent_tools::named::describe_toolset;
+use ruagent_tools::start_coordinator::{StartOutcome, StartOutcomeKind};
+use ruagent_tools::startable::{DEFAULT_START_TIMEOUT, StartableOpts, StartableToolSet};
 
 mod workspace;
+
+#[cfg(test)]
+mod agent_test;
+#[cfg(test)]
+mod catalog_test;
+#[cfg(test)]
+mod opts_test;
+#[cfg(test)]
+mod runnable_test;
 
 /// Shared, swappable per-session model list (pointer identity is the CAS token).
 type OverrideModels = Arc<Vec<Arc<dyn Provider>>>;
@@ -57,7 +71,11 @@ pub struct Agent {
     description: String,
     welcome_message: String,
     instruction: String,
-    toolsets: RwLock<Vec<Arc<dyn ToolSet>>>,
+    /// Go `toolsets []*tools.StartableToolSet`: every entry behind its
+    /// lifecycle owner ([`startable_owner`], Go `WithToolSets`).
+    toolsets: RwLock<Vec<Arc<StartableToolSet>>>,
+    /// Go `reportedCollisions` (guarded by `collisionsMu`).
+    reported_collisions: Mutex<HashSet<String>>,
     models: Vec<Arc<dyn Provider>>,
     fallback_models: Vec<Arc<dyn Provider>>,
     fallback_retries: i32,
@@ -104,6 +122,10 @@ pub struct Agent {
     // Go `atomic.Pointer[string]` (agent.go:64); Mutex is the Rust stand-in.
     harness_effort: std::sync::Mutex<Option<String>>,
     structured_output: Option<StructuredOutput>,
+    /// Go `structuredOutputTool` (`sync.OnceValues`): the tool-mode output
+    /// tool compiled on first use. Opts apply before `build`, so every built
+    /// agent starts with an empty cache (Go's reset in `WithStructuredOutput`).
+    structured_output_tool: OnceLock<std::result::Result<Option<Arc<OutputTool>>, String>>,
     cache: Option<Arc<Cache>>,
     // Go `workingDirFactory` (agent.go:68); W4a is sync, W4b migrates to async.
     working_dir_factory: Option<WorkingDirFactory>,
@@ -238,11 +260,24 @@ impl Agent {
     pub fn compaction_model(&self) -> Option<Arc<dyn Provider>> {
         self.compaction_model.clone()
     }
-    /// Go `StructuredOutput` (agent.go:475). The companion
-    /// `StructuredOutputTool()` lazy compile is deferred with the
-    /// `pkg/tools/builtin/structuredoutput` port.
+    /// Go `StructuredOutput` (agent.go:475).
     pub fn structured_output(&self) -> Option<&StructuredOutput> {
         self.structured_output.as_ref()
+    }
+    /// Go `StructuredOutputTool` (agent.go:483): the compiled tool-mode
+    /// output tool, built once and shared; `None` without tool-mode
+    /// structured output. A schema compile error is cached and returned on
+    /// every call.
+    pub fn structured_output_tool(&self) -> Result<Option<Arc<OutputTool>>> {
+        self.structured_output_tool
+            .get_or_init(|| {
+                if !StructuredOutput::tool_mode(self.structured_output.as_ref()) {
+                    return Ok(None);
+                }
+                OutputTool::new(self.structured_output.as_ref()).map(|t| Some(Arc::new(t)))
+            })
+            .clone()
+            .map_err(|e| ruagent_core::Error::Other(anyhow::anyhow!(e)))
     }
     pub fn cache(&self) -> Option<&Cache> {
         self.cache.as_deref()
@@ -292,64 +327,54 @@ impl Agent {
     pub fn has_evaluator_scope(&self) -> bool {
         self.evaluators.is_some()
     }
-    /// All toolsets currently attached to this agent. Go can apply
-    /// `WithAdditionalToolSets` to an already-built agent; the lock preserves
-    /// that session-scoped extension point for ACP client MCP servers.
+    /// Go `ToolSets`: the agent's toolsets, each behind its lifecycle owner.
+    /// Go can apply `WithAdditionalToolSets` to an already-built agent; the
+    /// lock preserves that session-scoped extension point for ACP client MCP
+    /// servers.
     pub fn tool_sets(&self) -> Vec<Arc<dyn ToolSet>> {
-        self.toolsets.read().unwrap().clone()
+        self.toolsets
+            .read()
+            .unwrap()
+            .iter()
+            .map(|ts| ts.clone() as Arc<dyn ToolSet>)
+            .collect()
     }
 
     /// Go `agent.WithAdditionalToolSets` on an already-built agent.
     pub fn add_tool_set(&self, toolset: Arc<dyn ToolSet>) {
-        self.toolsets.write().unwrap().push(toolset);
+        self.toolsets
+            .write()
+            .unwrap()
+            .push(startable_owner(toolset));
     }
 
     pub fn has_tool_sets(&self) -> bool {
         !self.toolsets.read().unwrap().is_empty()
     }
 
+    fn owners(&self) -> Vec<Arc<StartableToolSet>> {
+        self.toolsets.read().unwrap().clone()
+    }
+
     /// Go `Agent.StartToolSets` (agent.go:686): start every toolset
     /// concurrently; one receiver per toolset, in configuration order.
-    ///
-    /// Deviation: Go's `WithToolSets` wraps every entry in a
-    /// [`StartableToolSet`] up front, so `a.toolsets` is typed
-    /// `[]*StartableToolSet`. ruagent's builder keeps entries as
-    /// `Arc<dyn ToolSet>` (the loader wraps what it creates), so entries
-    /// that are not (or do not unwrap to) a [`StartableToolSet`] are
-    /// skipped instead of wrapped on the fly — wrapping per call would
-    /// lose the lifecycle state between calls.
     pub fn start_tool_sets(
         &self,
         ctx: &Context,
         timeout: Duration,
-    ) -> Vec<tokio::sync::oneshot::Receiver<ruagent_tools::start_coordinator::StartOutcome>> {
-        let toolsets = self.toolsets.read().unwrap().clone();
-        let startable: Vec<Arc<StartableToolSet>> = toolsets
-            .iter()
-            .filter_map(ruagent_tools::graph::as_::<StartableToolSet>)
-            .collect();
-        ruagent_tools::start_coordinator::start_tool_sets(ctx, &startable, timeout)
+    ) -> Vec<tokio::sync::oneshot::Receiver<StartOutcome>> {
+        ruagent_tools::start_coordinator::start_tool_sets(ctx, &self.owners(), timeout)
     }
 
     /// Go `Agent.StopToolSets` (agent.go:741): `StopIfStarted` every
     /// toolset plus the owned (lifecycle-only) ones. One failed stop must
     /// not abandon the rest: later toolsets are still stopped and the
     /// failures surface together.
-    ///
-    /// Deviation: as in [`Agent::start_tool_sets`], non-startable entries
-    /// in `toolsets` are skipped (Go's up-front wrapping makes that
-    /// unreachable).
     pub async fn stop_tool_sets(&self, ctx: &Context) -> Result<()> {
-        let toolsets = self.toolsets.read().unwrap().clone();
-        let listed: Vec<Arc<StartableToolSet>> = toolsets
-            .iter()
-            .filter_map(ruagent_tools::graph::as_::<StartableToolSet>)
-            .collect();
         let mut errs: Vec<ruagent_core::Error> = Vec::new();
-        for ts in listed.iter().chain(self.owned_toolsets.iter()) {
+        for ts in self.owners().iter().chain(self.owned_toolsets.iter()) {
             if let Err(e) = ts.stop_if_started(ctx).await {
-                let desc =
-                    ruagent_tools::named::describe_toolset(&(ts.clone() as Arc<dyn ToolSet>));
+                let desc = describe_toolset(&(ts.clone() as Arc<dyn ToolSet>));
                 errs.push(anyhow::anyhow!("failed to stop toolset {desc}: {e}").into());
             }
         }
@@ -444,39 +469,231 @@ impl Agent {
         !self.session_compaction_off
     }
 
-    /// Static tools plus every toolset's tools; duplicate names keep the first.
+    /// Go `Tools`: starts every toolset, then lists the started ones.
     pub async fn tools(&self, ctx: &Context) -> Result<Vec<Tool>> {
-        let mut out = self.tools.clone();
-        let toolsets = self.toolsets.read().unwrap().clone();
-        for ts in &toolsets {
-            match ts.tools(ctx).await {
-                Ok(t) => out.extend(t),
-                Err(e) => {
-                    tracing::warn!(agent = %self.name, error = %e, "Failed to list toolset tools");
-                    self.add_tool_warning(format!("toolset failed: {e}"));
+        self.ensure_tool_sets_are_started(ctx).await;
+        self.collect_tools(ctx, false).await
+    }
+
+    /// Go `ToolsWithCatalog`: [`Agent::tools`] plus every started
+    /// [`Catalog`] toolset's catalog, marked `in_catalog`. Catalogs are read
+    /// from the toolsets directly, not through composites such as Code Mode.
+    /// A regular tool from another toolset wins over a same-named catalog
+    /// tool; the catalog toolset's own listing of a catalog tool is marked
+    /// `in_catalog` in place; catalog tools no toolset lists are also
+    /// `search_only`.
+    pub async fn tools_with_catalog(&self, ctx: &Context) -> Result<Vec<Tool>> {
+        self.ensure_tool_sets_are_started(ctx).await;
+        self.collect_tools(ctx, true).await
+    }
+
+    /// Go `StartedTools`: tools of already-started toolsets only, without
+    /// triggering initialization (e.g. for MCP tool-list notifications).
+    pub async fn started_tools(&self, ctx: &Context) -> Result<Vec<Tool>> {
+        self.collect_tools(ctx, false).await
+    }
+
+    /// Go `collectTools`. Tool names must be unique across the whole set
+    /// (providers reject duplicates and the dispatcher resolves by name):
+    /// the first toolset in configuration order wins, then static tools, and
+    /// each collision is reported once per streak (#2251).
+    async fn collect_tools(&self, ctx: &Context, with_catalog: bool) -> Result<Vec<Tool>> {
+        let owners = self.owners();
+        let views: Vec<Arc<dyn ToolSet>> = owners
+            .iter()
+            .map(|ts| ts.clone() as Arc<dyn ToolSet>)
+            .collect();
+        let static_origin = owners.len();
+        let describe = |origin: usize| -> String {
+            if origin == static_origin {
+                "agent static tools".to_string()
+            } else {
+                describe_toolset(&views[origin])
+            }
+        };
+        let mut agent_tools: Vec<Tool> = Vec::new();
+        let mut origins: HashMap<String, usize> = HashMap::new();
+        let mut collisions: HashMap<String, String> = HashMap::new();
+        let mut collect = |candidates: Vec<Tool>,
+                           origin: usize,
+                           agent_tools: &mut Vec<Tool>,
+                           origins: &mut HashMap<String, usize>| {
+            for tool in candidates {
+                if let Some(&first) = origins.get(&tool.name) {
+                    let (kept, ignored) = (describe(first), describe(origin));
+                    collisions.insert(
+                        collision_key(&tool.name, &kept, &ignored),
+                        format!(
+                            "duplicate tool {:?}: kept from {kept}, ignored from {ignored} (first toolset in config wins) — set a unique 'name:' on the MCP toolset or use its 'tools:' filter to disambiguate",
+                            tool.name
+                        ),
+                    );
+                    continue;
+                }
+                origins.insert(tool.name.clone(), origin);
+                agent_tools.push(tool);
+            }
+        };
+
+        // List every started toolset concurrently (a remote MCP tools/list
+        // is a round-trip), then merge in configuration order. A toolset
+        // whose lifecycle operation is still in flight is skipped for this
+        // turn instead of blocking the listing (Go `TryIsStarted`, #4001).
+        let results: Vec<Option<Result<Vec<Tool>>>> =
+            futures::future::join_all(owners.iter().map(|ts| async move {
+                if !ts.try_is_started().await {
+                    return None;
+                }
+                Some(ts.tools(ctx).await)
+            }))
+            .await;
+        for (i, result) in results.iter().enumerate() {
+            match result {
+                None => {}
+                Some(Err(e)) => {
+                    let desc = describe_toolset(&views[i]);
+                    // Once per streak: a toolset stuck failing to list warns
+                    // once instead of on every turn.
+                    if owners[i].should_report_list_failure().await {
+                        tracing::warn!(agent = %self.name, toolset = %desc, error = %e, "Toolset listing failed; skipping");
+                        self.add_tool_warning(format!("{desc} list failed: {e}"));
+                    } else {
+                        tracing::debug!(agent = %self.name, toolset = %desc, error = %e, "Toolset listing still failing; retrying next turn");
+                    }
+                }
+                Some(Ok(tools)) => collect(tools.clone(), i, &mut agent_tools, &mut origins),
+            }
+        }
+        collect(
+            self.tools.clone(),
+            static_origin,
+            &mut agent_tools,
+            &mut origins,
+        );
+        self.report_collisions(collisions);
+
+        if with_catalog {
+            for (i, ts) in views.iter().enumerate() {
+                if !matches!(results[i], Some(Ok(_))) {
+                    continue;
+                }
+                let Some(catalog) = as_::<dyn Catalog>(ts) else {
+                    continue;
+                };
+                let catalog_tools = catalog.catalog_tools(ctx).await.map_err(|e| {
+                    ruagent_core::Error::Other(anyhow::anyhow!("{} catalog: {e}", describe(i)))
+                })?;
+                for mut tool in catalog_tools {
+                    match origins.get(&tool.name) {
+                        None => {
+                            tool.in_catalog = true;
+                            tool.search_only = true;
+                            origins.insert(tool.name.clone(), i);
+                            agent_tools.push(tool);
+                        }
+                        Some(&origin) if origin == i => {
+                            if let Some(listed) =
+                                agent_tools.iter_mut().find(|t| t.name == tool.name)
+                            {
+                                listed.in_catalog = true;
+                            }
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
         }
-        let mut seen = HashSet::new();
-        out.retain(|t| seen.insert(t.name.clone()));
+
         if self.add_description_parameter {
-            for t in &mut out {
-                t.add_description_parameter = true;
+            agent_tools = ruagent_tools::description::add_description_parameter(agent_tools);
+        }
+        Ok(agent_tools)
+    }
+
+    /// Go `reportCollisions`: a collision present on consecutive listings
+    /// warns only the first time; one that disappears and reappears warns
+    /// again.
+    fn report_collisions(&self, collisions: HashMap<String, String>) {
+        let mut reported = self.reported_collisions.lock().unwrap();
+        if collisions.is_empty() {
+            reported.clear();
+            return;
+        }
+        let mut next = HashSet::with_capacity(collisions.len());
+        for (key, msg) in collisions {
+            if reported.contains(&key) {
+                tracing::debug!(agent = %self.name, detail = %msg, "Duplicate tool name still present");
+            } else {
+                tracing::warn!(agent = %self.name, detail = %msg, "Duplicate tool name; keeping first occurrence");
+                self.add_tool_warning(msg);
+            }
+            next.insert(key);
+        }
+        *reported = next;
+    }
+
+    /// Go `ensureToolSetsAreStarted`: starts every toolset, surfacing the
+    /// first failure of each streak as a warning. Recoveries stay silent.
+    async fn ensure_tool_sets_are_started(&self, ctx: &Context) {
+        for rx in self.start_tool_sets(ctx, DEFAULT_START_TIMEOUT) {
+            let Ok(outcome) = rx.await else { continue };
+            let desc = describe_toolset(&(outcome.tool_set.clone() as Arc<dyn ToolSet>));
+            match outcome.kind {
+                StartOutcomeKind::AuthorizationRequired => {
+                    if outcome.report_recovery {
+                        tracing::warn!(agent = %self.name, toolset = %desc, "Toolset needs re-authentication after background token rejection");
+                        self.add_tool_warning(format!(
+                            "{desc} needs re-authentication — it will prompt on your next message, or use /toolset-restart"
+                        ));
+                    }
+                }
+                StartOutcomeKind::Failed | StartOutcomeKind::Partial => {
+                    let err = outcome.err.map(|e| e.to_string()).unwrap_or_default();
+                    if outcome.report_failure {
+                        tracing::warn!(agent = %self.name, toolset = %desc, error = %err, "Toolset start failed; will retry (backoff may apply)");
+                        self.add_tool_warning(format!("{desc} start failed: {err}"));
+                    } else {
+                        tracing::debug!(agent = %self.name, toolset = %desc, error = %err, "Toolset still unavailable; will retry (backoff may apply)");
+                    }
+                }
+                StartOutcomeKind::InFlight
+                | StartOutcomeKind::TimedOut
+                | StartOutcomeKind::Canceled => {
+                    tracing::debug!(agent = %self.name, toolset = %desc, "Toolset start still running; skipping for this turn");
+                }
+                StartOutcomeKind::Ready => {}
             }
         }
-        Ok(out)
     }
 
+    /// Go `AddToolWarning`: records a toolset load/start failure; empty
+    /// messages are ignored. Recoveries are never surfaced.
     pub fn add_tool_warning(&self, msg: String) {
-        let mut w = self.pending_warnings.lock().unwrap();
-        if !w.contains(&msg) {
-            w.push(msg);
+        if msg.is_empty() {
+            return;
         }
+        self.pending_warnings.lock().unwrap().push(msg);
     }
 
+    /// Go `DrainWarnings`: pending warnings, cleared.
     pub fn drain_warnings(&self) -> Vec<String> {
         std::mem::take(&mut *self.pending_warnings.lock().unwrap())
     }
+}
+
+/// Go `collisionKey`: one (tool, kept origin, dropped origin) collision.
+fn collision_key(tool_name: &str, kept_origin: &str, dropped_origin: &str) -> String {
+    format!("{tool_name}\x00{kept_origin}\x00{dropped_origin}")
+}
+
+/// Go `tools.NewStartable` as applied by `WithToolSets`. Deviation: a
+/// toolset that already is a lifecycle owner at the top level (the team
+/// loader wraps what it creates for disposal) is reused instead of wrapped a
+/// second time; Go's double wrap behaves the same because the outer owner
+/// starts through the inner one.
+fn startable_owner(ts: Arc<dyn ToolSet>) -> Arc<StartableToolSet> {
+    as_cap::<StartableToolSet>(&ts)
+        .unwrap_or_else(|| StartableToolSet::new(ts, StartableOpts::default()))
 }
 
 pub struct AgentBuilder {
@@ -492,6 +709,7 @@ impl AgentBuilder {
                 welcome_message: String::new(),
                 instruction,
                 toolsets: RwLock::new(Vec::new()),
+                reported_collisions: Mutex::new(HashSet::new()),
                 models: Vec::new(),
                 fallback_models: Vec::new(),
                 fallback_retries: 0,
@@ -528,6 +746,7 @@ impl AgentBuilder {
                 harness: None,
                 harness_effort: std::sync::Mutex::new(None),
                 structured_output: None,
+                structured_output_tool: OnceLock::new(),
                 cache: None,
                 working_dir_factory: None,
                 owned_toolsets: Vec::new(),
@@ -584,11 +803,16 @@ impl AgentBuilder {
         self.a.session_compaction_off = !enabled;
         self
     }
-    /// Go `WithToolSets` (opts.go:36) also clears `workingDirFactory`: a stale
-    /// factory would rebuild toolsets the caller just replaced.
+    /// Go `WithToolSets` (opts.go:36): puts each toolset behind its
+    /// lifecycle owner ([`startable_owner`]) and clears `workingDirFactory`:
+    /// a stale factory would rebuild toolsets the caller just replaced.
     pub fn with_tool_sets(mut self, ts: impl IntoIterator<Item = Arc<dyn ToolSet>>) -> Self {
         self.a.working_dir_factory = None;
-        self.a.toolsets.get_mut().unwrap().extend(ts);
+        self.a
+            .toolsets
+            .get_mut()
+            .unwrap()
+            .extend(ts.into_iter().map(startable_owner));
         self
     }
     pub fn with_tools(mut self, tools: impl IntoIterator<Item = Tool>) -> Self {
@@ -744,70 +968,11 @@ impl AgentBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{FakeProvider, StaticToolSet};
-
-    #[test]
-    fn model_override_takes_precedence_and_clears() {
-        let base: Arc<dyn Provider> = FakeProvider::new("openai/base");
-        let over: Arc<dyn Provider> = FakeProvider::new("anthropic/over");
-        let a = Agent::builder("root", "").with_model(base).build();
-        assert_eq!(a.model().unwrap().id().to_string(), "openai/base");
-        a.set_model_override(vec![over]);
-        assert!(a.has_model_override());
-        assert_eq!(a.model().unwrap().id().to_string(), "anthropic/over");
-        let snap = a.set_model_override(vec![]);
-        assert!(snap.is_empty(), "clear returns zero snapshot");
-        assert!(!a.has_model_override());
-        assert_eq!(a.model().unwrap().id().to_string(), "openai/base");
-    }
-
-    #[test]
-    fn snapshot_and_restore_model_override_cas() {
-        let a = Agent::builder("root", "")
-            .with_model(FakeProvider::new("p/base"))
-            .build();
-        let prev = a.snapshot_model_override();
-        let cur = a.set_model_override(vec![FakeProvider::new("p/one")]);
-        a.restore_model_override(&prev, &cur);
-        assert!(!a.has_model_override(), "restore when unchanged");
-
-        let cur = a.set_model_override(vec![FakeProvider::new("p/one")]);
-        a.set_model_override(vec![FakeProvider::new("p/two")]); // concurrent change
-        a.restore_model_override(&prev, &cur);
-        assert_eq!(
-            a.model().unwrap().id().to_string(),
-            "p/two",
-            "CAS must not clobber a newer override"
-        );
-    }
+    use crate::testutil::FakeProvider;
 
     #[test]
     fn model_none_without_models() {
         assert!(Agent::new("x", "").model().is_none());
-    }
-
-    #[test]
-    fn model_override_concurrent_access() {
-        let a = Agent::builder("root", "")
-            .with_model(FakeProvider::new("p/base"))
-            .build();
-        let handles: Vec<_> = (0..8)
-            .map(|i| {
-                let a = a.clone();
-                std::thread::spawn(move || {
-                    for _ in 0..100 {
-                        if i % 2 == 0 {
-                            a.set_model_override(vec![FakeProvider::new("p/o")]);
-                        } else {
-                            assert!(a.model().is_some());
-                        }
-                    }
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().unwrap();
-        }
     }
 
     #[test]
@@ -822,37 +987,6 @@ mod tests {
         assert_eq!(parents.len(), 1);
         assert_eq!(parents[0].name(), "root");
         assert!(root.has_sub_agents());
-    }
-
-    #[tokio::test]
-    async fn agent_tools_dedupe_keeps_first_in_order() {
-        let t = |n: &str, d: &str| Tool {
-            name: n.into(),
-            description: d.into(),
-            ..Default::default()
-        };
-        let a = Agent::builder("root", "")
-            .with_tool_sets([
-                StaticToolSet::new(vec![t("a", "first"), t("b", "")]) as Arc<dyn ToolSet>,
-                StaticToolSet::new(vec![t("a", "second"), t("c", "")]),
-            ])
-            .build();
-        let tools = a.tools(&Context::background()).await.unwrap();
-        let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["a", "b", "c"]);
-        assert_eq!(tools[0].description, "first");
-    }
-
-    #[tokio::test]
-    async fn agent_tools_failing_toolset_warns_once() {
-        let a = Agent::builder("root", "")
-            .with_tool_sets([StaticToolSet::failing("boom") as Arc<dyn ToolSet>])
-            .build();
-        let ctx = Context::background();
-        assert!(a.tools(&ctx).await.unwrap().is_empty());
-        assert!(a.tools(&ctx).await.unwrap().is_empty());
-        assert_eq!(a.drain_warnings().len(), 1, "no duplicate list warnings");
-        assert!(a.drain_warnings().is_empty());
     }
 
     #[test]

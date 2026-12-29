@@ -103,9 +103,9 @@ impl Agent {
     /// owned lifecycle toolsets. Teams dispose them together so shared
     /// resources are released only once.
     pub fn disposable_tool_sets(&self) -> Vec<Arc<dyn ToolSet>> {
-        let toolsets = self.toolsets.read().unwrap();
+        let toolsets = self.tool_sets();
         let mut out = Vec::with_capacity(toolsets.len() + self.owned_toolsets.len());
-        out.extend(toolsets.iter().cloned());
+        out.extend(toolsets);
         for ts in self.owned_toolsets.iter() {
             out.push(ts.clone());
         }
@@ -348,7 +348,9 @@ mod tests {
             .build();
         let sets = a.disposable_tool_sets();
         assert_eq!(sets.len(), 2);
-        assert!(Arc::ptr_eq(&sets[0], &plain_dyn));
+        // Go `WithToolSets` puts the plain toolset behind a lifecycle owner.
+        let inner = sets[0].unwrap_toolset().expect("lifecycle owner");
+        assert!(Arc::ptr_eq(&inner, &plain_dyn));
         assert!(Arc::ptr_eq(&sets[1], &owned_dyn));
         a.dispose(&Context::background()).await.unwrap();
         assert!(plain.closed.load(Ordering::SeqCst));
