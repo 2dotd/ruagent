@@ -635,3 +635,223 @@ fn settings_dialog_tab_click_after_resize() {
     })));
     assert_eq!(d.tab, TAB_BEHAVIOR);
 }
+
+// --- Ports of the settings cases in `manager_test.go`. ---
+
+use crate::dialog::Manager as _;
+
+fn manager_settings(mgr: &mut crate::dialog::dialog::DialogManager) -> &mut SettingsDialog {
+    mgr.stack[0]
+        .dialog
+        .as_any_mut()
+        .downcast_mut::<SettingsDialog>()
+        .expect("settings dialog on top")
+}
+
+fn open_settings_in_manager(
+    clock: Option<Arc<crate::animation::Runtime>>,
+    width: usize,
+    height: usize,
+) -> Box<dyn crate::dialog::Manager> {
+    let mut mgr = match clock {
+        Some(c) => crate::dialog::new_with_animation(c),
+        None => crate::dialog::new(),
+    };
+    let _ = mgr.update(Box::new(WindowSizeMsg { width, height }));
+    let _ = mgr.update(Box::new(crate::dialog::common::dialog::OpenDialogMsg {
+        model: new_settings_dialog(Preferences::default(), true),
+        originating_event: None,
+    }));
+    mgr
+}
+
+fn as_manager(mgr: &mut Box<dyn crate::dialog::Manager>) -> &mut crate::dialog::dialog::DialogManager {
+    mgr.as_any_mut()
+        .downcast_mut::<crate::dialog::dialog::DialogManager>()
+        .unwrap()
+}
+
+#[test]
+fn manager_settings_tabs_remain_clickable_after_dragging() {
+    let _guard = styles::test_lock();
+    let mut boxed = open_settings_in_manager(None, 140, 60);
+    let mgr = as_manager(&mut boxed);
+
+    let click = settings_tab_click(manager_settings(mgr), "Behavior");
+    let _ = mgr.update(Box::new(click));
+    assert_eq!(TAB_BEHAVIOR, manager_settings(mgr).tab);
+    assert!(!mgr.drag.active, "clicking a tab must not drag the dialog");
+
+    let (row, col) = manager_settings(mgr).position();
+    let _ = mgr.update(Box::new(MouseClickMsg(Mouse {
+        x: col + 4,
+        y: row + 1,
+        button: MouseButton::Left,
+        ..Default::default()
+    })));
+    assert!(mgr.drag.active, "the title must still be draggable");
+    let _ = mgr.update(Box::new(crate::tea::MouseMotionMsg(Mouse {
+        x: col + 7,
+        y: row + 3,
+        ..Default::default()
+    })));
+    let _ = mgr.update(Box::new(crate::tea::MouseReleaseMsg(Mouse {
+        button: MouseButton::Left,
+        ..Default::default()
+    })));
+
+    let mut click = settings_tab_click(manager_settings(mgr), "Notifications");
+    click.0.x += 3;
+    click.0.y += 2;
+    let _ = mgr.update(Box::new(click));
+    assert_eq!(TAB_NOTIFICATIONS, manager_settings(mgr).tab);
+    assert!(!mgr.drag.active);
+    assert_eq!(3, mgr.stack[0].offset_x);
+    assert_eq!(2, mgr.stack[0].offset_y);
+}
+
+fn drain_ticks(
+    clock: &Arc<crate::animation::Runtime>,
+    mut cmd: crate::tea::Cmd,
+    mut deliver: impl FnMut(crate::animation::TickMsg),
+) {
+    for _ in 0..100 {
+        let Some(msg) = run_cmd(cmd) else { break };
+        let tick = *msg
+            .downcast::<crate::animation::TickMsg>()
+            .expect("TickMsg");
+        let (tick, ok) = clock.accept(tick);
+        assert!(ok);
+        deliver(tick);
+        cmd = clock.continue_();
+    }
+    assert!(!clock.has_active());
+}
+
+fn run_cmd(cmd: crate::tea::Cmd) -> Option<crate::tea::Msg> {
+    let fut = cmd.0?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(fut)
+}
+
+fn test_clock() -> Arc<crate::animation::Runtime> {
+    let (_c, ar) = crate::animation::animationtest::new_clock(
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1),
+    );
+    ar
+}
+
+#[test]
+fn manager_draws_settings_scrollbar_on_first_resized_frame() {
+    let _guard = styles::test_lock();
+    let clock = test_clock();
+    let mut boxed = open_settings_in_manager(Some(Arc::clone(&clock)), 140, 24);
+    let mgr = as_manager(&mut boxed);
+    let _ = mgr.get_layers();
+    assert!(manager_settings(mgr).body.needs_scrollbar());
+
+    const Y: i32 = 10;
+    let cell = |mgr: &mut crate::dialog::dialog::DialogManager, x: i32| -> String {
+        let layer = mgr.get_layers().remove(0);
+        let line = layer.content.split('\n').nth((Y - layer.y) as usize).unwrap().to_string();
+        let col = (x - layer.x) as usize;
+        ansi::strip(&ansi::cut(&line, col, col + 1))
+    };
+
+    let old_x = manager_settings(mgr).body.scrollbar_x();
+    let cmd = mgr.update(Box::new(crate::tea::MouseMotionMsg(Mouse {
+        x: old_x,
+        y: Y,
+        ..Default::default()
+    })));
+    drain_ticks(&clock, cmd, |t| {
+        let _ = mgr.update(Box::new(t));
+    });
+    assert_eq!("│", cell(mgr, old_x));
+
+    // The dialog is already at its maximum width, so 20 new columns move
+    // the scrollbar exactly 10 columns without changing the body size.
+    let x = old_x + 10;
+    let cmd = mgr.update(Box::new(crate::tea::MouseMotionMsg(Mouse {
+        x,
+        y: Y,
+        ..Default::default()
+    })));
+    drain_ticks(&clock, cmd, |t| {
+        let _ = mgr.update(Box::new(t));
+    });
+    assert_eq!(" ", cell(mgr, old_x), "the old scrollbar has faded out");
+
+    let _ = mgr.update(Box::new(WindowSizeMsg {
+        width: 160,
+        height: 24,
+    }));
+    let first = cell(mgr, x);
+    assert_eq!(
+        x,
+        manager_settings(mgr).body.scrollbar_x(),
+        "the resized track must be under the pointer"
+    );
+    assert_eq!("│", first, "the first resized layer must paint the scrollbar");
+}
+
+#[test]
+fn settings_value_keys_reveal_snap_back_to_selection() {
+    let _guard = styles::test_lock();
+    let keys = [
+        Key {
+            text: " ".to_string(),
+            ..Key::new(KEY_SPACE, KeyMod::NONE)
+        },
+        Key::new(KEY_LEFT, KeyMod::NONE),
+        Key::new(KEY_RIGHT, KeyMod::NONE),
+    ];
+    for key in keys {
+        let mut boxed = new_settings_dialog(Preferences::default(), true);
+        let d = boxed.as_any_mut().downcast_mut::<SettingsDialog>().unwrap();
+        let _ = d.update(Box::new(WindowSizeMsg {
+            width: 80,
+            height: 24,
+        }));
+        let clock = test_clock();
+        d.body.set_animation_runtime(Some(Arc::clone(&clock)));
+        let _ = d.update(Box::new(KeyPressMsg(Key::new(KEY_DOWN, KeyMod::NONE))));
+        assert_eq!(
+            super::ROW_FADE_SCROLL_EDGES,
+            d.selected[TAB_APPEARANCE],
+            "{key:?}"
+        );
+        let _ = d.view();
+        assert!(d.body.needs_scrollbar(), "the fixture must overflow");
+        assert_eq!(0, d.body.scroll_offset());
+
+        let mut cmds = Vec::new();
+        for _ in 0..20 {
+            cmds.push(d.update(Box::new(crate::tea::MouseWheelMsg(Mouse {
+                button: MouseButton::WheelDown,
+                ..Default::default()
+            }))));
+        }
+        let _ = d.view();
+        let scrolled = d.body.scroll_offset();
+        assert!(scrolled > 0, "manual scrolling moves the selection out of view");
+        // Go batches the wheel commands; only the first one carries the tick lease.
+        let mut cmds: Vec<_> = cmds.into_iter().filter(|c| !c.is_none()).collect();
+        assert_eq!(1, cmds.len());
+        drain_ticks(&clock, cmds.remove(0), |t| {
+            d.body.update_scrollbar_animation(&t)
+        });
+        assert!(!clock.has_active(), "the scrollbar has faded out");
+
+        let cmd = d.update(Box::new(KeyPressMsg(key.clone())));
+        assert!(
+            d.body.scroll_offset() < scrolled,
+            "{key:?}: the value key returns to the selection"
+        );
+        assert!(clock.has_active(), "the snap reveals the scrollbar");
+        assert!(!cmd.is_none());
+    }
+}

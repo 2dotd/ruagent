@@ -1215,6 +1215,9 @@ remain non-blocking. Tests that render global styles hold
 | messages TestFindURLSpansRunePrefixEquivalenceRandom | urldetect_rune_prefix_test::find_url_spans_rune_prefix_equivalence_random | A (seeded `StdRng` instead of PCG(7,11); invalid-UTF-8 alphabet entries become U+FFFD as Go decodes them) |
 | messages TestMaxBottomSlackScalesWithViewportHeight | slack_test::max_bottom_slack_scales_with_viewport_height | P |
 | notification TestNotification_ClipsToTerminal | notification::tests::notification_clips_to_terminal | A (layer content checked instead of `Compositor.Render`, which the lipgloss subset lacks) |
+| dialog TestManagerSettingsTabsRemainClickableAfterDragging | settings_layout_test::manager_settings_tabs_remain_clickable_after_dragging | P (lives beside the settings tab-click helper) |
+| dialog TestManagerDrawsSettingsScrollbarOnFirstResizedFrame | settings_layout_test::manager_draws_settings_scrollbar_on_first_resized_frame | P (`animationtest` clock) |
+| dialog TestSettingsValueKeysRevealSnapBackToSelection (3 subtests) | settings_layout_test::settings_value_keys_reveal_snap_back_to_selection | P (one loop over space/left/right) |
 | message TestStyledAssistantLinesTransformRunsOnce | — | S (lipgloss subset has no `Style.Transform`) |
 | message TestStyledAssistantLinesEvaluatesBorderColorPerLine | — | S (lipgloss colours are values, no dynamic `color.Color` interface) |
 
