@@ -125,6 +125,7 @@ impl OpenUrlToolSet {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn has_expander(&self) -> bool {
         self.expander.is_some()
     }
