@@ -1322,3 +1322,132 @@ pub(crate) async fn get_session_models(
         Err(e) => http_error(&method, StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
+
+// ---------------------------------------------------------------------------
+// MCP apps (mcp_apps.go).
+// ---------------------------------------------------------------------------
+
+fn app_http_error(method: &Method, err: &Error) -> Response {
+    let (status, msg) = crate::mcp_apps::app_error(err);
+    http_error(method, status, &msg)
+}
+
+/// Go `readMCPApp` (mcp_apps.go:44).
+pub(crate) async fn read_mcp_app(
+    State(app): State<AppState>,
+    method: Method,
+    Path((id, app_id)): Path<(String, String)>,
+) -> Response {
+    let rs = match app.sm.app_runtime(&id) {
+        Ok(rs) => rs,
+        Err(e) => return app_http_error(&method, &e),
+    };
+    let sess = {
+        let _model_switch = rs.model_switch.lock().await;
+        rs.session_handle()
+    };
+    let result = rs
+        .runtime
+        .read_mcp_app(&Context::background(), sess.as_ref(), &app_id)
+        .await;
+    if !app.sm.runtime_active(&id, &rs) {
+        return app_http_error(&method, &crate::mcp_apps::mcp_app_unavailable());
+    }
+    match result {
+        Err(e) => app_http_error(&method, &e),
+        Ok(result) => {
+            let mut resp = ok_json(StatusCode::OK, result);
+            let h = resp.headers_mut();
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            h.insert(
+                "X-Content-Type-Options",
+                HeaderValue::from_static("nosniff"),
+            );
+            resp
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct McpAppToolCall {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    arguments: Option<serde_json::Map<String, Value>>,
+}
+
+/// Go `callMCPAppTool` (mcp_apps.go:63): runs the tool under the session's
+/// streaming guard (an app call is a turn) and streams its events as SSE.
+pub(crate) async fn call_mcp_app_tool(
+    State(app): State<AppState>,
+    method: Method,
+    Path((id, app_id)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let req = match serde_json::from_slice::<McpAppToolCall>(&body) {
+        Ok(r) if !r.name.trim().is_empty() => r,
+        _ => {
+            return http_error(
+                &method,
+                StatusCode::BAD_REQUEST,
+                "expected a tool name and optional arguments object",
+            )
+        }
+    };
+    let rs = match app.sm.app_runtime(&id) {
+        Ok(rs) => rs,
+        Err(e) => return app_http_error(&method, &e),
+    };
+    if !rs.streaming.try_lock() {
+        return app_http_error(&method, &Error::Other(SessionError::SessionBusy.into()));
+    }
+    let (ctx, guard) = request_context();
+    let sess = {
+        let _model_switch = rs.model_switch.lock().await;
+        if !app.sm.runtime_active(&id, &rs) {
+            drop(_model_switch);
+            app.sm.unlock_stream(&id, &rs).await;
+            return app_http_error(&method, &crate::mcp_apps::mcp_app_unavailable());
+        }
+        rs.set_cancel(ctx.cancel.clone());
+        rs.session_handle()
+    };
+    let mut stream = match rs
+        .runtime
+        .call_mcp_app_tool(
+            &ctx,
+            sess.as_ref(),
+            &app_id,
+            &req.name,
+            req.arguments.unwrap_or_default(),
+        )
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            app.sm.unlock_stream(&id, &rs).await;
+            return app_http_error(&method, &e);
+        }
+    };
+    let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
+    let sm = Arc::clone(&app.sm);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = ctx.cancelled() => break,
+                ev = stream.recv() => {
+                    let Some(ev) = ev else { break };
+                    let Ok(data) = serde_json::to_string(&ev) else { break };
+                    if tx.send(Bytes::from(format!("data: {data}\n\n"))).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        // Go defers: cancel, drain the stream, then release the guard.
+        ctx.cancel.cancel();
+        while stream.recv().await.is_some() {}
+        sm.unlock_stream(&id, &rs).await;
+    });
+    sse_body(rx, guard)
+}

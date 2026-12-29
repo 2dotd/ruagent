@@ -30,9 +30,9 @@ use ruagent_core::Context;
 use ruagent_runtime::session::store::InMemorySessionStore;
 use ruagent_support::httpsec::ListenerAddr;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
-use tokio::net::TcpStream;
 
 use super::{check_listener_auth, Server};
 use crate::listen::{listen, Listener};

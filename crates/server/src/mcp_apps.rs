@@ -134,7 +134,10 @@ impl SessionManager {
     /// call the handler makes; the HTTP outcome (404) is identical.
     #[allow(dead_code)] // consumed by the MCP-app handlers (slice-2 Server)
     pub(crate) fn app_runtime(&self, id: &str) -> Result<Arc<ActiveRuntimes>> {
-        let rs = self.runtime_sessions.load(id).ok_or_else(mcp_app_unavailable)?;
+        let rs = self
+            .runtime_sessions
+            .load(id)
+            .ok_or_else(mcp_app_unavailable)?;
         if !rs.mcp_apps || !self.runtime_active(id, &rs) {
             return Err(mcp_app_unavailable());
         }
@@ -159,7 +162,10 @@ pub(crate) fn app_error(err: &Error) -> (StatusCode, String) {
     if is_mcp_app_error(err, McpAppError::Unavailable) {
         (StatusCode::NOT_FOUND, err.to_string())
     } else if matches!(err, Error::ConfirmationDenied) {
-        (StatusCode::FORBIDDEN, "tool unavailable to this app".to_string())
+        (
+            StatusCode::FORBIDDEN,
+            "tool unavailable to this app".to_string(),
+        )
     } else if is_session_error(err, SessionError::SessionBusy)
         || is_mcp_app_error(err, McpAppError::Busy)
     {
@@ -168,7 +174,10 @@ pub(crate) fn app_error(err: &Error) -> (StatusCode, String) {
             "session is already processing a request".to_string(),
         )
     } else {
-        (StatusCode::BAD_GATEWAY, "MCP app request failed".to_string())
+        (
+            StatusCode::BAD_GATEWAY,
+            "MCP app request failed".to_string(),
+        )
     }
 }
 
@@ -202,8 +211,8 @@ mod tests {
     };
 
     use super::{
-        app_error, is_mcp_app_error, mcp_app_busy, mcp_app_unavailable, with_mcp_apps,
-        McpAppError, ReadResourceResult, ResourceContents,
+        app_error, is_mcp_app_error, mcp_app_busy, mcp_app_unavailable, with_mcp_apps, McpAppError,
+        ReadResourceResult, ResourceContents,
     };
 
     /// Go `appRuntime` fake (mcp_apps_test.go:19): a runtime that serves MCP
@@ -368,7 +377,8 @@ mod tests {
             .expect("fresh runtime is uniquely owned")
             .mcp_apps = mcp_apps;
         rs.closing.store(closing, Ordering::SeqCst);
-        sm.runtime_sessions.store(sess_id.to_string(), Arc::clone(&rs));
+        sm.runtime_sessions
+            .store(sess_id.to_string(), Arc::clone(&rs));
         rs
     }
 
@@ -459,7 +469,10 @@ mod tests {
         // Anything else → 502.
         assert_eq!(
             app_error(&Error::Other(anyhow::anyhow!("boom"))),
-            (StatusCode::BAD_GATEWAY, "MCP app request failed".to_string())
+            (
+                StatusCode::BAD_GATEWAY,
+                "MCP app request failed".to_string()
+            )
         );
     }
 
@@ -503,7 +516,9 @@ mod tests {
         let json = serde_json::to_string(&event).expect("serialise");
         assert!(json.contains("\"type\":\"mcp_app_result\""), "{json}");
         assert!(
-            json.contains("\"result\":{\"app\":\"board\",\"args\":{\"id\":7},\"name\":\"refresh\"}"),
+            json.contains(
+                "\"result\":{\"app\":\"board\",\"args\":{\"id\":7},\"name\":\"refresh\"}"
+            ),
             "{json}"
         );
         assert!(rx.recv().await.is_none(), "stream closes after one event");
@@ -597,10 +612,84 @@ mod tests {
             McpAppError::Unavailable
         ));
         assert!(is_mcp_app_error(
-            &rt.call_mcp_app_tool(&Context::background(), None, "board", "refresh", serde_json::Map::new())
-                .await
-                .unwrap_err(),
+            &rt.call_mcp_app_tool(
+                &Context::background(),
+                None,
+                "board",
+                "refresh",
+                serde_json::Map::new()
+            )
+            .await
+            .unwrap_err(),
             McpAppError::Unavailable
         ));
+    }
+
+    /// Go `TestMCPAppsAPI` HTTP surface: the routes exist only with
+    /// `WithMCPApps`, the resource GET carries the no-store/nosniff headers,
+    /// and tools/call streams the result event as SSE.
+    #[tokio::test]
+    async fn mcp_apps_http_routes() {
+        use crate::test_support::{json_request, request, send};
+
+        let sm = manager(vec![with_mcp_apps(true)]).await;
+        register(&sm, "s1", McpAppsRuntime::new(), true, false);
+        let router =
+            crate::routes::Server::new_with_manager(Arc::clone(&sm), String::new()).router();
+
+        let res = tower::ServiceExt::oneshot(
+            router.clone(),
+            request("GET", "/api/sessions/s1/mcp-apps/board/resource"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["cache-control"], "no-store");
+        assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("\"uri\":\"ui://board\""));
+
+        let (status, body) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/sessions/s1/mcp-apps/board/tools/call",
+                json!({"name": "refresh", "arguments": {"id": 7}}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("\"type\":\"mcp_app_result\""), "{body}");
+
+        // A blank tool name is a 400; an unknown session a 404.
+        let (status, _) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/sessions/s1/mcp-apps/board/tools/call",
+                json!({"name": " "}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = send(
+            &router,
+            request("GET", "/api/sessions/nope/mcp-apps/board/resource"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Without WithMCPApps the routes are not registered.
+        let plain = manager(Vec::new()).await;
+        register(&plain, "s1", McpAppsRuntime::new(), true, false);
+        let router = crate::routes::Server::new_with_manager(plain, String::new()).router();
+        let (status, _) = send(
+            &router,
+            request("GET", "/api/sessions/s1/mcp-apps/board/resource"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

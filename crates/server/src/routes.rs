@@ -160,9 +160,21 @@ impl Server {
         use axum::routing::{patch, post};
         use handlers as h;
         let json = || middleware::from_fn(require_json);
-        // registerRoutes (server.go:99-150). Not registered: the MCP-app
-        // routes (their handlers are not ported).
-        let app = Router::new()
+        // registerRoutes (server.go:99-150).
+        let mut app = Router::new();
+        // Go server.go:126: the MCP-app routes exist only when enabled.
+        if sm.mcp_apps {
+            app = app
+                .route(
+                    "/api/sessions/{id}/mcp-apps/{app_id}/resource",
+                    get(h::read_mcp_app),
+                )
+                .route(
+                    "/api/sessions/{id}/mcp-apps/{app_id}/tools/call",
+                    post(h::call_mcp_app_tool).layer(json()),
+                );
+        }
+        let app = app
             .route("/api/agents", get(h::get_agents))
             .route("/api/agents/{id}", get(h::get_agent_config))
             .route(

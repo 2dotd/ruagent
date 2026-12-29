@@ -70,20 +70,10 @@ impl Runtime for FakeRuntime {
     async fn restart_toolset(&self, _ctx: &Context, _name: &str) -> Result<()> {
         Ok(())
     }
-    async fn emit_startup_info(
-        &self,
-        _ctx: &Context,
-        _sess: &SharedSession,
-        _events: &EventSink,
-    ) {
-    }
+    async fn emit_startup_info(&self, _ctx: &Context, _sess: &SharedSession, _events: &EventSink) {}
     fn emit_agent_info(&self, _ctx: &Context, _events: &EventSink) {}
     fn reset_startup_info(&self) {}
-    fn run_stream(
-        &self,
-        _ctx: &Context,
-        _sess: SharedSession,
-    ) -> mpsc::UnboundedReceiver<Event> {
+    fn run_stream(&self, _ctx: &Context, _sess: SharedSession) -> mpsc::UnboundedReceiver<Event> {
         let (_tx, rx) = mpsc::unbounded_channel();
         rx
     }
@@ -183,7 +173,10 @@ fn decode<T: serde::de::DeserializeOwned>(body: &str) -> T {
 async fn list_active_sessions_is_lightweight_and_includes_streaming() {
     let store = Arc::new(InMemorySessionStore::new());
     let historical = session_with_working_dir("/historical");
-    store.add_session(&historical).await.expect("add historical");
+    store
+        .add_session(&historical)
+        .await
+        .expect("add historical");
 
     let idle_sess = session_with_working_dir("/work");
     let idle_id = idle_sess.id.clone();
@@ -200,9 +193,14 @@ async fn list_active_sessions_is_lightweight_and_includes_streaming() {
     sm.attach_runtime(&ctx, &idle_id, Arc::new(FakeRuntime), Arc::clone(&idle))
         .await;
     // Go: runningGuard.Lock() held across the request.
-    let running_guard =
-        sm.attach_runtime(&ctx, &running_id, Arc::new(FakeRuntime), Arc::clone(&running))
-            .await;
+    let running_guard = sm
+        .attach_runtime(
+            &ctx,
+            &running_id,
+            Arc::new(FakeRuntime),
+            Arc::clone(&running),
+        )
+        .await;
     running_guard.lock().await;
 
     let router = router_for(sm);
@@ -347,8 +345,11 @@ async fn delete_session_answers_deleted_message() {
         serde_json::json!(r#"invalid timeout: time: invalid duration "notaduration""#)
     );
 
-    let (status, body) =
-        send_ok(router.clone(), request("DELETE", &format!("/api/sessions/{sess_id}"))).await;
+    let (status, body) = send_ok(
+        router.clone(),
+        request("DELETE", &format!("/api/sessions/{sess_id}")),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         decode::<serde_json::Value>(&body)["message"],
