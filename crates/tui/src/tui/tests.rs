@@ -453,3 +453,40 @@ fn elicitation_response_resumes_runtime() {
         vec![(ElicitationAction::Accept, "el-1".to_string())]
     );
 }
+
+/// Go `handleApplySettings`: applies to every tab, then reports the save.
+#[tokio::test]
+async fn apply_settings_updates_tabs_and_reports_save() {
+    let mut m = routing_model();
+    let mut p = m.current_preferences(&Default::default());
+    p.send_mode = crate::messages::SendMode::Queue;
+    p.show_banner = false;
+    p.split_diff_view = !p.split_diff_view;
+
+    let saved = std::sync::Mutex::new(None);
+    let cmd = m.apply_settings(p.clone(), |p| {
+        *saved.lock().unwrap() = Some(p.clone());
+        Ok(())
+    });
+    assert_eq!(crate::messages::SendMode::Queue, m.send_mode);
+    assert!(!m.show_banner);
+    let tab = m.tabs.get(&m.active_tab_id).unwrap();
+    assert_eq!(p.split_diff_view, tab.session_state.split_diff_view());
+    assert_eq!(Some(p), saved.into_inner().unwrap());
+    let texts: Vec<String> = run_msgs(cmd)
+        .await
+        .iter()
+        .filter_map(|m| m.downcast_ref::<crate::components::notification::ShowMsg>())
+        .map(|n| n.text.clone())
+        .collect();
+    assert!(texts.contains(&"Settings updated".to_string()), "{texts:?}");
+
+    let p = m.current_preferences(&Default::default());
+    let texts: Vec<String> = run_msgs(m.apply_settings(p, |_| Err("disk full".into())))
+        .await
+        .iter()
+        .filter_map(|m| m.downcast_ref::<crate::components::notification::ShowMsg>())
+        .map(|n| n.text.clone())
+        .collect();
+    assert!(texts.contains(&"Settings applied but could not be saved".to_string()));
+}

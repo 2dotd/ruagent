@@ -6,6 +6,7 @@ mod dispatch;
 mod handlers;
 pub mod model;
 mod routing;
+mod settings;
 mod tabs;
 pub mod terminal;
 #[cfg(test)]

@@ -1295,10 +1295,20 @@ New `tui/routing.rs` (from `tui.go` `update`, `dispatch.go`, `handlers.go`):
   current session replaced in place, otherwise a new tab; already-open
   session switches tab).
 
+- `/settings` (`tui/settings.rs`): `OpenSettingsDialogMsg` builds
+  `Preferences` from `userconfig::get()` + live model state;
+  `ApplySettingsMsg` applies layout, send/interrupt mode, banner, compact
+  work log, visible replies, split diff, expand thinking and hide tool
+  results to every tab, then persists via Go's `savePreferences` mapping
+  (defaults written as unset; default layout clears the entry) and reports
+  "Settings updated" / "Settings applied but could not be saved";
+  `PreviewLayoutMsg`, `PreviewVisibleRepliesMsg`, `CancelLayoutPreviewMsg`.
+  Left out: image-writer toggle, tab-bar title length / hide-single,
+  top-margin resize, scroll-edge fade and sticky-user globals.
+
 Deviation: `replaceActiveSession` does not respawn the workspace runtime
 when the loaded session's working dir differs (no `ReplaceRunnerApp` in
-the Rust supervisor yet). Still left out at the root: settings dialog
-apply/preview, context breakdown, side query, plans, login/logout dialogs
+the Rust supervisor yet). Still left out at the root: context breakdown, side query, plans, login/logout dialogs
 wiring, theme preview/auto theme, tmux visibility, program status/resume,
 external editor, shell handoff, tour.
 

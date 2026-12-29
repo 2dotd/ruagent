@@ -15,11 +15,11 @@ use crate::dialog::{
 use crate::messages::{
     AskSideQuestionMsg, BranchFromEditMsg, ChangeModelMsg, ClearQueueMsg, ClearSessionMsg,
     CompactSessionMsg, CopyLastResponseToClipboardMsg, CopySessionToClipboardMsg,
-    ExitAfterFirstResponseMsg, ExitSessionMsg, FocusPanel, NewSessionMsg, OpenSettingsDialogMsg,
-    RegenerateTitleMsg, RequestFocusMsg, SendMsg, SetSessionTitleMsg, SetThinkingLevelMsg,
-    ShowContextDialogMsg, ShowPermissionsDialogMsg, ShowPlanBrowserMsg, ShowSkillsDialogMsg,
-    ShowSnapshotsDialogMsg, ShowToolsDialogMsg, SpawnSessionMsg, StartShellMsg, StartupPromptsMsg,
-    SwitchAgentMsg, ThemeChangedMsg, ToggleSessionStarMsg, ToggleYoloMsg,
+    ExitAfterFirstResponseMsg, ExitSessionMsg, FocusPanel, NewSessionMsg, RegenerateTitleMsg,
+    RequestFocusMsg, SendMsg, SetSessionTitleMsg, SetThinkingLevelMsg, ShowContextDialogMsg,
+    ShowPermissionsDialogMsg, ShowPlanBrowserMsg, ShowSkillsDialogMsg, ShowSnapshotsDialogMsg,
+    ShowToolsDialogMsg, SpawnSessionMsg, StartShellMsg, StartupPromptsMsg, SwitchAgentMsg,
+    ThemeChangedMsg, ToggleSessionStarMsg, ToggleYoloMsg,
 };
 use crate::page::chat::ChatApp;
 use crate::service::SessionState;
@@ -285,8 +285,7 @@ impl AppModel {
         }
 
         // Unhandled optional dialogs -> polite info notice rather than silent drop
-        if msg.is::<OpenSettingsDialogMsg>()
-            || msg.is::<ShowContextDialogMsg>()
+        if msg.is::<ShowContextDialogMsg>()
             || msg.is::<ShowPlanBrowserMsg>()
             || msg.is::<AskSideQuestionMsg>()
             || msg.is::<StartShellMsg>()
