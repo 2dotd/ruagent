@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ruagent_core::context::Context;
-use ruagent_core::tools::{FunctionCall, ToolCall, ToolSet as CoreToolSet};
+use ruagent_core::tools::{as_cap, FunctionCall, ToolCall, ToolSet as CoreToolSet};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -1201,8 +1201,10 @@ async fn new_tool_set_returns_five_tools() {
 /// Go `TestNewToolSet_Instructions`.
 #[tokio::test]
 async fn new_tool_set_instructions() {
-    let ts = AgentToolSet::new();
-    let instructions = ts.instructions();
+    let ts: Arc<dyn CoreToolSet> = AgentToolSet::new();
+    let instructable = as_cap::<dyn Instructable>(&ts)
+        .expect("AgentToolSet should provide the Instructable capability");
+    let instructions = instructable.instructions();
     assert!(!instructions.is_empty());
     assert!(instructions.contains("run_background_agent"));
     assert!(instructions.contains("list_background_agents"));

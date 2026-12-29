@@ -14,8 +14,9 @@
 //!   no deadline error to tell apart from cancellation
 //! - `list_background_agents` has no parameters in Go (nil); the port keeps
 //!   `Value::Null` rather than Go's omitted field
-//! - Go `Handler.RegisterHandlers` (runtime wiring) is out of scope: the
-//!   runtime registers `RuntimeToolHandler`s over a [`Handler`] itself
+//! - Go `Handler.RegisterHandlers` is runtime wiring, not part of this tool
+//!   crate: all five handler methods are complete here, while production
+//!   registration remains with the runtime background-agent integration
 //! - the session is generic `S: Clone + Send + Sync` (the runtime will use
 //!   `SharedSession = Arc<RwLock<Session>>`); `Arc::ptr_eq` on `S` reproduces
 //!   Go's `assert.Same` session identity checks
