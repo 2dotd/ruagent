@@ -87,7 +87,7 @@ Totals: 36 Go tests ported/adapted, 59 dropped with reason; 43 Rust tests.
 - HTTPClientTransport: `hooks/builtins/unload.rs` (intentional loopback client — should get a `lint:allow`), `platform/modelsdev/internal/gen.rs`, `platform-ext/remote/mod.rs`, `server/remote/client.rs`.
 - AtomicStateWrite: `platform/modelsdev/internal/gen.rs` (generator — Go exempts these with a disable comment).
 - StatePathViaPathsPackage: `leantui/shims/history.rs`, `tui/history.rs`.
-- ToolArgumentsViaAIJSON: `runtime/toolexec/dispatcher.rs` (`hooks_input_for` decodes `tool_input` leniently with `.ok()`).
+- ToolArgumentsViaAIJSON: `runtime/toolexec/dispatcher.rs` (`hooks_input_for` decodes `tool_input` leniently with `.ok()`); `tools/builtin/shell/script_shell.rs:105` (added by 557592e after the cop landed; Go `script_shell.go:224` uses `tools.UnmarshalToolArguments`, so this is a real deviation for the tools owner).
 - ToolsetSchemaRegistrySync: schema types `background_jobs, datetime, git, lsp, mcp, open_url, rag, script, session_context` are not yet in `default_toolset_creators()`.
 
 ## Deviations

@@ -8,6 +8,8 @@ Lint/AtomicStateWrite crates/platform/src/modelsdev/internal/gen.rs
 Lint/StatePathViaPathsPackage crates/leantui/src/shims/history.rs
 Lint/StatePathViaPathsPackage crates/tui/src/history.rs
 Lint/ToolArgumentsViaAIJSON crates/runtime/src/runtime/toolexec/dispatcher.rs
+# Go script_shell.go:224 uses tools.UnmarshalToolArguments; Rust uses serde_json.
+Lint/ToolArgumentsViaAIJSON crates/tools/src/builtin/shell/script_shell.rs
 # background_jobs, datetime, git, lsp, mcp, open_url, rag, script,
 # session_context are in the schema but not yet in default_toolset_creators().
 Lint/ToolsetSchemaRegistrySync crates/teamloader/src/toolsets/creators.rs
