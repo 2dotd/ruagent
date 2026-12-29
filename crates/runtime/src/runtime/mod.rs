@@ -25,7 +25,11 @@ pub mod streaming;
 pub mod toolexec;
 
 #[cfg(test)]
+mod compaction_trigger_tests;
+#[cfg(test)]
 mod contract;
+#[cfg(test)]
+mod overflow_compaction_tests;
 
 use std::collections::HashMap;
 use std::sync::Arc;
