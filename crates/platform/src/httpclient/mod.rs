@@ -2,6 +2,7 @@
 //! request-middleware and retry behaviour the Go SDKs provide (`option.Middleware`,
 //! default `MaxRetries(2)`).
 
+pub mod desktop_transport;
 pub mod session;
 pub mod ssrf;
 pub mod sse;

@@ -32,7 +32,7 @@ Size: ~27k Go source lines, ~50k Go test lines (211 test files). Porting happens
 | `provider/rulebased` (`matcher.go`, `client.go`) | `provider::rulebased::{matcher,client}` | 4 | ported (qw-b4): BM25 matcher + rule-based router client. Rust-only serving seam: `RoutedStream::serving_model` replaces the Go `contracts.ServingStream` type assertion (core has no stream metadata trait; runtime does not port serving attribution yet — see `runtime/fallback.rs`). Factory wiring landed in qw-b3 (see "router factory wiring" below; `rulebased::Client` gained the `set_provider_rebuilder` override Go gets from its embedded `base.Config`); `context_window.go` (router-level clamp test rows), `instrument.go` not started; `clone.go` ported in round 7 (see row below) |
 | `provider/clone.go` | `provider::clone` | 4 | ported (qw-b4, round 7): `clone` / `clone_with_options` / `clone_provider` / `failed_clone_provider` / `merge_clone_options` + `CloneError`/`ErrNoRebuilder` sentinels. Rust-only deviations: infallible merge (deep `ModelConfig`/`ModelOptions` clone, so no `ErrUncopyableConfig`/`deepcopy` paths), no nil-provider/nil-rebuild guards (`Arc` is never null), `CloneError` boxes its inner error so a failed clone can hand it back repeatedly (see `### clone.go` below) |
 | `pkg/modelsgateway` (`normalize.go`, `discovery.go`, `relay/relay.go`) + `provider/base/gateway.go` | `provider::modelsgateway::{normalize,gateway,discovery,relay}` | 4 | ported: normalize (IDs → provider/model refs, catalog filtering), gateway client wrapper (auth token/retry, request metadata, base-URL join), discovery (`/v1/models`), and the validated streaming relay. |
-| `httpclient` (client builder, SSE filter, SSRF guard, desktop transport, egress, session ID) | `ruagent_platform::httpclient::{sse,session}` | 1 | SSE decoder + middleware chain (with `Context`) + SDK-equivalent retry ported; `ContextWithSessionID`/`SessionIDFromContext` added in wave 3; SSRF/egress/desktop deferred |
+| `httpclient` (client builder, SSE filter, SSRF guard, desktop transport, egress, session ID) | `ruagent_platform::httpclient::{sse,session}` | 1 | SSE decoder + middleware chain (with `Context`) + SDK-equivalent retry ported; `ContextWithSessionID`/`SessionIDFromContext` added in wave 3; SSRF guard ported; Desktop-aware transport ported (M3, Desktop probe/proxy pending in `desktop::transport`); egress deferred |
 | `modelinfo` (name predicates, attachment caps, support resolution) | `ruagent_platform::modelinfo` | 1 | predicates + `ModelCapabilities`/`resolve_caps`/support resolution ported; `is_claude` (nil-store name form) and `supports_deferred_tools` (OpenAI/ChatGPT branch) added in wave 3. Round 2: `claude.rs` adds `LookupClaude5`, `RejectsTokenThinking`, `RejectsSampling`, `SupportsAdaptiveThinking`, `SupportsFullThinkingDisplay`, the Anthropic branch of `SupportsDeferredTools`, `DefaultAnthropicContextLimit`. Round 3 (qw-d2): `thinking_levels.rs` ports `SupportedThinkingLevels`/`ThinkingLevelMap`/`ProviderFamily`/`AnthropicTopEfforts`/`OpenAITopEfforts`/`GeminiTopEfforts` (+ drops-minimal predicates); `mod.rs` adds `GeminiGeneration`, `UsesThinkingLevel`, `HasGoogleQualifier` and fixes `is_date_only` to Go `time.Parse(time.DateOnly)` fidelity (rejects `2026-02-30`, day 0, leap-aware month lengths) |
 | `modelsdev` (`ID`, `CanonicalProviderID`, `Store`) | `ruagent_platform::modelsdev` | 1 (subset) | `ID`, canonical IDs, in-memory `Store` stub; qw-b3: `Store::get_model` gained Go's canonical-provider fallback (store.go:329-334: `fireworks`→`fireworks-ai` etc. on exact-ID miss), needed by the openai catalog_alias_test rows |
 | `pkg/effort`, `pkg/modelerrors` (owned by ru-support) | `effort`, `modelerrors` re-export `ruagent_support` | — | switched |
@@ -130,6 +130,41 @@ Counts (round 2): `cargo test -p ruagent-model` ? 346 passed (anthropic 101, pro
 | sse_filter_test.go (SSE comment filter for gzip/proxy) | httpclient::sse::tests::* | adapted: comments ignored by decoder |
 | — | partial_frames_across_chunks, crlf_and_cr_line_endings, multiline_data_joined_with_newline, trailing_frame_without_blank_line, utf8_split_across_chunks, comments_and_unknown_fields_ignored, event_type_and_id | new |
 | — | httpclient::tests::{retries_429_then_succeeds, retries_5xx_exhausted_returns_last_response, non_retryable_and_x_should_retry, no_retry_policy_sends_once, cancelled_context_aborts_send, middleware_order_and_ctx_values} | new (SDK behaviour) |
+
+### httpclient desktop transport (M3)
+
+`desktop_transport.go` → `httpclient::desktop_transport` (`DesktopAwareTransport`, `ReqwestTransport` direct transports, kill switch, Docker-host allowlist, loopback check, `ProxyConfig`/`proxy_func` NO_PROXY selection). Detection seam `desktop_running` / `set_desktop_running_for_test` and `new_desktop_transport` → `desktop::transport` (Go `pkg/desktop/transport`, mirrored layout). Go's `http.RoundTripper` becomes the `RoundTripper` trait with an explicit `Context`; `disable_compression` returns whether the transport honoured it.
+
+desktop_transport_test.go (19 test fns) → `httpclient::desktop_transport::tests` — **ported 1:1 (19/19)**:
+
+| Go | Rust | Status |
+|---|---|---|
+| TestDesktopAwareTransportProxySafe (9 rows) | desktop_aware_transport_proxy_safe | ported; Go `synctest` → real 20 ms lookup budget; DNS error kinds (temporary/NXDOMAIN/other) are resolver `Err` strings, all fail closed |
+| TestDesktopAwareTransportProxySafeParentCancellationStaysClosed | desktop_aware_transport_proxy_safe_parent_cancellation_stays_closed | ported |
+| TestDesktopAwareTransportLoopbackIsNeverProxied | desktop_aware_transport_loopback_is_never_proxied | ported |
+| TestDesktopAwareTransportProxyFunc (3 rows) | desktop_aware_transport_proxy_func | ported against the `httpproxy` NO_PROXY subset (domain, leading-dot, `*.`, IP, CIDR, port, `*`) |
+| TestDesktopAwareTransportDesktopWinsOverNoProxyUntilKillSwitch | desktop_aware_transport_desktop_wins_over_no_proxy_until_kill_switch | adapted: Go hooks `http.Transport.Proxy`/`DialContext`; the Rust direct fake applies the same `proxy_func` selection and counts dials, asserting the same 0/0 then 1/1 counts and `direct dial` error |
+| TestDesktopAwareTransportCachesDesktopTransport | desktop_aware_transport_caches_desktop_transport | ported |
+| TestDesktopAwareTransportDisabledOrGuardedUsesDirect (5 rows) | desktop_aware_transport_disabled_or_guarded_uses_direct | ported; the Desktop factory panics if used |
+| TestDesktopAwareTransportConsultsDesktopDetectionPerRequest | desktop_aware_transport_consults_desktop_detection_per_request | ported |
+| TestDesktopAwareTransportDisableCompressionBeforeDesktopTransport | desktop_aware_transport_disable_compression_before_desktop_transport | ported |
+| TestDesktopAwareTransportDisableCompressionConcurrentDesktopCreation | desktop_aware_transport_disable_compression_concurrent_desktop_creation | ported (OS thread disables while a multi-thread runtime round-trips) |
+| TestDesktopAwareTransportDisableCompressionAcrossDirectAndDesktopFlaps | desktop_aware_transport_disable_compression_across_direct_and_desktop_flaps | ported |
+| TestDesktopAwareTransportRetainsDesktopBranchCooldown | desktop_aware_transport_retains_desktop_branch_cooldown | ported |
+| TestIsDockerHost (22 rows) | is_docker_host_rows | ported |
+| TestDesktopAwareTransportUnguardedUsesDesktopForNonDockerHost | desktop_aware_transport_unguarded_uses_desktop_for_non_docker_host | ported |
+| TestDesktopAwareTransportGuardedDockerHostUsesDesktop | desktop_aware_transport_guarded_docker_host_uses_desktop | ported |
+| TestDesktopAwareTransportGuardedDockerHostNXDOMAINStaysDirect | desktop_aware_transport_guarded_docker_host_nxdomain_stays_direct | ported |
+| TestDesktopAwareTransportGuardedDockerHostPrivateIPStaysDirect | desktop_aware_transport_guarded_docker_host_private_ip_stays_direct | ported |
+| TestDesktopProxyDisabled (9 rows + legacy name) | desktop_proxy_disabled_rows | ported |
+| TestDesktopProxyDisabledWarnsOncePerInvalidValue | desktop_proxy_disabled_warns_once_per_invalid_value | ported; Go's slog buffer → a thread-local tracing subscriber counting the warning |
+
+Deviations:
+- `pkg/desktop/transport` is only a seam: detection defaults to "not running" (Go probes `desktop.IsDockerDesktopRunning` with a 1-minute cache) and `new_desktop_transport` returns the direct transport (Go builds a unix-socket PAC proxy with a 30 s fallback cooldown). Until those land, production requests take the direct path; the routing, allowlist, SSRF pre-check, kill switch and compression propagation are complete and tested through the seam.
+- reqwest clients cannot change compression after construction, so `ReqwestTransport` holds a compressed and an uncompressed client and `disable_compression` switches between them.
+- `proxy_func` returns `None` for an unparsable proxy setting; Go's `httpproxy` returns an error.
+- Go `wrapBrowserEgress` (js/wasm only) has no Rust target.
+- Tests touching the kill-switch env vars or the process-wide detector share one lock (Go runs them without `t.Parallel`); fakes answer from a local wiremock server because the platform crate has no `http` dependency to build responses in memory.
 
 ### oaistream other files
 | Go | Rust | Status |

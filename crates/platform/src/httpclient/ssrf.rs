@@ -11,8 +11,8 @@
 //!   hop.
 //!
 //! Configured proxies (HTTP(S)_PROXY / ALL_PROXY) stay dialable even on
-//! private addresses, as in Go. Deviation: Docker Desktop's PAC proxy path
-//! (`desktop_transport.go`) is not ported; every host goes direct.
+//! private addresses, as in Go. Docker Desktop's PAC proxy routing lives in
+//! [`super::desktop_transport`].
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
