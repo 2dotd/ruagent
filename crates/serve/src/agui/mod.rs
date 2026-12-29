@@ -23,8 +23,8 @@
 //! - [`approval`] (`agui/approval.go`): the tool-approval interrupts —
 //!   the pause gate, the resume errors and the pending approval; the run
 //!   registry lands with `server.rs`.
-//! - [`input`]: partial — the resume types so far; the full input decoding
-//!   lands with the content port.
+//! - [`input`]: full `RunAgentInput` decoding, including messages, frontend
+//!   tools, state, context and resume entries.
 //! - [`translator`] (`agui/translator.go`): the runtime-event to AG-UI-event
 //!   translation of a run — the wire IDs, the paused/abandoned calls and the
 //!   terminal events.
@@ -35,7 +35,8 @@
 //!   bound and materialize through `ruagent_platform::promptattach`.
 //! - [`sse`]: the SDK SSE writer (`pkg/encoding/sse`), framing the run
 //!   events; [`server`] lands the run registry and the endpoint.
-//! - server: in progress.
+//! - [`server`]: core HTTP handler, runtime lifecycle, SSE streaming and
+//!   shutdown; interrupt integrations live in `server/*`.
 
 pub mod approval;
 pub mod content;
@@ -46,6 +47,7 @@ pub mod events;
 pub mod frontend_tools;
 pub mod input;
 pub mod jsonpatch;
+pub mod server;
 pub mod sse;
 pub mod state;
 pub mod transforms;

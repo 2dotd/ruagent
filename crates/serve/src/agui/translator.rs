@@ -684,6 +684,21 @@ impl Translator {
         out
     }
 
+    /// Starts the wire run before runtime events arrive.
+    pub(crate) fn begin(&mut self) -> Vec<Event> {
+        self.start(Vec::new())
+    }
+
+    /// Queues a warning earned while decoding the request.
+    pub(crate) fn add_input_warning(&mut self, message: &str) {
+        self.warn_input(message);
+    }
+
+    /// Adds warnings omitted by the bounded input decoder.
+    pub(crate) fn add_omitted_input_warnings(&mut self, omitted: usize) {
+        self.omitted_warnings += omitted;
+    }
+
     /// Go `end`: terminates a run whose event stream closed without a stop event.
     pub fn end(&mut self, canceled: bool) -> Vec<Event> {
         if self.done {
