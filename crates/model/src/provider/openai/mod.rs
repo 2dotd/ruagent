@@ -14,12 +14,15 @@ mod opencode_tests;
 pub mod headers;
 pub mod prompt_cache;
 pub mod responses;
+mod response_logging;
 pub mod schema;
 pub mod state;
 pub mod tool_search;
 pub mod ws;
 #[cfg(test)] mod catalog_alias_tests;
 #[cfg(test)] mod chat_tools_reasoning_tests;
+#[cfg(test)]
+mod request_logging_tests;
 #[cfg(test)] mod sse_comment_tests;
 #[cfg(test)] mod tool_deferrals_tests;
 #[cfg(test)] mod tool_search_tests;

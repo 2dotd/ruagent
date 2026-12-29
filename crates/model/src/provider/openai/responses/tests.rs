@@ -849,3 +849,81 @@ async fn convert_messages_to_response_input_no_orphans() {
         "should not inject extra outputs when all calls have results"
     );
 }
+
+// Go TestResponseStreamAdapter_ArgumentsNotLogged: argument text reaches the
+// model but only its length reaches the debug log.
+#[tokio::test(flavor = "current_thread")]
+async fn response_stream_adapter_arguments_not_logged() {
+    use crate::provider::openai::request_logging_tests::{log_text, reset_log, DebugCapture};
+    let _guard = tracing::subscriber::set_default(DebugCapture);
+    reset_log();
+    let mut a = adapter(
+        &[
+            added("fc_1", "call_1", "update_shared_state"),
+            args_delta("fc_1", r#"{"patch":"s3cr3t"}"#),
+            tool_calls_completed("resp_args_not_logged"),
+        ],
+        true,
+    );
+    let mut args = String::new();
+    for _ in 0..2 {
+        for choice in next(&mut a).await.choices {
+            for tc in choice.delta.tool_calls {
+                args.push_str(&tc.function.arguments);
+            }
+        }
+    }
+    assert_eq!(
+        serde_json::from_str::<Value>(&args).unwrap(),
+        json!({"patch": "s3cr3t"})
+    );
+    let logs = log_text();
+    assert!(logs.contains("Emitting arguments delta"), "{logs}");
+    assert!(!logs.contains("s3cr3t"), "{logs}");
+    assert!(!logs.contains("patch"), "{logs}");
+}
+
+// Go TestResponseStreamAdapter_RawDumpsRedactArguments: the raw dumps of a
+// response.incomplete and of an unhandled event keep registered call
+// arguments out of the debug log.
+#[tokio::test(flavor = "current_thread")]
+async fn response_stream_adapter_raw_dumps_redact_arguments() {
+    use crate::provider::openai::request_logging_tests::{log_text, reset_log, DebugCapture};
+    use ruagent_platform::attachment::{register_redaction, Redaction};
+    let _guard = tracing::subscriber::set_default(DebugCapture);
+    reset_log();
+    register_redaction(Redaction {
+        envelope: String::new(),
+        tools: vec!["stream_test_update".into()],
+    });
+    let state_call = json!({"type": "function_call", "id": "fc_1", "call_id": "call_1",
+        "name": "stream_test_update", "arguments": r#"{"patch":"incomplete-secret"}"#, "status": "completed"});
+    let mut a = adapter(
+        &[
+            json!({"type": "response.future_event", "item": {"type": "function_call",
+                "name": "stream_test_update", "arguments": "unhandled-secret"}}),
+            json!({"type": "response.incomplete", "response": {
+                "id": "resp_incomplete", "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "output": [state_call],
+            }}),
+        ],
+        true,
+    );
+    loop {
+        let resp = next(&mut a).await;
+        if resp
+            .choices
+            .first()
+            .is_some_and(|c| c.finish_reason.is_some())
+        {
+            break;
+        }
+    }
+    let logs = log_text();
+    assert!(logs.contains("Response incomplete"), "{logs}");
+    assert!(logs.contains("Unhandled stream event payload"), "{logs}");
+    assert!(logs.contains("stream_test_update"), "{logs}");
+    assert!(!logs.contains("incomplete-secret"), "{logs}");
+    assert!(!logs.contains("unhandled-secret"), "{logs}");
+}

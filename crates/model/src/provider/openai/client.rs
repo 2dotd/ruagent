@@ -784,6 +784,7 @@ impl Client {
         tools: &[Tool],
     ) -> Result<MessageStream> {
         let body = self.build_chat_request(messages, tools)?;
+        super::response_logging::log_chat_request(ctx, &body, messages);
         let req = self.build_post("chat/completions", &body)?;
         let resp = self.send(ctx, req).await?;
         let events = oaistream::events_from_response(resp);

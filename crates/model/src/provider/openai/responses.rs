@@ -330,6 +330,7 @@ impl Client {
         tools: &[Tool],
     ) -> Result<MessageStream> {
         let body = self.build_responses_request(ctx, messages, tools)?;
+        super::response_logging::log_responses_request(ctx, &body, messages);
         if ruagent_core::chat::has_unstored(messages) {
             // A WebSocket response is chained to the next one, with its input.
         } else if let Some(pool) = &self.ws_pool {
@@ -636,10 +637,13 @@ impl ResponseStreamAdapter {
             }
             "response.function_call_arguments.delta" => {
                 let args = first_non_empty(&[s(&ev, "delta"), s(&ev, "arguments")]).to_owned();
+                // Argument text never reaches the log, only its length.
+                tracing::debug!(item_id = %item_id, "Function call arguments delta received");
                 if self.item_args_final.contains(&item_id) {
                     tracing::debug!(item_id = %item_id, "Ignoring arguments delta after final arguments");
                 } else if let Some(call_id) = self.item_call_ids.get(&item_id).cloned() {
                     if !args.is_empty() {
+                        tracing::debug!(item_id = %item_id, call_id = %call_id, delta_length = args.len(), "Emitting arguments delta");
                         self.item_has_args.insert(item_id.clone());
                         out.choices = vec![tool_choice(&call_id, "", &args)];
                     }
@@ -742,6 +746,29 @@ impl ResponseStreamAdapter {
                     .get("incomplete_details")
                     .map(|d| s(d, "reason"))
                     .unwrap_or("");
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    let usage = resp_obj.get("usage");
+                    let count = |v: Option<&Value>| v.and_then(Value::as_i64).unwrap_or(0);
+                    let output_items = resp_obj
+                        .get("output")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    let output_tokens = count(usage.and_then(|u| u.get("output_tokens")));
+                    let reasoning_tokens = count(
+                        usage
+                            .and_then(|u| u.get("output_tokens_details"))
+                            .and_then(|d| d.get("reasoning_tokens")),
+                    );
+                    tracing::debug!(
+                        reason = %reason,
+                        response_id = %s(&resp_obj, "id"),
+                        output_items,
+                        output_tokens,
+                        reasoning_tokens,
+                        response_raw = %super::response_logging::redact_response(&resp_obj),
+                        "Response incomplete"
+                    );
+                }
                 let finish = if reason == "content_filter" {
                     FinishReason::Refusal
                 } else {
@@ -783,7 +810,16 @@ impl ResponseStreamAdapter {
             | "response.reasoning_summary_text.done"
             | "response.reasoning_summary_part.added"
             | "response.reasoning_summary_part.done" => {}
-            other => tracing::info!(r#type = %other, "Unhandled stream event type"),
+            other => {
+                tracing::info!(r#type = %other, "Unhandled stream event type");
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    tracing::debug!(
+                        r#type = %other,
+                        raw = %super::response_logging::redact_response(&ev),
+                        "Unhandled stream event payload"
+                    );
+                }
+            }
         }
 
         let complete = matches!(kind.as_str(), "response.completed" | "response.done");
