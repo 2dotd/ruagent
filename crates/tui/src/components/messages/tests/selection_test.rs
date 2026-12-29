@@ -315,6 +315,8 @@ fn click_on_copy_label_flashes_copied() {
 
 #[test]
 fn double_click_rendered_markdown_words() {
+    // Rendering reads the global theme; serialize with theme-changing tests.
+    let _theme = crate::styles::test_lock();
     let cases = [
         (
             "table first cell",
