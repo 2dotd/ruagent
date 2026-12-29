@@ -160,9 +160,16 @@ impl Server {
         use axum::routing::{patch, post};
         use handlers as h;
         let json = || middleware::from_fn(require_json);
-        // registerRoutes (server.go:99-150). Not registered: /agents* (need
-        // config loading through the sources) and the MCP-app routes.
+        // registerRoutes (server.go:99-150). Not registered: the MCP-app
+        // routes (their handlers are not ported).
         let app = Router::new()
+            .route("/api/agents", get(h::get_agents))
+            .route("/api/agents/{id}", get(h::get_agent_config))
+            .route(
+                "/api/agents/{id}/{agent_name}/tools/count",
+                get(h::get_agent_tool_count),
+            )
+            .route("/api/sessions/{id}/models", get(h::get_session_models))
             .route("/health", get(h::health))
             .route("/ready", get(h::ready))
             .route(
@@ -523,6 +530,9 @@ async fn ping() -> Response {
 #[path = "routes_handlers.rs"]
 mod handlers;
 
+#[cfg(test)]
+#[path = "agents_tests.rs"]
+mod agents_tests;
 #[cfg(test)]
 #[path = "routes_api_tests.rs"]
 mod routes_api_tests;

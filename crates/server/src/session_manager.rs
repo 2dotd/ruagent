@@ -522,10 +522,8 @@ pub struct SessionManager {
     session_store: Arc<dyn Store>,
     /// Go `Sources`: the wrapped (refreshing) sources. Consumed by
     /// runtimeForSession (slice 2).
-    #[allow(dead_code)]
-    sources: Sources,
+    pub(crate) sources: Sources,
 
-    #[allow(dead_code)] // consumed by runtimeForSession (slice 2)
     run_config: RuntimeConfig,
 
     /// Go `sessionWorkingDirRoot` (see `with_session_working_dir_root`).
@@ -2614,6 +2612,10 @@ impl RuntimeAttachment {
 // session_models_test.go) live in `session_manager/tests.rs`; slice 1's
 // tests all live in `session_release/tests.rs`, mirroring Go's
 // session_release_test.go, which holds every release/delete test.
+
+#[path = "session_manager/agents.rs"]
+mod agents;
+pub(crate) use agents::agents_api_entry;
 
 #[path = "session_manager/run.rs"]
 mod run;

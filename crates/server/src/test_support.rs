@@ -14,6 +14,7 @@ use futures::StreamExt;
 use ruagent_configload::config::{RuntimeConfig, Sources};
 use ruagent_core::tools::Tool;
 use ruagent_core::{Context, Result};
+use ruagent_runtime::runtime::modelcatalog::ModelChoice;
 use ruagent_runtime::runtime::{
     CurrentAgentInfo, ElicitationAction, Event, EventSink, QueueStatus, QueuedMessage,
     ResumeRequest, Runtime,
@@ -44,6 +45,10 @@ pub(crate) struct TestRuntime {
     pub(crate) elicitations: Mutex<Vec<(ElicitationAction, String)>>,
     pub(crate) queue: Option<QueueStatus>,
     pub(crate) runs: AtomicI32,
+    /// Go `modelSwitchingRuntime`: `Some` enables model switching with
+    /// these picker choices.
+    pub(crate) models: Option<Vec<ModelChoice>>,
+    pub(crate) overrides: Mutex<std::collections::BTreeMap<String, String>>,
 }
 
 impl TestRuntime {
@@ -146,6 +151,21 @@ impl Runtime for TestRuntime {
     }
     fn follow_up(&self, _ctx: &Context, msg: QueuedMessage) -> Result<()> {
         self.follow_ups.lock().unwrap().push(msg.content);
+        Ok(())
+    }
+    fn supports_model_switching(&self) -> bool {
+        self.models.is_some()
+    }
+    fn available_models(&self, _ctx: &Context) -> Vec<ModelChoice> {
+        self.models.clone().unwrap_or_default()
+    }
+    fn set_agent_model(&self, _ctx: &Context, agent_name: &str, model_ref: &str) -> Result<()> {
+        let mut o = self.overrides.lock().unwrap();
+        if model_ref.is_empty() {
+            o.remove(agent_name);
+        } else {
+            o.insert(agent_name.to_string(), model_ref.to_string());
+        }
         Ok(())
     }
     fn queue_status(&self) -> QueueStatus {

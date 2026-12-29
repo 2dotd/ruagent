@@ -40,7 +40,7 @@ use crate::api::{
 };
 use crate::eventlog::SeqEvent;
 use crate::security::echo_http_error;
-use crate::session_manager::{api_title_source, is_session_error, SessionError};
+use crate::session_manager::{agents_api_entry, api_title_source, is_session_error, SessionError};
 
 /// Go `maxSummaryModelNameLen` (server.go:899).
 pub(crate) const MAX_SUMMARY_MODEL_NAME_LEN: usize = 256;
@@ -1239,4 +1239,86 @@ pub(crate) async fn mcp_oauth_callback(
         StatusCode::NOT_FOUND,
         "no pending OAuth flow for the given state",
     )
+}
+
+// ---------------------------------------------------------------------------
+// Agents and the model picker.
+// ---------------------------------------------------------------------------
+
+/// Go `getAgents` (server.go:208): a failing source is logged and skipped
+/// so it cannot hide healthy agents; the listing is sorted by name.
+pub(crate) async fn get_agents(State(app): State<AppState>) -> Response {
+    let ctx = Context::background();
+    let mut agents = Vec::new();
+    for key in app.sm.sources.keys() {
+        match app.sm.load_agent_config(&ctx, key).await {
+            Err(e) => {
+                tracing::error!(key = %key, error = %e, "Failed to load config from API source")
+            }
+            Ok(cfg) => match agents_api_entry(key, &cfg) {
+                Some(agent) => agents.push(agent),
+                None => tracing::warn!(key = %key, "No agents found in config from API source"),
+            },
+        }
+    }
+    agents.sort_by(|a, b| a.name.cmp(&b.name));
+    ok_json(StatusCode::OK, agents)
+}
+
+/// Go `getAgentConfig` (server.go:260).
+pub(crate) async fn get_agent_config(
+    State(app): State<AppState>,
+    method: Method,
+    Path(id): Path<String>,
+) -> Response {
+    match app.sm.load_agent_config(&Context::background(), &id).await {
+        Ok(cfg) => ok_json(StatusCode::OK, cfg),
+        Err(e) => agent_source_http_error(&method, "failed to load agent source", &e),
+    }
+}
+
+/// Go `getAgentToolCount` (server.go:458).
+pub(crate) async fn get_agent_tool_count(
+    State(app): State<AppState>,
+    method: Method,
+    Path((id, agent_name)): Path<(String, String)>,
+) -> Response {
+    match app
+        .sm
+        .get_agent_tool_count(&Context::background(), &id, &agent_name)
+        .await
+    {
+        Ok(count) => ok_json(StatusCode::OK, json!({"available_tools": count})),
+        Err(e) => agent_source_http_error(&method, "failed to get agent tool count", &e),
+    }
+}
+
+/// Go `getSessionModels` (server.go:956): 404 without an active runtime,
+/// 422 when the runtime cannot switch models.
+pub(crate) async fn get_session_models(
+    State(app): State<AppState>,
+    method: Method,
+    Path(id): Path<String>,
+) -> Response {
+    match app
+        .sm
+        .available_session_models(&Context::background(), &id)
+        .await
+    {
+        Ok((agent, current_model_ref, models)) => ok_json(
+            StatusCode::OK,
+            ruagent_runtime::runtime::modelcatalog::SessionModelsResponse {
+                agent,
+                current_model_ref,
+                models,
+            },
+        ),
+        Err(e) if is_session_error(&e, SessionError::ModelSwitchingNotSupported) => {
+            http_error(&method, StatusCode::UNPROCESSABLE_ENTITY, &e.to_string())
+        }
+        Err(e) if is_session_error(&e, SessionError::SessionNotRunning) => {
+            http_error(&method, StatusCode::NOT_FOUND, &e.to_string())
+        }
+        Err(e) => http_error(&method, StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
 }
