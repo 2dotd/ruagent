@@ -442,7 +442,7 @@ Deviations: (1) UUIDv5 uses `uuid::Uuid::new_v5` — Go `googleuuid.NewSHA1(name
 | conversation_updates_test.go (30 funcs incl. EffortChange 4 subtests, StaleRecordResets 3 rows, SupportsConversationUpdates 21 rows, ValidateCachePreservingUpdates 6 rows) | `anthropic::conversation_updates::tests::*` (same names; EffortChange subtests as blocks) | ported (kr-5): production `conversation_updates.rs` (Go `conversation_updates.go` + `system_context.go`) runs on the JSON request body instead of typed SDK params. Baseline tools are stored key-sorted like Go's `json.Marshal(map)` (serde_json `preserve_order` is on, so `canonical` sorts explicitly). Go's raw `not json` request context becomes a JSON string (a `Value` cannot hold invalid JSON); DoesNotMutateInputs is trivially true (the helper takes an owned body) |
 | system_context_test.go (6 funcs) | `anthropic::system_context_tests::*` (same names) | ported (kr-5); HTTP rows over `anthropictest::Server` with `Client::scripted` (Go `newScriptedClient`) and `adapter::tests::assemble` (Go `drainStream`) |
 | compaction_test.go (9 funcs: EmitsSignedBlock, UsageAccounting 2 subtests, Safeguards 8 rows + 4 subtests, NextRequestReplaysBlock, StandardPathWithoutBlock 2 rows, EditedSummaryIsNotReplayed, RejectsMalformedHistory 4 rows, OnlyBlockCanResume, NotReplayedWithoutNativeCompaction) | `anthropic::compaction::tests::*` (same names; Safeguards subtests split into `_http_error`, `_only_the_claude_api`, `_nothing_to_compact`, `_strict_named_tool`) | ported (kr-5): production `compaction.rs` (Go `compaction.go`): `Client::compact_conversation` (inherent; the runtime has no `ConversationCompactor` seam yet), signed-block replay in the Beta converter, `compact-2026-09-04` beta. `Message.ReplayableCompaction` is ported locally (`replayable_compaction`) since core has only `SUMMARY_MESSAGE_PREFIX`. Go's invalid raw block bytes become a non-object `Value` ("invalid block json" row). The replayed block carries no `cache_control` (Go `param.Override` has none) |
-| request_logging_test.go (binary rows) | `anthropic::request_logging_tests::test_request_debug_log_redacts_attachments` | ported (kr-5): the standard-path `Request` debug log goes through `attachment::redact_request`; the text-envelope row is covered by `ruagent_platform::attachment` tests |
+| request_logging_test.go (binary rows) | `anthropic::request_logging_tests::test_request_debug_log_redacts_attachments` | ported (kr-5): the standard-path `Request` debug log goes through `attachment::redact_request`; the test checks the log body (`client::request_log`) directly, since a thread-local tracing subscriber races with callsite interest caching; the text-envelope row is covered by `ruagent_platform::attachment` tests |
 | beta_client_test.go Rerank rows, speed_test.go "rerank carries speed" | `anthropic::rerank::tests::{test_rerank_carries_speed_and_structured_output, test_rerank_edges}` | ported (kr-5): production `rerank.rs` (Go `Client.Rerank`, `accumulateBetaStreamResponse`, `extractAnthropicStructuredOutputJSON`); HTTP status errors stay unwrapped like the OpenAI port |
 | features_integration_test.go, content_capture_test.go, beta_client_test.go, beta_converter_test.go, wrap_transport_test.go | — | pending (features listed in Deviation 24; `opencode_test.go` → `### opencode session header (qw-b2)` below) |
 | — | client::tests::{streams_text_with_standard_headers, beta_path_headers_and_structured_output, sampling_and_top_k_follow_thinking, http_error_is_wrapped_with_request_id_and_retry_after, claude5_rejects_prefill, fallbacks_param_on_the_beta_path, registry_builds_the_anthropic_client}, adapter::tests::{in_band_error_event_maps_to_status, ping_is_skipped_and_unknown_delta_errors, fallback_marker_supersedes_tool_calls, cut_off_tool_input_is_recorded_as_empty_object}, providerutil::tests::test_final_assistant_prefill | new |
@@ -1039,6 +1039,22 @@ Intentionally left out:
 - anthropic-sdk-go `internal/auth` (workload identity) → `anthropic::workload_auth`: `/v1/oauth/token` jwt-bearer exchange with the https/loopback endpoint rule, 16 KiB assertion cap, 1 MiB response cap, no redirects; a per-client token cache refreshed inside 2 min of expiry (mandatory under 30 s); bearer middleware for same-origin requests without credentials, with one refresh-and-retry on 401; `OAuthTokenError` text with RFC 6749 fields and body redaction. Deviation: the advisory-window refresh runs on the request instead of in the background, keeping the old token on failure. The SDK's credentials-file and `ant auth login` flows are out of scope (docker-agent never configures them). Tests: `workload_auth::tests` (4).
 
 Nothing in `pkg/model/provider/anthropic` is pending now.
+
+### Package B logic status (kr-5)
+
+Scope: provider root, base, oaistream, options, providerutil, gemini,
+anthropic (+ federation). Checked by diffing every non-test Go function in
+those packages against the Rust sources; the remaining name mismatches are
+merged Beta/standard variants, SDK marshalling helpers or Go-only plumbing.
+
+- oaistream: document conversion is the default (`OpenAIDocuments`, Go `convertDocumentWithCaps`); kr-5 aligned audio MIME parsing with `mime.ParseMediaType` (parameters ignored) and the drop warnings.
+- gemini: `GOOGLE_GEMINI_BASE_URL` / `GOOGLE_VERTEX_BASE_URL` fallback (genai `getBaseURL`).
+- options, providerutil, base, defaults, factory: no logic gaps found.
+
+Intentionally left out:
+- `instrument.go` (OTel spans around providers, embeddings and rerank) and Anthropic `contentModeOptions`: telemetry only, no tracing exporter is wired in the Rust runtime yet.
+- `factory.go` `warnThinkingCannotBeDisabled` and Anthropic `thinkingTransformations`: log-only warnings.
+- Go tests that only re-check ported behaviour through another harness (remaining features_integration/beta_client rows, oaistream attachments/repro rows, base/options/providerutil rows): not ported one by one under the 25% test-scope policy.
 
 ### anthropic/federation (kr-5)
 

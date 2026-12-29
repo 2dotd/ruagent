@@ -12,8 +12,12 @@ pub struct OpenAIDocuments;
 
 impl DocumentConverter for OpenAIDocuments {
     fn convert(&self, doc: &Document, caps: &ModelCapabilities) -> Vec<ContentPart> {
-        match decide(doc, caps).0 {
-            Strategy::Drop => Vec::new(),
+        let (strategy, reason) = decide(doc, caps);
+        match strategy {
+            Strategy::Drop => {
+                tracing::warn!(%reason, doc = %doc.name, "attachment dropped");
+                Vec::new()
+            }
             Strategy::Txt => vec![ContentPart::text(txt_envelope(
                 &doc.name,
                 &doc.mime_type,
@@ -42,20 +46,41 @@ fn binary_parts(doc: &Document) -> Vec<ContentPart> {
             prompt_cache_breakpoint: None,
         }];
     }
-    let format = match mime.as_str() {
+    if !mime.starts_with("audio/") {
+        tracing::warn!(mime = %doc.mime_type, doc = %doc.name, "oaistream: unsupported binary attachment for Chat Completions endpoint — dropping");
+        return Vec::new();
+    }
+    let Some(format) = input_audio_format(&mime) else {
+        tracing::warn!(mime = %doc.mime_type, doc = %doc.name, "oaistream: unsupported audio format for Chat Completions endpoint — dropping");
+        return Vec::new();
+    };
+    vec![ContentPart::InputAudio {
+        input_audio: InputAudio {
+            data: encoded,
+            format: format.to_owned(),
+        },
+        prompt_cache_breakpoint: None,
+    }]
+}
+
+/// Go `inputAudioFormat`: the media type without parameters
+/// (`mime.ParseMediaType`) picks the Chat Completions audio format.
+fn input_audio_format(mime: &str) -> Option<&'static str> {
+    match mime.split(';').next().unwrap_or("").trim() {
         "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => Some("wav"),
         "audio/mp3" | "audio/mpeg" => Some("mp3"),
         _ => None,
-    };
-    format
-        .map(|format| {
-            vec![ContentPart::InputAudio {
-                input_audio: InputAudio {
-                    data: encoded,
-                    format: format.to_owned(),
-                },
-                prompt_cache_breakpoint: None,
-            }]
-        })
-        .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::input_audio_format;
+
+    #[test]
+    fn input_audio_format_ignores_parameters() {
+        assert_eq!(input_audio_format("audio/wav; codecs=1"), Some("wav"));
+        assert_eq!(input_audio_format("audio/mpeg"), Some("mp3"));
+        assert_eq!(input_audio_format("audio/ogg"), None);
+    }
 }
