@@ -8,6 +8,8 @@ pub mod completion;
 pub mod debug;
 pub mod doctor;
 pub mod eval;
+#[cfg(test)]
+mod evaluator_preflight_test;
 pub mod flags;
 pub mod getting_started;
 mod mcp;
@@ -29,6 +31,8 @@ mod run_user_settings_test;
 #[cfg(test)]
 mod run_working_dir_test;
 mod run_worktree;
+mod sandbox;
+mod sandbox_cloud;
 pub mod sandbox_cmd;
 pub mod serve;
 pub mod sessions;
@@ -407,8 +411,12 @@ where
     let flags = root.flags.clone();
 
     let Some(command) = root.command else {
-        // Default to "run".
-        let run_matches = run_cmd_matches(&[]).map_err(|e| CliError::usage(e.to_string()))?;
+        // Default to "run". Only global flags parse without a subcommand;
+        // re-parse them under `run` so they count as changed there, as Go's
+        // persistent flags do (sandbox dispatch reads --data-dir).
+        let root_args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let run_matches =
+            run_cmd_matches(&root_args).map_err(|e| CliError::usage(e.to_string()))?;
         let run = run::RunCmd::from_arg_matches(&run_matches)
             .map_err(|e| CliError::usage(e.to_string()))?;
         root_pre_run(&flags, io.stderr)?;

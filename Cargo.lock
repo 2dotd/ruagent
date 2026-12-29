@@ -3321,6 +3321,7 @@ dependencies = [
  "ruagent-platform",
  "ruagent-platform-ext",
  "ruagent-runtime",
+ "ruagent-sandbox",
  "ruagent-serve",
  "ruagent-server",
  "ruagent-support",

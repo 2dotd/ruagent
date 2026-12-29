@@ -747,7 +747,7 @@ fn usize_to_issue_count(n: usize) -> Option<usize> {
 /// Go `agentSettings.GlobalHooks`: the user-level hooks config, if configured.
 /// Invalid hooks are skipped with a warning, mirroring hook drop-ins: a bad
 /// entry must never reach the runtime.
-fn global_hooks(cfg: &userconfig::Config) -> Option<latest::HooksConfig> {
+pub(super) fn global_hooks(cfg: &userconfig::Config) -> Option<latest::HooksConfig> {
     let value = cfg.settings.as_ref()?.hooks.as_ref()?;
     match serde_yaml::from_value::<latest::HooksConfig>(value.clone()) {
         Ok(hooks) => match hooks.validate() {

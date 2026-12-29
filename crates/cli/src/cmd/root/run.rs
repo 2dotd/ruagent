@@ -7,10 +7,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Args;
-use ruagent_config::latest;
-use ruagent_configload::config::sources::{resolve, ResolveOptions};
-use ruagent_configload::config::{load, LoadOptions};
-use ruagent_core::Context;
 use ruagent_runtime::runtime::{LocalRuntime, LocalRuntimeBuilder};
 use ruagent_runtime::session::store::Store;
 use ruagent_runtime::team::Team;
@@ -303,76 +299,6 @@ fn discover_project_default_agent_file() -> Option<String> {
     None
 }
 
-// Go `resolveSandboxDefault` / `loadAgentConfig` live in sandbox.go; they
-// stay here until `runInSandbox` and friends are ported into a sandbox
-// module of their own.
-
-/// Go `loadAgentConfig` (sandbox.go): best-effort resolve+load of the agent
-/// config referenced by `agent_ref`; `None` on any failure so callers fall
-/// through to the path that surfaces a proper error.
-async fn load_agent_config(ctx: &Context, agent_ref: &str, flavors: &[String]) -> Option<latest::Config> {
-    if agent_ref.is_empty() {
-        return None;
-    }
-    let source = resolve(agent_ref, None, &ResolveOptions::default()).ok()?;
-    let cfg = load(
-        ctx,
-        source.as_ref(),
-        LoadOptions::new()
-            .with_flavors(flavors.iter().cloned())
-            .with_versions(Some(ruagent_config::legacy::register)),
-    )
-    .await
-    .ok()?;
-    Some(cfg)
-}
-
-/// Go `resolveSandboxDefault` (sandbox.go): decides whether the sandbox path
-/// should be taken when `--sandbox` was not passed on the CLI. The first
-/// source declaring sandbox wins, in priority order: an alias entry, then
-/// the agent's own `runtime.sandbox`. The loaded config (if any) rides along
-/// so callers can reuse it without paying resolve+load twice.
-pub(super) async fn resolve_sandbox_default(
-    ctx: &Context,
-    agent_ref: &str,
-    current: bool,
-    flavors: &[String],
-) -> (bool, Option<latest::Config>) {
-    if agent_ref.is_empty() {
-        return (current, None);
-    }
-    let cfg = load_agent_config(ctx, agent_ref, flavors).await;
-    if current {
-        return (current, cfg);
-    }
-    if resolve_alias_sandbox(agent_ref) {
-        return (true, cfg);
-    }
-    let sandbox = cfg
-        .as_ref()
-        .and_then(|c| c.runtime.as_ref())
-        .is_some_and(|r| r.sandbox);
-    (sandbox, cfg)
-}
-
-/// Go `sources.ResolveAlias(agentRef)` filtered to `alias != nil &&
-/// alias.Sandbox`. Inlined against the cli's own `userconfig`: the configload
-/// `Alias` trait hides the sandbox field behind `as_any`, and the concrete
-/// platform type is not nameable from this crate.
-fn resolve_alias_sandbox(agent_ref: &str) -> bool {
-    // Go `cmp.Or(agentFilename, "default")`.
-    let name = if agent_ref.is_empty() {
-        "default"
-    } else {
-        agent_ref
-    };
-    match userconfig::load() {
-        Ok(cfg) => cfg.get_alias(name).is_some_and(|a| a.has_options() && a.sandbox),
-        // Go: slog.Warn "Failed to load user config; aliases are unavailable".
-        Err(_) => false,
-    }
-}
-
 /// Go `runtimeOpts` (run.go): the runtime options derived from the loaded
 /// team, the runtime configuration and the resolved agent name. The session
 /// store and the agent name are passed in because callers resolve them from
@@ -589,7 +515,9 @@ mod tests {
                 args.push("--json".to_string());
             }
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let (cmd, m) = parse(&arg_refs).map_err(|e| CliError::usage(e.to_string())).unwrap();
+            let (cmd, m) = parse(&arg_refs)
+                .map_err(|e| CliError::usage(e.to_string()))
+                .unwrap();
             let (mut i, mut o, mut e) = (std::io::empty(), Vec::new(), Vec::new());
             let mut io = Io {
                 stdin: &mut i,
@@ -897,7 +825,9 @@ mod tests {
 
     #[tokio::test]
     async fn discovered_config_participates_in_sandbox_default_resolution() {
+        use crate::cmd::root::sandbox::resolve_sandbox_default;
         use crate::test_support::{CwdGuard, DirsGuard};
+        use ruagent_core::Context;
         let _lock = crate::test_lock::lock().await;
         let _cwd = CwdGuard::new();
         // The alias lookup reads the user config; point it at a temp root.
@@ -939,9 +869,9 @@ mod tests {
 
     #[test]
     fn runtime_opts_passes_run_config_working_dir_to_runtime() {
+        use ruagent_configload::config::RuntimeConfig as LoaderRuntimeConfig;
         use ruagent_model::provider::factory::Registry;
         use ruagent_runtime::agent::Agent;
-        use ruagent_configload::config::RuntimeConfig as LoaderRuntimeConfig;
         use ruagent_runtime::session::store::InMemorySessionStore;
         use ruagent_runtime::testutil::FakeProvider;
         use ruagent_teamloader::loader::LoadResult;

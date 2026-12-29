@@ -44,6 +44,9 @@ ruagent-serve = { path = "../serve" }
 # ruagent-support's time features).
 time = { version = "0.3", features = ["serde-human-readable"] }
 ruagent-platform.workspace = true
+# run --sandbox (cmd/root/sandbox.rs): the sbx backend, kit staging and env
+# forwarding. Path dep: no [workspace.dependencies] entry yet.
+ruagent-sandbox = { path = "../sandbox" }
 async-trait.workspace = true
 # serve a2a backend (Go a2a.go).
 ruagent-a2a = { path = "../a2a" }

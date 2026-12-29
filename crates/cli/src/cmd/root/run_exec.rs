@@ -7,7 +7,8 @@
 //!
 //! Staged: the TUI is not ported, so an interactive `run` uses the CLI
 //! runner's prompt loop. The `--remote` path dispatches to `run_remote`
-//! (the remote runtime); sandboxes and `--record` fail with a clear error.
+//! (the remote runtime); `--sandbox` dispatches to `sandbox::run_in_sandbox`
+//! (`--cloud` is not ported) and `--record` fails with a clear error.
 //! Global-permissions merging and the keep-awake/snapshot
 //! builtin opts are not ported, and `applyStoredModelOverrides` is a no-op
 //! (model switching is not wired) — see docs/port/cli.md. The `--worktree`
@@ -29,14 +30,13 @@ use ruagent_runtime::runtime::{Event, LocalRuntime, Runtime};
 use ruagent_runtime::session::store::{is_not_found, SqliteSessionStore, Store};
 use ruagent_runtime::session::{SafetyPolicy, Session};
 use ruagent_runtime::team::Team;
+use ruagent_sandbox::Options as SandboxOptions;
 use ruagent_teamloader::load::load_with_config;
 use ruagent_teamloader::loader::LoadOptions;
 use ruagent_teamloader::toolsets::new_default_toolset_registry;
 
 use super::flags::{first_arg, session_db_path, RuntimeConfig};
-use super::run::{
-    parse_on_event_flags, resolve_sandbox_default, runtime_opts, RunCmd, RunExecFlags,
-};
+use super::run::{parse_on_event_flags, runtime_opts, RunCmd, RunExecFlags};
 use super::run_event_hooks::EventHooks;
 use super::run_listen::{start_session_coordinator, CoordinatorWiring, LocalRuntimeServer};
 use super::run_state::{alias_options, effective_new_session_safety, RunFlags};
@@ -44,6 +44,8 @@ use super::run_worktree::{
     cleanup_worktree, dispatch_worktree_create, load_team_in_worktree, print_worktree_status,
     WorktreeFlags,
 };
+use super::sandbox::{resolve_sandbox_default, run_in_sandbox, RunFlagSet};
+use super::sandbox_cloud::validate_sandbox_options;
 use super::Ctx;
 use crate::error::{CliError, Result};
 use crate::runner::printer::Printer;
@@ -56,6 +58,76 @@ impl RunCmd {
     /// Go `runOrExec` for a local agent file.
     pub(super) fn exec_local(&self, ctx: &mut Ctx<'_, '_>, rc: &RuntimeConfig) -> Result<()> {
         let f = &self.flags;
+        let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(CliError::Io)?;
+
+        // Go runRunCommand (run.go:384-422): with no positional ref,
+        // discover the project default config; resolve the alias /
+        // runtime-declared sandbox opt-in (an explicit --sandbox always
+        // wins), announce the discovered config, then dispatch a sandboxed
+        // run before anything else is loaded. An empty ref falls through
+        // to the built-in default agent.
+        let (args, discovered) = if f.cloud {
+            (self.args.clone(), false)
+        } else {
+            f.discover_run_agent_args(&self.args)
+        };
+        let mut sandbox = f.sandbox;
+        if !ctx.changed.get("sandbox") && !f.cloud {
+            sandbox = tokio_rt
+                .block_on(resolve_sandbox_default(
+                    &Context::background(),
+                    first_arg(&args),
+                    f.sandbox,
+                    &rc.flavors,
+                ))
+                .0;
+        }
+        if discovered {
+            let line = format!("Using project config: {}", first_arg(&args));
+            // Go prints via the CLI printer, or to stderr under --last.
+            if f.last {
+                writeln!(ctx.io.stderr, "{line}")?;
+            } else {
+                let mut printer =
+                    Printer::new(&mut *ctx.io.stdout, std::io::stdout().is_terminal());
+                printer.println(&line);
+            }
+        }
+        // `validate` already rejected --cloud with --sandbox=false.
+        sandbox |= f.cloud;
+        let flag_set = RunFlagSet::new(ctx.changed.0);
+        let mut opts = SandboxOptions {
+            cloud: f.cloud,
+            template: String::new(),
+            workload: f.sandbox_kit.clone(),
+            kits: f.kit.clone(),
+            kit_args: f.kit_arg.clone(),
+            ttl: f.sandbox_ttl,
+        };
+        validate_sandbox_options(&flag_set, sandbox, &opts)?;
+        if sandbox {
+            if ctx.changed.get("worktree") || ctx.changed.get("worktree_pr") {
+                return Err(CliError::usage(
+                    "--worktree/--worktree-pr cannot be combined with a sandboxed run",
+                ));
+            }
+            if flag_set.changed("template") || (!opts.cloud && opts.workload.is_empty()) {
+                opts.template = f.template.clone();
+            }
+            let run_config = loader_runtime_config(rc)?;
+            return tokio_rt.block_on(run_in_sandbox(
+                &Context::background(),
+                &flag_set,
+                &mut *ctx.io.stderr,
+                &args,
+                &run_config,
+                f.no_kit,
+                &opts,
+            ));
+        }
 
         // Go runOrExec (run.go:469): the user config is loaded once and
         // fails loudly — falling back to defaults here would silently drop
@@ -73,40 +145,12 @@ impl RunCmd {
             flags.apply_alias_options(&alias);
         }
 
-        for (set, name) in [
-            (f.sandbox || f.cloud, "--sandbox/--cloud"),
-            (!f.record.is_empty(), "--record"),
-        ] {
-            if set {
-                return Err(CliError::not_implemented(
-                    &format!("run {name}"),
-                    "not ported yet",
-                ));
-            }
-        }
-        // Go runRunCommand: with no positional ref, discover the project
-        // default config and announce it; an empty ref then falls through
-        // to the built-in default agent (this staged port used to raise
-        // "missing agent file" instead).
-        let (args, discovered) = f.discover_run_agent_args(&self.args);
-        if discovered {
-            let line = format!("Using project config: {}", first_arg(&args));
-            // Go prints via the CLI printer, or to stderr under --last.
-            if f.last {
-                writeln!(ctx.io.stderr, "{line}")?;
-            } else {
-                let mut printer =
-                    Printer::new(&mut *ctx.io.stdout, std::io::stdout().is_terminal());
-                printer.println(&line);
-            }
+        if !f.record.is_empty() {
+            return Err(CliError::not_implemented("run --record", "not ported yet"));
         }
         let agent_file = first_arg(&args).to_string();
         let messages: Vec<String> = args.iter().skip(1).cloned().collect();
 
-        let tokio_rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(CliError::Io)?;
         tokio_rt.block_on(self.exec_async(ctx, rc, flags, &agent_file, &messages))
     }
 
@@ -161,22 +205,6 @@ impl RunCmd {
     ) -> Result<()> {
         let f = &self.flags;
         let gctx = Context::background();
-
-        // Go runRunCommand resolves the sandbox default (alias /
-        // runtime-declared opt-in) before dispatch when --sandbox was not
-        // passed. The sandbox path is not ported, so a config-declared
-        // opt-in surfaces as not-implemented instead of being silently
-        // dropped.
-        if !ctx.changed.get("sandbox") {
-            let (sandbox, _cfg) =
-                resolve_sandbox_default(&gctx, agent_file, f.sandbox, &rc.flavors).await;
-            if sandbox && !f.sandbox {
-                return Err(CliError::not_implemented(
-                    "run --sandbox",
-                    "the agent config declares runtime.sandbox; sandboxed runs are not ported yet",
-                ));
-            }
-        }
 
         let source = resolve(agent_file, None, &ResolveOptions::default())
             .map_err(|e| CliError::Runtime(e.to_string()))?;
