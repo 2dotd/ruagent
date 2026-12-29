@@ -1,3 +1,5 @@
+LOGIC: 53/97 Go source files = 55% ported 1:1 (latest 12, types 3, legacy 1, hcl 3, httprelay 1, hooks/events 1, frozen v0–v15 parse.go 16 + types.go 16 as document parsers/key tables). The other 44 frozen files (v2–v15 validate/auth/lifecycle/model_ref/base_url) are collapsed into their `latest` equivalents by design: Go's load path validates only the upgraded `latest` config, so every load-path behaviour is covered.
+
 # `crates/config` (`ruagent-config`)
 
 Owner: `w-config` (previously `qw-g4` parity audit). Ports docker-agent `pkg/config` (versioned schemas `v0..latest`, `latest` = v16), `pkg/config/hcl`, `pkg/config/httprelay`, and `pkg/hooks/events`.
@@ -244,6 +246,8 @@ Source: `reports/go-ref-config.tsv` (Go `go test -json` reference run), top-leve
 | `pkg/config/latest` | 93 | — | 93/93 rows above |
 
 Every one of the 119 distinct top-level Go test names in `pkg/config/**` and `pkg/hooks/events` has a row in the Tests table (checked by script against the TSV). The real gap is structural, not missing rows: the 191 v9–v15 test functions exercise each frozen package's own typed `Validate`/methods/YAML codecs, while the Rust port keeps frozen versions as key-checked YAML documents migrated to `latest` (see `legacy/mod.rs` and docs/port/configload.md). Those tests have no per-version Rust target; their behavior is asserted once, on `latest`. A config that a frozen version's `Validate` accepts but `latest::Config::validate` rejects (or vice versa) would not be caught — no such divergence is known, and porting typed v9–v15 schemas would be a redesign, so it stays a documented deviation.
+
+Inventory check (w-config): every exported and unexported Go func/type/const in `latest`, `types`, `hooks/events`, `hcl`, `httprelay` was matched by name against `crates/config/src` (scripted, snake_case + acronym aliases); the only unmatched names are Go-idiom helpers folded into serde impls (`InstructionFiles.unmarshal`, `nonEmptyInstructionFiles`, `skillsFormatError`, `buildFlattenedMap`, `unmarshalDatabaseConfig/ChunkingConfig`, `HookDefinitions/HookMatcherConfigs.unmarshal`), `Clone` (derived), `Bool` (`Some(..)`), `CloneThroughJSON` (replaced by document migration) and `httprelay.Option` (→ `RelayOption`). Frozen upgraders with real logic (v1, v2, v4, v7) are covered: v1/v2/v7 by `legacy::upgrade_*`, v4's agent-order rebuild by the order-preserving YAML mapping. A key-table scan found no field that an intermediate version drops and a later version re-adds (only `agents.name`, which is always rebuilt from the map key), so keeping removed fields in the document until the final lenient decode cannot resurrect values Go's JSON clone would drop.
 
 ## Migrated logic vs intentionally left out (w-config)
 
