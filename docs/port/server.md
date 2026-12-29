@@ -1,3 +1,5 @@
+LOGIC: 339/344 Go funcs (pkg/server + pkg/runtime/remote + pkg/runtime/wire, 17 source files) = 98%. Not migrated: remote `trackOAuthElicitation` (no Event meta/oauthflow), `SessionStore.AddRoutingDecision` (no Store method), `pinFDOwnership` + `closeInheritedFile` (unix/windows; replaced by Rust fd ownership by design). Partial: `runtimeForSession` options (seam-limited, see §7).
+
 # Port: `crates/server` (owner: ru-rag, taking over the `ru-server` brief)
 
 Sources (docker-agent, read-only): `pkg/api`, `pkg/server`, `pkg/chatserver`, `pkg/runtime/remote`, `pkg/runtime/wire`, `pkg/mcp` (serve side).
@@ -145,6 +147,8 @@ Ported so far (all verified with `cargo test --offline -p ruagent-server`):
 TestParseOrigins 14 = 48 Go cases) belong to qw-c3's `ruagent_support::httpsec` port, not here.
 
 ## 7. Status (scope: `pkg/server`, `pkg/runtime/remote`, `pkg/runtime/wire`; `pkg/servesafety` lives in `crates/teamloader`)
+
+Remote runtime: the session-scoped extras `GetSnapshots`/`Undo`/`Reset`/`AddMessageToSession`/`UpdateSessionMessage`/`AddSessionSummary` are inherent `RemoteRuntime` methods (not on the frozen `Runtime` trait); the Go nil/ErrUnsupported stubs (thinking levels, skills, permissions, title generator, toolset statuses) are the trait defaults.
 
 Migrated logic: every `registerRoutes` route and handler, the full SessionManager (event logs, attach/detach, delete chain, RunSession, control plane, mutators, title jobs, agent sources, model picker, exports), listeners + Serve, security middleware + BodyLimit, the remote client/runtime and the wire handler. `cargo test -p ruagent-server`: 319 tests (Go scope: 323 test funcs; the user's 25% target is exceeded).
 

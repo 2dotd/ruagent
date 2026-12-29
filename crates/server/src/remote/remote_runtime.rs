@@ -453,6 +453,61 @@ impl RemoteRuntime {
         self
     }
 
+    fn require_session_id(&self) -> Result<String> {
+        let id = self.inner.active_session_id();
+        if id.is_empty() {
+            return Err(anyhow!("no active session"));
+        }
+        Ok(id)
+    }
+
+    /// Go `GetSnapshots`: the active session's snapshot list.
+    pub async fn get_snapshots(
+        &self,
+        ctx: &Context,
+    ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>> {
+        let id = self.require_session_id()?;
+        self.inner.client.get_session_snapshots(ctx, &id).await
+    }
+
+    /// Go `Undo`: reverts the active session to its previous snapshot.
+    pub async fn undo(&self, ctx: &Context) -> Result<()> {
+        let id = self.require_session_id()?;
+        self.inner.client.undo_session(ctx, &id).await
+    }
+
+    /// Go `Reset`: resets the active session.
+    pub async fn reset(&self, ctx: &Context) -> Result<()> {
+        let id = self.require_session_id()?;
+        self.inner.client.reset_session(ctx, &id).await
+    }
+
+    /// Go `AddMessageToSession`.
+    pub async fn add_message_to_session(&self, ctx: &Context, msg: &SessionMessage) -> Result<()> {
+        let id = self.require_session_id()?;
+        self.inner.client.add_message(ctx, &id, msg).await
+    }
+
+    /// Go `UpdateSessionMessage`.
+    pub async fn update_session_message(
+        &self,
+        ctx: &Context,
+        msg_id: &str,
+        msg: &SessionMessage,
+    ) -> Result<()> {
+        let id = self.require_session_id()?;
+        self.inner
+            .client
+            .update_message(ctx, &id, msg_id, msg)
+            .await
+    }
+
+    /// Go `AddSessionSummary`.
+    pub async fn add_session_summary(&self, ctx: &Context, item: Item) -> Result<()> {
+        let id = self.require_session_id()?;
+        self.inner.client.add_summary(ctx, &id, item).await
+    }
+
     /// Go's contract test seeds the unexported `sessionID` field directly
     /// (remote_contract_test.go:174); this exposes the same seam.
     #[cfg(test)]
@@ -3892,5 +3947,35 @@ mod tests {
         assert!(!rt
             .inner
             .record_snapshot_title(&snap("Stale Auto", 4, ApiTitleSource::Auto)));
+    }
+
+    /// Go `GetSnapshots`/`Undo`/`Reset`/`AddMessageToSession`/
+    /// `UpdateSessionMessage`/`AddSessionSummary`: every session-scoped
+    /// call fails with "no active session" before a session is known.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_scoped_calls_require_an_active_session() {
+        let (rt, _client) = new_recording_runtime();
+        let ctx = Context::background();
+        let msg = SessionMessage::user("x");
+        let errs = [
+            rt.get_snapshots(&ctx).await.err().map(|e| e.to_string()),
+            rt.undo(&ctx).await.err().map(|e| e.to_string()),
+            rt.reset(&ctx).await.err().map(|e| e.to_string()),
+            rt.add_message_to_session(&ctx, &msg)
+                .await
+                .err()
+                .map(|e| e.to_string()),
+            rt.update_session_message(&ctx, "1", &msg)
+                .await
+                .err()
+                .map(|e| e.to_string()),
+            rt.add_session_summary(&ctx, Item::default())
+                .await
+                .err()
+                .map(|e| e.to_string()),
+        ];
+        for e in errs {
+            assert_eq!(e.as_deref(), Some("no active session"));
+        }
     }
 }
