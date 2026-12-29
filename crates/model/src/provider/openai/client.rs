@@ -171,6 +171,38 @@ pub fn openai_reasoning_effort(b: &ThinkingBudget) -> Result<String> {
     effort::for_openai(l).map(str::to_owned).ok_or_else(err)
 }
 
+/// Go `geminiChatReasoningEffort`: Gemini 3+ thinking levels over the
+/// OpenAI-compatible endpoint. `None` means send nothing (a bare `adaptive`
+/// budget keeps the model's own default); "none" maps to "low", since these
+/// models cannot turn thinking off.
+pub fn gemini_chat_reasoning_effort(model: &str, b: &ThinkingBudget) -> Result<Option<String>> {
+    let err = || {
+        Error::Provider(format!(
+            "gemini 3+ models require a string thinking_budget ({}), got effort: {:?}, tokens: {}",
+            effort::valid_names(),
+            b.effort,
+            b.tokens
+        ))
+    };
+    let level = if b.is_adaptive() {
+        let norm = b.effort.trim().to_lowercase();
+        let Some(sub) = norm.strip_prefix("adaptive/") else {
+            return Ok(None);
+        };
+        effort::parse(sub)
+    } else {
+        b.effort_level()
+    }
+    .ok_or_else(err)?;
+    if level == effort::Level::None {
+        return Ok(Some(effort::Level::Low.as_str().to_owned()));
+    }
+    let clamped = effort::clamp(&modelinfo::supported_thinking_levels("google", model), level);
+    effort::for_gemini(clamped)
+        .map(|s| Some(s.to_owned()))
+        .ok_or_else(err)
+}
+
 /// Go `serviceTier`: tier validation is left to the API.
 pub fn service_tier(opts: &BTreeMap<String, Value>) -> String {
     match opts.get("service_tier") {
@@ -554,6 +586,16 @@ impl Client {
         modelinfo::context_limit(self.cfg.model_options.models_dev_store(), &self.cfg.id(), 0)
     }
 
+    /// Go `usesGeminiReasoningEffort`.
+    fn uses_gemini_reasoning_effort(&self) -> bool {
+        modelinfo::uses_thinking_level(&self.cfg.model_config.model)
+            && modelinfo::resolve_gemini_thinking_support(
+                self.cfg.model_options.models_dev_store(),
+                &self.cfg.id(),
+                &self.cfg.model_config.model,
+            )
+    }
+
     pub(crate) fn warn_thinking_budget_ignored(&self) {
         self.warn_thinking_ignored.call_once(|| {
             tracing::warn!(model = %self.cfg.model_config.model, "OpenAI: thinking_budget is configured but this model does not support a reasoning effort parameter; the setting has no effect");
@@ -706,11 +748,12 @@ impl Client {
             }
         }
 
-        // reasoning_effort (o-series, gpt-5); the Gemini-via-OpenAI path is deferred.
+        // reasoning_effort: o-series / gpt-5, and Gemini 3+ thinking levels.
         let has_override = o.no_thinking() || c.thinking_budget.is_some();
         let uses_openai = modelinfo::uses_reasoning_effort(&c.model);
+        let uses_gemini = has_override && !uses_openai && self.uses_gemini_reasoning_effort();
         if has_override {
-            if !uses_openai {
+            if !uses_openai && !uses_gemini {
                 if c.thinking_budget.as_ref().is_some_and(|b| !b.is_disabled()) {
                     self.warn_thinking_budget_ignored();
                 }
@@ -734,10 +777,16 @@ impl Client {
                     body.insert(max_key.into(), json!(NO_THINKING_MIN_OUTPUT_TOKENS));
                 }
             } else if let Some(b) = &c.thinking_budget {
-                body.insert(
-                    "reasoning_effort".into(),
-                    json!(openai_reasoning_effort(b)?),
-                );
+                if uses_gemini {
+                    if let Some(e) = gemini_chat_reasoning_effort(&c.model, b)? {
+                        body.insert("reasoning_effort".into(), json!(e));
+                    }
+                } else {
+                    body.insert(
+                        "reasoning_effort".into(),
+                        json!(openai_reasoning_effort(b)?),
+                    );
+                }
             }
         }
 

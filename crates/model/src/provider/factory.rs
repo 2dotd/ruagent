@@ -7,11 +7,13 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use futures::FutureExt;
 use ruagent_core::{Context, Error, Result};
+use serde_json::Value;
 
 use crate::config::{
     budget_is_disabled, environment, has_custom_base_url, parse_model_ref, ModelConfig,
     ThinkingBudget,
 };
+use crate::modelinfo;
 use crate::provider::context_window::{validate_context_window, validate_context_window_cap};
 use crate::provider::contracts::{ModelProvider, RebuildProviderFn};
 use crate::provider::defaults::{
@@ -263,6 +265,9 @@ impl Registry {
         }
 
         let provider_type = resolve_provider_type(&enhanced);
+        if budget_is_disabled(budget.as_ref()) && !global.no_thinking() {
+            warn_thinking_cannot_be_disabled(&provider_type, &enhanced, global.models_dev_store());
+        }
         let Some(factory) = self.factory(&provider_type) else {
             tracing::error!(r#type = %provider_type, "Unknown provider type");
             return Err(unknown_provider_error(&provider_type));
@@ -292,6 +297,44 @@ impl Registry {
             .boxed()
         });
         p.set_provider_rebuilder(rebuild);
+    }
+}
+
+/// Go `warnThinkingCannotBeDisabled`: a configured thinking_budget none or 0
+/// that a native Claude or Gemini transport cannot honour. Internal
+/// no-thinking calls (titles, sampling) are not user-configured and stay
+/// silent.
+fn warn_thinking_cannot_be_disabled(
+    provider_type: &str,
+    cfg: &ModelConfig,
+    store: Option<&crate::modelsdev::Store>,
+) {
+    match provider_type {
+        "anthropic" | "amazon-bedrock" => {}
+        "google" => {
+            let publisher = cfg
+                .provider_opts
+                .get("publisher")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if publisher.is_empty() || publisher.eq_ignore_ascii_case("google") {
+                let id = crate::modelsdev::new_id(&cfg.provider, cfg.display_or_model());
+                if modelinfo::uses_thinking_level(&cfg.model)
+                    && modelinfo::resolve_gemini_thinking_support(store, &id, &cfg.model)
+                {
+                    tracing::warn!(model = %cfg.model, provider = %provider_type, "model cannot disable thinking; thinking_budget none or 0 is sent with thinkingLevel low");
+                }
+                return;
+            }
+            // Only Model Garden's Anthropic publisher reaches a Claude client.
+            if !publisher.eq_ignore_ascii_case("anthropic") {
+                return;
+            }
+        }
+        _ => return,
+    }
+    if modelinfo::lookup_claude5(&cfg.model).is_some_and(|c| !c.can_disable_thinking) {
+        tracing::warn!(model = %cfg.model, provider = %provider_type, "model cannot disable thinking; thinking_budget none or 0 is sent as adaptive thinking with low effort");
     }
 }
 

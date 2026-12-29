@@ -687,6 +687,41 @@ async fn reasoning_effort_rows() {
     );
 }
 
+/// Go thinking_budget_ignored_test.go Gemini rows: Gemini 3+ thinking
+/// levels ride `reasoning_effort` on OpenAI-compatible gateways.
+#[tokio::test]
+async fn gemini_reasoning_effort_rows() {
+    let run = |model: &'static str, budget: Option<ThinkingBudget>, opts: Vec<Opt>| async move {
+        let srv = server().await;
+        let mut cfg = mc("openai", model, &srv.uri());
+        cfg.provider_opts
+            .insert("api_type".into(), json!("openai_chatcompletions"));
+        cfg.thinking_budget = budget;
+        let c = client(cfg, opts).await;
+        drain(&c, &hello(), &[]).await;
+        last_body(&srv).await.get("reasoning_effort").cloned()
+    };
+    let e = |s: &str| Some(ThinkingBudget::effort(s));
+    assert_eq!(run("google/gemini-4-neon", e("xhigh"), vec![]).await, Some(json!("xhigh")));
+    assert_eq!(
+        run("google/gemini-4-carbon", e("xhigh"), vec![]).await,
+        Some(json!("high")),
+        "clamped to the model's levels"
+    );
+    assert_eq!(run("google/gemini-4-neon", e("adaptive"), vec![]).await, None, "the model default");
+    assert_eq!(run("google/gemini-4-neon", e("adaptive/low"), vec![]).await, Some(json!("low")));
+    assert_eq!(
+        run("google/gemini-4-neon", None, vec![options::with_no_thinking()]).await,
+        Some(json!("low")),
+        "thinking cannot be turned off"
+    );
+    assert_eq!(
+        run("google/gemini-3-pro-image", e("high"), vec![]).await,
+        None,
+        "image models do not think"
+    );
+}
+
 #[tokio::test]
 async fn token_budget_on_openai_reasoning_model_errors() {
     let srv = server().await;

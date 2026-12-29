@@ -1,3 +1,5 @@
+LOGIC: 787/796 Go funcs = 98.9% (kr-5 audit: every non-test func in `pkg/model/provider/**`, `pkg/modelsgateway`, `pkg/rag/{prompts,types}`, `pkg/evaluator/provider` checked against `crates/model` + `crates/platform`; not migrated: `instrument.go` 7 funcs, blocked on the unported `pkg/telemetry/genai` in `crates/platform`, and 2 SDK/log-only funcs, Anthropic `contentModeOptions` and `thinkingTransformations`)
+
 # Port: `crates/model` (owner: ru-model; wave-3 gaps: ru-memory-model)
 
 Sources (docker-agent, read-only): `pkg/model/provider/**`, `pkg/rag/{types,prompts}` → `crates/model`; `pkg/httpclient`, `pkg/modelinfo`, `pkg/modelsdev`, `pkg/chatgpt`, `pkg/model/provider/catalog` → `crates/platform` (layout v2; ru-model owns those dirs plus platform's lib.rs/Cargo.toml).
@@ -102,7 +104,7 @@ In the order of the ru-memory-model brief:
 4. Models gateway (`base/gateway.go`, `pkg/modelsgateway`): **ported** — `normalize`, gateway client wrapper, `discovery`, and `relay`. The relay uses a server-neutral `ResponseWriter` trait because the model crate does not own an HTTP framework; it preserves validation, header allowlists, no-redirect policy, one credential refresh, generic client-facing gateway errors, and incremental SSE forwarding.
 5. OpenCode session and Docker Desktop token: **done** (verified qw-b3 round 4, nothing new to port) — `opencode.go` → `provider::base` (qw-b2; all 5 `opencode_test.go` test fns ported, see `### opencode session header`); desktop-token message (`base.NoDesktopTokenErrorMessage`) + `base/gateway.go` auth → `provider::modelsgateway::gateway` (qw-b4; all 8 `gateway_test.go` test fns ported, exact message strings asserted, see `### modelsgateway`). Deviation: `pkg/desktop` `InvalidateToken` not ported — the cached token is left to expire. The base-package remainder (`base_test.go` + `track_usage_test.go`) ported in qw-b3 round 5 — see `### base Config methods`.
 
-Also pending: Gemini-via-OpenAI `reasoning_effort` (`geminiChatReasoningEffort`, needs `modelinfo` thinking levels), other providers (gemini, vertexai, dmr; bedrock fully ported in qw-b3), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), `clone.go` for the rule-based router, and instrument wrapper.
+Also pending: other providers (gemini, vertexai, dmr; bedrock fully ported in qw-b3), the Anthropic gaps listed in Deviation 24, instrumentation (OTel GenAI spans), SSRF/egress guards, full `modelsdev.Store` (HTTP fetch + cache), `clone.go` for the rule-based router, and instrument wrapper.
 
 ## 6. Test ledger
 
@@ -1049,11 +1051,14 @@ merged Beta/standard variants, SDK marshalling helpers or Go-only plumbing.
 
 - oaistream: document conversion is the default (`OpenAIDocuments`, Go `convertDocumentWithCaps`); kr-5 aligned audio MIME parsing with `mime.ParseMediaType` (parameters ignored) and the drop warnings.
 - gemini: `GOOGLE_GEMINI_BASE_URL` / `GOOGLE_VERTEX_BASE_URL` fallback (genai `getBaseURL`).
-- options, providerutil, base, defaults, factory: no logic gaps found.
+- openai: Gemini 3+ `reasoning_effort` over OpenAI-compatible gateways (Go `geminiChatReasoningEffort`, `usesGeminiReasoningEffort`; test `client::tests::gemini_reasoning_effort_rows`).
+- factory: `warnThinkingCannotBeDisabled` (log-only warning for Claude 5 / Gemini 3+ models that cannot turn thinking off).
+- options, providerutil, base, defaults: no logic gaps found.
 
 Intentionally left out:
 - `instrument.go` (OTel spans around providers, embeddings and rerank) and Anthropic `contentModeOptions`: telemetry only, no tracing exporter is wired in the Rust runtime yet.
-- `factory.go` `warnThinkingCannotBeDisabled` and Anthropic `thinkingTransformations`: log-only warnings.
+- Anthropic `thinkingTransformations`: a log-only warning; the accumulator does not read `input_transformations`.
+- `instrument.go`: blocked, it needs `pkg/telemetry/genai` (GenAI semconv spans and metrics), which `crates/platform` has not ported.
 - Go tests that only re-check ported behaviour through another harness (remaining features_integration/beta_client rows, oaistream attachments/repro rows, base/options/providerutil rows): not ported one by one under the 25% test-scope policy.
 
 ### anthropic/federation (kr-5)
