@@ -106,8 +106,7 @@ pub type ContextSinkHandler = Arc<dyn Fn(&Context, Event) + Send + Sync>;
 /// OnElicitationRequestWithContext, OnBackgroundEventWithContext,
 /// agentThinkingLevelsProvider/Resolver, liveSessionLister,
 /// liveSessionCompactor, generatedFileResolver (for app).
-/// Deferred (wiring, not types): CurrentAgentSkillsToolset,
-/// RunSkillFork — the needed types have landed as
+/// CurrentAgentSkillsToolset (default None, for app). Deferred: RunSkillFork — the needed types have landed as
 /// `builtin::skills::{SkillsToolSet, RunSkillArgs, PreparedSkillFork}`;
 /// what remains is the Runtime-side fork launch (child-session dispatch).
 #[async_trait]
@@ -304,6 +303,13 @@ pub trait Runtime: Send + Sync {
     /// preserving the originating run's context. Default: no-op,
     /// consistent with [`Runtime::on_elicitation_request`].
     fn on_elicitation_request_with_context(&self, _handler: Option<ContextSinkHandler>) {}
+    /// Go `CurrentAgentSkillsToolset`: the active agent's skills toolset,
+    /// `None` when skills are disabled or the runtime has none (remote).
+    fn current_agent_skills_toolset(
+        &self,
+    ) -> Option<Arc<ruagent_tools::builtin::skills::SkillsToolSet>> {
+        None
+    }
     /// Go `agentThinkingLevelsProvider.CurrentAgentThinkingLevels`
     /// (pkg/app/app.go:338): `None` = the runtime lacks the capability
     /// (Go's type-assertion miss); `Some(vec![])` = capable but no levels.
