@@ -1,5 +1,5 @@
-//! Port of `cmd/root/eval.go`: flags + judge/tolerance validation. Running
-//! evaluations needs `pkg/evaluation` (later wave).
+//! Port of `cmd/root/eval.go`: flags + judge/tolerance validation; the run
+//! itself lives in `eval_run`.
 
 use clap::Args;
 
@@ -125,10 +125,8 @@ impl EvalCmd {
         let mut rc = RuntimeConfig::from(&self.runtime);
         gateway_pre_run(&mut rc, &userconfig::load)?;
         self.resolve(ctx.changed.get("judge_model"))?;
-        Err(CliError::not_implemented(
-            "eval",
-            "evaluations require pkg/evaluation (later wave)",
-        ))
+        let context = ctx.context.clone();
+        super::eval_run::run_eval(&context, &self, &rc)
     }
 }
 

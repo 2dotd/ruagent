@@ -27,6 +27,8 @@ ruagent-mcp.workspace = true
 base64 = "0.22"
 # debug tool (cmd/root/debug_team.rs): per-call hook session IDs.
 uuid = { version = "1", features = ["v4"] }
+# eval (cmd/root/eval_run.rs): pkg/evaluation.
+ruagent-eval = { path = "../eval" }
 ruagent-support.workspace = true
 ruagent-config.workspace = true
 ruagent-configload.workspace = true

@@ -13,6 +13,7 @@ pub mod debug_oauth;
 pub mod debug_team;
 pub mod doctor;
 pub mod eval;
+mod eval_run;
 #[cfg(test)]
 mod evaluator_preflight_test;
 pub mod flags;
