@@ -60,6 +60,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/dialog/common` | `tui::dialog::common` (`base.rs` = `base.go`, `dialog.rs` = `dialog.go`, `multi_choice.rs` = `multi_choice.go`; tests in `multi_choice_test.rs`, `theme_refresh_test.rs`, `transitions_test.rs`) |
 | `pkg/tui/dialog/internal/testutil` | `tui::dialog::internal::testutil` (`commands.go`, test-only) |
 | `pkg/tui/dialog/toolconfirmation` | `tui::dialog::toolconfirmation` (`tool_confirmation.rs` = `tool_confirmation.go`, `tool_rejection_reason.rs` = `tool_rejection_reason.go`, `scroll_view.rs` = scrollable tool-call slice of `components/messages/messages.go`; tests in `tool_confirmation_test.rs`, `transitions_test.rs`, `scrollbar_test.rs`) |
+| `pkg/tui/dialog` (root, in progress) | `tui::dialog` (`base.rs` = `base.go`, `exit_confirmation.rs` = `exit_confirmation.go`, `interrupt_confirmation.rs` = `interrupt_confirmation.go`, `effort_picker.rs` = `effort_picker.go` + `effort_picker_test.rs`, `max_iterations.rs` = `max_iterations.go` + `max_iterations_test.rs`, `readonly_scroll_dialog.rs` = `readonly_scroll_dialog.go`, `skills.rs` = `skills.go` + `skills_test.rs`, `snapshot.rs` = `snapshot.go`, `tour_offer.rs` = `tour_offer.go` + `tour_offer_test.rs`; remaining root dialogs land per file) |
 | `pkg/tui/service` | `tui::service` (`sessionstate.rs` = `SessionState`/`SessionStateReader`/`PauseState`/`SessionTitleEvent`, `staticsessionstate.rs`, `embeddedsessionstate.rs`; `supervisor`/`tabstate`/`tuistate` land with later waves) |
 | `pkg/tui/streamcontent` | `tui::streamcontent` (`Identity`/`Tracker`/`Streams`) |
 | `pkg/tui/image` (partial) | `tui::image` (`Inline` + `RenderMarkers`/`cellSize`/`rowsFor`/FNV marker registry/`SetRenderingEnabled`; PNG loading and the terminal writer land with the image wave) |
@@ -451,6 +452,21 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     `commands.go`; `run_cmd` drives a current-thread tokio runtime to run the
     command, `find_msg` clones a downcast value, and `sequence_commands`
     unpacks `SequenceMsg` into its un-run children.
+
+54. **Root `dialog` package layout**: Go keeps every root dialog file in one
+    `dialog` package; Rust mirrors the file layout as `dialog::<file>`
+    modules with public constructors/messages re-exported from `dialog`.
+    `base.rs` re-exports the `dialog::common` aliases and helpers, adds
+    `close_with_elicitation_response` (using `ElicitationResponseMsg` and
+    `Map<String, Value>` content), and hosts `picker.go`'s
+    `close_dialog_cmd` until `picker.rs` lands. Confirmation dialogs use
+    `update_confirmation`'s generic confirmed-message parameter instead of
+    Go's `any` message.
+
+55. **`dialog/effort_picker`**: Rust models Go's empty/unknown current effort
+    level as `Option<Level>` (`None`) rather than a sentinel string. The
+    selection result carries `SetThinkingLevelMsg { level }` with the chosen
+    level's `as_str()`.
 
 ## Verification against Go
 
@@ -992,6 +1008,30 @@ here), marked not-Go-ports: `attachment_default_is_empty`,
 | TestConfirmationOwnsScrollbarTicksHoverAndTeardown | scrollbar_test::test_confirmation_owns_scrollbar_ticks_hover_and_teardown | P |
 | TestMain | — | S (no package init) |
 
+### dialog root (`dialog/*_test.rs`, 15 active tests)
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestEffortPickerPreselectsCurrent | effort_picker_test::test_effort_picker_preselects_current | P |
+| TestEffortPickerUnknownCurrentSelectsFirst | effort_picker_test::test_effort_picker_unknown_current_selects_first | P |
+| TestEffortPickerNavigation | effort_picker_test::test_effort_picker_navigation | P |
+| TestEffortPickerSelectionReturnsCommand | effort_picker_test::test_effort_picker_selection_returns_command | P |
+| TestEffortPickerEscape | effort_picker_test::test_effort_picker_escape | P |
+| TestEffortPickerViewShowsLevelsAndCurrent | effort_picker_test::test_effort_picker_view_shows_levels_and_current | P |
+| TestEffortPickerViewChangesOnNavigation | effort_picker_test::test_effort_picker_view_changes_on_navigation | P |
+| TestWrapDisplayText | max_iterations_test::test_wrap_display_text | P |
+| TestNewSkillsDialog_EmptyShowsPlaceholder | skills_test::test_new_skills_dialog_empty_shows_placeholder | P |
+| TestNewSkillsDialog_RendersSkills | skills_test::test_new_skills_dialog_renders_skills | P |
+| TestSkillLoadedFrom_LocalHomeSkillUsesTilde | skills_test::test_skill_loaded_from_local_home_skill_uses_tilde | P |
+| TestSkillLoadedFrom_LocalProjectSkillUsesRelativePath | skills_test::test_skill_loaded_from_local_project_skill_uses_relative_path | P (temp repo canonicalized to match physical cwd on macOS) |
+| TestTourOfferDialog_Choices | tour_offer_test::test_tour_offer_dialog_choices | P |
+| TestTourOfferDialog_IgnoresOtherKeys | tour_offer_test::test_tour_offer_dialog_ignores_other_keys | P |
+| TestTourOfferDialog_View | tour_offer_test::test_tour_offer_dialog_view | P |
+| TestIsCommandPalette | — | D (command_palette.rs not ported yet) |
+
+`readonly_scroll_dialog.rs` and `snapshot.rs` have no dedicated Go test
+files; their behavior is covered through the dialogs built on them.
+
 ## Deferred (next round / later waves)
 
 `scrollbar`, `scrollview`, `statusbar`,
@@ -1042,5 +1082,5 @@ Ordered by what is needed to reach the first interactive chat screen (~49k Go LO
 | 6 | `service/{tuistate,tabstate,supervisor}` | 913 | `tui.go` session/tab lifecycle & persisted UI state |
 | 7 | `page/chat` (10 files) | 3,991 | `tui.go` primary interactive chat page |
 | 8 | `commands` + `commands/defaults` (950) + root `pkg/tui` (`tui.go` + 22 files, 8,655) | 9,605 | `crates/cli` `runFullTUI` (`ruagent run`) |
-| 9 | `components/toolconfirm` (**done** 6/6), `dialog/toolconfirmation` (**done** 22/22), `dialog/common` (**done** 52/52), `dialog` (14,714), `components/tour` (367) (`elicitform`: **in progress: agy-ui**) | 17,084 | Interactive tool confirmation, model/session/settings/elicitation dialogs |
+| 9 | `components/toolconfirm` (**done** 6/6), `dialog/toolconfirmation` (**done** 22/22), `dialog/common` (**done** 52/52), `dialog` (14,714; root: `base` + `exit_confirmation` + `interrupt_confirmation` + `max_iterations` + `effort_picker` + `readonly_scroll_dialog` + `skills` + `snapshot` + `tour_offer` **done**, remaining dialogs next), `components/tour` (367) (`elicitform`: **in progress: agy-ui**) | 17,084 | Interactive tool confirmation, model/session/settings/elicitation dialogs |
 | 10 | `image` (remaining ~700), `recorder` (548), `tuitest` (remaining ~678) | ~1,926 | Kitty image loading/output, SVG/video recording, full-TUI driver tests |
