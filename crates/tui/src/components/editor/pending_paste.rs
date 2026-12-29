@@ -9,7 +9,7 @@ use crate::tea::{self, Cmd};
 
 use super::clipboard_image::{err_clipboard_too_large, ClipboardMsg, ClipboardTextReader};
 use super::paste::looks_like_bare_supported_filenames;
-use super::EditorModel;
+use super::{AttachmentEntry, EditorModel};
 
 const MAX_INLINE_PASTE_LINES: usize = 5;
 const MAX_INLINE_PASTE_CHARS: usize = 500;
@@ -65,7 +65,7 @@ impl EditorModel {
             if !att.data.is_empty() && !att.mime_type.is_empty() {
                 self.add_image(att);
             } else if !att.file_path.is_empty() {
-                self.register_file(&placeholder, &att.file_path);
+                let _ = self.register_file(&placeholder, &att.file_path);
             }
         }
     }
@@ -90,7 +90,33 @@ impl EditorModel {
         (cursor, cursor)
     }
 
-    #[allow(dead_code)]
+    /// Go `insertPaste`: bracketed paste of `content` at the cursor.
+    pub(crate) fn insert_paste(&mut self, content: &str) -> Cmd {
+        let text = super::normalize_paste_newlines(content);
+        // Linux middle-click may paste PRIMARY while CLIPBOARD holds a different file.
+        let primary = cfg!(target_os = "linux")
+            && (std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+                || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()));
+        if !primary && self.read_clipboard_files.is_some() && looks_like_bare_supported_filenames(&text) {
+            return self.start_clipboard_paste(None, &text);
+        }
+        let (start, end) = self.paste_range();
+        let p = PendingPaste {
+            id: 0,
+            start,
+            end,
+            original: String::new(),
+            edited: false,
+        };
+        self.insert_clipboard(
+            &p,
+            ClipboardMsg {
+                text,
+                ..Default::default()
+            },
+        )
+    }
+
     pub(crate) fn handle_clipboard_paste(&mut self, read: Option<ClipboardTextReader>) -> Cmd {
         self.start_clipboard_paste(read, "")
     }
@@ -360,4 +386,55 @@ fn detect_image_format(data: &[u8]) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Go `createPasteAttachment`: writes `content` to
+/// `<data dir>/pastes/paste-*.txt` and returns its `@paste-N` attachment.
+pub(crate) fn create_paste_attachment(content: &str, num: usize) -> Result<AttachmentEntry, String> {
+    create_paste_attachment_in(&ruagent_support::paths::get_data_dir().join("pastes"), content, num)
+}
+
+pub(crate) fn create_paste_attachment_in(
+    dir: &std::path::Path,
+    content: &str,
+    num: usize,
+) -> Result<AttachmentEntry, String> {
+    use std::io::Write;
+    let name = format!("paste-{num}");
+    create_private_dir(dir).map_err(|e| format!("create paste dir: {e}"))?;
+    // Go `os.CreateTemp(dir, "paste-*.txt")`: random name, exclusive create.
+    let (path, mut file) = (0..100)
+        .find_map(|_| {
+            let path = dir.join(format!("paste-{}.txt", rand::random::<u32>()));
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .ok()
+                .map(|f| (path, f))
+        })
+        .ok_or_else(|| "create paste file: no unique name".to_string())?;
+    if let Err(e) = file.write_all(content.as_bytes()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("write paste file: {e}"));
+    }
+    Ok(AttachmentEntry {
+        path: path.to_string_lossy().to_string(),
+        placeholder: format!("@{name}"),
+        label: format!("{name} ({})", crate::human_size::human_size(content.len() as f64)),
+        size_bytes: content.len(),
+        is_temp: true,
+        ..Default::default()
+    })
+}
+
+fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
 }

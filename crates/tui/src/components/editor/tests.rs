@@ -166,11 +166,13 @@ fn collect_attachments_handles_files_and_missing_refs() {
 
     let ref1 = format!("@{}", f1.display());
     let ref2 = format!("@{}", f2.display());
-    e.register_file(&ref1, f1.to_str().unwrap());
-    e.register_file(&ref2, f2.to_str().unwrap());
+    e.register_file(&ref1, f1.to_str().unwrap()).unwrap();
+    e.register_file(&ref2, f2.to_str().unwrap()).unwrap();
 
     let res = e.collect_attachments(&format!("compare {ref1} with {ref2}"));
     assert_eq!(res.len(), 2);
+    assert_eq!(res[0].file_path, f1.to_str().unwrap(), "insertion order is kept");
+    assert!(e.attachments.is_empty(), "collection clears the attachments");
 
     let only_none = e.collect_attachments("message without ref");
     assert!(only_none.is_empty());

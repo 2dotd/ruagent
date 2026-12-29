@@ -9,10 +9,11 @@ pub mod occupancy;
 pub mod paste;
 pub mod pending_paste;
 #[cfg(test)]
+mod paste_test;
+#[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,7 +48,9 @@ use self::clipboard_image::{
 use self::completions::Completion;
 use self::content_height::{ContentHeight, ContentLineCounter};
 use self::occupancy::{TextOccupancy, TextOccupancyCache};
-use self::paste::{is_supported_file_type, parse_pasted_files};
+use self::paste::is_supported_file_type;
+use self::pending_paste::create_paste_attachment;
+use crate::human_size::human_size;
 use self::pending_paste::PendingPaste;
 
 pub const COMPACT_THRESHOLD: usize = 70;
@@ -72,20 +75,6 @@ pub fn clean_file_path(raw: &str) -> String {
         .to_string()
 }
 
-pub fn validate_file_path(path: &str) -> Result<String, String> {
-    let p = Path::new(path);
-    if !p.exists() {
-        return Err(format!("File not found: {path}"));
-    }
-    if p.is_dir() {
-        return Err(format!("Cannot attach directory: {path}"));
-    }
-    Ok(p.canonicalize()
-        .unwrap_or_else(|_| p.to_path_buf())
-        .to_string_lossy()
-        .to_string())
-}
-
 pub type HistoryRecallFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 #[derive(Debug, Clone, Default)]
@@ -104,6 +93,24 @@ pub struct SuggestionState {
     pub text: String,
     pub active: bool,
 }
+
+/// Go `attachment`: one pending attachment of the draft.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AttachmentEntry {
+    /// Temp file for pastes, real path for file refs.
+    pub(crate) path: String,
+    /// `@paste-1`, `[image-1.png]`, or `@filename`.
+    pub(crate) placeholder: String,
+    /// Banner label like `paste-1 (21.1 kB)`.
+    pub(crate) label: String,
+    pub(crate) image: Option<Attachment>,
+    pub(crate) size_bytes: usize,
+    /// Paste temp files that need cleanup.
+    pub(crate) is_temp: bool,
+}
+
+/// File refs at or above this size are rejected (Go `maxFileSize`).
+const MAX_FILE_SIZE: u64 = 5 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct EditorConfig {
@@ -243,9 +250,13 @@ pub struct EditorModel {
     suggestion: SuggestionState,
     banner: AttachmentBanner,
     content_height: ContentHeight,
-    images: HashMap<String, Attachment>,
-    files: HashMap<String, String>,
-    temp_files: Vec<PathBuf>,
+    /// Every pending attachment (paste buffers, file refs, images), in
+    /// insertion order (Go `editor.attachments`).
+    pub(crate) attachments: Vec<AttachmentEntry>,
+    paste_counter: usize,
+    /// Test seam: Go tests override the global data dir instead, which
+    /// would race other parallel Rust tests.
+    pub(crate) pastes_dir: Option<std::path::PathBuf>,
 
     last_ctrl_c: Option<Instant>,
     last_esc: Option<Instant>,
@@ -304,9 +315,9 @@ pub fn new(opts: Vec<EditorOption>) -> EditorModel {
         suggestion: SuggestionState::default(),
         banner: AttachmentBanner::new(),
         content_height: ContentHeight::default(),
-        images: HashMap::new(),
-        files: HashMap::new(),
-        temp_files: Vec::new(),
+        attachments: Vec::new(),
+        paste_counter: 0,
+        pastes_dir: None,
 
         last_ctrl_c: None,
         last_esc: None,
@@ -344,102 +355,130 @@ impl EditorModel {
         self.textarea.value()
     }
 
+    /// Go `SetValue`.
     pub fn set_value(&mut self, val: &str) {
+        self.pending_pastes.clear();
         self.textarea.set_value(val);
         self.textarea.move_to_end();
         self.occupancy = TextOccupancyCache::default();
+        self.sync_banner();
     }
 
     pub fn is_empty(&self) -> bool {
-        self.textarea.value().trim().is_empty() && self.images.is_empty() && self.files.is_empty()
+        self.textarea.value().trim().is_empty() && self.attachments.is_empty()
     }
 
     pub fn has_attachment_placeholder(&self, placeholder: &str) -> bool {
-        self.images.contains_key(placeholder) || self.files.contains_key(placeholder)
+        self.attachments.iter().any(|a| a.placeholder == placeholder)
     }
 
+    /// Go `addImage`.
     pub fn add_image(&mut self, att: Attachment) {
-        self.images.insert(att.placeholder.clone(), att);
-        self.sync_banner();
+        self.attachments.push(AttachmentEntry {
+            placeholder: att.placeholder.clone(),
+            label: format!("{} ({})", att.name, human_size(att.data.len() as f64)),
+            size_bytes: att.data.len(),
+            image: Some(att),
+            ..Default::default()
+        });
     }
 
-    pub fn register_file(&mut self, placeholder: &str, file_path: &str) {
-        self.files
-            .insert(placeholder.to_string(), file_path.to_string());
-        self.sync_banner();
+    /// Go `registerFile`: resolves `path` to an absolute regular file below
+    /// [`MAX_FILE_SIZE`] and records it under `placeholder` (idempotent).
+    pub fn register_file(&mut self, placeholder: &str, path: &str) -> Result<(), String> {
+        let abs = std::path::absolute(path)
+            .map_err(|e| format!("cannot resolve path {path}: {e}"))?
+            .to_string_lossy()
+            .to_string();
+        let info = paste::validate_file_path(&abs)
+            .map_err(|e| format!("invalid file path {abs}: {e}"))?;
+        if !info.is_file() {
+            return Err(format!("not a regular file: {abs}"));
+        }
+        if info.len() >= MAX_FILE_SIZE {
+            return Err(format!(
+                "file too large: {abs} ({})",
+                human_size(info.len() as f64)
+            ));
+        }
+        if self.has_attachment_placeholder(placeholder) {
+            return Ok(());
+        }
+        let base = Path::new(&abs)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&abs)
+            .to_string();
+        self.attachments.push(AttachmentEntry {
+            label: format!("{base} ({})", human_size(info.len() as f64)),
+            path: abs,
+            placeholder: placeholder.to_string(),
+            size_bytes: info.len() as usize,
+            ..Default::default()
+        });
+        Ok(())
     }
 
+    /// Go `addFileAttachment`.
+    pub(crate) fn add_file_attachment(&mut self, placeholder: &str) -> Result<(), String> {
+        let path = placeholder.strip_prefix('@').unwrap_or(placeholder).to_string();
+        self.register_file(placeholder, &path)
+    }
+
+    /// Go `updateAttachmentBanner` (+ `retainDraftImages`).
     pub fn sync_banner(&mut self) {
         let text = self.textarea.value();
-        let mut items = Vec::new();
-        for (placeholder, att) in &self.images {
-            if text.contains(placeholder.as_str()) {
-                items.push(BannerItem {
-                    label: att.name.clone(),
-                    placeholder: placeholder.clone(),
-                });
-            }
+        if !self.history_search.active {
+            self.attachments
+                .retain(|a| a.image.is_none() || text.contains(a.placeholder.as_str()));
         }
-        for (placeholder, file_path) in &self.files {
-            if text.contains(placeholder.as_str()) {
-                let label = Path::new(file_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(file_path)
-                    .to_string();
-                items.push(BannerItem {
-                    label,
-                    placeholder: placeholder.clone(),
-                });
-            }
-        }
-        items.sort_by(|a, b| a.placeholder.cmp(&b.placeholder));
+        let items = self
+            .attachments
+            .iter()
+            .filter(|a| text.contains(a.placeholder.as_str()))
+            .map(|a| BannerItem {
+                label: a.label.clone(),
+                placeholder: a.placeholder.clone(),
+            })
+            .collect();
         self.banner.set_items(items);
         self.banner.set_size(self.width);
     }
 
+    /// Go `stageFileAttachments`: registers every path atomically; on any
+    /// unsupported or invalid path the attachment list is restored. Text
+    /// insertion is the caller's job (`placeholder_replacement`).
     pub fn stage_file_attachments(&mut self, paths: &[String]) -> Result<Vec<String>, String> {
-        if paths.is_empty() {
-            return Err("no files".to_string());
-        }
-        let mut resolved_paths = Vec::with_capacity(paths.len());
+        let prev = self.attachments.clone();
+        let mut placeholders = Vec::with_capacity(paths.len());
         for p in paths {
-            let clean = clean_file_path(p);
-            let resolved = validate_file_path(&clean)?;
-            if !is_supported_file_type(&resolved) {
-                return Err(format!("Unsupported file type: {resolved}"));
+            if !is_supported_file_type(p) {
+                self.attachments = prev;
+                let base = Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p);
+                return Err(format!("unsupported file type: {base}"));
             }
-            resolved_paths.push(resolved);
-        }
-        let mut placeholders = Vec::with_capacity(resolved_paths.len());
-        for resolved in resolved_paths {
-            let placeholder = if let Some(name) =
-                Path::new(&resolved).file_name().and_then(|n| n.to_str())
-            {
-                format!("@{name}")
-            } else {
-                format!("@{resolved}")
-            };
-            self.files.insert(placeholder.clone(), resolved);
+            let placeholder = format!("@{p}");
+            if let Err(err) = self.add_file_attachment(&placeholder) {
+                tracing::debug!(path = %p, error = %err, "paste path not attachable, treating as text");
+                self.attachments = prev;
+                return Err(err);
+            }
             placeholders.push(placeholder);
         }
-        let joined = placeholders.join(" ");
-        let cur = self.textarea.value();
-        if !cur.is_empty() && !cur.ends_with(char::is_whitespace) {
-            self.textarea.insert_string(" ");
-        }
-        self.textarea.insert_string(&joined);
-        self.textarea.insert_string(" ");
-        self.sync_banner();
-        self.occupancy = TextOccupancyCache::default();
         Ok(placeholders)
     }
 
+    /// Go `bufferPaste`: stores an oversized paste in a temp file and
+    /// returns its `@paste-N` placeholder.
     pub fn buffer_paste(&mut self, content: &str) -> Result<String, String> {
-        self.textarea.insert_string(content);
-        self.user_typed = true;
-        self.occupancy = TextOccupancyCache::default();
-        Ok(String::new())
+        self.paste_counter += 1;
+        let att = match &self.pastes_dir {
+            Some(dir) => pending_paste::create_paste_attachment_in(dir, content, self.paste_counter)?,
+            None => create_paste_attachment(content, self.paste_counter)?,
+        };
+        let placeholder = att.placeholder.clone();
+        self.attachments.push(att);
+        Ok(placeholder)
     }
 
     pub fn refresh_suggestion(&mut self) {
@@ -474,9 +513,13 @@ impl EditorModel {
         self.suggestion.active && !self.suggestion.text.is_empty()
     }
 
+    /// Go `Cleanup`: removes unsent paste temp files.
     pub fn cleanup(&mut self) {
-        for p in self.temp_files.drain(..) {
-            let _ = std::fs::remove_file(p);
+        self.pending_pastes.clear();
+        for att in self.attachments.drain(..) {
+            if att.is_temp {
+                let _ = std::fs::remove_file(&att.path);
+            }
         }
         if let Some(sess) = self.completion_session.take() {
             sess.close();
@@ -513,21 +556,20 @@ impl EditorModel {
         self.working = working;
     }
 
-    pub fn try_add_file_ref(&mut self, token: &str) {
-        let Some(raw) = token.strip_prefix('@') else {
+    /// Go `tryAddFileRef`: records a manually typed `@path` reference.
+    pub fn try_add_file_ref(&mut self, word: &str) {
+        let Some(path) = word.strip_prefix('@') else {
             return;
         };
-        if !raw.contains('/') && !raw.contains('.') {
+        if path.is_empty() || word.starts_with("@paste-") || self.has_attachment_placeholder(word) {
             return;
         }
-        let clean = clean_file_path(raw);
-        if validate_file_path(&clean).is_err() {
+        if !path.contains(['/', '.']) {
             return;
         }
-        if self.files.contains_key(token) {
-            return;
+        if let Err(err) = self.add_file_attachment(word) {
+            tracing::debug!(word, error = %err, "speculative file ref not valid");
         }
-        self.files.insert(token.to_string(), clean);
         self.sync_banner();
     }
 
@@ -543,65 +585,95 @@ impl EditorModel {
         self.history_recall = recall;
     }
 
+    /// Go `AttachFile`: attaches `path` and appends `@path ` to the draft.
+    /// Failures surface as a warning notification (Go returns the error).
     pub fn attach_file(&mut self, path: &str) -> Cmd {
-        let clean = clean_file_path(path);
-        match validate_file_path(&clean) {
-            Ok(resolved) => {
-                if !is_supported_file_type(&resolved) {
-                    return notification::warning_cmd(format!(
-                        "Unsupported file type: {resolved}"
-                    ));
-                }
-                let _ = self.stage_file_attachments(&[resolved]);
-                Cmd::none()
-            }
+        match self.try_attach_file(&clean_file_path(path)) {
+            Ok(()) => Cmd::none(),
             Err(err) => notification::warning_cmd(err),
         }
     }
 
-    pub fn collect_attachments(&self, text: &str) -> Vec<Attachment> {
+    pub(crate) fn try_attach_file(&mut self, path: &str) -> Result<(), String> {
+        let placeholder = format!("@{path}");
+        self.add_file_attachment(&placeholder)
+            .map_err(|e| format!("failed to attach {path}: {e}"))?;
+        let current = self.textarea.value();
+        self.textarea.set_value(&format!("{current}{placeholder} "));
+        self.textarea.move_to_end();
+        self.user_typed = true;
+        self.occupancy = TextOccupancyCache::default();
+        self.sync_banner();
+        Ok(())
+    }
+
+    /// Go `collectAttachments`: file refs stay lazy; buffered pastes are
+    /// read before their temp file is deleted. Clears the attachment list.
+    pub fn collect_attachments(&mut self, content: &str) -> Vec<Attachment> {
         let mut out = Vec::new();
-        for (placeholder, att) in &self.images {
-            if text.contains(placeholder.as_str()) {
-                out.push(att.clone());
+        for att in std::mem::take(&mut self.attachments) {
+            if !content.contains(att.placeholder.as_str()) {
+                if att.is_temp {
+                    let _ = std::fs::remove_file(&att.path);
+                }
+                continue;
             }
-        }
-        for (placeholder, file_path) in &self.files {
-            if text.contains(placeholder.as_str()) {
-                let name = Path::new(file_path)
+            if let Some(image) = att.image {
+                out.push(image);
+            } else if att.is_temp {
+                let data = std::fs::read_to_string(&att.path);
+                let _ = std::fs::remove_file(&att.path);
+                match data {
+                    Ok(data) => out.push(Attachment {
+                        name: att.placeholder.trim_start_matches('@').to_string(),
+                        content: data,
+                        ..Default::default()
+                    }),
+                    Err(err) => {
+                        tracing::warn!(path = %att.path, error = %err, "failed to read paste attachment");
+                    }
+                }
+            } else {
+                let name = Path::new(&att.path)
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or(file_path)
+                    .unwrap_or(&att.path)
                     .to_string();
                 out.push(Attachment {
                     name,
-                    placeholder: placeholder.clone(),
-                    file_path: file_path.clone(),
-                    content: String::new(),
-                    mime_type: String::new(),
-                    data: Vec::new(),
+                    placeholder: att.placeholder,
+                    file_path: att.path,
+                    ..Default::default()
                 });
             }
         }
         out
     }
 
+    /// Go `prepareSend`: buffered pastes are expanded back into the content
+    /// (longest name first so `@paste-1` cannot clobber `@paste-10`).
     pub fn prepare_send(&mut self, bypass_queue: bool, queue: bool, follow_up: bool) -> Cmd {
         let raw = self.textarea.value();
-        let trimmed = raw.trim().to_string();
-        if trimmed.is_empty() && self.images.is_empty() && self.files.is_empty() {
+        let mut content = raw.trim().to_string();
+        if content.is_empty() && self.attachments.is_empty() {
             return Cmd::none();
         }
-        let attachments = self.collect_attachments(&trimmed);
+        let collected = self.collect_attachments(&content);
+        let (mut pastes, attachments): (Vec<_>, Vec<_>) = collected
+            .into_iter()
+            .partition(|a| !a.content.is_empty() && a.name.starts_with("paste-"));
+        pastes.sort_by_key(|a| std::cmp::Reverse(a.name.len()));
         if let Some(ref mut hist) = self.history {
-            if !trimmed.is_empty() {
-                let _ = hist.add(&trimmed);
+            if !content.is_empty() {
+                let _ = hist.add(&content);
             }
+        }
+        for att in &pastes {
+            content = content.replace(&format!("@{}", att.name), &att.content);
         }
         let recall = self.history_recall_active;
         self.textarea.reset();
-        self.images.clear();
-        self.files.clear();
+        self.pending_pastes.clear();
         self.banner.set_items(Vec::new());
         self.user_typed = false;
         self.history_recall_active = false;
@@ -610,7 +682,7 @@ impl EditorModel {
         self.refresh_suggestion();
 
         Cmd::msg(SendMsg {
-            content: trimmed,
+            content,
             attachments,
             bypass_queue,
             queue,
@@ -818,7 +890,25 @@ impl EditorModel {
         });
         let sess = Session::new(load_fn);
         let q_msg = sess.query(query);
-        let items = comp.items();
+        // Go `startCompletion`: `@` opens instantly with paste items plus a
+        // file-picker action while files load asynchronously.
+        let items = if comp.trigger() == "@" {
+            let mut items = self.paste_completion_items();
+            items.push(Item {
+                label: "Browse files…".to_string(),
+                description: "Open file picker".to_string(),
+                execute: Some(Arc::new(|| {
+                    Cmd::msg(crate::messages::AttachFileMsg {
+                        file_path: String::new(),
+                    })
+                })),
+                pinned: true,
+                ..Default::default()
+            });
+            items
+        } else {
+            comp.items()
+        };
         let match_mode = comp.match_mode();
         self.active_completion = Some(comp);
         self.completion_session = Some(sess.clone());
@@ -833,6 +923,21 @@ impl EditorModel {
             }),
             Cmd::msg(q_msg),
         ])
+    }
+
+    /// Go `getPasteCompletionItems`: paste buffers and images only.
+    fn paste_completion_items(&self) -> Vec<Item> {
+        self.attachments
+            .iter()
+            .filter(|a| a.is_temp || a.image.is_some())
+            .map(|a| Item {
+                label: a.placeholder.trim_start_matches('@').to_string(),
+                description: human_size(a.size_bytes as f64),
+                value: a.placeholder.clone(),
+                pinned: true,
+                ..Default::default()
+            })
+            .collect()
     }
 
     pub fn update_completion_query(&mut self) -> Cmd {
@@ -1050,8 +1155,7 @@ impl EditorModel {
             return self.try_start_argument_completion(&new_val);
         }
         if let Some(insert_ref) = msg.downcast_ref::<InsertFileRefMsg>() {
-            let _ = self.stage_file_attachments(std::slice::from_ref(&insert_ref.file_path));
-            return Cmd::none();
+            return self.attach_file(&insert_ref.file_path);
         }
         if let Some(tick) = msg.downcast_ref::<TickMsg>() {
             self.banner.tick(tick);
@@ -1075,15 +1179,12 @@ impl EditorModel {
             return Cmd::none();
         }
         if let Some(paste_msg) = msg.downcast_ref::<tea::PasteMsg>() {
-            let normalized = normalize_paste_newlines(&paste_msg.content);
-            if let Some(pasted_files) = parse_pasted_files(&normalized) {
-                if self.stage_file_attachments(&pasted_files).is_ok() {
-                    return Cmd::none();
-                }
+            if paste_msg.content.is_empty() {
+                return self.handle_clipboard_paste(None);
             }
-            let _ = self.buffer_paste(&normalized);
-            self.refresh_suggestion();
-            return self.update_completion_query();
+            let cmd = self.insert_paste(&paste_msg.content);
+            self.sync_banner();
+            return cmd;
         }
 
         if let Some(key_msg) = msg.downcast_ref::<KeyPressMsg>() {

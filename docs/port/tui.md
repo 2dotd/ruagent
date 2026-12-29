@@ -1235,6 +1235,42 @@ remain non-blocking. Tests that render global styles hold
 | generated_media TestMessageAdded_* (13), TestInit_RestoredSessionResolvesGeneratedMedia, TestCollectRestoredGeneratedMedia_{TargetsOwningMessage,NoCapability}, TestMessageAddedReturnsResolutionOnlyAsLocalWork, TestLocalMediaResultCannotReplaceReloadedPlaceholder, TestCanonical* (4) | matching snake_case tests in generated_media_test.rs | A (placeholders read from the messages list state and updates from `GeneratedMediaResolvedMsg`, instead of Go's recording wrapper) |
 | TestMessageAdded_ExternalRootRefStaysUnavailable | covered by message_added_unknown_root_ref_stays_unavailable | A (`ArtifactRootKind` has no unknown variant; "external" and "" both decode to `None`) |
 
+### Editor attachment model (code migration, wt/w-tui)
+
+Migrated from `components/editor/editor.go` + `pending_paste.go`:
+
+- `attachment` slice → `EditorModel.attachments: Vec<AttachmentEntry>`
+  (`path`, `placeholder`, `label`, `image`, `size_bytes`, `is_temp`),
+  replacing the earlier `images`/`files` maps; insertion order is kept.
+- Oversized pastes (> 500 chars or ≥ 5 newlines, CR/CRLF normalised) are
+  buffered to `<data dir>/pastes/paste-*.txt` (dir `0700`, exclusive
+  create) as `@paste-N`, expanded back into the content on send (longest
+  name first) and deleted after collection or `cleanup`.
+- Bracketed paste goes through Go's `insertPaste` → `insertClipboard`
+  path (was: ad-hoc staging that skipped the text fallback).
+- `stageFileAttachments` is atomic (rollback on unsupported type or
+  invalid path) and no longer inserts text itself.
+- `registerFile`: absolute path, traversal/symlink rejection, regular
+  files only, `< 5 MiB`, idempotent, label `name (size)`.
+- `collectAttachments` clears the list, keeps file refs lazy, reads paste
+  buffers; `retainDraftImages` drops images whose placeholder left the
+  draft; `SetValue` re-syncs the banner.
+- `@` completion opens with paste items plus "Browse files…"
+  (`AttachFileMsg`), Go `getPasteCompletionItems`.
+- Removed the non-Go `editor::validate_file_path` duplicate.
+
+Deviation: `EditorModel.pastes_dir` is a crate-private test seam; Go tests
+override the global data dir, which would race parallel Rust tests.
+
+Tests (important paths only, `components/editor/paste_test.rs`, 15):
+inline limits, CR normalisation, CR-delimited buffering, paste expansion on
+send, paste collection/cleanup, path parsers (Unix/Windows/WT), supported
+types, real-file parsing, path security (symlink, traversal), 5 MiB limit,
+drag-and-drop attach + rollback + symlink/traversal rejection, attach
+dedupe/label. Intentionally not ported: the remaining `clipboard_image_test`
+(OS clipboard readers), `suggestion_test` overlay pixel cases,
+`completion_load_test` timing races, `viewport_test`.
+
 ## Deferred (next round / later waves)
 
 `scrollbar`, `scrollview`, `statusbar`,
