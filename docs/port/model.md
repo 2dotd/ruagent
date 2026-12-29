@@ -190,6 +190,29 @@ Deviations:
 | google_factory_test.go (5 funcs) + factory_compat_test.go `googleFactoryWith` | provider::providers::google_factory_tests::{google_factory_routes_gemini_by_default, _routes_gemini_when_publisher_is_google, _routes_vertex_for_model_garden, _propagates_gemini_error, _propagates_vertex_error} + 1 extra (default_registry_google_routes_model_garden_to_vertexai) | **ported 1:1 (5/5)**. Production: `providers::google()` (Go `providers.Google`) now wires the `google` type, dispatching non-google `publisher` configs to `vertexai::modelgarden::new_client`; `google_factory_with` is the injectable seam. Go `errors.Is(sentinel)` → exact error text |
 | named_custom_openai_provider_test.go (6 funcs) | provider::named_custom_openai_provider_tests::{named_custom_openai_provider_chat_completions_no_thinking_sends_none_effort, _responses_no_thinking_sends_none_effort, _unrecognized_alias_keeps_low_fallback (xai, mistral), _spoofed_provider_opts_cannot_force_none (xai, mistral), _spoofed_provider_opts_cannot_suppress_none, _gpt6_none_effort (2 APIs × 2 models × explicit/no_thinking)} | **ported 1:1 (6/6)** through `new_default_registry()` (Go `fullTestRegistry`); Go's `httptest` server → wiremock with the same SSE replies, body read from received requests |
 
+### provider root: custom OpenAI providers, aliases, catalog compat (kr-5)
+
+`named_custom_openai_provider_test.go` is ported separately (6/6, row above).
+
+Go `test_registry_test.go` `fullTestRegistry` plus the shared `writeSSEChunk`/`drainStream`/`captureNamedCustomProviderRequestBody` helpers → `provider::test_registry` (cfg(test); wiremock in place of `httptest`). Suites that set process env vars the clients read at construction (`OPENAI_API_KEY`, `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, alias keys, live opt-ins) are integration-test binaries (`crates/model/tests/`) so they run in their own process with a local env lock instead of racing unrelated lib tests.
+
+| Go | Rust | Status |
+|---|---|---|
+| custom_provider_openai_test.go TestCustomProvider_WithProvidersOption | `provider::custom_provider_openai_tests::with_providers_option` | ported |
+| TestCustomProvider_RequestReachesServer | `…::request_reaches_server` | ported |
+| TestCustomProvider_ResponsesAPIType | `…::responses_api_type` | ported |
+| TestCustomProvider_ChatCompletionsAPIType | `…::chat_completions_api_type` | ported |
+| TestCustomProvider_MissingAPIKey | `…::missing_api_key` | ported (Go `NewNoEnvProvider` → empty `MapEnvProvider`; the model env mirror has no no-env type) |
+| openai_alias_providers_test.go TestOpenAIAliasProvider_EndToEndRequest (31 alias rows + canonical-ID duplicates) | `tests/openai_alias_providers.rs::end_to_end_request` | ported (same rows and order, canonical models.dev IDs appended as in Go) |
+| TestOpenAIAliasProvider_KeylessAliasDoesNotSendOpenAIKey | `…::keyless_alias_does_not_send_openai_key` | ported |
+| TestOpenAIAliasProvider_KeylessAliasGatewayAuthorization (2 rows) | `…::keyless_alias_gateway_authorization` | ported |
+| TestOpenAIAliasProvider_LiveAPIRequiresExplicitOptIn | `…::live_api_requires_explicit_opt_in` | ported against a local server: opt-ins "", "0", "true" skip with zero requests; "1" sends exactly one request to the local host |
+| TestOpenAIAliasProvider_LiveAPI | — | not ported: it only ever performs paid requests against real alias APIs (no network in tests); its gate is covered by the opt-in test above |
+| catalog_compat_test.go TestRegistryUnauthenticatedOpenAIEndpoint (2 rows × 2 rounds) | `tests/catalog_compat.rs::registry_unauthenticated_openai_endpoint` | ported (OS `OPENAI_API_KEY` cleared under the lock so the host cannot leak a key) |
+| TestRegistryEndpointEnvironmentPrecedence (openai, anthropic × omitted/explicit × 2 rounds) | `…::registry_endpoint_environment_precedence` | ported; Go's per-request label channel → per-server request counts |
+| TestRegistryExplicitCanonicalEndpointBypassesGateway | `…::registry_explicit_canonical_endpoint_bypasses_gateway` | ported |
+| TestRegistryGoogleEndpointEnvironmentPrecedence | — | deferred: gated on `pkg/testutil/geminiintegration` (not ported) and needs Gemini `GOOGLE_GEMINI_BASE_URL`/`GOOGLE_VERTEX_BASE_URL` endpoint precedence |
+
 ### openai (Chat Completions client) ? `openai::client::tests`, `openai::headers::tests`
 | Go | Rust | Status |
 |---|---|---|
