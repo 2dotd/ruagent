@@ -856,7 +856,7 @@ impl Agent {
         conn.session_update(
             ctx,
             SessionNotification {
-                meta: None,
+                meta: crate::trace_context::trace_meta(ctx, None),
                 session_id: session_id.to_string(),
                 update,
             },

@@ -27,4 +27,5 @@ mod test_support;
 pub mod tool_lifecycle;
 pub mod tool_name;
 pub mod toolcall;
+pub mod trace_context;
 pub mod usage;

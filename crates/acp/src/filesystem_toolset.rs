@@ -198,7 +198,7 @@ impl FilesystemToolset {
         conn.read_text_file(
             ctx,
             ReadTextFileRequest {
-                meta: None,
+                meta: crate::trace_context::trace_meta(ctx, None),
                 limit,
                 line,
                 path: path.to_string(),
@@ -222,7 +222,7 @@ impl FilesystemToolset {
         conn.write_text_file(
             ctx,
             WriteTextFileRequest {
-                meta: None,
+                meta: crate::trace_context::trace_meta(ctx, None),
                 content,
                 path: path.to_string(),
                 session_id: session_id.to_string(),

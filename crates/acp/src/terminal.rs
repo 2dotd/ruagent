@@ -546,7 +546,7 @@ impl TerminalToolset {
         let mut cmd_args = prefix;
         cmd_args.push(cmd.to_string());
         let req = CreateTerminalRequest {
-            meta: None,
+            meta: crate::trace_context::trace_meta(&run_ctx, None),
             args: cmd_args,
             command,
             cwd: Some(cwd),
@@ -566,7 +566,7 @@ impl TerminalToolset {
             Err("context canceled".to_string())
         } else {
             let req = WaitForTerminalExitRequest {
-                meta: None,
+                meta: crate::trace_context::trace_meta(&run_ctx, None),
                 session_id: owner.sid.clone(),
                 terminal_id: op.id.clone(),
             };
@@ -587,7 +587,7 @@ impl TerminalToolset {
             Ok(_) => None,
         };
         let output_req = TerminalOutputRequest {
-            meta: None,
+            meta: crate::trace_context::trace_meta(ctx, None),
             session_id: owner.sid.clone(),
             terminal_id: op.id.clone(),
         };

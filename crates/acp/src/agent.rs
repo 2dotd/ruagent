@@ -972,10 +972,13 @@ impl Agent {
                 title_order: Mutex::new(ruagent_runtime::session::TitleOrder::default()),
                 command_lock: tokio::sync::Mutex::new(()),
                 config: crate::configuration::SessionConfigState::enabled(),
-                terminals: Some(crate::terminal::TerminalManager::new(
-                    self.conn.lock().unwrap().clone(),
-                    &session_id,
-                )),
+                // Go agent.go:438-440: only a terminal-capable client.
+                terminals: self.client_terminal().then(|| {
+                    crate::terminal::TerminalManager::new(
+                        self.conn.lock().unwrap().clone(),
+                        &session_id,
+                    )
+                }),
             });
             sessions.insert(session_id.clone(), acp_sess);
         }
@@ -1588,10 +1591,9 @@ impl Agent {
             title_order: Mutex::new(ruagent_runtime::session::TitleOrder::default()),
             command_lock: tokio::sync::Mutex::new(()),
             config: crate::configuration::SessionConfigState::enabled(),
-            terminals: Some(crate::terminal::TerminalManager::new(
-                self.conn.lock().unwrap().clone(),
-                session_id,
-            )),
+            terminals: self.client_terminal().then(|| {
+                crate::terminal::TerminalManager::new(self.conn.lock().unwrap().clone(), session_id)
+            }),
         })
     }
 
@@ -1842,6 +1844,8 @@ impl SdkAgent for Agent {
         ctx: Context,
         params: NewSessionRequest,
     ) -> Result<NewSessionResponse, RequestError> {
+        let ctx =
+            crate::trace_context::start_acp_request(&ctx, "session/new", params.meta.as_ref());
         let servers =
             crate::mcp::validate_client_mcp_servers(params.mcp_servers.as_deref().unwrap_or(&[]))?;
         match self
@@ -2052,6 +2056,8 @@ impl SdkAgent for Agent {
         ctx: Context,
         params: CloseSessionRequest,
     ) -> Result<CloseSessionResponse, RequestError> {
+        let ctx =
+            crate::trace_context::start_acp_request(&ctx, "session/close", params.meta.as_ref());
         tracing::debug!(session_id = %params.session_id, "ACP CloseSession called");
         self.close_session_inner(&ctx, &params.session_id).await?;
         Ok(CloseSessionResponse { meta: None })
@@ -2064,6 +2070,8 @@ impl SdkAgent for Agent {
         ctx: Context,
         params: ListSessionsRequest,
     ) -> Result<ListSessionsResponse, RequestError> {
+        let ctx =
+            crate::trace_context::start_acp_request(&ctx, "session/list", params.meta.as_ref());
         let cwd = params.cwd.as_deref();
         let cursor = params.cursor.as_deref();
         self.begin_operation(&ctx)?;
@@ -2090,6 +2098,8 @@ impl SdkAgent for Agent {
         ctx: Context,
         params: PromptRequest,
     ) -> Result<PromptResponse, RequestError> {
+        let ctx =
+            crate::trace_context::start_acp_request(&ctx, "session/prompt", params.meta.as_ref());
         tracing::debug!(session_id = %params.session_id, "ACP Prompt called");
         let acp_sess = self.prompt_session(&params.session_id)?;
         let turn = match Arc::clone(&acp_sess).begin_turn(&ctx).await {
@@ -2112,6 +2122,8 @@ impl SdkAgent for Agent {
         ctx: Context,
         params: LoadSessionRequest,
     ) -> Result<LoadSessionResponse, RequestError> {
+        let ctx =
+            crate::trace_context::start_acp_request(&ctx, "session/load", params.meta.as_ref());
         tracing::debug!(session_id = %params.session_id, "ACP LoadSession called");
         // Go builds the ResumeSessionRequest without Meta; LoadSession's
         // mcpServers is Option (absent fails validation upstream), the
@@ -2140,6 +2152,8 @@ impl SdkAgent for Agent {
         ctx: Context,
         params: ResumeSessionRequest,
     ) -> Result<ResumeSessionResponse, RequestError> {
+        let ctx =
+            crate::trace_context::start_acp_request(&ctx, "session/resume", params.meta.as_ref());
         tracing::debug!(session_id = %params.session_id, "ACP ResumeSession called");
         self.reconnect_session(&ctx, &params, false).await?;
         let config = self.session_configuration(&ctx, &params.session_id);
@@ -2156,6 +2170,8 @@ impl SdkAgent for Agent {
         ctx: Context,
         params: UnstableDeleteSessionRequest,
     ) -> Result<UnstableDeleteSessionResponse, RequestError> {
+        let ctx =
+            crate::trace_context::start_acp_request(&ctx, "session/delete", params.meta.as_ref());
         self.delete_session_rpc(ctx, params).await
     }
 
@@ -2174,6 +2190,8 @@ impl SdkAgent for Agent {
         ctx: Context,
         params: SetSessionModeRequest,
     ) -> Result<SetSessionModeResponse, RequestError> {
+        let ctx =
+            crate::trace_context::start_acp_request(&ctx, "session/set_mode", params.meta.as_ref());
         self.set_session_mode_rpc(ctx, params).await
     }
 
