@@ -872,3 +872,19 @@ Deviations:
 | TestPrintResult/huge arguments are truncated | print_result_huge_arguments_are_truncated | ported |
 | TestResult_IsJSONSerializable | result_is_json_serializable | ported |
 | — (edge) | arguments_compare_semantically, sub_sessions_are_walked_in_place, many_calls_are_capped | added |
+
+## Logic migration status (logic-first pass)
+
+Following the coordinator's logic-first direction, new work ports Go behaviour first and tests only important paths. Existing tests stay in place.
+
+Migrated in this pass (Go `pkg/app/app.go` → `src/app.rs`):
+- Command surfaces: `CurrentAgentCommands`, `LookupCommand`, `ResolveCommand`, `ResolveInput` (agent commands; the resolver itself, `runtime::commands::{lookup_command, resolve_command}`, was ported into `crates/runtime` from `pkg/runtime/commands.go`: JS-first evaluation order (injection guard), `!tool(k=v)` execution with a 30s timeout, `${args…}` placeholder detection, quoted tokenizing, Go `ParseBool`/int/float typing).
+- `ExportHTML` (wired to `export::session_to_file` with the agent description), `AttachedFiles`, `EmitStartupInfo`.
+- `CompactSession`, `DropAttachedFile`, `IsRemoteRuntime`, thinking levels, live sessions, generated-file resolution, and context-preserving sinks (see the test map above).
+- Tests added in `tests/commands.rs`: command expansion (simple, extra-args, plain, unknown, agent-only forwarding) and the HTML export round trip.
+
+Deliberately left out (no Rust counterpart yet, or owned elsewhere):
+- Skills: `CurrentAgentSkills`, `ResolveSkillCommand`, `SkillCommandFork`, `RunSkillFork` (+ `skills_fork_test.go`). The runtime trait has no `CurrentAgentSkillsToolset`, and the fork launch (child-session dispatch) belongs to the runtime lane. `resolve_input` therefore skips the skill step, which is Go's nil-toolset path.
+- `InjectUserMessage`, `SendFirstMessage`: these emit TUI `messages.SendMsg`, but the Rust bus carries only `runtime::Event`. They belong with the TUI integration.
+- `PrepareSideQuery`, `ContextBreakdown`, `RefreshModelsCatalog`, `AgentConfigInfo`, `CurrentModelConfigs`: these need runtime capabilities (side-query runner, context breakdown, model catalog refresh, agent config) that are not ported in `crates/runtime`.
+- Session-scoped command resolution (`ResolveInputForSession`, Go `SessionAgentCommands`/`SessionAgentTools` with todo-list binding): commands always resolve against the current agent.

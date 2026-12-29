@@ -1193,6 +1193,69 @@ impl App {
         self.runtime.supports_model_switching()
     }
 
+    /// Go `CurrentAgentCommands`: the active agent's slash commands.
+    pub fn current_agent_commands(&self, ctx: &Context) -> ruagent_config::types::Commands {
+        self.runtime.current_agent_info(ctx).commands
+    }
+
+    /// Go `LookupCommand`: the configured command for a `/name rest` input
+    /// and its trailing arguments, so callers can act on command metadata
+    /// (e.g. `agent:` switching) before resolving it.
+    pub fn lookup_command(
+        &self,
+        ctx: &Context,
+        user_input: &str,
+    ) -> Option<(ruagent_config::types::Command, String)> {
+        ruagent_runtime::runtime::commands::lookup_command(ctx, self.runtime.as_ref(), user_input)
+    }
+
+    /// Go `ResolveCommand`: expands a /command into its prompt text (JS
+    /// expressions, then `!tool()` output); other input is returned as is.
+    pub fn resolve_command(&self, ctx: &Context, user_input: &str) -> String {
+        Self::block_on(ruagent_runtime::runtime::commands::resolve_command(
+            ctx,
+            self.runtime.as_ref(),
+            user_input,
+        ))
+    }
+
+    /// Go `ResolveInput`: skill commands first, then agent commands. The
+    /// runtime trait exposes no skills toolset yet (Go's
+    /// `CurrentAgentSkillsToolset` nil branch), so this is agent commands
+    /// only — ledger.
+    pub fn resolve_input(&self, ctx: &Context, input: &str) -> String {
+        self.resolve_command(ctx, input)
+    }
+
+    /// Go `AttachedFiles`: the current session's attached file paths (the
+    /// inventory `drop_attached_file` resolves against).
+    pub fn attached_files(&self) -> Vec<String> {
+        self.session()
+            .read()
+            .expect("session lock poisoned")
+            .attached_files_snapshot()
+    }
+
+    /// Go `EmitStartupInfo`: emits agent, team and toolset info into `events`.
+    pub fn emit_startup_info(&self, ctx: &Context, events: &EventSink) {
+        let sess = self.session();
+        Self::block_on(self.runtime.emit_startup_info(ctx, &sess, events));
+    }
+
+    /// Go `ExportHTML`: writes the current session as a standalone HTML file
+    /// (default name from title + timestamp when `filename` is empty) and
+    /// returns its path.
+    pub fn export_html(
+        &self,
+        ctx: &Context,
+        filename: &str,
+    ) -> std::result::Result<String, crate::export::ExportError> {
+        let description = self.runtime.current_agent_info(ctx).description;
+        let sess = self.session();
+        let guard = sess.read().expect("session lock poisoned");
+        crate::export::session_to_file(Some(&guard), &description, filename)
+    }
+
     /// Go `CurrentMCPPrompts`: the available MCP prompts for the active
     /// agent.
     pub fn current_mcp_prompts(&self, ctx: &Context) -> HashMap<String, PromptInfo> {

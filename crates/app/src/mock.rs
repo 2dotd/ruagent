@@ -127,6 +127,8 @@ pub(crate) struct MockRuntime {
     mirrors_elicitation: bool,
     /// Go `remoteRuntimeMarker.IsRemoteRuntime` for remote-shaped mocks.
     remote: bool,
+    /// Go `mockRuntime`'s agent info commands (command-resolution tests).
+    commands: ruagent_config::types::Commands,
     /// Go `thinkingLevelsMockRuntime`: levels + resolver error text.
     thinking: Option<(Vec<Level>, Option<String>)>,
     /// Go `liveSessionsMockRuntime`.
@@ -164,6 +166,7 @@ impl MockRuntime {
             toggle_paused: AtomicBool::new(false),
             mirrors_elicitation: false,
             remote: false,
+            commands: Default::default(),
             thinking: None,
             live: None,
             resolver: None,
@@ -171,6 +174,12 @@ impl MockRuntime {
             resumed_tool_calls: Mutex::new(Vec::new()),
             teardown: None,
         }
+    }
+
+    /// Agent slash commands reported through `current_agent_info`.
+    pub fn with_commands(mut self, commands: ruagent_config::types::Commands) -> Self {
+        self.commands = commands;
+        self
     }
 
     /// Go `thinkingLevelsMockRuntime{levels, err}`.
@@ -434,7 +443,11 @@ impl Default for MockRuntime {
 #[async_trait]
 impl Runtime for MockRuntime {
     fn current_agent_info(&self, _ctx: &Context) -> CurrentAgentInfo {
-        CurrentAgentInfo::default()
+        CurrentAgentInfo {
+            description: "mock agent".into(),
+            commands: self.commands.clone(),
+            ..Default::default()
+        }
     }
     fn current_agent_name(&self, _ctx: &Context) -> String {
         "mock".to_string()
