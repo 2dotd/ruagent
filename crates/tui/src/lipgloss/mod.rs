@@ -263,6 +263,7 @@ pub struct Layer {
     pub content: String,
     pub x: i32,
     pub y: i32,
+    pub id: String,
 }
 
 impl Layer {
@@ -275,6 +276,11 @@ impl Layer {
         self.y = y;
         self
     }
+
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.id = id.into();
+        self
+    }
 }
 
 /// `lipgloss.NewLayer`.
@@ -283,6 +289,7 @@ pub fn new_layer(content: impl Into<String>) -> Layer {
         content: content.into(),
         x: 0,
         y: 0,
+        id: String::new(),
     }
 }
 

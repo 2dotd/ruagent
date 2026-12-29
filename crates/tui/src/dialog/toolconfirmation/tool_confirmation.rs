@@ -633,6 +633,12 @@ impl Dialog for ToolConfirmationDialog {
     fn receives_animation_ticks(&self) -> bool {
         true
     }
+
+    fn clear_scrollbar_pointer(&mut self) {
+        if let Some(sv) = self.scroll_view.scrollbar_view() {
+            sv.clear_scrollbar_pointer();
+        }
+    }
 }
 
 #[cfg(test)]

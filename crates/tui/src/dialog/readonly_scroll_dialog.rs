@@ -2,7 +2,9 @@
 
 use crate::bubbles::key::{self, Binding};
 use crate::components::scrollview;
+use crate::core::layout::{Model, Sizeable};
 use crate::dialog::common::base::style_with_width;
+use crate::dialog::common::dialog::Dialog;
 use crate::lipgloss::{self, Position};
 use crate::styles;
 use crate::tea::{Cmd, KeyPressMsg, Msg, WindowSizeMsg};
@@ -167,5 +169,39 @@ impl ReadOnlyScrollDialog {
             style = style.height(height as usize).max_height(height as usize);
         }
         style.render(&content)
+    }
+}
+
+impl Sizeable for ReadOnlyScrollDialog {
+    fn set_size(&mut self, width: usize, height: usize) -> Cmd {
+        self.base.set_size(width as i32, height as i32)
+    }
+}
+
+impl Model for ReadOnlyScrollDialog {
+    fn init(&mut self) -> Cmd {
+        ReadOnlyScrollDialog::init(self)
+    }
+
+    fn update(&mut self, msg: Msg) -> Cmd {
+        ReadOnlyScrollDialog::update(self, msg)
+    }
+
+    fn view(&mut self) -> String {
+        ReadOnlyScrollDialog::view(self)
+    }
+}
+
+impl Dialog for ReadOnlyScrollDialog {
+    fn position(&mut self) -> (i32, i32) {
+        ReadOnlyScrollDialog::position(self)
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn active_scrollview(&mut self) -> Option<&mut scrollview::Model> {
+        Some(&mut self.scrollview)
     }
 }

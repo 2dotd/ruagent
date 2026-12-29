@@ -135,4 +135,8 @@ impl Dialog for ExitConfirmationDialog {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
+
+    fn is_exit_confirmation(&self) -> bool {
+        true
+    }
 }

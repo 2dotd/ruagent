@@ -61,6 +61,26 @@ pub trait Dialog: Model {
     fn receives_animation_ticks(&self) -> bool {
         false
     }
+
+    fn plan_ref(&self) -> Option<&str> {
+        None
+    }
+
+    fn is_login_dialog(&self) -> bool {
+        false
+    }
+
+    fn is_logout_dialog(&self) -> bool {
+        false
+    }
+
+    fn is_exit_confirmation(&self) -> bool {
+        false
+    }
+
+    fn layer_id(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// `CenterPosition` returns `(row, col)` centering a dialog on the screen.

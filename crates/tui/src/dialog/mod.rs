@@ -1,6 +1,8 @@
 //! Port of `docker-agent/pkg/tui/dialog`.
 
 pub mod common;
+#[allow(clippy::module_inception)]
+mod dialog;
 mod effort_picker;
 mod elicitation;
 mod exit_confirmation;
@@ -15,6 +17,10 @@ mod tour_offer;
 
 pub mod base;
 
+pub use dialog::{
+    new, new_with_animation, uses_native_text_selection, BroadcastMsg, CloseLoginDialogMsg,
+    CloseLogoutDialogMsg, ClosePlanDetailMsg, Manager,
+};
 pub use effort_picker::new_effort_picker_dialog;
 pub use elicitation::{new_elicitation_dialog, ElicitationDialog};
 pub use exit_confirmation::{new_exit_confirmation_dialog, ExitConfirmedMsg};

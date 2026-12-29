@@ -7,7 +7,8 @@ use crate::ansi;
 use crate::clipboard;
 use crate::components::markdown::CODE_BLOCK_COPY_ICON;
 use crate::core::layout::Model;
-use crate::dialog::common::dialog::Dialog;
+use crate::dialog::common::dialog::{Dialog, OpenDialogMsg};
+use crate::dialog::dialog::{new as new_dialog_manager, DialogManager, Manager};
 use crate::dialog::internal::testutil::collect_msgs;
 use crate::lipgloss;
 use crate::tea::{Key, KeyMod, KeyPressMsg, Mouse, MouseButton, MouseClickMsg, WindowSizeMsg};
@@ -92,4 +93,29 @@ fn elicitation_whole_message_copy_removes_hidden_controls() {
     assert!(!cmd.is_none());
     collect_msgs(cmd);
     assert_eq!(*copied.lock().unwrap(), "safe");
+}
+
+#[test]
+fn dialog_contains_top_uses_offsets() {
+    let mut mgr_box = new_dialog_manager();
+    let mgr = mgr_box
+        .as_any_mut()
+        .downcast_mut::<DialogManager>()
+        .unwrap();
+    let _ = mgr.update(Box::new(WindowSizeMsg {
+        width: 80,
+        height: 30,
+    }));
+    let d = Box::new(ElicitationDialog::new_inner("text", None, None, ""));
+    let _ = mgr.update(Box::new(OpenDialogMsg {
+        model: d,
+        originating_event: None,
+    }));
+    let (row, col) = mgr.top_dialog().unwrap().position();
+    assert!(mgr.contains_top(col, row));
+    assert!(!mgr.contains_top(col - 1, row));
+    mgr.stack[0].offset_x = 5;
+    mgr.stack[0].offset_y = 3;
+    assert!(!mgr.contains_top(col, row));
+    assert!(mgr.contains_top(col + 5, row + 3));
 }
