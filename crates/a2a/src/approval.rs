@@ -58,8 +58,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{A2aError, ErrorKind};
 use crate::types::{
-    AgentExtension, Message, MetadataCarrier, Part, PartContent, Task, TaskId, TaskState,
-    TaskStatusUpdateEvent,
+    AgentExtension, CancelTaskRequest, Message, MetadataCarrier, Part, PartContent,
+    SendMessageRequest, ServiceParams, Task, TaskId, TaskState, TaskStatusUpdateEvent,
+    SVC_PARAM_EXTENSIONS_HEADER,
 };
 
 /// Go `defaultApprovalTTL`: bounds how long a paused run (a tool call
@@ -145,8 +146,16 @@ pub struct FunctionResponse {
 /// Go `resumeDecision`: maps a validated approval response to a runtime
 /// [`ResumeRequest`]. The interceptor has already rejected unknown decisions.
 pub fn resume_decision(fr: &FunctionResponse, grant: &str) -> ResumeRequest {
-    let decision = fr.response.get("decision").and_then(Value::as_str).unwrap_or("");
-    let reason = fr.response.get("reason").and_then(Value::as_str).unwrap_or("");
+    let decision = fr
+        .response
+        .get("decision")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let reason = fr
+        .response
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     toolapproval::resume_request(decision, reason, grant)
 }
 
@@ -180,6 +189,9 @@ impl ResumeTicket {
     }
 }
 
+/// A tracked runtime event stream (see [`ApprovalRegistry::track`]).
+pub type EventStream = mpsc::Receiver<Event>;
+
 /// Go `pausedRun`: captures a runtime parked inside askUser, waiting for the
 /// A2A client to approve or reject a tool call on a subsequent request.
 /// Ownership of the runtime — and the obligation to cancel and drain it —
@@ -194,7 +206,7 @@ pub struct PausedRun {
     pub context_id: String,
     pub rt: Option<Arc<dyn Runtime>>,
     pub sess: Option<SharedSession>,
-    pub events: Mutex<Option<mpsc::UnboundedReceiver<Event>>>,
+    pub events: Mutex<Option<EventStream>>,
     pub cancel: CancellationToken,
     /// Permission pattern approve-in-context persists (`shell:cmd=ls*` for
     /// commands); empty disables it.
@@ -365,28 +377,35 @@ impl ApprovalRegistry {
     }
 
     /// Go `track`: relays a runtime's event stream, counting the runtime as
-    /// live until the stream closes. A disabled registry passes the stream
-    /// through (Go's nil-receiver branch): no relay task, no live count.
-    pub fn track(
-        &self,
-        mut events: mpsc::UnboundedReceiver<Event>,
-    ) -> mpsc::UnboundedReceiver<Event> {
-        if !self.tool_approval() {
-            return events;
+    /// live until the stream closes and its last event is consumed. A
+    /// disabled registry relays without counting (Go's nil-receiver branch
+    /// returns the stream itself).
+    ///
+    /// The relay is a one-slot channel and waits for the slot to drain
+    /// before leaving live: Go's unbuffered relay stays blocked on an event
+    /// nobody reads, which keeps shutdown waiting for a run that is still
+    /// being handed off.
+    pub fn track(&self, mut events: mpsc::UnboundedReceiver<Event>) -> EventStream {
+        let counted = self.tool_approval();
+        if counted {
+            self.enter_live();
         }
-        self.enter_live();
-        let (tx, out) = mpsc::unbounded_channel();
+        let (tx, out) = mpsc::channel(1);
         let reg = self.clone();
         tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
-                if tx.send(ev).is_err() {
+                if tx.send(ev).await.is_err() {
                     // Consumer gone: stop relaying instead of leaking a
                     // blocked task that close would wait for forever.
                     break;
                 }
             }
+            // Wait for the consumer to take the last event (or go away).
+            drop(tx.reserve().await);
             drop(tx);
-            reg.leave_live();
+            if counted {
+                reg.leave_live();
+            }
         });
         out
     }
@@ -544,7 +563,12 @@ impl ApprovalRegistry {
 
     /// Go `isCanceling`.
     pub fn is_canceling(&self, task_id: &str) -> bool {
-        self.inner.shared.lock().unwrap().canceling.contains(task_id)
+        self.inner
+            .shared
+            .lock()
+            .unwrap()
+            .canceling
+            .contains(task_id)
     }
 
     /// Go `resolveCancel`: releases the run parked for task_id once a
@@ -738,12 +762,7 @@ impl ApprovalRegistry {
     }
 
     /// Go `endTask`.
-    async fn end_task(
-        &self,
-        run: &PausedRun,
-        state: TaskState,
-        reason: &str,
-    ) -> Option<Arc<Task>> {
+    async fn end_task(&self, run: &PausedRun, state: TaskState, reason: &str) -> Option<Arc<Task>> {
         let handler = self.inner.shared.lock().unwrap().handler.clone()?;
         // Detached: at shutdown the server context is already canceled, so
         // the bound is the timeout, not the caller's context.
@@ -771,6 +790,39 @@ impl ApprovalRegistry {
         if let Some(rt) = &run.rt {
             self.close_runtime(rt, &run.task_id);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+impl ApprovalRegistry {
+    /// Go tests' `<-reg.settled`: waits until every pause handoff ended.
+    pub(crate) async fn wait_settled(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        wait_quiet(&self.inner.settled, || self.settling() == 0, deadline).await
+    }
+
+    /// Go tests' `<-reg.idle`: waits until no runtime is live.
+    pub(crate) async fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        wait_quiet(&self.inner.idle, || self.live() == 0, deadline).await
+    }
+
+    /// Go tests' `<-reg.done`.
+    pub(crate) fn done_token(&self) -> CancellationToken {
+        self.inner.done.clone()
+    }
+
+    /// Go tests' `reg.cancelCalls[id]`.
+    pub(crate) fn cancel_calls(&self, task_id: &str) -> usize {
+        let shared = self.inner.shared.lock().unwrap();
+        shared.cancel_calls.get(task_id).copied().unwrap_or(0)
+    }
+
+    /// Go tests' `len(reg.canceled) == 0 && len(reg.cancelCalls) == 0`.
+    pub(crate) fn cancel_state_empty(&self) -> (bool, bool) {
+        let shared = self.inner.shared.lock().unwrap();
+        (shared.canceled.is_empty(), shared.cancel_calls.is_empty())
     }
 }
 
@@ -817,7 +869,11 @@ impl ApprovalRegistry {
                 run.call_id
             )));
         };
-        let decision = fr.response.get("decision").and_then(Value::as_str).unwrap_or("");
+        let decision = fr
+            .response
+            .get("decision")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let allowed = toolapproval::allowed_decisions(&run.grant);
         // `contains` cannot type-check here: the slice holds `&'static str`
         // while `decision` borrows from the reply, so the argument would need
@@ -927,17 +983,184 @@ pub fn annotate_approval_parts(update: &mut TaskStatusUpdateEvent, approvals: &A
             toolapproval::response_schema(&run.grant, "context (contextId)"),
         );
         if !run.raw_args.is_empty() {
-            meta.insert("rawArguments".to_string(), Value::String(run.raw_args.clone()));
+            meta.insert(
+                "rawArguments".to_string(),
+                Value::String(run.raw_args.clone()),
+            );
         }
         if !run.grant.is_empty() {
             meta.insert("grant".to_string(), Value::String(run.grant.clone()));
             meta.insert(
                 "grantLabel".to_string(),
-                Value::String(format!("allow {} in this context", pattern_label(&run.grant))),
+                Value::String(format!(
+                    "allow {} in this context",
+                    pattern_label(&run.grant)
+                )),
             );
         }
         part.meta_mut()
             .insert(TOOL_APPROVAL_EXTENSION_URI.to_string(), Value::Object(meta));
+    }
+}
+
+/// Go `a2asrv.Extensions`: tracks requested and activated A2A extensions for
+/// a single RPC call.
+#[derive(Debug, Clone, Default)]
+pub struct Extensions {
+    requested_uris: HashSet<String>,
+    active_uris: HashSet<String>,
+}
+
+impl Extensions {
+    /// Parses requested extension URIs from `ServiceParams` (comma-separated
+    /// or multi-value `A2A-Extensions` / `X-A2A-Extensions` headers).
+    pub fn from_service_params(params: &ServiceParams) -> Self {
+        let mut requested_uris = HashSet::new();
+        for key in ["a2a-extensions", SVC_PARAM_EXTENSIONS_HEADER] {
+            if let Some(vals) = params.get(key) {
+                for raw in vals {
+                    for uri in raw.split(',') {
+                        let trimmed = uri.trim();
+                        if !trimmed.is_empty() {
+                            requested_uris.insert(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            requested_uris,
+            active_uris: HashSet::new(),
+        }
+    }
+
+    /// Go `Extensions.Requested`.
+    pub fn requested(&self, ext: &AgentExtension) -> bool {
+        self.requested_uris.contains(&ext.uri)
+    }
+
+    /// Go `Extensions.Activate`.
+    pub fn activate(&mut self, ext: &AgentExtension) {
+        self.active_uris.insert(ext.uri.clone());
+    }
+
+    /// Go `Extensions.Active`.
+    pub fn active(&self, ext: &AgentExtension) -> bool {
+        self.active_uris.contains(&ext.uri)
+    }
+}
+
+/// Go `a2asrv.CallContext`: per-RPC call metadata passed through interceptors
+/// and handlers.
+#[derive(Debug, Clone, Default)]
+pub struct CallContext {
+    pub service_params: ServiceParams,
+    pub extensions: Extensions,
+    pub user: Option<String>,
+    /// Go `cancelTaskIDKey{}` context value set by [`ApprovalInterceptor::before`]
+    /// and consumed by [`ApprovalInterceptor::after`].
+    cancel_task_id: Option<TaskId>,
+}
+
+impl CallContext {
+    /// Go `a2asrv.NewCallContext`.
+    pub fn new(service_params: ServiceParams) -> Self {
+        let extensions = Extensions::from_service_params(&service_params);
+        Self {
+            service_params,
+            extensions,
+            user: None,
+            cancel_task_id: None,
+        }
+    }
+
+    pub fn extensions(&self) -> &Extensions {
+        &self.extensions
+    }
+
+    pub fn extensions_mut(&mut self) -> &mut Extensions {
+        &mut self.extensions
+    }
+}
+
+/// Typed request payload passed to [`CallInterceptor::before`].
+#[derive(Clone, Copy)]
+pub enum InterceptorPayload<'a> {
+    SendMessage(&'a SendMessageRequest),
+    CancelTask(&'a CancelTaskRequest),
+    Other,
+}
+
+/// Response passed to [`CallInterceptor::after`].
+#[derive(Debug, Default)]
+pub struct InterceptorResponse {
+    pub payload: Option<Task>,
+    pub err: Option<A2aError>,
+}
+
+/// Go `a2asrv.CallInterceptor`.
+pub trait CallInterceptor: Send + Sync {
+    #[allow(clippy::result_large_err)]
+    fn before(
+        &self,
+        call_ctx: &mut CallContext,
+        payload: InterceptorPayload<'_>,
+    ) -> Result<(), A2aError>;
+
+    fn after(&self, call_ctx: &mut CallContext, resp: &mut InterceptorResponse);
+}
+
+/// Go `approvalInterceptor` (`approval_reply.go`): validates approval replies
+/// before the handler records them, activates the tool-approval extension when
+/// enabled, and maps a `CancelTask` that lost the race to `INPUT_REQUIRED`
+/// (but whose cleanup canceled the task) to the canceled task.
+pub struct ApprovalInterceptor {
+    approvals: ApprovalRegistry,
+}
+
+impl ApprovalInterceptor {
+    pub fn new(approvals: ApprovalRegistry) -> Self {
+        Self { approvals }
+    }
+}
+
+impl CallInterceptor for ApprovalInterceptor {
+    fn before(
+        &self,
+        call_ctx: &mut CallContext,
+        payload: InterceptorPayload<'_>,
+    ) -> Result<(), A2aError> {
+        match payload {
+            InterceptorPayload::CancelTask(cancel_req) if self.approvals.tool_approval() => {
+                self.approvals.begin_cancel_call(&cancel_req.id);
+                call_ctx.cancel_task_id = Some(cancel_req.id.clone());
+                Ok(())
+            }
+            InterceptorPayload::SendMessage(send_req) if self.approvals.tool_approval() => {
+                let Some(msg) = send_req.message.as_ref() else {
+                    return Ok(());
+                };
+                let ext = tool_approval_extension();
+                if call_ctx.extensions.requested(&ext)
+                    || msg.extensions.iter().any(|u| u == &ext.uri)
+                {
+                    call_ctx.extensions.activate(&ext);
+                }
+                self.approvals.validate_reply(msg)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn after(&self, call_ctx: &mut CallContext, resp: &mut InterceptorResponse) {
+        let Some(task_id) = call_ctx.cancel_task_id.take() else {
+            return;
+        };
+        let (task, ok) = self.approvals.end_cancel_call(&task_id);
+        if ok && resp.err.is_some() {
+            resp.payload = task.map(|t| (*t).clone());
+            resp.err = None;
+        }
     }
 }
 
@@ -948,8 +1171,8 @@ mod tests {
     use serde_json::json;
 
     /// Go `closedEvents()`.
-    fn closed_events() -> mpsc::UnboundedReceiver<Event> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    fn closed_events() -> EventStream {
+        let (tx, rx) = mpsc::channel(1);
         drop(tx);
         rx
     }
@@ -1131,8 +1354,10 @@ mod tests {
         };
         let response = |id: &str, resp: Value| {
             let mut part = Part::data(json!({"id": id, "name": "shell", "response": resp}));
-            part.meta_mut()
-                .insert("adk_type".to_string(), Value::String("function_response".to_string()));
+            part.meta_mut().insert(
+                "adk_type".to_string(),
+                Value::String("function_response".to_string()),
+            );
             part
         };
 
@@ -1265,8 +1490,8 @@ mod tests {
             match reg.validate_reply(msg) {
                 Ok(()) => assert!(expected.is_none(), "{name}: unexpected rejection"),
                 Err(err) => {
-                    let reason = expected
-                        .unwrap_or_else(|| panic!("{name}: unexpected error: {err}"));
+                    let reason =
+                        expected.unwrap_or_else(|| panic!("{name}: unexpected error: {err}"));
                     assert_eq!(err.kind, ErrorKind::InvalidParams, "{name}");
                     assert_eq!(
                         err.details
@@ -1335,5 +1560,119 @@ mod tests {
             ResumeRequest::reject(""),
             "an empty grant must never become a whole-tool grant"
         );
+    }
+
+    // Go TestApprovalInterceptor_ActivatesExtensionOnlyWhenEnabled
+    #[tokio::test]
+    async fn approval_interceptor_activates_extension_only_when_enabled() {
+        for enabled in [false, true] {
+            let server_token = CancellationToken::new();
+            let reg = ApprovalRegistry::new(server_token.clone(), enabled);
+            let mut call_ctx = CallContext::new(ServiceParams::new([(
+                SVC_PARAM_EXTENSIONS_HEADER.to_string(),
+                vec![TOOL_APPROVAL_EXTENSION_URI.to_string()],
+            )]));
+            let interceptor = ApprovalInterceptor::new(reg.clone());
+            let msg = Message::new(MessageRole::User, vec![Part::text("hi")]);
+            let req = SendMessageRequest {
+                message: Some(msg),
+                ..Default::default()
+            };
+            interceptor
+                .before(&mut call_ctx, InterceptorPayload::SendMessage(&req))
+                .expect("before should succeed");
+            assert_eq!(
+                call_ctx.extensions().active(&tool_approval_extension()),
+                enabled,
+                "enabled={enabled}"
+            );
+            reg.close().await;
+        }
+    }
+
+    // Go TestApprovalInterceptor_CancelResult
+    #[tokio::test]
+    async fn approval_interceptor_cancel_result() {
+        let server_token = CancellationToken::new();
+        let reg = ApprovalRegistry::new(server_token, true);
+        let interceptor = ApprovalInterceptor::new(reg.clone());
+
+        let begin = |task_id: &str| {
+            let mut call_ctx = CallContext::default();
+            let cancel_req = CancelTaskRequest {
+                id: task_id.to_string(),
+                ..Default::default()
+            };
+            interceptor
+                .before(&mut call_ctx, InterceptorPayload::CancelTask(&cancel_req))
+                .expect("before should succeed");
+            call_ctx
+        };
+        let end = |mut call_ctx: CallContext, err: A2aError| {
+            let mut resp = InterceptorResponse {
+                payload: None,
+                err: Some(err),
+            };
+            interceptor.after(&mut call_ctx, &mut resp);
+            resp
+        };
+
+        let not_cancelable = || A2aError::new(ErrorKind::TaskNotCancelable, "failed to cancel");
+        let queue_closed =
+            || A2aError::new(ErrorKind::InternalError, "cancelation failed: queue closed");
+
+        let resp = end(begin("task-1"), not_cancelable());
+        assert_eq!(
+            resp.err.as_ref().map(|e| e.kind),
+            Some(ErrorKind::TaskNotCancelable),
+            "no fallback cancel: the failure is genuine"
+        );
+        assert!(resp.payload.is_none());
+
+        let first = begin("task-1");
+        let second = begin("task-1");
+        let canceled = Task {
+            id: "task-1".to_string(),
+            status: crate::types::TaskStatus {
+                state: TaskState::Canceled,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        {
+            let mut shared = reg.inner.shared.lock().unwrap();
+            shared
+                .canceled
+                .insert("task-1".to_string(), Arc::new(canceled.clone()));
+        }
+
+        let resp = end(first, not_cancelable());
+        assert!(resp.err.is_none());
+        assert_eq!(resp.payload.as_ref(), Some(&canceled));
+
+        let resp = end(second, queue_closed());
+        assert!(
+            resp.err.is_none(),
+            "a request sharing the cancellation gets the fallback too"
+        );
+        assert_eq!(resp.payload.as_ref(), Some(&canceled));
+
+        {
+            let shared = reg.inner.shared.lock().unwrap();
+            assert!(
+                shared.canceled.is_empty(),
+                "the fallback is dropped once its requests end"
+            );
+            assert!(shared.cancel_calls.is_empty());
+        }
+
+        let resp = end(begin("task-1"), not_cancelable());
+        assert_eq!(
+            resp.err.as_ref().map(|e| e.kind),
+            Some(ErrorKind::TaskNotCancelable),
+            "a later cancel does not reuse the fallback"
+        );
+
+        reg.close().await;
     }
 }

@@ -28,6 +28,7 @@ pub mod adapter;
 pub mod error;
 pub mod executor_wrapper;
 pub mod gourl;
+pub mod handler;
 pub mod jsonrpc;
 pub mod pushsender;
 pub mod seam;

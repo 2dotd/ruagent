@@ -84,7 +84,7 @@ use ruagent_runtime::agent::Agent;
 use ruagent_runtime::runtime::local::LocalRuntime;
 use ruagent_runtime::runtime::{Event, ResumeType, Runtime};
 use ruagent_runtime::session::store::{self as session_store, Store};
-use ruagent_runtime::session::{Message as SessionMessage, SafetyPolicy, SharedSession, Session};
+use ruagent_runtime::session::{Message as SessionMessage, SafetyPolicy, Session, SharedSession};
 use ruagent_runtime::team::Team;
 use ruagent_runtime::toolapproval;
 use ruagent_teamloader::servesafety::{self, Resolved};
@@ -100,7 +100,7 @@ use crate::error::{A2aError, ErrorKind};
 use crate::executor_wrapper::{AgentExecutor, Emit, Execution, ExecutorContext};
 use crate::types::{
     new_artifact_id, ArtifactId, Message, MessageRole, Part, SendMessageResult, StreamResponse,
-    Task, TaskInfo, TaskState, TaskArtifactUpdateEvent, TaskStatusUpdateEvent,
+    Task, TaskArtifactUpdateEvent, TaskInfo, TaskState, TaskStatusUpdateEvent,
 };
 
 /// Go `bindToInvocation`: cancels the run token when the invocation ends,
@@ -218,74 +218,62 @@ impl DockerAgentAdapter {
         let session_id = run.exec_ctx.context_id.clone();
 
         // Go adapter.go:88-130: resume an A2A session, or create one.
-        let shared: SharedSession =
-            match self
-                .store
-                .get_session_by_origin(&session_id, "a2a")
-                .await
-            {
-                Ok(existing) => {
-                    let mut sess = existing;
-                    // Reapply agent configuration; tool/history limits are
-                    // not persisted.
-                    sess.max_iterations = self.agent.max_iterations();
-                    sess.max_consecutive_tool_calls = self.agent.max_consecutive_tool_calls();
-                    sess.max_old_tool_call_tokens = self.agent.max_old_tool_call_tokens();
-                    sess.max_tool_result_tokens = self.agent.max_tool_result_tokens();
-                    sess.add_message(SessionMessage::user(message));
-                    sess.set_safety_policy(servesafety::resume_ceiling(
-                        sess.get_safety_policy(),
-                        self.safety.policy,
-                    ));
-                    sess.non_interactive = true;
-                    sess.tool_approval = self.reg.tool_approval();
-                    sess.shared()
-                }
-                Err(err) if !session_store::is_not_found(&err) => {
-                    self.fail(emit, &info, &None, &format!("look up A2A session: {err}"));
+        let shared: SharedSession = match self.store.get_session_by_origin(&session_id, "a2a").await
+        {
+            Ok(existing) => {
+                let mut sess = existing;
+                // Reapply agent configuration; tool/history limits are
+                // not persisted.
+                sess.max_iterations = self.agent.max_iterations();
+                sess.max_consecutive_tool_calls = self.agent.max_consecutive_tool_calls();
+                sess.max_old_tool_call_tokens = self.agent.max_old_tool_call_tokens();
+                sess.max_tool_result_tokens = self.agent.max_tool_result_tokens();
+                sess.add_message(SessionMessage::user(message));
+                sess.set_safety_policy(servesafety::resume_ceiling(
+                    sess.get_safety_policy(),
+                    self.safety.policy,
+                ));
+                sess.non_interactive = true;
+                sess.tool_approval = self.reg.tool_approval();
+                sess.shared()
+            }
+            Err(err) if !session_store::is_not_found(&err) => {
+                self.fail(emit, &info, &None, &format!("look up A2A session: {err}"));
+                return;
+            }
+            Err(_) => match self.store.get_session(&session_id).await {
+                Ok(_) => {
+                    // The ID exists but not as an A2A session: another
+                    // surface owns it.
+                    self.fail(emit, &info, &None, "context ID is not available");
                     return;
                 }
-                Err(_) => match self.store.get_session(&session_id).await {
-                    Ok(_) => {
-                        // The ID exists but not as an A2A session: another
-                        // surface owns it.
-                        self.fail(emit, &info, &None, "context ID is not available");
-                        return;
-                    }
-                    Err(err) if !session_store::is_not_found(&err) => {
-                        self.fail(
-                            emit,
-                            &info,
-                            &None,
-                            &format!("check A2A context ID: {err}"),
-                        );
-                        return;
-                    }
-                    Err(_) => {
-                        let mut sess = Session::new()
-                            .with_id(&session_id)
-                            .with_origin("a2a")
-                            .with_user_message(&message)
-                            .with_max_iterations(self.agent.max_iterations())
-                            .with_max_consecutive_tool_calls(
-                                self.agent.max_consecutive_tool_calls(),
-                            )
-                            .with_max_old_tool_call_tokens(self.agent.max_old_tool_call_tokens())
-                            .with_max_tool_result_tokens(self.agent.max_tool_result_tokens())
-                            .with_non_interactive(true)
-                            .with_tool_approval(self.reg.tool_approval())
-                            .with_working_dir(&self.working_dir);
-                        // Go: session.WithSafetyPolicy sets the policy field
-                        // and syncs ToolsApproved (session.go:1793).
-                        sess.safety_policy = self.safety.policy;
-                        sess.tools_approved =
-                            self.safety.policy == SafetyPolicy::Autonomous;
-                        // Go: sess.SetTitle("A2A Session " + sessionID).
-                        sess.set_title(&format!("A2A Session {session_id}"));
-                        sess.shared()
-                    }
-                },
-            };
+                Err(err) if !session_store::is_not_found(&err) => {
+                    self.fail(emit, &info, &None, &format!("check A2A context ID: {err}"));
+                    return;
+                }
+                Err(_) => {
+                    let mut sess = Session::new()
+                        .with_id(&session_id)
+                        .with_origin("a2a")
+                        .with_user_message(&message)
+                        .with_max_iterations(self.agent.max_iterations())
+                        .with_max_consecutive_tool_calls(self.agent.max_consecutive_tool_calls())
+                        .with_max_old_tool_call_tokens(self.agent.max_old_tool_call_tokens())
+                        .with_max_tool_result_tokens(self.agent.max_tool_result_tokens())
+                        .with_non_interactive(true)
+                        .with_tool_approval(self.reg.tool_approval())
+                        .with_working_dir(&self.working_dir);
+                    // Go: session.WithSafetyPolicy sets the policy field
+                    // and syncs ToolsApproved (session.go:1793).
+                    sess.safety_policy = self.safety.policy;
+                    sess.tools_approved = self.safety.policy == SafetyPolicy::Autonomous;
+                    // Go: sess.SetTitle("A2A Session " + sessionID).
+                    sess.set_title(&format!("A2A Session {session_id}"));
+                    sess.shared()
+                }
+            },
+        };
 
         // Go adapter.go:132-149: runtime.New (modelsdev fallback and tracer
         // have no Rust builder counterpart; the model store stays unset —
@@ -486,9 +474,7 @@ impl DockerAgentAdapter {
                     } else {
                         tool_call.function.arguments.clone()
                     };
-                    let parked_rx = receiver
-                        .take()
-                        .expect("pumped run holds the event stream");
+                    let parked_rx = receiver.take().expect("pumped run holds the event stream");
                     let parked = Arc::new(PausedRun {
                         task_id: run.task_id.clone(),
                         context_id: run.context_id.clone(),
@@ -588,7 +574,10 @@ impl DockerAgentAdapter {
         let event = TaskStatusUpdateEvent::new_event(info, TaskState::Failed, Some(msg));
         let _ = emit(Ok(StreamResponse::StatusUpdate(Box::new(event))));
         // Go's `yield(nil, err)`: the bare cause travels as the Err item.
-        let _ = emit(Err(A2aError::new(ErrorKind::InternalError, cause.to_string())));
+        let _ = emit(Err(A2aError::new(
+            ErrorKind::InternalError,
+            cause.to_string(),
+        )));
     }
 
     /// Go `writeFinalTaskStatus` tail: partial reset (when partials were
@@ -765,7 +754,7 @@ impl AgentExecutor for DockerAgentAdapter {
     async fn cleanup(
         &self,
         _exec_ctx: &ExecutorContext,
-        _result: SendMessageResult,
+        _result: Option<SendMessageResult>,
         _err: Option<A2aError>,
     ) {
     }
@@ -952,7 +941,11 @@ mod tests {
     }
 
     fn artifact_text(e: &TaskArtifactUpdateEvent) -> &str {
-        e.artifact.parts.first().map(Part::text_content).unwrap_or("")
+        e.artifact
+            .parts
+            .first()
+            .map(Part::text_content)
+            .unwrap_or("")
     }
 
     fn status_message_text(e: &TaskStatusUpdateEvent) -> String {
@@ -998,10 +991,7 @@ mod tests {
     impl Stream for StallingStream {
         type Item = CoreResult<MessageStreamResponse>;
 
-        fn poll_next(
-            self: Pin<&mut Self>,
-            cx: &mut TaskContext<'_>,
-        ) -> Poll<Option<Self::Item>> {
+        fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
             self.get_mut().inner.as_mut().poll_next(cx)
         }
     }
@@ -1090,10 +1080,7 @@ mod tests {
     // Go TestNewCAgentAdapter_NonExistent.
     #[test]
     fn new_cagent_adapter_non_existent() {
-        let team = Arc::new(Team::new(vec![Agent::new(
-            "root",
-            "You are a test agent",
-        )]));
+        let team = Arc::new(Team::new(vec![Agent::new("root", "You are a test agent")]));
         let err = match DockerAgentAdapter::new(
             team,
             "nonexistent",
@@ -1105,7 +1092,11 @@ mod tests {
             Err(e) => e,
             Ok(_) => panic!("constructor must fail for a missing agent"),
         };
-        assert!(err.message.contains("failed to get agent"), "{}", err.message);
+        assert!(
+            err.message.contains("failed to get agent"),
+            "{}",
+            err.message
+        );
     }
 
     // Go TestContentToMessage (5 subtests), via ctx.rs join_text_parts.
@@ -1151,8 +1142,11 @@ mod tests {
     #[tokio::test]
     async fn run_docker_agent_streams_partial_and_final_events() {
         let store = Arc::new(InMemorySessionStore::new());
-        let adapter =
-            make_adapter(mock_team(&["Hello, ", "world!"]), store, SafetyPolicy::Restricted);
+        let adapter = make_adapter(
+            mock_team(&["Hello, ", "world!"]),
+            store,
+            SafetyPolicy::Restricted,
+        );
         let items = collect_all(&adapter, &exec_ctx("a2a-ctx-events", "Hi there")).await;
 
         assert_eq!(items.len(), 5);
@@ -1238,7 +1232,11 @@ mod tests {
             Some(true)
         );
         match &items[1] {
-            Err(e) => assert!(e.message.contains("simulated stream failure"), "{}", e.message),
+            Err(e) => assert!(
+                e.message.contains("simulated stream failure"),
+                "{}",
+                e.message
+            ),
             Ok(_) => panic!("the run must end with an Err item"),
         }
     }
@@ -1267,8 +1265,11 @@ mod tests {
     #[tokio::test]
     async fn run_docker_agent_consumer_stops_early() {
         let store = Arc::new(InMemorySessionStore::new());
-        let adapter =
-            make_adapter(mock_team(&["first", "second"]), store, SafetyPolicy::Restricted);
+        let adapter = make_adapter(
+            mock_team(&["first", "second"]),
+            store,
+            SafetyPolicy::Restricted,
+        );
         let items = run_and_collect(
             &adapter,
             &exec_ctx("a2a-ctx-early-stop", "Hi"),
@@ -1295,8 +1296,11 @@ mod tests {
     #[tokio::test]
     async fn run_docker_agent_ended_invocation_stops_iteration() {
         let store = Arc::new(InMemorySessionStore::new());
-        let adapter =
-            make_adapter(mock_team(&["first", "second"]), store, SafetyPolicy::Restricted);
+        let adapter = make_adapter(
+            mock_team(&["first", "second"]),
+            store,
+            SafetyPolicy::Restricted,
+        );
         let invocation = CancellationToken::new();
         let token = invocation.clone();
         let items = run_and_collect(
@@ -1330,8 +1334,11 @@ mod tests {
     #[tokio::test]
     async fn run_docker_agent_new_session_uses_a2a_settings() {
         let store = Arc::new(InMemorySessionStore::new());
-        let adapter =
-            make_adapter(mock_team(&["answer"]), store.clone(), SafetyPolicy::Restricted);
+        let adapter = make_adapter(
+            mock_team(&["answer"]),
+            store.clone(),
+            SafetyPolicy::Restricted,
+        );
         let items = collect_all(&adapter, &exec_ctx("a2a-ctx-new", "What is Docker?")).await;
         // Go: 2 events (partial + final); the wire tail adds reset + COMPLETED.
         let arts = artifact_items(&items);
@@ -1375,12 +1382,12 @@ mod tests {
                 .with_origin(origin)
                 .with_title("Private Session")
                 .with_user_message("private history");
-            store
-                .add_session(&existing)
-                .await
-                .expect("seed session");
-            let adapter =
-                make_adapter(mock_team(&["answer"]), store.clone(), SafetyPolicy::Restricted);
+            store.add_session(&existing).await.expect("seed session");
+            let adapter = make_adapter(
+                mock_team(&["answer"]),
+                store.clone(),
+                SafetyPolicy::Restricted,
+            );
             let ctx = exec_ctx("a2a-ctx-collision", "A2A request");
 
             // Two runs: the collision is deterministic, never sticky.
@@ -1422,7 +1429,11 @@ mod tests {
             let adapter = make_adapter(mock_team(&["answer"]), store.clone(), policy);
             let session_id = format!("a2a-ctx-{name}");
             let items = collect_all(&adapter, &exec_ctx(&session_id, "What is Docker?")).await;
-            assert_eq!(final_state(&items), Some(TaskState::Completed), "subtest {name}");
+            assert_eq!(
+                final_state(&items),
+                Some(TaskState::Completed),
+                "subtest {name}"
+            );
 
             let stored = store
                 .get_session(&session_id)
@@ -1441,19 +1452,16 @@ mod tests {
     #[tokio::test]
     async fn run_docker_agent_resumed_session_does_not_exceed_server_safety() {
         let store = Arc::new(InMemorySessionStore::new());
-        let mut existing = Session::new()
-            .with_id("a2a-ctx-ceiling")
-            .with_origin("a2a");
+        let mut existing = Session::new().with_id("a2a-ctx-ceiling").with_origin("a2a");
         existing.safety_policy = SafetyPolicy::Autonomous;
-        store
-            .add_session(&existing)
-            .await
-            .expect("seed session");
+        store.add_session(&existing).await.expect("seed session");
 
-        let adapter =
-            make_adapter(mock_team(&["answer"]), store.clone(), SafetyPolicy::Balanced);
-        let items = collect_all(&adapter, &exec_ctx("a2a-ctx-ceiling", "follow-up question"))
-            .await;
+        let adapter = make_adapter(
+            mock_team(&["answer"]),
+            store.clone(),
+            SafetyPolicy::Balanced,
+        );
+        let items = collect_all(&adapter, &exec_ctx("a2a-ctx-ceiling", "follow-up question")).await;
         assert_eq!(final_state(&items), Some(TaskState::Completed));
 
         let stored = store
@@ -1473,15 +1481,18 @@ mod tests {
             .with_id("a2a-ctx-preserve")
             .with_origin("a2a");
         existing.safety_policy = SafetyPolicy::Strict;
-        store
-            .add_session(&existing)
-            .await
-            .expect("seed session");
+        store.add_session(&existing).await.expect("seed session");
 
-        let adapter =
-            make_adapter(mock_team(&["answer"]), store.clone(), SafetyPolicy::Autonomous);
-        let items = collect_all(&adapter, &exec_ctx("a2a-ctx-preserve", "follow-up question"))
-            .await;
+        let adapter = make_adapter(
+            mock_team(&["answer"]),
+            store.clone(),
+            SafetyPolicy::Autonomous,
+        );
+        let items = collect_all(
+            &adapter,
+            &exec_ctx("a2a-ctx-preserve", "follow-up question"),
+        )
+        .await;
         assert_eq!(final_state(&items), Some(TaskState::Completed));
 
         let stored = store
@@ -1503,18 +1514,14 @@ mod tests {
             .with_id("a2a-ctx-resume")
             .with_origin("a2a")
             .with_title("Existing Title");
-        store
-            .add_session(&existing)
-            .await
-            .expect("seed session");
+        store.add_session(&existing).await.expect("seed session");
 
         let adapter = make_adapter(
             mock_team(&["resumed answer"]),
             store.clone(),
             SafetyPolicy::Restricted,
         );
-        let items = collect_all(&adapter, &exec_ctx("a2a-ctx-resume", "follow-up question"))
-            .await;
+        let items = collect_all(&adapter, &exec_ctx("a2a-ctx-resume", "follow-up question")).await;
 
         let arts = artifact_items(&items);
         assert_eq!(arts.len(), 3);
@@ -1546,10 +1553,7 @@ mod tests {
     // "failed to create runtime" prefix is identical.
     #[tokio::test]
     async fn run_docker_agent_runtime_creation_error() {
-        let team = Arc::new(Team::new(vec![Agent::new(
-            "root",
-            "You are a test agent",
-        )]));
+        let team = Arc::new(Team::new(vec![Agent::new("root", "You are a test agent")]));
         let store = Arc::new(InMemorySessionStore::new());
         let adapter = make_adapter(team, store, SafetyPolicy::Restricted);
         let items = collect_all(&adapter, &exec_ctx("a2a-ctx-no-team", "Hi")).await;
@@ -1560,7 +1564,11 @@ mod tests {
         assert_eq!(sts[0].status.state, TaskState::Failed);
         assert!(status_message_text(sts[0]).contains("failed to create runtime"));
         match &items[1] {
-            Err(e) => assert!(e.message.contains("failed to create runtime"), "{}", e.message),
+            Err(e) => assert!(
+                e.message.contains("failed to create runtime"),
+                "{}",
+                e.message
+            ),
             Ok(_) => panic!("the failure must end with an Err item"),
         }
     }
@@ -1578,8 +1586,11 @@ mod tests {
                 seen: Mutex::new(None),
             });
             let store = Arc::new(InMemorySessionStore::new());
-            let adapter =
-                make_adapter(team_with_provider(prov.clone()), store, SafetyPolicy::Restricted);
+            let adapter = make_adapter(
+                team_with_provider(prov.clone()),
+                store,
+                SafetyPolicy::Restricted,
+            );
             let items = run_and_collect(
                 &adapter,
                 &exec_ctx("a2a-ctx-drain-consumer-breaks", "Hi"),
@@ -1620,8 +1631,11 @@ mod tests {
                 seen: Mutex::new(None),
             });
             let store = Arc::new(InMemorySessionStore::new());
-            let adapter =
-                make_adapter(team_with_provider(prov.clone()), store, SafetyPolicy::Restricted);
+            let adapter = make_adapter(
+                team_with_provider(prov.clone()),
+                store,
+                SafetyPolicy::Restricted,
+            );
             let invocation = CancellationToken::new();
             let token = invocation.clone();
             let items = run_and_collect(

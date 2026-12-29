@@ -56,8 +56,8 @@ use crate::approval::{
 };
 use crate::error::A2aError;
 use crate::types::{
-    Message, MessageRole, Part, SendMessageResult, StreamResponse, Task, TaskInfo,
-    TaskInfoProvider, TaskId, TaskState, TaskStatusUpdateEvent,
+    Message, MessageRole, Part, SendMessageResult, StreamResponse, Task, TaskId, TaskInfo,
+    TaskInfoProvider, TaskState, TaskStatusUpdateEvent,
 };
 
 /// Go `a2asrv.ExecutorContext`: information about an incoming A2A request,
@@ -138,10 +138,12 @@ pub trait AgentExecutor: Send + Sync + 'static {
     /// Go `AgentExecutionCleaner.Cleanup`: called after the execution
     /// completes with either result or an error. The SDK joins the execution
     /// and persists its result before calling it, so no park can follow.
+    /// `result` is `None` when the execution failed without one (Go's nil
+    /// `a2a.SendMessageResult`).
     async fn cleanup(
         &self,
         exec_ctx: &ExecutorContext,
-        result: SendMessageResult,
+        result: Option<SendMessageResult>,
         err: Option<A2aError>,
     );
 }
@@ -292,15 +294,15 @@ impl AgentExecutor for ExecutorWrapper {
     async fn cleanup(
         &self,
         exec_ctx: &ExecutorContext,
-        result: SendMessageResult,
+        result: Option<SendMessageResult>,
         err: Option<A2aError>,
     ) {
         if self.approvals.tool_approval() {
             // Go's zero-value state is Unspecified; only a Task result
             // carries one.
             let state = match &result {
-                SendMessageResult::Task(task) => task.status.state,
-                SendMessageResult::Message(_) => TaskState::Unspecified,
+                Some(SendMessageResult::Task(task)) => task.status.state,
+                _ => TaskState::Unspecified,
             };
             if exec_ctx.message.is_some() {
                 self.approvals
@@ -320,7 +322,7 @@ impl AgentExecutor for ExecutorWrapper {
 }
 
 /// Go `isFinalStatus`: reports whether the event ends the execution.
-fn is_final_status(event: &StreamResponse) -> bool {
+pub(crate) fn is_final_status(event: &StreamResponse) -> bool {
     match event {
         StreamResponse::StatusUpdate(update) => {
             update.status.state.terminal() || update.status.state == TaskState::InputRequired
@@ -361,9 +363,7 @@ mod tests {
     /// collected. In production the same fix lives inside the wrapper's emit
     /// closures (see [`ExecutorWrapper::execute`]).
     fn fix_artifact_events(
-        source: impl FnOnce(
-            &mut (dyn FnMut(Result<StreamResponse, A2aError>) -> bool + Send),
-        ),
+        source: impl FnOnce(&mut (dyn FnMut(Result<StreamResponse, A2aError>) -> bool + Send)),
     ) -> Vec<Result<StreamResponse, A2aError>> {
         let mut collected = Vec::new();
         let mut emit = |item: Result<StreamResponse, A2aError>| -> bool {
@@ -429,7 +429,7 @@ mod tests {
     /// private test helper.
     fn test_paused_run(task_id: &str, call_id: &str) -> (PausedRun, CancellationToken) {
         let cancel = CancellationToken::new();
-        let (tx, rx) = mpsc::unbounded_channel::<Event>();
+        let (tx, rx) = mpsc::channel::<Event>(1);
         drop(tx);
         (
             PausedRun {
@@ -507,7 +507,7 @@ mod tests {
         async fn cleanup(
             &self,
             _exec_ctx: &ExecutorContext,
-            _result: SendMessageResult,
+            _result: Option<SendMessageResult>,
             _err: Option<A2aError>,
         ) {
             self.cleaned.fetch_add(1, Ordering::SeqCst);
@@ -542,7 +542,7 @@ mod tests {
         async fn cleanup(
             &self,
             _exec_ctx: &ExecutorContext,
-            _result: SendMessageResult,
+            _result: Option<SendMessageResult>,
             _err: Option<A2aError>,
         ) {
         }
@@ -630,7 +630,10 @@ mod tests {
     #[test]
     fn fix_artifact_events_error_passthrough() {
         let events = fix_artifact_events(|emit| {
-            let _ = emit(Err(A2aError::new(ErrorKind::InternalError, "agent run failed")));
+            let _ = emit(Err(A2aError::new(
+                ErrorKind::InternalError,
+                "agent run failed",
+            )));
         });
         assert_eq!(events.len(), 1);
         match &events[0] {
@@ -717,8 +720,7 @@ mod tests {
             }) as ApprovalHook
         };
         approvals.set_hook(recorder);
-        let wrapper =
-            ExecutorWrapper::new(Arc::new(FakeExecutor::new(vec![])), approvals.clone());
+        let wrapper = ExecutorWrapper::new(Arc::new(FakeExecutor::new(vec![])), approvals.clone());
         let exec_ctx = exec_ctx();
         let mut collected = Vec::new();
         let mut emit = |item: Result<StreamResponse, A2aError>| -> bool {
@@ -730,7 +732,10 @@ mod tests {
         assert_eq!(
             *hooks.lock().unwrap(),
             vec![
-                (ApprovalHookPoint::BeforeCancelEvent, "test-task".to_string()),
+                (
+                    ApprovalHookPoint::BeforeCancelEvent,
+                    "test-task".to_string()
+                ),
                 (ApprovalHookPoint::AfterCancelEvent, "test-task".to_string()),
             ]
         );
@@ -897,8 +902,7 @@ mod tests {
             context_id: "ctx".to_string(),
         };
         let completed = TaskStatusUpdateEvent::new_event(&info, TaskState::Completed, None);
-        let inner =
-            FakeExecutor::new(vec![Ok(StreamResponse::StatusUpdate(Box::new(completed)))]);
+        let inner = FakeExecutor::new(vec![Ok(StreamResponse::StatusUpdate(Box::new(completed)))]);
         let wrapper = ExecutorWrapper::new(Arc::new(inner), approvals.clone());
         approvals.mark_canceling("task-1");
         let exec_ctx = ExecutorContext {
@@ -925,7 +929,10 @@ mod tests {
             collected.is_empty(),
             "the final event is suppressed while canceling"
         );
-        assert_eq!(*hooks.lock().unwrap(), vec![ApprovalHookPoint::AfterFinalEvent]);
+        assert_eq!(
+            *hooks.lock().unwrap(),
+            vec![ApprovalHookPoint::AfterFinalEvent]
+        );
     }
 
     // Edge: Go `isFinalStatus` — terminal states and INPUT_REQUIRED end the
@@ -944,9 +951,9 @@ mod tests {
             TaskState::Working,
             TaskState::AuthRequired,
         ] {
-            let event = StreamResponse::StatusUpdate(Box::new(
-                TaskStatusUpdateEvent::new_event(&info, state, None),
-            ));
+            let event = StreamResponse::StatusUpdate(Box::new(TaskStatusUpdateEvent::new_event(
+                &info, state, None,
+            )));
             assert!(!is_final_status(&event), "{state} is not final");
         }
         for state in [
@@ -956,9 +963,9 @@ mod tests {
             TaskState::Failed,
             TaskState::Rejected,
         ] {
-            let event = StreamResponse::StatusUpdate(Box::new(
-                TaskStatusUpdateEvent::new_event(&info, state, None),
-            ));
+            let event = StreamResponse::StatusUpdate(Box::new(TaskStatusUpdateEvent::new_event(
+                &info, state, None,
+            )));
             assert!(is_final_status(&event), "{state} is final");
         }
         // Non-status events never end an execution.
@@ -996,7 +1003,7 @@ mod tests {
             },
             ..Default::default()
         }));
-        wrapper.cleanup(&exec_ctx, result, None).await;
+        wrapper.cleanup(&exec_ctx, Some(result), None).await;
         assert_eq!(cleaned.load(Ordering::SeqCst), 1);
     }
 }

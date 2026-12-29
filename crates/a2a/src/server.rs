@@ -4,8 +4,8 @@
 //! abandoned-task handler, the agent-card builder and [`new_server`].
 //!
 //! The JSON-RPC dispatch on POST `/invoke` (Go's `a2asrv.NewJSONRPCHandler`)
-//! lands with the a2asrv handler slice; the router built here serves the
-//! agent card behind the same security middleware stack.
+//! is [`crate::handler`]; the router built here serves it and the agent card
+//! behind the same security middleware stack.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +15,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderName, HeaderValue, Method};
 use axum::middleware::Next;
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Json;
 use axum::Router;
 use tokio::net::TcpListener;
@@ -35,8 +35,12 @@ use ruagent_teamloader::loader::LoadOptions;
 use ruagent_teamloader::servesafety::{self, Resolved};
 
 use crate::adapter::DockerAgentAdapter;
-use crate::approval::{tool_approval_extension, AbandonHandler, ApprovalRegistry, PausedRun};
+use crate::approval::{
+    tool_approval_extension, AbandonHandler, ApprovalInterceptor, ApprovalRegistry, PausedRun,
+};
 use crate::ctx::Ctxt;
+use crate::executor_wrapper::ExecutorWrapper;
+use crate::handler::{handle_invoke, A2aHandler, PushSenderBackend, TaskStoreBackend};
 use crate::pushsender;
 use crate::seam::httpsec;
 use crate::types::{
@@ -144,11 +148,7 @@ where
 /// (OPTIONS) passes through unauthenticated (Go's early return); everything
 /// else is checked with `httpsec::request_authorized` (constant-time token
 /// compare) and rejected with Go's `401` + `WWW-Authenticate: Bearer` shape.
-async fn bearer_auth_guard(
-    State(token): State<String>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn bearer_auth_guard(State(token): State<String>, req: Request, next: Next) -> Response {
     if req.method() == Method::OPTIONS {
         return next.run(req).await;
     }
@@ -172,12 +172,13 @@ pub struct RunOptions {
 }
 
 /// Go `taskDeps`: the task store, push-config store and push sender shared by
-/// startup recovery, the abandon handler and (with the a2asrv slice) the
-/// JSON-RPC dispatch.
+/// the abandon handler and the JSON-RPC dispatch. The store and sender are
+/// trait objects so tests can wrap them (Go embeds the interfaces).
+#[derive(Clone)]
 pub(crate) struct TaskDeps {
-    pub tasks: tasks::TaskStore,
+    pub tasks: Arc<dyn TaskStoreBackend>,
     pub push_configs: Arc<a2astore::Store>,
-    pub push_sender: pushsender::Sender,
+    pub push_sender: Arc<dyn PushSenderBackend>,
 }
 
 /// Go `interruptedReason`: the status message of tasks failed on startup.
@@ -187,13 +188,13 @@ const INTERRUPTED_REASON: &str = "Task interrupted by an A2A server restart";
 const PUSH_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Go `a2asrv.NewTaskStoreAuthenticator`: the task owner is the
-/// call-context user (`Ctxt::call_user`); no call context means
-/// unauthenticated (Go's `a2a.ErrUnauthenticated`).
+/// call-context user name (`Ctxt::call_user`; `""` for Go's unauthenticated
+/// `a2asrv.User`); no call context (`None`) means unauthenticated (Go's
+/// `a2a.ErrUnauthenticated`).
 pub(crate) fn task_store_authenticator() -> tasks::Authenticator {
     Arc::new(|ctx: &Ctxt| {
         ctx.call_user
             .clone()
-            .filter(|user| !user.is_empty())
             .ok_or_else(|| anyhow::anyhow!("unauthenticated"))
     })
 }
@@ -237,10 +238,10 @@ impl AbandonHandler for FailAbandonedTask {
     /// Go's `abandonFunc` body. The task store resolves the owner from the
     /// call context (crate convention: `Ctxt::call_user` ≙ `PausedRun::user`).
     async fn abandon(&self, run: &PausedRun, state: TaskState, reason: &str) -> Option<Arc<Task>> {
+        // Go `a2asrv.NewCallContext(ctx, nil)`: an anonymous call context
+        // unless the run recorded its caller.
         let mut ctx = Ctxt::new();
-        if let Some(user) = &run.user {
-            ctx.call_user = Some(user.clone());
-        }
+        ctx.call_user = Some(run.user.clone().unwrap_or_default());
         let stored = match self.deps.tasks.get(&ctx, &run.task_id) {
             Ok(stored) => stored,
             Err(err) => {
@@ -257,7 +258,11 @@ impl AbandonHandler for FailAbandonedTask {
         }
         let mut task = stored.task;
         let msg = (!reason.is_empty()).then(|| {
-            Message::for_task(MessageRole::Agent, &task.task_info(), vec![Part::text(reason)])
+            Message::for_task(
+                MessageRole::Agent,
+                &task.task_info(),
+                vec![Part::text(reason)],
+            )
         });
         let event = TaskStatusUpdateEvent::new_event(&task.task_info(), state, msg);
         task.status = event.status.clone();
@@ -295,9 +300,10 @@ impl AbandonHandler for FailAbandonedTask {
             }
         };
         for config in configs {
-            self.deps
-                .push_sender
-                .send_push(&config, StreamResponse::StatusUpdate(Box::new(event.clone())));
+            self.deps.push_sender.send_push(
+                &config,
+                StreamResponse::StatusUpdate(Box::new(event.clone())),
+            );
         }
         Some(Arc::new(task))
     }
@@ -427,8 +433,8 @@ pub async fn run(
         on_safety(safety);
     }
 
-    let expanded =
-        expand_home_dir(session_db).map_err(|e| anyhow::anyhow!("failed to expand session db path: {e}"))?;
+    let expanded = expand_home_dir(session_db)
+        .map_err(|e| anyhow::anyhow!("failed to expand session db path: {e}"))?;
     let sess_store: Arc<dyn SessionStore> = Arc::new(
         SqliteSessionStore::open(&expanded)
             .map_err(|e| anyhow::anyhow!("failed to open session store: {e}"))?,
@@ -437,19 +443,19 @@ pub async fn run(
     // Tasks and their push configs persist so webhooks survive a restart (the
     // SDK checks the task exists before any push-config operation). The store
     // is scoped to this session database: tasks carry no per-server owner.
-    let a2a_store = Arc::new(match a2astore::Store::new(std::path::Path::new(
-        &a2astore::dir_for(&expanded),
-    )) {
-        Err(err) if err.downcast_ref::<a2astore::InUseError>().is_some() => {
-            return Err(anyhow::anyhow!(
-                "{err}; give each A2A server its own --session-db"
-            ));
-        }
-        Err(err) => {
-            return Err(anyhow::anyhow!("failed to open A2A task store: {err}"));
-        }
-        Ok(store) => store,
-    });
+    let a2a_store = Arc::new(
+        match a2astore::Store::new(std::path::Path::new(&a2astore::dir_for(&expanded))) {
+            Err(err) if err.downcast_ref::<a2astore::InUseError>().is_some() => {
+                return Err(anyhow::anyhow!(
+                    "{err}; give each A2A server its own --session-db"
+                ));
+            }
+            Err(err) => {
+                return Err(anyhow::anyhow!("failed to open A2A task store: {err}"));
+            }
+            Ok(store) => store,
+        },
+    );
 
     let sender = pushsender::Sender::new(pushsender::Config {
         allow_private_networks: push_allow_private_networks,
@@ -481,9 +487,9 @@ pub async fn run(
             agent_name,
             Arc::clone(&sess_store),
             TaskDeps {
-                tasks: a2a_store.tasks(Some(task_store_authenticator())),
+                tasks: Arc::new(a2a_store.tasks(Some(task_store_authenticator()))),
                 push_configs: Arc::clone(&a2a_store),
-                push_sender: sender.clone(),
+                push_sender: Arc::new(sender.clone()),
             },
             safety,
             &working_dir,
@@ -555,11 +561,8 @@ pub async fn run(
 /// order — CORS outermost, bearer auth inside — so a preflight
 /// short-circuits before auth and routing.
 ///
-/// Deviations: the JSON-RPC dispatch on POST `/invoke` (Go's
-/// `a2asrv.NewJSONRPCHandler`) lands with the a2asrv handler slice — this
-/// router serves the agent card and the security middleware only. Echo's
-/// request logger and the otelhttp instrumentation have no counterpart (the
-/// tracing subscriber covers them; docs/port/a2a.md).
+/// Deviations: Echo's request logger and the otelhttp instrumentation have
+/// no counterpart (the tracing subscriber covers them; docs/port/a2a.md).
 // Mirrors Go `newServer`'s ten parameters one-for-one.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn new_server(
@@ -581,10 +584,8 @@ pub(crate) fn new_server(
     let approvals = options
         .approvals
         .unwrap_or_else(|| ApprovalRegistry::new(server_token, options.tool_approval));
-    approvals.set_abandon_handler(Arc::new(FailAbandonedTask { deps }));
+    approvals.set_abandon_handler(Arc::new(FailAbandonedTask { deps: deps.clone() }));
 
-    // The adapter feeds the card description here; the dispatch slice wraps
-    // it in the executor for POST /invoke.
     let adapter = DockerAgentAdapter::new(
         team,
         agent_name,
@@ -603,14 +604,28 @@ pub(crate) fn new_server(
         &approvals,
     );
 
-    // Go: e.GET(a2asrv.WellKnownAgentCardPath, ...).
-    let mut router = Router::new().route(
-        "/.well-known/agent-card.json",
-        get(move || {
-            let card = card.clone();
-            async move { Json(card) }
-        }),
+    // Go `newExecutorWrapper`: the ADK executor layer is merged into the
+    // adapter (adapter module doc).
+    let executor = Arc::new(ExecutorWrapper::new(Arc::new(adapter), approvals.clone()));
+    let jsonrpc = A2aHandler::new(
+        executor,
+        deps.tasks,
+        deps.push_configs,
+        deps.push_sender,
+        card.capabilities.clone(),
+        vec![Arc::new(ApprovalInterceptor::new(approvals))],
     );
+
+    // Go: e.GET(a2asrv.WellKnownAgentCardPath, ...) + e.POST(agentPath, ...).
+    let mut router = Router::new()
+        .route(
+            "/.well-known/agent-card.json",
+            get(move || {
+                let card = card.clone();
+                async move { Json(card) }
+            }),
+        )
+        .route("/invoke", post(handle_invoke).with_state(jsonrpc));
     // Go registers CORS first (outermost) then bearer auth; axum applies the
     // last .layer outermost, so bearer goes first here.
     if !options.auth_token.is_empty() {
@@ -621,8 +636,6 @@ pub(crate) fn new_server(
             .map_err(|err| anyhow::anyhow!("invalid CORS origin: {err}"))?;
         router = router.layer(cors);
     }
-    // Go: e.POST(agentPath, ...) — the JSON-RPC dispatch lands with the
-    // a2asrv handler slice.
     Ok(router)
 }
 
@@ -632,17 +645,17 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        agent_card_name, new_server, recover_interrupted_tasks, routable_addr, cors_middleware_config,
-        run, RunOptions, TaskDeps, INTERRUPTED_REASON,
+        agent_card_name, cors_middleware_config, new_server, recover_interrupted_tasks,
+        routable_addr, run, RunOptions, TaskDeps, INTERRUPTED_REASON,
     };
     use axum::body::Bytes;
     use axum::extract::State as AxumState;
     use axum::http::StatusCode;
     use axum::routing::post;
     use axum::Router;
+    use ruagent_runtime::agent::Agent;
     use ruagent_runtime::session::store::InMemorySessionStore;
     use ruagent_runtime::session::SafetyPolicy;
-    use ruagent_runtime::agent::Agent;
     use ruagent_runtime::team::Team;
     use ruagent_teamloader::servesafety::{Resolved, Source};
     use tokio_util::sync::CancellationToken;
@@ -813,12 +826,7 @@ mod tests {
     /// Go `a2asrv.NewTaskStoreAuthenticator`: the task owner is the
     /// call-context user (`Ctxt::call_user`), missing means unauthenticated.
     fn test_auth() -> a2astore::tasks::Authenticator {
-        Arc::new(|ctx: &Ctxt| {
-            ctx.call_user
-                .clone()
-                .filter(|user| !user.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("unauthenticated"))
-        })
+        super::task_store_authenticator()
     }
 
     /// Go `newTestTaskDeps`: a real sender allowed to reach loopback
@@ -834,9 +842,9 @@ mod tests {
         (
             dir,
             TaskDeps {
-                tasks: store.tasks(Some(test_auth())),
+                tasks: Arc::new(store.tasks(Some(test_auth()))),
                 push_configs: store,
-                push_sender: sender,
+                push_sender: Arc::new(sender),
             },
         )
     }
@@ -898,10 +906,8 @@ mod tests {
     /// literal origin and a wildcard pattern must allow both. tower-http (like
     /// Echo) ignores the literal list once the origin predicate is set, so the
     /// literal origin is dropped unless the predicate also matches literals
-    /// (regression for docker-agent #5086). Go drives the real `newServer`;
-    /// the POST /invoke JSON-RPC dispatch is deferred (no route yet → 404
-    /// instead of Go's 200) — Go asserts only the CORS header on it, which
-    /// the outermost CORS layer still sets.
+    /// (regression for docker-agent #5086). Go drives the real `newServer`
+    /// and asserts only the CORS header on the actual POST /invoke.
     #[tokio::test]
     async fn cors_middleware_config_mixed_literal_and_pattern() {
         let (router, _dir) = build_server(
@@ -912,7 +918,10 @@ mod tests {
         );
         let url = spawn_server(router).await;
         let client = test_client();
-        for origin in ["https://app.example.com", "https://staging.preview.example.com"] {
+        for origin in [
+            "https://app.example.com",
+            "https://staging.preview.example.com",
+        ] {
             // Go asserts 204 for the preflight; tower-http's CORS layer
             // answers preflight with 200 (deviation, docs/port/a2a.md).
             let preflight = client
@@ -922,11 +931,7 @@ mod tests {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(
-                preflight.status(),
-                StatusCode::OK,
-                "preflight for {origin}"
-            );
+            assert_eq!(preflight.status(), StatusCode::OK, "preflight for {origin}");
             assert_eq!(
                 preflight
                     .headers()
@@ -981,10 +986,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
 
         let response = client
-            .request(
-                reqwest::Method::OPTIONS,
-                format!("{url}/invoke"),
-            )
+            .request(reqwest::Method::OPTIONS, format!("{url}/invoke"))
             .header("Origin", "https://app.example.com")
             .header("Access-Control-Request-Method", "POST")
             .header(
@@ -1019,10 +1021,8 @@ mod tests {
 
     /// Go `bearerAuthMiddleware`'s OPTIONS passthrough without CORS configured
     /// (Go: `options.CORSOrigin == ""` → no CORS layer, OPTIONS still skips
-    /// auth and reaches routing; Go's Echo answers 405 because POST /invoke
-    /// is registered). The deferred dispatch slice registers /invoke, until
-    /// then routing answers 404 — the assertion is that OPTIONS is not
-    /// rejected by auth (not 401).
+    /// auth and reaches routing, which answers 405 because only POST /invoke
+    /// is registered).
     #[tokio::test]
     async fn options_skips_auth_without_cors_layer() {
         let (router, _dir) = build_server("secret", "", false, "127.0.0.1:0");
@@ -1033,9 +1033,8 @@ mod tests {
             .await
             .unwrap();
         // No CORS layer: the preflight is not short-circuited and reaches
-        // routing, so the bearer guard never sees it (Go: 405 here).
-        assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        // routing, so the bearer guard never sees it.
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
     /// Go `strings.TrimSuffix(filepath.Base(agentFilename),
@@ -1074,7 +1073,10 @@ mod tests {
         assert_eq!(card["capabilities"]["pushNotifications"], true);
         assert_eq!(card["skills"][0]["id"], "test_root");
         assert_eq!(card["skills"][0]["name"], "root");
-        assert_eq!(card["supportedInterfaces"][0]["url"], "http://localhost:8080/invoke");
+        assert_eq!(
+            card["supportedInterfaces"][0]["url"],
+            "http://localhost:8080/invoke"
+        );
         assert_eq!(card["supportedInterfaces"][0]["protocolBinding"], "JSONRPC");
         // No tool approval: no extensions advertised.
         assert!(card["capabilities"]["extensions"].is_null());
@@ -1170,12 +1172,10 @@ mod tests {
         assert_eq!(got.task.status.state, TaskState::Failed);
         let message = got.task.status.message.expect("failure reason message");
         assert!(
-            message.parts.iter().any(
-                |part| matches!(
-                    &part.content,
-                    crate::types::PartContent::Text(text) if text == INTERRUPTED_REASON
-                )
-            ),
+            message.parts.iter().any(|part| matches!(
+                &part.content,
+                crate::types::PartContent::Text(text) if text == INTERRUPTED_REASON
+            )),
             "reason part: {message:?}"
         );
 
