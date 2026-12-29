@@ -1,15 +1,14 @@
-//! Port of `pkg/tools/builtin/todo/todo_test.go` — the storage-path tests,
-//! 1:1. The `conversationRuntime` tests (`TestTodoTool_ConversationList*`,
-//! `_OwnStorageIgnoresConversationList`, `_ConversationListEmptyIsArray`)
-//! stay in Go until `types.ConversationLists` has a Rust runtime counterpart
-//! (see the module docs); `TestTodoTool_WithStorage_NilPanics` has no Rust
-//! counterpart because an `Arc` cannot be null.
-//!
-//! `compatibility_test.go` (`TestTodoAlias`) is moot: Rust has one `Todo`
-//! type, so the toolset and its results necessarily share type identity.
+//! Port of `pkg/tools/builtin/todo/todo_test.go` and `compatibility_test.go`,
+//! 1:1. `TestTodoTool_WithStorage_NilPanics` has no Rust counterpart: an
+//! `Arc` cannot be null.
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
 
 use ruagent_core::schema::schema_to_map;
-use ruagent_core::tools::ToolCallResult;
+use ruagent_core::tools::todo::ListUpdate;
+use ruagent_core::tools::{NoopRuntime, ToolCallResult};
 
 use super::*;
 
@@ -24,10 +23,16 @@ fn require_meta(result: &ToolCallResult, expected_len: usize) {
     assert_eq!(meta_todos.len(), expected_len);
 }
 
-fn create(tool: &TodoToolSet, description: &str) -> ToolCallResult {
-    tool.handler.create_todo(CreateTodoArgs {
-        description: description.to_string(),
-    })
+async fn create(tool: &TodoToolSet, description: &str) -> ToolCallResult {
+    tool.handler
+        .create_todo(
+            &Context::background(),
+            CreateTodoArgs {
+                description: description.to_string(),
+            },
+            &NoopRuntime,
+        )
+        .await
 }
 
 /// Go `TestTodoTool_DisplayNames`.
@@ -44,12 +49,12 @@ async fn todo_tool_display_names() {
 }
 
 /// Go `TestTodoTool_CreateTodo`.
-#[test]
-fn todo_tool_create_todo() {
+#[tokio::test]
+async fn todo_tool_create_todo() {
     let storage = MemoryTodoStorage::new();
     let tool = TodoToolSet::with_storage(storage.clone());
 
-    let result = create(&tool, "Test todo item");
+    let result = create(&tool, "Test todo item").await;
 
     let output: CreateTodoOutput = serde_json::from_str(&result.output).unwrap();
     assert_eq!(output.created.id, "todo_1");
@@ -66,18 +71,25 @@ fn todo_tool_create_todo() {
 }
 
 /// Go `TestTodoTool_CreateTodos`.
-#[test]
-fn todo_tool_create_todos() {
+#[tokio::test]
+async fn todo_tool_create_todos() {
     let storage = MemoryTodoStorage::new();
     let tool = TodoToolSet::with_storage(storage.clone());
 
-    let result = tool.handler.create_todos(CreateTodosArgs {
-        descriptions: vec![
-            "First".to_string(),
-            "Second".to_string(),
-            "Third".to_string(),
-        ],
-    });
+    let result = tool
+        .handler
+        .create_todos(
+            &Context::background(),
+            CreateTodosArgs {
+                descriptions: vec![
+                    "First".to_string(),
+                    "Second".to_string(),
+                    "Third".to_string(),
+                ],
+            },
+            &NoopRuntime,
+        )
+        .await;
 
     let output: CreateTodosOutput = serde_json::from_str(&result.output).unwrap();
     assert_eq!(output.created.len(), 3);
@@ -97,9 +109,16 @@ fn todo_tool_create_todos() {
     require_meta(&result, 3);
 
     // A second call continues the ID sequence and includes all 4 items
-    let result = tool.handler.create_todos(CreateTodosArgs {
-        descriptions: vec!["Last".to_string()],
-    });
+    let result = tool
+        .handler
+        .create_todos(
+            &Context::background(),
+            CreateTodosArgs {
+                descriptions: vec!["Last".to_string()],
+            },
+            &NoopRuntime,
+        )
+        .await;
     assert!(!result.is_error);
 
     let output: CreateTodosOutput = serde_json::from_str(&result.output).unwrap();
@@ -111,16 +130,19 @@ fn todo_tool_create_todos() {
 }
 
 /// Go `TestTodoTool_ListTodos`.
-#[test]
-fn todo_tool_list_todos() {
+#[tokio::test]
+async fn todo_tool_list_todos() {
     let tool = TodoToolSet::new();
 
     let descs = ["First", "Second", "Third"];
     for d in descs {
-        assert!(!create(&tool, d).is_error);
+        assert!(!create(&tool, d).await.is_error);
     }
 
-    let result = tool.handler.list_todos();
+    let result = tool
+        .handler
+        .list_todos(&Context::background(), &NoopRuntime)
+        .await;
 
     let output: ListTodosOutput = serde_json::from_str(&result.output).unwrap();
     assert_eq!(output.todos.len(), 3);
@@ -138,11 +160,14 @@ fn todo_tool_list_todos() {
 }
 
 /// Go `TestTodoTool_ListTodos_Empty`.
-#[test]
-fn todo_tool_list_todos_empty() {
+#[tokio::test]
+async fn todo_tool_list_todos_empty() {
     let tool = TodoToolSet::new();
 
-    let result = tool.handler.list_todos();
+    let result = tool
+        .handler
+        .list_todos(&Context::background(), &NoopRuntime)
+        .await;
 
     let output: ListTodosOutput = serde_json::from_str(&result.output).unwrap();
     assert!(output.todos.is_empty());
@@ -152,31 +177,44 @@ fn todo_tool_list_todos_empty() {
 }
 
 /// Go `TestTodoTool_UpdateTodos`.
-#[test]
-fn todo_tool_update_todos() {
+#[tokio::test]
+async fn todo_tool_update_todos() {
     let storage = MemoryTodoStorage::new();
     let tool = TodoToolSet::with_storage(storage.clone());
 
-    tool.handler.create_todos(CreateTodosArgs {
-        descriptions: vec![
-            "First".to_string(),
-            "Second".to_string(),
-            "Third".to_string(),
-        ],
-    });
+    tool.handler
+        .create_todos(
+            &Context::background(),
+            CreateTodosArgs {
+                descriptions: vec![
+                    "First".to_string(),
+                    "Second".to_string(),
+                    "Third".to_string(),
+                ],
+            },
+            &NoopRuntime,
+        )
+        .await;
 
-    let result = tool.handler.update_todos(UpdateTodosArgs {
-        updates: vec![
-            Update {
-                id: "todo_1".into(),
-                status: "completed".into(),
+    let result = tool
+        .handler
+        .update_todos(
+            &Context::background(),
+            UpdateTodosArgs {
+                updates: vec![
+                    Update {
+                        id: "todo_1".into(),
+                        status: "completed".into(),
+                    },
+                    Update {
+                        id: "todo_3".into(),
+                        status: "in-progress".into(),
+                    },
+                ],
             },
-            Update {
-                id: "todo_3".into(),
-                status: "in-progress".into(),
-            },
-        ],
-    });
+            &NoopRuntime,
+        )
+        .await;
     assert!(!result.is_error);
 
     let output: UpdateTodosOutput = serde_json::from_str(&result.output).unwrap();
@@ -210,27 +248,40 @@ fn todo_tool_update_todos() {
 }
 
 /// Go `TestTodoTool_UpdateTodos_PartialFailure`.
-#[test]
-fn todo_tool_update_todos_partial_failure() {
+#[tokio::test]
+async fn todo_tool_update_todos_partial_failure() {
     let storage = MemoryTodoStorage::new();
     let tool = TodoToolSet::with_storage(storage.clone());
 
-    tool.handler.create_todos(CreateTodosArgs {
-        descriptions: vec!["First".to_string(), "Second".to_string()],
-    });
+    tool.handler
+        .create_todos(
+            &Context::background(),
+            CreateTodosArgs {
+                descriptions: vec!["First".to_string(), "Second".to_string()],
+            },
+            &NoopRuntime,
+        )
+        .await;
 
-    let result = tool.handler.update_todos(UpdateTodosArgs {
-        updates: vec![
-            Update {
-                id: "todo_1".into(),
-                status: "completed".into(),
+    let result = tool
+        .handler
+        .update_todos(
+            &Context::background(),
+            UpdateTodosArgs {
+                updates: vec![
+                    Update {
+                        id: "todo_1".into(),
+                        status: "completed".into(),
+                    },
+                    Update {
+                        id: "nonexistent".into(),
+                        status: "completed".into(),
+                    },
+                ],
             },
-            Update {
-                id: "nonexistent".into(),
-                status: "completed".into(),
-            },
-        ],
-    });
+            &NoopRuntime,
+        )
+        .await;
     assert!(!result.is_error);
 
     let output: UpdateTodosOutput = serde_json::from_str(&result.output).unwrap();
@@ -250,22 +301,29 @@ fn todo_tool_update_todos_partial_failure() {
 }
 
 /// Go `TestTodoTool_UpdateTodos_AllNotFound`.
-#[test]
-fn todo_tool_update_todos_all_not_found() {
+#[tokio::test]
+async fn todo_tool_update_todos_all_not_found() {
     let tool = TodoToolSet::new();
 
-    let result = tool.handler.update_todos(UpdateTodosArgs {
-        updates: vec![
-            Update {
-                id: "nonexistent1".into(),
-                status: "completed".into(),
+    let result = tool
+        .handler
+        .update_todos(
+            &Context::background(),
+            UpdateTodosArgs {
+                updates: vec![
+                    Update {
+                        id: "nonexistent1".into(),
+                        status: "completed".into(),
+                    },
+                    Update {
+                        id: "nonexistent2".into(),
+                        status: "completed".into(),
+                    },
+                ],
             },
-            Update {
-                id: "nonexistent2".into(),
-                status: "completed".into(),
-            },
-        ],
-    });
+            &NoopRuntime,
+        )
+        .await;
     assert!(result.is_error);
 
     let output: UpdateTodosOutput = serde_json::from_str(&result.output).unwrap();
@@ -276,27 +334,40 @@ fn todo_tool_update_todos_all_not_found() {
 }
 
 /// Go `TestTodoTool_UpdateTodos_AllCompleted_NoAutoRemoval`.
-#[test]
-fn todo_tool_update_todos_all_completed_no_auto_removal() {
+#[tokio::test]
+async fn todo_tool_update_todos_all_completed_no_auto_removal() {
     let storage = MemoryTodoStorage::new();
     let tool = TodoToolSet::with_storage(storage.clone());
 
-    tool.handler.create_todos(CreateTodosArgs {
-        descriptions: vec!["First".to_string(), "Second".to_string()],
-    });
+    tool.handler
+        .create_todos(
+            &Context::background(),
+            CreateTodosArgs {
+                descriptions: vec!["First".to_string(), "Second".to_string()],
+            },
+            &NoopRuntime,
+        )
+        .await;
 
-    let result = tool.handler.update_todos(UpdateTodosArgs {
-        updates: vec![
-            Update {
-                id: "todo_1".into(),
-                status: "completed".into(),
+    let result = tool
+        .handler
+        .update_todos(
+            &Context::background(),
+            UpdateTodosArgs {
+                updates: vec![
+                    Update {
+                        id: "todo_1".into(),
+                        status: "completed".into(),
+                    },
+                    Update {
+                        id: "todo_2".into(),
+                        status: "completed".into(),
+                    },
+                ],
             },
-            Update {
-                id: "todo_2".into(),
-                status: "completed".into(),
-            },
-        ],
-    });
+            &NoopRuntime,
+        )
+        .await;
     assert!(!result.is_error);
 
     let output: UpdateTodosOutput = serde_json::from_str(&result.output).unwrap();
@@ -315,12 +386,12 @@ fn todo_tool_update_todos_all_completed_no_auto_removal() {
 }
 
 /// Go `TestTodoTool_WithStorage`.
-#[test]
-fn todo_tool_with_storage() {
+#[tokio::test]
+async fn todo_tool_with_storage() {
     let storage = MemoryTodoStorage::new();
     let tool = TodoToolSet::with_storage(storage.clone());
 
-    assert!(!create(&tool, "Test item").is_error);
+    assert!(!create(&tool, "Test item").await.is_error);
 
     assert_eq!(storage.len(), 1);
     assert_eq!(storage.all()[0].description, "Test item");
@@ -350,20 +421,339 @@ async fn todo_tool_parameters_are_objects() {
 }
 
 /// Go `TestTodoTool_CreateTodo_FullStateOutput`.
-#[test]
-fn todo_tool_create_todo_full_state_output() {
+#[tokio::test]
+async fn todo_tool_create_todo_full_state_output() {
     let tool = TodoToolSet::new();
 
     // Create first todo
-    let result1 = create(&tool, "First");
+    let result1 = create(&tool, "First").await;
     let out1: CreateTodoOutput = serde_json::from_str(&result1.output).unwrap();
     assert_eq!(out1.all_todos.len(), 1);
     assert!(out1.reminder.contains("todo_1"));
 
     // Create second todo — response shows both
-    let result2 = create(&tool, "Second");
+    let result2 = create(&tool, "Second").await;
     let out2: CreateTodoOutput = serde_json::from_str(&result2.output).unwrap();
     assert_eq!(out2.all_todos.len(), 2);
     assert!(out2.reminder.contains("todo_1"));
     assert!(out2.reminder.contains("todo_2"));
+}
+
+/// Go `TestTodoAlias`: the toolset's `Todo` is the shared wire type.
+#[test]
+fn todo_alias() {
+    let todos: Vec<ruagent_core::tools::todo::Todo> = vec![Todo::default()];
+    let _: Vec<Todo> = todos;
+}
+
+/// Go `conversationRuntime`: lists keyed by the owner's address.
+#[derive(Default)]
+struct ConversationRuntime {
+    lists: Mutex<HashMap<usize, List>>,
+    err: Option<String>,
+    calls: AtomicUsize,
+}
+
+fn owner_key(owner: &(dyn Any + Send + Sync)) -> usize {
+    owner as *const (dyn Any + Send + Sync) as *const () as usize
+}
+
+fn key(tool: &TodoToolSet) -> usize {
+    Arc::as_ptr(&tool.handler.owner) as *const () as usize
+}
+
+impl ConversationRuntime {
+    fn list(&self, tool: &TodoToolSet) -> List {
+        self.lists
+            .lock()
+            .unwrap()
+            .get(&key(tool))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn set(&self, tool: &TodoToolSet, list: List) {
+        self.lists.lock().unwrap().insert(key(tool), list);
+    }
+
+    fn check(&self) -> Result<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        match &self.err {
+            Some(e) => Err(ruagent_core::Error::Other(anyhow::anyhow!("{e}"))),
+            None => Ok(()),
+        }
+    }
+}
+
+#[async_trait]
+impl ConversationLists for ConversationRuntime {
+    async fn update_todo_list(
+        &self,
+        _ctx: &Context,
+        owner: &(dyn Any + Send + Sync),
+        update: ListUpdate<'_>,
+    ) -> Result<List> {
+        self.check()?;
+        let mut lists = self.lists.lock().unwrap();
+        let current = lists.get(&owner_key(owner)).cloned().unwrap_or_default();
+        let list = update(current)?;
+        lists.insert(owner_key(owner), list.clone());
+        Ok(list)
+    }
+
+    async fn read_todo_list(
+        &self,
+        _ctx: &Context,
+        owner: &(dyn Any + Send + Sync),
+    ) -> Result<List> {
+        self.check()?;
+        Ok(self
+            .lists
+            .lock()
+            .unwrap()
+            .get(&owner_key(owner))
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+#[async_trait]
+impl ToolRuntime for ConversationRuntime {
+    fn supports(&self, capability: Capability) -> bool {
+        capability == Capability::TodoLists
+    }
+    fn todo_lists(&self) -> Option<&dyn ConversationLists> {
+        Some(self)
+    }
+}
+
+fn todo(id: &str, description: &str, status: &str) -> Todo {
+    Todo {
+        id: id.into(),
+        description: description.into(),
+        status: status.into(),
+    }
+}
+
+fn update_args(id: &str, status: &str) -> UpdateTodosArgs {
+    UpdateTodosArgs {
+        updates: vec![Update {
+            id: id.into(),
+            status: status.into(),
+        }],
+    }
+}
+
+/// Go `TestTodoTool_ConversationList`.
+#[tokio::test]
+async fn todo_tool_conversation_list() {
+    let ctx = Context::background();
+    let rt = ConversationRuntime::default();
+    let tool = TodoToolSet::new();
+
+    let args = CreateTodosArgs {
+        descriptions: vec!["First".into(), "Second".into()],
+    };
+    let result = tool.handler.create_todos(&ctx, args, &rt).await;
+    assert!(!result.is_error, "{}", result.output);
+    let created: CreateTodosOutput = serde_json::from_str(&result.output).unwrap();
+    let ids: Vec<&str> = created.created.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["todo_1", "todo_2"]);
+    assert_eq!(rt.list(&tool).last_id, 2);
+    require_meta(&result, 2);
+    assert_eq!(
+        tool.handler.storage.len(),
+        0,
+        "the toolset's own storage stays empty"
+    );
+
+    let result = tool
+        .handler
+        .update_todos(&ctx, update_args("todo_2", "completed"), &rt)
+        .await;
+    assert!(!result.is_error, "{}", result.output);
+    assert_eq!(rt.list(&tool).todos[1].status, "completed");
+
+    let result = tool.handler.list_todos(&ctx, &rt).await;
+    let listed: ListTodosOutput = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(rt.list(&tool).todos, listed.todos);
+    assert!(listed.reminder.contains("todo_1"));
+    assert!(!listed.reminder.contains("todo_2"));
+
+    let other = TodoToolSet::new();
+    let result = other.handler.list_todos(&ctx, &rt).await;
+    require_meta(&result, 0);
+}
+
+/// Go `TestTodoTool_ConversationListContinuesIDs`.
+#[tokio::test]
+async fn todo_tool_conversation_list_continues_ids() {
+    let ctx = Context::background();
+    let rt = ConversationRuntime::default();
+    let resumed = TodoToolSet::new();
+    rt.set(
+        &resumed,
+        List {
+            todos: vec![todo("todo_1", "Kept", "in-progress")],
+            last_id: 3,
+        },
+    );
+
+    let result = resumed
+        .handler
+        .update_todos(&ctx, update_args("todo_1", "completed"), &rt)
+        .await;
+    assert!(!result.is_error, "{}", result.output);
+
+    let args = CreateTodoArgs {
+        description: "Next".into(),
+    };
+    let result = resumed.handler.create_todo(&ctx, args, &rt).await;
+    let output: CreateTodoOutput = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(
+        output.created.id, "todo_4",
+        "an ID is never handed out twice"
+    );
+    assert_eq!(
+        output.all_todos,
+        [
+            todo("todo_1", "Kept", "completed"),
+            todo("todo_4", "Next", "pending")
+        ]
+    );
+}
+
+/// Go `TestTodoTool_ConversationListUpdateNotFound`.
+#[tokio::test]
+async fn todo_tool_conversation_list_update_not_found() {
+    let rt = ConversationRuntime::default();
+    let tool = TodoToolSet::new();
+    rt.set(
+        &tool,
+        List {
+            todos: vec![todo("todo_1", "Kept", "pending")],
+            last_id: 1,
+        },
+    );
+
+    let result = tool
+        .handler
+        .update_todos(
+            &Context::background(),
+            update_args("todo_9", "completed"),
+            &rt,
+        )
+        .await;
+    assert!(result.is_error);
+    let output: UpdateTodosOutput = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(output.not_found, ["todo_9"]);
+    require_meta(&result, 1);
+}
+
+/// Go `TestTodoTool_ConversationListError`.
+#[tokio::test]
+async fn todo_tool_conversation_list_error() {
+    let ctx = Context::background();
+    let rt = ConversationRuntime {
+        err: Some("todo list root missing".into()),
+        ..Default::default()
+    };
+    let tool = TodoToolSet::new();
+
+    let create = tool
+        .handler
+        .create_todo(
+            &ctx,
+            CreateTodoArgs {
+                description: "Lost".into(),
+            },
+            &rt,
+        )
+        .await;
+    let update = tool
+        .handler
+        .update_todos(&ctx, update_args("todo_1", "completed"), &rt)
+        .await;
+    let list = tool.handler.list_todos(&ctx, &rt).await;
+    for (name, result) in [("create", create), ("update", update), ("list", list)] {
+        assert!(result.is_error, "{name}");
+        assert!(
+            result.output.contains("todo list root missing"),
+            "{name}: {}",
+            result.output
+        );
+    }
+    assert_eq!(
+        tool.handler.storage.len(),
+        0,
+        "a store failure never falls back to the toolset's own storage"
+    );
+}
+
+/// Go `TestTodoTool_OwnStorageIgnoresConversationList`.
+#[tokio::test]
+async fn todo_tool_own_storage_ignores_conversation_list() {
+    let ctx = Context::background();
+    let rt = ConversationRuntime::default();
+    let storage = MemoryTodoStorage::new();
+    let tool = TodoToolSet::with_storage(storage.clone());
+
+    let args = CreateTodoArgs {
+        description: "Local".into(),
+    };
+    tool.handler.create_todo(&ctx, args, &rt).await;
+    assert_eq!(storage.len(), 1);
+
+    let shared = TodoToolSet::create(&Toolset {
+        r#type: "todo".into(),
+        shared: true,
+        ..Default::default()
+    })
+    .unwrap();
+    shared.handler.list_todos(&ctx, &rt).await;
+    shared
+        .handler
+        .update_todos(&ctx, update_args("todo_0", "completed"), &rt)
+        .await;
+    let browser_shared = TodoToolSet::new_shared();
+    let args = CreateTodoArgs {
+        description: "Shared".into(),
+    };
+    browser_shared.handler.create_todo(&ctx, args, &rt).await;
+    assert_eq!(
+        rt.calls.load(Ordering::SeqCst),
+        0,
+        "shared and custom-storage lists stay out of the conversation"
+    );
+    assert!(tool.keeps_own_list());
+    assert!(shared.keeps_own_list());
+    assert!(browser_shared.keeps_own_list());
+    assert!(!TodoToolSet::new().keeps_own_list());
+}
+
+/// Go `TestTodoTool_ConversationListEmptyIsArray`.
+#[tokio::test]
+async fn todo_tool_conversation_list_empty_is_array() {
+    let ctx = Context::background();
+    let rt = ConversationRuntime::default();
+    let tool = TodoToolSet::new();
+
+    let args = CreateTodosArgs {
+        descriptions: vec![],
+    };
+    let result = tool.handler.create_todos(&ctx, args, &rt).await;
+    let output: Value = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(output, json!({"created": [], "all_todos": []}));
+    assert_eq!(
+        result.meta,
+        Some(json!([])),
+        "an empty list is [] as with the toolset's own storage"
+    );
+
+    let result = tool
+        .handler
+        .update_todos(&ctx, UpdateTodosArgs { updates: vec![] }, &rt)
+        .await;
+    let output: Value = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(output, json!({"all_todos": []}));
 }

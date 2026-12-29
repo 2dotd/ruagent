@@ -128,6 +128,36 @@ mod tests {
         );
     }
 
+    /// Go `TestTaskTool_Instructions` and `TestTaskTool_StartStop`: the set
+    /// is neither Instructable nor Startable.
+    #[test]
+    fn not_instructable_or_startable() {
+        let ts = new();
+        assert!(crate::graph::as_::<dyn crate::capabilities::Instructable>(&ts).is_none());
+        assert!(crate::graph::as_::<dyn crate::capabilities::Startable>(&ts).is_none());
+    }
+
+    /// Go `TestTaskTool_Tools`: no direct handler (the runtime dispatches it).
+    #[tokio::test]
+    async fn tools_have_no_handler() {
+        let tools = new().tools(&Context::background()).await.unwrap();
+        assert!(tools[0].handler.is_none());
+        assert!(tools[0]
+            .description
+            .contains("transfer a task to the selected team member"));
+    }
+
+    /// Go `TestTaskTool_DisplayNames`.
+    #[tokio::test]
+    async fn display_names() {
+        for tool in new().tools(&Context::background()).await.unwrap() {
+            let display = tool.display_name();
+            assert!(!display.is_empty());
+            assert_ne!(tool.name, display);
+            assert_eq!(tool.category, "transfer");
+        }
+    }
+
     #[test]
     fn named_reports_tool_name() {
         let ts = new();

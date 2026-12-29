@@ -2,16 +2,11 @@
 //! frozen API.
 //!
 //! Deviations from Go:
-//! - `types.ConversationLists` (the host-owned, conversation-scoped list the
-//!   runtime offers via `CapabilityTodoLists`) has no Rust counterpart yet,
-//!   so the delegation paths (`addToList`, `updateInList`, the
-//!   `conversationLists(rt)` branches) are not ported: lists always live in
-//!   the toolset's own storage. That is exactly Go's behaviour whenever the
-//!   runtime does not offer conversation lists (`conversationLists(rt)` is
-//!   nil), and `shared: true` is therefore indistinguishable from the
-//!   default until the conversation-lists port lands. Go's
-//!   `conversationRuntime` tests stay in Go (`todo_test.go`
-//!   `TestTodoTool_ConversationList*`, `_OwnStorageIgnoresConversationList`).
+//! - `todo/types` lives in `ruagent_core::tools::todo` so the runtime can
+//!   offer `ConversationLists` through `ToolRuntime::todo_lists`; `Todo`,
+//!   `List` and `ConversationLists` are re-exported here.
+//! - `ConversationListsEnabled` (false only in Go's small browser build) has
+//!   no Rust counterpart: conversation lists are always compiled in.
 //! - `annotateTodoSpan` (OTel span attributes) has no Rust tracing
 //!   counterpart in the tools crate.
 //! - Go's `WithStorage(nil)` panics; a Rust `Arc` cannot be null, so the
@@ -28,13 +23,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use async_trait::async_trait;
 use ruagent_config::latest::Toolset;
 use ruagent_core::context::Context;
-use ruagent_core::tools::{Tool, ToolAnnotations, ToolCallResult, ToolSet};
+use ruagent_core::tools::{
+    Capability, Tool, ToolAnnotations, ToolCallResult, ToolRuntime, ToolSet,
+};
 use ruagent_core::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::capabilities::Instructable;
-use crate::handler::new_handler;
+use crate::handler::new_runtime_handler;
 
 /// Go `types.ToolNameCreateTodo`.
 pub const TOOL_NAME_CREATE_TODO: &str = "create_todo";
@@ -45,16 +42,7 @@ pub const TOOL_NAME_LIST_TODOS: &str = "list_todos";
 /// Go `types.ToolNameUpdateTodos`.
 pub const TOOL_NAME_UPDATE_TODOS: &str = "update_todos";
 
-/// Go `types.Todo`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Todo {
-    /// Go jsonschema tag: `ID of the todo item`.
-    pub id: String,
-    /// Go jsonschema tag: `Description of the todo item`.
-    pub description: String,
-    /// Go jsonschema tag: `Status of the todo item (pending, in-progress, completed)`.
-    pub status: String,
-}
+pub use ruagent_core::tools::todo::{ConversationLists, List, Todo};
 
 /// Go `Storage`.
 pub trait TodoStorage: Send + Sync {
@@ -200,13 +188,101 @@ pub struct ListTodosOutput {
     pub reminder: String,
 }
 
-/// Go `todoHandler` minus the conversation-lists plumbing (see module docs).
+/// Conversation-list owner key: one per toolset, nonzero size so distinct
+/// toolsets have distinct addresses (Go keys on the `*ToolSet`).
+pub struct ListOwner {
+    _byte: u8,
+}
+
+/// Go `todoHandler`.
 struct TodoHandler {
+    owner: Arc<ListOwner>,
     storage: Arc<dyn TodoStorage>,
+    own_storage: bool,
     next_id: AtomicI64,
 }
 
 impl TodoHandler {
+    fn new(storage: Arc<dyn TodoStorage>, own_storage: bool) -> Self {
+        Self {
+            owner: Arc::new(ListOwner { _byte: 0 }),
+            storage,
+            own_storage,
+            next_id: AtomicI64::new(0),
+        }
+    }
+
+    /// Go `conversationLists`: the conversation's lists when the runtime
+    /// keeps them for this toolset.
+    fn conversation_lists<'a>(&self, rt: &'a dyn ToolRuntime) -> Option<&'a dyn ConversationLists> {
+        if self.own_storage || !rt.supports(Capability::TodoLists) {
+            return None;
+        }
+        rt.todo_lists()
+    }
+
+    /// Go `addToList`.
+    async fn add_to_list(
+        &self,
+        ctx: &Context,
+        lists: &dyn ConversationLists,
+        descriptions: &[String],
+    ) -> Result<(Vec<Todo>, Vec<Todo>)> {
+        let mut created = Vec::with_capacity(descriptions.len());
+        let list = lists
+            .update_todo_list(
+                ctx,
+                self.owner.as_ref(),
+                Box::new(|mut list: List| {
+                    for desc in descriptions {
+                        list.last_id += 1;
+                        let todo = Todo {
+                            id: format!("todo_{}", list.last_id),
+                            description: desc.clone(),
+                            status: "pending".to_string(),
+                        };
+                        list.todos.push(todo.clone());
+                        created.push(todo);
+                    }
+                    Ok(list)
+                }),
+            )
+            .await?;
+        Ok((created, list.todos))
+    }
+
+    /// Go `updateInList`.
+    async fn update_in_list(
+        &self,
+        ctx: &Context,
+        lists: &dyn ConversationLists,
+        updates: &[Update],
+        updated: &mut Vec<Update>,
+        not_found: &mut Vec<String>,
+    ) -> Result<Vec<Todo>> {
+        let list = lists
+            .update_todo_list(
+                ctx,
+                self.owner.as_ref(),
+                Box::new(|mut list: List| {
+                    updated.clear();
+                    not_found.clear();
+                    for u in updates {
+                        match list.todos.iter_mut().find(|t| t.id == u.id) {
+                            None => not_found.push(u.id.clone()),
+                            Some(t) => {
+                                t.status = u.status.clone();
+                                updated.push(u.clone());
+                            }
+                        }
+                    }
+                    Ok(list)
+                }),
+            )
+            .await?;
+        Ok(list.todos)
+    }
+
     /// Go `addTodo`.
     fn add_todo(&self, description: &str) -> Todo {
         let todo = Todo {
@@ -218,10 +294,24 @@ impl TodoHandler {
         todo
     }
 
-    /// Go `createTodo` (storage branch).
-    fn create_todo(&self, params: CreateTodoArgs) -> ToolCallResult {
-        let created = self.add_todo(&params.description);
-        let all = self.storage.all();
+    /// Go `createTodo`.
+    async fn create_todo(
+        &self,
+        ctx: &Context,
+        params: CreateTodoArgs,
+        rt: &dyn ToolRuntime,
+    ) -> ToolCallResult {
+        let (created, all) = if let Some(lists) = self.conversation_lists(rt) {
+            match self
+                .add_to_list(ctx, lists, std::slice::from_ref(&params.description))
+                .await
+            {
+                Ok((mut added, all)) => (added.remove(0), all),
+                Err(e) => return ToolCallResult::error(e.to_string()),
+            }
+        } else {
+            (self.add_todo(&params.description), self.storage.all())
+        };
         json_result(
             &CreateTodoOutput {
                 created,
@@ -232,13 +322,26 @@ impl TodoHandler {
         )
     }
 
-    /// Go `createTodos` (storage branch).
-    fn create_todos(&self, params: CreateTodosArgs) -> ToolCallResult {
-        let mut created = Vec::with_capacity(params.descriptions.len());
-        for desc in &params.descriptions {
-            created.push(self.add_todo(desc));
-        }
-        let all = self.storage.all();
+    /// Go `createTodos`.
+    async fn create_todos(
+        &self,
+        ctx: &Context,
+        params: CreateTodosArgs,
+        rt: &dyn ToolRuntime,
+    ) -> ToolCallResult {
+        let (created, all) = if let Some(lists) = self.conversation_lists(rt) {
+            match self.add_to_list(ctx, lists, &params.descriptions).await {
+                Ok(v) => v,
+                Err(e) => return ToolCallResult::error(e.to_string()),
+            }
+        } else {
+            let created = params
+                .descriptions
+                .iter()
+                .map(|d| self.add_todo(d))
+                .collect();
+            (created, self.storage.all())
+        };
         json_result(
             &CreateTodosOutput {
                 created,
@@ -249,30 +352,42 @@ impl TodoHandler {
         )
     }
 
-    /// Go `updateTodos` (storage branch).
-    fn update_todos(&self, params: UpdateTodosArgs) -> ToolCallResult {
+    /// Go `updateTodos`.
+    async fn update_todos(
+        &self,
+        ctx: &Context,
+        params: UpdateTodosArgs,
+        rt: &dyn ToolRuntime,
+    ) -> ToolCallResult {
         let mut updated: Vec<Update> = Vec::new();
         let mut not_found: Vec<String> = Vec::new();
-        for u in &params.updates {
-            match self.storage.find_by_id(&u.id) {
-                None => not_found.push(u.id.clone()),
-                Some(idx) => {
-                    let status = u.status.clone();
-                    self.storage.update(
-                        idx,
-                        Box::new(move |mut t| {
-                            t.status = status;
-                            t
-                        }),
-                    );
-                    updated.push(Update {
-                        id: u.id.clone(),
-                        status: u.status.clone(),
-                    });
+        let all = if let Some(lists) = self.conversation_lists(rt) {
+            match self
+                .update_in_list(ctx, lists, &params.updates, &mut updated, &mut not_found)
+                .await
+            {
+                Ok(all) => all,
+                Err(e) => return ToolCallResult::error(e.to_string()),
+            }
+        } else {
+            for u in &params.updates {
+                match self.storage.find_by_id(&u.id) {
+                    None => not_found.push(u.id.clone()),
+                    Some(idx) => {
+                        let status = u.status.clone();
+                        self.storage.update(
+                            idx,
+                            Box::new(move |mut t| {
+                                t.status = status;
+                                t
+                            }),
+                        );
+                        updated.push(u.clone());
+                    }
                 }
             }
-        }
-        let all = self.storage.all();
+            self.storage.all()
+        };
 
         if !not_found.is_empty() && updated.is_empty() {
             // Go: the partially-filled result is serialised with IsError.
@@ -300,9 +415,16 @@ impl TodoHandler {
         )
     }
 
-    /// Go `listTodos` (storage branch).
-    fn list_todos(&self) -> ToolCallResult {
-        let all = self.storage.all();
+    /// Go `listTodos`.
+    async fn list_todos(&self, ctx: &Context, rt: &dyn ToolRuntime) -> ToolCallResult {
+        let all = if let Some(lists) = self.conversation_lists(rt) {
+            match lists.read_todo_list(ctx, self.owner.as_ref()).await {
+                Ok(list) => list.todos,
+                Err(e) => return ToolCallResult::error(e.to_string()),
+            }
+        } else {
+            self.storage.all()
+        };
         json_result(
             &ListTodosOutput {
                 todos: all.clone(),
@@ -360,35 +482,41 @@ pub struct TodoToolSet {
 static SHARED: OnceLock<Arc<TodoToolSet>> = OnceLock::new();
 
 impl TodoToolSet {
-    /// Go `New()` with the default memory storage.
+    fn build(storage: Arc<dyn TodoStorage>, own_storage: bool) -> Arc<Self> {
+        Arc::new(Self {
+            handler: Arc::new(TodoHandler::new(storage, own_storage)),
+        })
+    }
+
+    /// Go `New()` with the default memory storage: the list follows the
+    /// conversation when the runtime offers lists.
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            handler: Arc::new(TodoHandler {
-                storage: MemoryTodoStorage::new(),
-                next_id: AtomicI64::new(0),
-            }),
-        })
+        Self::build(MemoryTodoStorage::new(), false)
     }
 
-    /// Go `New(WithStorage(storage))`.
+    /// Go `New(WithStorage(storage))`: the list stays in `storage`.
     pub fn with_storage(storage: Arc<dyn TodoStorage>) -> Arc<Self> {
-        Arc::new(Self {
-            handler: Arc::new(TodoHandler {
-                storage,
-                next_id: AtomicI64::new(0),
-            }),
-        })
+        Self::build(storage, true)
     }
 
-    /// Go `NewShared`.
+    /// Go `newSharedTodoTool()`: the process-wide `shared: true` set.
     pub fn shared() -> Arc<Self> {
-        SHARED.get_or_init(Self::new).clone()
+        SHARED.get_or_init(Self::new_shared).clone()
     }
 
-    /// Go `CreateToolSet`: `shared: true` keeps the list itself for every
-    /// conversation and agent; the default follows the conversation when the
-    /// runtime offers lists (unported — see module docs), so both branches
-    /// currently build an own-storage set.
+    /// Go `NewShared`: a toolset that keeps its list itself, for every
+    /// conversation and agent using it.
+    pub fn new_shared() -> Arc<Self> {
+        Self::build(MemoryTodoStorage::new(), true)
+    }
+
+    /// Go `KeepsOwnList`: whether the toolset keeps its list itself (shared,
+    /// or built with a storage) instead of with the conversation.
+    pub fn keeps_own_list(&self) -> bool {
+        self.handler.own_storage
+    }
+
+    /// Go `CreateToolSet`.
     pub fn create(toolset: &Toolset) -> Result<Arc<Self>> {
         if toolset.shared {
             Ok(Self::shared())
@@ -400,12 +528,8 @@ impl TodoToolSet {
 
 impl Default for TodoToolSet {
     fn default() -> Self {
-        // Go `New()`; unreachable through the Arc-returning constructors.
         Self {
-            handler: Arc::new(TodoHandler {
-                storage: MemoryTodoStorage::new(),
-                next_id: AtomicI64::new(0),
-            }),
+            handler: Arc::new(TodoHandler::new(MemoryTodoStorage::new(), false)),
         }
     }
 }
@@ -548,30 +672,30 @@ impl ToolSet for TodoToolSet {
         let h = self.handler.clone();
         let create = {
             let h = h.clone();
-            new_handler(create_todo_schema(), move |_ctx, a: CreateTodoArgs| {
+            new_runtime_handler(create_todo_schema(), move |ctx, a: CreateTodoArgs, rt| {
                 let h = h.clone();
-                async move { Ok(h.create_todo(a)) }
+                Box::pin(async move { Ok(h.create_todo(ctx, a, rt).await) })
             })
         };
         let create_all = {
             let h = h.clone();
-            new_handler(create_todos_schema(), move |_ctx, a: CreateTodosArgs| {
+            new_runtime_handler(create_todos_schema(), move |ctx, a: CreateTodosArgs, rt| {
                 let h = h.clone();
-                async move { Ok(h.create_todos(a)) }
+                Box::pin(async move { Ok(h.create_todos(ctx, a, rt).await) })
             })
         };
         let update = {
             let h = h.clone();
-            new_handler(update_todos_schema(), move |_ctx, a: UpdateTodosArgs| {
+            new_runtime_handler(update_todos_schema(), move |ctx, a: UpdateTodosArgs, rt| {
                 let h = h.clone();
-                async move { Ok(h.update_todos(a)) }
+                Box::pin(async move { Ok(h.update_todos(ctx, a, rt).await) })
             })
         };
         let list = {
             let h = h.clone();
-            new_handler(Value::Null, move |_ctx, _a: EmptyArgs| {
+            new_runtime_handler(Value::Null, move |ctx, _a: EmptyArgs, rt| {
                 let h = h.clone();
-                async move { Ok(h.list_todos()) }
+                Box::pin(async move { Ok(h.list_todos(ctx, rt).await) })
             })
         };
         let title = |t: &str| ToolAnnotations {
