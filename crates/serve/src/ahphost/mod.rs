@@ -5,3 +5,6 @@ pub mod translate;
 pub mod types;
 pub mod wire;
 pub mod trust;
+pub mod files;
+#[cfg(test)]
+mod ahptest;

@@ -228,6 +228,39 @@ Deviations (translate):
   fields; serde matches exactly. Real MCP schemas use the canonical spelling.
 - **T-7** Tool-output tail trimming cuts at the next UTF-8 char boundary, which is what Go's
   byte slice + `strings.ToValidUTF8` yields.
+### Slice — `trust/` (`trust.go`, `trust_test.go`): 2/2 Go tests
+
+| Go test | Rust test (`trust/tests.rs`) |
+|---|---|
+| `TestWorkspaceTrustAllows` | `workspace_trust_allows` |
+| `TestValidateRootConfig` | `validate_root_config_checks_values` |
+
+### Slice — `files/` (`files.go`, `resources.go`, `resource_writes.go`, `watch.go`): 9/9 Go tests
+
+Rust: `files/{mod,resources,resource_writes,watch}.rs`; tests over the shared
+`ahptest.rs` harness (port of `internal/ahptest`: `Host::serve/connect`,
+`TestClient::{request,subscribe,unsubscribe,accepted,next_action}`; its root
+reducer applies `root/configChanged` as `ahp.ApplyActionToRoot` does, seam S-1).
+
+| Go test | Rust test |
+|---|---|
+| `resources_test.go` `TestResourceList` | `files::resources_tests::resource_list` |
+| `TestResourceResolve` | `resource_resolve` |
+| `TestResourceRead` | `resource_read_over_rpc` |
+| `TestResourceReadCapsLargeFiles` | `resource_read_caps_large_files` |
+| `TestResourceRequestGrantsAccessWithoutTrust` | `resource_request_grants_access_without_trust` |
+| `resource_writes_test.go` `TestPlaceData` | `files::resource_writes_tests::place_data_modes` |
+| `TestResourceWrites` | `resource_writes` |
+| `TestWritesFollowWorkspaceTrust` | `writes_follow_workspace_trust` |
+| `TestResourceWatch` | `resource_watch` |
+
+Deviations: **F-1** watches poll every 20 ms (fsnotify → `notify` is not a
+dependency of `ruagent-serve`; adding it needs a Cargo.toml/Cargo.lock change
+by the owner); **F-2** `mime.TypeByExtension` uses Go's built-in table only
+(no system mime.types); **F-3** fs errors without a Go `*fs.PathError`
+counterpart (rename's `*LinkError`) map to invalid params, not internal
+errors. Doublestar `dir/**` also matches `dir` (Go parity) on top of
+`ruagent_support::fsx::compile_glob`.
 
 ### Slices 2+ — `pkg/ahphost` (pending)
 
