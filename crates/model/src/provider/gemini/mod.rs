@@ -11,10 +11,9 @@
 //! are private (Go package-private semantics): only the `Client` and the
 //! `new_client` factory escape.
 //!
-//! INCREMENTAL STATE: slice b (this revision) wires the Interactions SSE
-//! dispatch, the provider/embedding trait impls and the `providers.rs`
-//! factory row. Rerank is deferred (needs unported `pkg/rag/prompts/rerank.go`);
-//! see docs/port/model.md.
+//! The Interactions SSE dispatch, embedding methods, structured-output
+//! reranking, and provider factory wiring are implemented; see
+//! docs/port/model.md.
 
 mod attachments;
 mod classify;
@@ -25,6 +24,7 @@ mod image_output_guard;
 mod image_output_instruction;
 mod input;
 mod request;
+mod rerank;
 mod schema;
 mod service_tier;
 mod stream;

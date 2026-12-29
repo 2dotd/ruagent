@@ -77,10 +77,10 @@ mod tests {
             .unwrap();
         assert_eq!(p.id().to_string(), "google/gemini-test");
         assert!(p.as_any().downcast_ref::<gemini::Client>().is_some());
-        // The Developer API surface exposes embeddings; rerank is deferred.
+        // The Developer API surface exposes embeddings and reranking.
         assert!(p.as_embedding().is_some());
         assert!(p.as_batch_embedding().is_some());
-        assert!(p.as_reranking().is_none());
+        assert!(p.as_reranking().is_some());
     }
 
     #[tokio::test]

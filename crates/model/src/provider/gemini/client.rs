@@ -4,10 +4,9 @@
 //! impls (Go `embed.go` methods).
 //!
 //! Deviations from Go:
-//! - The genai SDK client (`clientFn`) is replaced by `platform::httpclient`;
-//!   the gateway backend (`base.NewGatewayClient`) is a typed
-//!   not-supported-yet error at construction, mirroring the anthropic/openai
-//!   ports (Go's `gateway_sse_keepalive_test.go` has no Rust counterpart).
+//! - The genai SDK client (`clientFn`) is replaced by `platform::httpclient`.
+//!   Gateway requests rebuild their authenticated transport per call through
+//!   `modelsgateway::new_gateway_client`, preserving short-lived tokens.
 //! - Go's `CreateChatCompletionStream` opens the SSE stream lazily on the
 //!   first `Recv`; the Rust port POSTs eagerly and wraps the body (same
 //!   deviation as the anthropic port), so HTTP errors surface from the call
@@ -42,10 +41,13 @@ use crate::config::{environment, ModelConfig};
 use crate::httpclient::{HttpClient, HttpError, HttpResult, Middleware, Next, RetryPolicy};
 use crate::provider::catalog;
 use crate::provider::contracts::{Config, ModelProvider, RebuildProviderFn};
+use crate::provider::modelsgateway;
 use crate::provider::oaistream;
 use crate::provider::options::{self, Opt, TokenSource};
 
-use super::diagnostics::{new_request_shape, API_SURFACE_GEMINI_API, API_SURFACE_VERTEX_AI};
+use super::diagnostics::{
+    new_request_shape, API_SURFACE_GATEWAY, API_SURFACE_GEMINI_API, API_SURFACE_VERTEX_AI,
+};
 use super::embed::{self, EmbedTarget};
 use super::request::{build_chat_request, ChatRequest};
 use super::stream::StreamAdapter;
@@ -74,8 +76,10 @@ pub struct Client {
     /// Resolved version segment: `v1beta` (Developer API) or
     /// `v1beta1/projects/…/locations/…` (Vertex with project/location).
     pub(crate) api_version: String,
-    /// Direct-path API key (`x-goog-api-key`); empty on Vertex.
+    /// Direct-path API key (`x-goog-api-key`); empty on Vertex and gateway.
     pub(crate) api_key: String,
+    /// Non-empty when requests route through the Docker models gateway.
+    pub(crate) gateway: String,
     /// Go `clampWarnOnce` / `tokenBudgetWarnOnce` /
     /// `unsupportedParamsWarnOnce`.
     pub(crate) warn: WarnFlags,
@@ -96,12 +100,7 @@ struct BearerTokenMiddleware(TokenSource);
 
 #[async_trait]
 impl Middleware for BearerTokenMiddleware {
-    async fn handle(
-        &self,
-        ctx: &Context,
-        mut req: reqwest::Request,
-        next: Next<'_>,
-    ) -> HttpResult {
+    async fn handle(&self, ctx: &Context, mut req: reqwest::Request, next: Next<'_>) -> HttpResult {
         let token = (self.0)(ctx).await.map_err(HttpError::Other)?;
         let value = format!("Bearer {token}")
             .parse()
@@ -118,9 +117,7 @@ fn parse_bool(value: &str) -> bool {
 
 /// Go `cfg.ProviderOpts[name] != nil`: a JSON null counts as absent.
 fn provider_opt_present(cfg: &ModelConfig, name: &str) -> bool {
-    cfg.provider_opts
-        .get(name)
-        .is_some_and(|v| !v.is_null())
+    cfg.provider_opts.get(name).is_some_and(|v| !v.is_null())
 }
 
 /// Go `providerOption`: a non-string value is treated as unset.
@@ -190,11 +187,20 @@ impl Client {
             return Err(Error::Provider("model type must be 'google'".into()));
         }
         let global = options::apply(&opts);
-        if !global.gateway().is_empty() {
-            // Go `base.NewGatewayClient`; tracked in docs/port/model.md.
-            return Err(Error::Provider(
-                "models gateway is not supported yet for Gemini clients".into(),
-            ));
+        let gateway = global.gateway().to_owned();
+        if !gateway.is_empty() {
+            modelsgateway::gateway::verify_docker_gateway_auth(Some(&env), &gateway).await?;
+            tracing::debug!(model = %cfg.model, "Gemini gateway client created successfully");
+            return Ok(Self {
+                cfg: Config::new(cfg, global, env, gateway.trim_end_matches('/')),
+                http: HttpClient::new(),
+                api_surface: API_SURFACE_GATEWAY.to_owned(),
+                base_url: gateway.trim_end_matches('/').to_owned(),
+                api_version: GEMINI_API_VERSION.to_owned(),
+                api_key: String::new(),
+                gateway,
+                warn: WarnFlags::default(),
+            });
         }
 
         // Determine whether Vertex AI would normally be used, then check
@@ -275,8 +281,7 @@ impl Client {
             }
             if !config_sufficient && !has_custom_base {
                 return Err(Error::Provider(
-                    "project/location or API key must be set when using Vertex AI backend"
-                        .into(),
+                    "project/location or API key must be set when using Vertex AI backend".into(),
                 ));
             }
             if has_custom_base && !config_sufficient {
@@ -327,6 +332,7 @@ impl Client {
             base_url,
             api_version,
             api_key,
+            gateway: String::new(),
             warn: WarnFlags::default(),
         })
     }
@@ -386,33 +392,9 @@ impl Client {
     /// from the call itself. The SDK's nil-SSE-stream guard becomes a
     /// `text/event-stream` content-type check.
     async fn post_interaction(&self, ctx: &Context, req: &ChatRequest) -> Result<MessageStream> {
-        let url = format!("{}/{}/interactions", self.base_url, self.api_version);
-        let mut rb = self
-            .http
-            .inner()
-            .post(&url)
-            .header("content-type", "application/json")
-            .header("accept", "text/event-stream");
-        if !self.api_key.is_empty() {
-            rb = rb.header("x-goog-api-key", &self.api_key);
-        }
-        let built = rb
-            .body(serde_json::to_vec(&req.body)?)
-            .build()
-            .map_err(|e| Error::Provider(e.to_string()))?;
-
-        let resp = match self.http.send(ctx, built, RetryPolicy::none()).await {
-            Ok(resp) => resp,
-            // Cancellation stays a top-level Error::Cancelled, like embed.rs.
-            Err(HttpError::Cancelled) => return Err(Error::Cancelled),
-            Err(e) => return Err(Error::Provider(e.to_string())),
-        };
-
-        let status = resp.status().as_u16();
-        if status >= 400 {
-            return Err(self.api_error(status, resp).await);
-        }
-
+        let resp = self
+            .send_interaction(ctx, &req.body, "text/event-stream")
+            .await?;
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -432,6 +414,87 @@ impl Client {
             self.cfg.track_usage_enabled(),
         );
         Ok(adapter.into_stream())
+    }
+
+    /// Sends one Interactions request. Gateway mode rebuilds the transport on
+    /// every call so short-lived Docker credentials are refreshed.
+    pub(crate) async fn send_interaction(
+        &self,
+        ctx: &Context,
+        body: &Value,
+        accept: &str,
+    ) -> Result<reqwest::Response> {
+        if self.gateway.is_empty() {
+            return self
+                .send_interaction_to(
+                    ctx,
+                    body,
+                    accept,
+                    &self.http,
+                    &self.base_url,
+                    (&self.api_key, ""),
+                )
+                .await;
+        }
+
+        let connection = modelsgateway::gateway::new_gateway_client(
+            Some(Arc::clone(&self.cfg.env)),
+            &self.gateway,
+            "https://generativelanguage.googleapis.com/",
+            "/",
+            &self.cfg.model_config,
+            Some(&self.cfg.model_options),
+            vec![],
+        )
+        .await?;
+        self.send_interaction_to(
+            ctx,
+            body,
+            accept,
+            &connection.http_client,
+            connection.base_url.trim_end_matches('/'),
+            (&connection.auth_token, &connection.auth_token),
+        )
+        .await
+    }
+
+    async fn send_interaction_to(
+        &self,
+        ctx: &Context,
+        body: &Value,
+        accept: &str,
+        http: &HttpClient,
+        base_url: &str,
+        auth: (&str, &str),
+    ) -> Result<reqwest::Response> {
+        let url = format!("{base_url}/{}/interactions", self.api_version);
+        let mut rb = http
+            .inner()
+            .post(&url)
+            .header("content-type", "application/json")
+            .header("accept", accept);
+        let (api_key, bearer_token) = auth;
+        if !api_key.is_empty() {
+            rb = rb.header("x-goog-api-key", api_key);
+        }
+        if !bearer_token.is_empty() {
+            rb = rb.header("authorization", format!("Bearer {bearer_token}"));
+        }
+        let built = rb
+            .body(serde_json::to_vec(body)?)
+            .build()
+            .map_err(|e| Error::Provider(e.to_string()))?;
+
+        let resp = match http.send(ctx, built, RetryPolicy::none()).await {
+            Ok(resp) => resp,
+            Err(HttpError::Cancelled) => return Err(Error::Cancelled),
+            Err(e) => return Err(Error::Provider(e.to_string())),
+        };
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            return Err(self.api_error(status, resp).await);
+        }
+        Ok(resp)
     }
 
     /// Go's non-2xx path in `CreateChatCompletionStream`: the genai SDK
@@ -477,9 +540,8 @@ impl Provider for Client {
         self.cfg.id()
     }
 
-    // Go asserts these interfaces where embeddings are consumed; the gemini
-    // client exposes both. Rerank stays unimplemented: it needs
-    // `pkg/rag/prompts/rerank.go`, which is not ported yet (docs/port/model.md).
+    // Go asserts these interfaces where embeddings and reranking are
+    // consumed; the Gemini client exposes all three.
     fn as_embedding(&self) -> Option<&dyn EmbeddingProvider> {
         Some(self)
     }
@@ -489,7 +551,7 @@ impl Provider for Client {
     }
 
     fn as_reranking(&self) -> Option<&dyn RerankingProvider> {
-        None
+        Some(self)
     }
 
     async fn create_chat_completion_stream(
@@ -577,15 +639,15 @@ mod tests {
     use crate::provider::options;
     use ruagent_core::Context;
     use serde_json::json;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn env(pairs: &[(&str, &str)]) -> Arc<dyn environment::Provider> {
         Arc::new(MapEnvProvider::new(pairs.iter().copied()))
     }
 
     fn token_source(token: &'static str) -> TokenSource {
-        Arc::new(move |_ctx: &Context| {
-            Box::pin(async move { Ok::<_, String>(token.to_owned()) })
-        })
+        Arc::new(move |_ctx: &Context| Box::pin(async move { Ok::<_, String>(token.to_owned()) }))
     }
 
     fn mc(token_key: &str, provider_opts: Vec<(&str, Value)>) -> ModelConfig {
@@ -622,9 +684,8 @@ mod tests {
         assert!(direct_api_key(&cfg, e2.as_ref()).await.is_err());
     }
 
-    // Go `TestNewClient_TokenKey`. The Go success rows stream a request and
-    // assert the wire `X-Goog-Api-Key` header; the Rust port asserts the
-    // resolved key at construction (the wire rows ride the slice-b e2e).
+    // Go `TestNewClient_TokenKey`: success rows stream a request and assert
+    // the resolved key on the `x-goog-api-key` wire header.
     #[tokio::test]
     async fn new_client_token_key() {
         struct Row {
@@ -688,9 +749,7 @@ mod tests {
                 token_key: "",
                 env: vec![],
                 want_key: None,
-                want_err: Some(
-                    "GOOGLE_API_KEY or GEMINI_API_KEY environment variable is required",
-                ),
+                want_err: Some("GOOGLE_API_KEY or GEMINI_API_KEY environment variable is required"),
             },
         ];
         for value in ["false", "False", "FALSE", "0", "", "invalid"] {
@@ -706,26 +765,50 @@ mod tests {
             });
         }
         for row in rows {
-            let client = Client::new(
-                &Context::background(),
-                mc(row.token_key, vec![]),
-                env(&row.env),
-                vec![],
-            )
-            .await;
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw("data: [DONE]\n\n", "text/event-stream"),
+                )
+                .mount(&server)
+                .await;
+            let mut config = mc(row.token_key, vec![]);
+            config.base_url = server.uri();
+            let client = Client::new(&Context::background(), config, env(&row.env), vec![]).await;
             match (&row.want_key, &row.want_err) {
                 (Some(want), None) => {
                     let client = client.unwrap_or_else(|e| panic!("{}: {e}", row.name));
                     assert_eq!(client.api_key, *want, "{}", row.name);
-                }
-                (None, Some(want)) => {
-                    let err = client.unwrap_err();
+                    let stream = client
+                        .create_chat_completion_stream(
+                            &Context::background(),
+                            &[Message {
+                                role: ruagent_core::chat::MessageRole::User,
+                                content: "hello".into(),
+                                ..Default::default()
+                            }],
+                            &[],
+                        )
+                        .await
+                        .unwrap_or_else(|e| panic!("{}: {e}", row.name));
+                    drop(stream);
+                    let requests = server.received_requests().await.unwrap();
+                    assert_eq!(requests.len(), 1, "{}", row.name);
                     assert_eq!(
-                        err.to_string(),
-                        format!("provider: {want}"),
+                        requests[0]
+                            .headers
+                            .get("x-goog-api-key")
+                            .and_then(|value| value.to_str().ok()),
+                        Some(*want),
                         "{}",
                         row.name
                     );
+                }
+                (None, Some(want)) => {
+                    let err = client.unwrap_err();
+                    assert_eq!(err.to_string(), format!("provider: {want}"), "{}", row.name);
+                    assert!(server.received_requests().await.unwrap().is_empty());
                 }
                 _ => unreachable!("row {:#?}", row.name),
             }
@@ -785,7 +868,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.to_string().contains("requires an explicit token source"),
+            err.to_string()
+                .contains("requires an explicit token source"),
             "{err}"
         );
         assert!(!err.to_string().contains("credentials.json"), "{err}");
@@ -805,7 +889,8 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            err.to_string().contains("requires an explicit token source"),
+            err.to_string()
+                .contains("requires an explicit token source"),
             "{err}"
         );
         assert!(!err.to_string().contains("credentials.json"), "{err}");
@@ -816,9 +901,6 @@ mod tests {
 /// `service_tier_test.go` wire rows, `url_context_test.go`, `audio_test.go`).
 ///
 /// Deviations (docs/port/model.md):
-/// - Every `gateway=true` row is omitted: the gateway backend is a typed
-///   not-supported-yet error at construction (Go `gateway_sse_keepalive_test.go`
-///   and the gateway surfaces have no Rust counterpart).
 /// - Go opens the stream lazily on the first `Recv`; this port dispatches
 ///   eagerly, so `HTTPErrorIsClassified` asserts the call itself fails.
 #[cfg(test)]
@@ -851,12 +933,7 @@ mod wire_tests {
 
     #[async_trait]
     impl Middleware for CountingMiddleware {
-        async fn handle(
-            &self,
-            ctx: &Context,
-            req: reqwest::Request,
-            next: Next<'_>,
-        ) -> HttpResult {
+        async fn handle(&self, ctx: &Context, req: reqwest::Request, next: Next<'_>) -> HttpResult {
             self.0.fetch_add(1, Ordering::SeqCst);
             next.run(ctx, req).await
         }
@@ -867,9 +944,7 @@ mod wire_tests {
     }
 
     fn fixed_token_source(token: &'static str) -> TokenSource {
-        Arc::new(move |_ctx: &Context| {
-            Box::pin(async move { Ok::<_, String>(token.to_owned()) })
-        })
+        Arc::new(move |_ctx: &Context| Box::pin(async move { Ok::<_, String>(token.to_owned()) }))
     }
 
     fn user_msg(text: &str) -> Message {
@@ -963,7 +1038,10 @@ mod wire_tests {
             assert!(responses[i].choices[0].finish_reason.is_none());
         }
         assert_eq!(responses[2].choices.len(), 1);
-        assert_eq!(responses[2].choices[0].finish_reason, Some(FinishReason::Stop));
+        assert_eq!(
+            responses[2].choices[0].finish_reason,
+            Some(FinishReason::Stop)
+        );
         let usage = responses[2].usage.as_ref().expect("usage");
         assert_eq!(usage.input_tokens, 2);
         assert_eq!(usage.output_tokens, 3);
@@ -999,7 +1077,10 @@ mod wire_tests {
             step_start(0, json!({"type": "thought", "signature": b64(&signature)})),
             step_stop(0),
             step_start(1, json!({"type": "model_output"})),
-            step_delta(1, json!({"type": "text", "text": "Looking up both cities."})),
+            step_delta(
+                1,
+                json!({"type": "text", "text": "Looking up both cities."}),
+            ),
             step_stop(1),
             function_call_start(2, "provider-1", "lookup", Some(json!({}))),
             // NOTE: `r#"{"city":""#` — the doubled trailing quote is part of
@@ -1256,11 +1337,46 @@ mod wire_tests {
         );
     }
 
+    /// Go `TestNewClient_TransportWrapperInvokedGatewayPath`.
+    #[tokio::test]
+    async fn new_client_transport_wrapper_invoked_gateway_path() {
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(sse(&text_response_events("hi")))
+            .mount(&srv)
+            .await;
+        let calls = Arc::new(AtomicI64::new(0));
+        let cfg = ModelConfig::new("google", "gemini-3.8-flash");
+        let client = Client::new(
+            &Context::background(),
+            cfg,
+            env(&[]),
+            vec![
+                options::with_gateway(srv.uri()),
+                options::with_http_transport_wrapper(Arc::new(CountingMiddleware(Arc::clone(
+                    &calls,
+                )))),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.api_surface, API_SURFACE_GATEWAY);
+        drain(
+            client
+                .create_chat_completion_stream(&Context::background(), &[user_msg("hello")], &[])
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            calls.load(Ordering::SeqCst) > 0,
+            "transport wrapper should have been called on the gateway path"
+        );
+    }
+
     /// Go `TestNewClient_TransportWrapperVertexAIFallsBackToGeminiAPI`:
     /// project/location configured but a transport wrapper also set → the
     /// client falls back to the Developer API surface so the wrapper applies.
-    /// (Go's `TransportWrapperInvokedGatewayPath` row is omitted: the gateway
-    /// backend is not ported.)
     #[tokio::test]
     async fn new_client_transport_wrapper_vertex_ai_falls_back_to_gemini_api() {
         let srv = MockServer::start().await;
@@ -1410,9 +1526,9 @@ mod wire_tests {
         );
     }
 
-    /// Go `TestCreateChatCompletionStream_ServiceTierOnWire`, direct +
-    /// Vertex rows (the gateway surface is omitted). The tier rides the
-    /// top-level body key, never nested under `generation_config`.
+    /// Go `TestCreateChatCompletionStream_ServiceTierOnWire`, all three
+    /// Google surfaces. The tier rides the top-level body key, never nested
+    /// under `generation_config`.
     #[tokio::test]
     async fn create_chat_completion_stream_service_tier_on_wire() {
         let tiers: [(&str, Value, &str); 6] = [
@@ -1423,7 +1539,7 @@ mod wire_tests {
             ("future tier", json!("turbo"), "turbo"),
             ("malformed", json!(42), ""),
         ];
-        for surface in ["direct", "vertex"] {
+        for surface in ["direct", "gateway", "vertex"] {
             for (name, opts, want) in tiers.iter() {
                 let srv = MockServer::start().await;
                 Mock::given(method("POST"))
@@ -1433,26 +1549,38 @@ mod wire_tests {
                 let mut cfg = ModelConfig::new("google", "gemini-4-neon");
                 cfg.base_url = srv.uri();
                 if *name != "omitted" {
-                    cfg.provider_opts.insert("service_tier".to_owned(), (*opts).clone());
+                    cfg.provider_opts
+                        .insert("service_tier".to_owned(), (*opts).clone());
                 }
-                let client = if surface == "direct" {
-                    Client::new(
+                let client = match surface {
+                    "direct" => Client::new(
                         &Context::background(),
                         cfg,
                         env(&[("GOOGLE_API_KEY", "test-key")]),
                         vec![],
                     )
                     .await
-                    .unwrap()
-                } else {
-                    Client::new(
+                    .unwrap(),
+                    "gateway" => {
+                        cfg.base_url.clear();
+                        Client::new(
+                            &Context::background(),
+                            cfg,
+                            env(&[]),
+                            vec![options::with_gateway(srv.uri())],
+                        )
+                        .await
+                        .unwrap()
+                    }
+                    "vertex" => Client::new(
                         &Context::background(),
                         cfg,
                         env(&[("GOOGLE_GENAI_USE_VERTEXAI", "1")]),
                         vec![options::with_token_source(fixed_token_source("test-token"))],
                     )
                     .await
-                    .unwrap()
+                    .unwrap(),
+                    _ => unreachable!(),
                 };
                 drain(
                     client
@@ -1480,25 +1608,128 @@ mod wire_tests {
                     .get("service_tier")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                assert_eq!(present, !want.is_empty(), "service_tier presence {surface}/{name}");
+                assert_eq!(
+                    present,
+                    !want.is_empty(),
+                    "service_tier presence {surface}/{name}"
+                );
                 assert_eq!(got, *want, "{surface}/{name}");
             }
         }
     }
 
-    /// Go `TestURLContext`, direct + Vertex rows (the gateway surface is
-    /// omitted). The `url_context`/`google_search` built-ins ride the tools
-    /// array; a request with built-ins never sets
-    /// `stream_function_call_arguments`.
+    /// Go `TestRerank_ServiceTierOnWire`, all three Google surfaces.
+    #[tokio::test]
+    async fn rerank_service_tier_on_wire() {
+        for surface in ["direct", "gateway", "vertex"] {
+            let srv = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "interaction-1",
+                    "status": "completed",
+                    "steps": [{
+                        "type": "model_output",
+                        "content": [{"type": "text", "text": "{\"scores\":[1]}"}]
+                    }]
+                })))
+                .mount(&srv)
+                .await;
+            let mut cfg = ModelConfig::new("google", "gemini-4-neon");
+            cfg.base_url = srv.uri();
+            cfg.provider_opts
+                .insert("service_tier".to_owned(), json!("flex"));
+            let client = match surface {
+                "direct" => Client::new(
+                    &Context::background(),
+                    cfg,
+                    env(&[("GOOGLE_API_KEY", "test-key")]),
+                    vec![],
+                )
+                .await
+                .unwrap(),
+                "gateway" => {
+                    cfg.base_url.clear();
+                    Client::new(
+                        &Context::background(),
+                        cfg,
+                        env(&[]),
+                        vec![options::with_gateway(srv.uri())],
+                    )
+                    .await
+                    .unwrap()
+                }
+                "vertex" => Client::new(
+                    &Context::background(),
+                    cfg,
+                    env(&[("GOOGLE_GENAI_USE_VERTEXAI", "1")]),
+                    vec![options::with_token_source(fixed_token_source("test-token"))],
+                )
+                .await
+                .unwrap(),
+                _ => unreachable!(),
+            };
+
+            let scores = client
+                .rerank(
+                    &Context::background(),
+                    "query",
+                    &[ruagent_core::provider::Document {
+                        content: "doc1".into(),
+                        ..Default::default()
+                    }],
+                    "",
+                )
+                .await
+                .unwrap();
+            assert_eq!(scores, vec![1.0], "{surface}");
+
+            let reqs = requests(&srv).await;
+            assert_eq!(reqs.len(), 1, "{surface}");
+            let body = body_of(&reqs[0]);
+            assert_eq!(body.get("service_tier"), Some(&json!("flex")), "{surface}");
+            assert!(
+                body["generation_config"].get("service_tier").is_none(),
+                "{surface}"
+            );
+        }
+    }
+
+    /// Go `TestURLContext`, all three Google surfaces. The
+    /// `url_context`/`google_search` built-ins ride the tools array; a request
+    /// with built-ins never sets `stream_function_call_arguments`.
     #[tokio::test]
     async fn url_context_tool_shapes_on_wire() {
         type UrlCase = (&'static str, Vec<(&'static str, Value)>, bool, bool, bool);
         let cases: [UrlCase; 6] = [
             ("unset", vec![], false, false, false),
-            ("disabled", vec![("url_context", json!(false))], false, false, false),
-            ("string ignored", vec![("url_context", json!("true"))], false, false, false),
-            ("null ignored", vec![("url_context", Value::Null)], false, false, false),
-            ("enabled", vec![("url_context", json!(true))], true, false, false),
+            (
+                "disabled",
+                vec![("url_context", json!(false))],
+                false,
+                false,
+                false,
+            ),
+            (
+                "string ignored",
+                vec![("url_context", json!("true"))],
+                false,
+                false,
+                false,
+            ),
+            (
+                "null ignored",
+                vec![("url_context", Value::Null)],
+                false,
+                false,
+                false,
+            ),
+            (
+                "enabled",
+                vec![("url_context", json!(true))],
+                true,
+                false,
+                false,
+            ),
             (
                 "search and custom tools",
                 vec![("url_context", json!(true)), ("google_search", json!(true))],
@@ -1507,7 +1738,7 @@ mod wire_tests {
                 true,
             ),
         ];
-        for surface in ["direct", "vertex"] {
+        for surface in ["direct", "gateway", "vertex"] {
             for (name, opts, want_url, want_search, want_custom) in cases.iter() {
                 let srv = MockServer::start().await;
                 Mock::given(method("POST"))
@@ -1517,33 +1748,46 @@ mod wire_tests {
                 let mut cfg = ModelConfig::new("google", "gemini-3.8-flash");
                 cfg.base_url = srv.uri();
                 for (key, value) in opts {
-                    cfg.provider_opts.insert((*key).to_owned(), (*value).clone());
+                    cfg.provider_opts
+                        .insert((*key).to_owned(), (*value).clone());
                 }
-                let client = if surface == "direct" {
-                    Client::new(
+                let client = match surface {
+                    "direct" => Client::new(
                         &Context::background(),
                         cfg,
                         env(&[("GOOGLE_API_KEY", "test-key")]),
                         vec![],
                     )
                     .await
-                    .unwrap()
-                } else {
-                    Client::new(
+                    .unwrap(),
+                    "gateway" => {
+                        cfg.base_url.clear();
+                        Client::new(
+                            &Context::background(),
+                            cfg,
+                            env(&[]),
+                            vec![options::with_gateway(srv.uri())],
+                        )
+                        .await
+                        .unwrap()
+                    }
+                    "vertex" => Client::new(
                         &Context::background(),
                         cfg,
                         env(&[("GOOGLE_GENAI_USE_VERTEXAI", "1")]),
                         vec![options::with_token_source(fixed_token_source("test-token"))],
                     )
                     .await
-                    .unwrap()
+                    .unwrap(),
+                    _ => unreachable!(),
                 };
                 assert_eq!(
                     client.api_surface,
-                    if surface == "direct" {
-                        API_SURFACE_GEMINI_API
-                    } else {
-                        API_SURFACE_VERTEX_AI
+                    match surface {
+                        "direct" => API_SURFACE_GEMINI_API,
+                        "gateway" => API_SURFACE_GATEWAY,
+                        "vertex" => API_SURFACE_VERTEX_AI,
+                        _ => unreachable!(),
                     }
                 );
                 let request_tools = if *want_custom {
@@ -1580,9 +1824,21 @@ mod wire_tests {
                             .collect()
                     })
                     .unwrap_or_default();
-                assert_eq!(types.contains(&"url_context"), *want_url, "{surface}/{name}");
-                assert_eq!(types.contains(&"google_search"), *want_search, "{surface}/{name}");
-                assert_eq!(types.contains(&"function"), *want_custom, "{surface}/{name}");
+                assert_eq!(
+                    types.contains(&"url_context"),
+                    *want_url,
+                    "{surface}/{name}"
+                );
+                assert_eq!(
+                    types.contains(&"google_search"),
+                    *want_search,
+                    "{surface}/{name}"
+                );
+                assert_eq!(
+                    types.contains(&"function"),
+                    *want_custom,
+                    "{surface}/{name}"
+                );
                 assert!(
                     body["generation_config"]
                         .get("stream_function_call_arguments")
@@ -1597,7 +1853,12 @@ mod wire_tests {
     /// content as `{"type": "audio", "mime_type", "data"}` base64 parts.
     #[tokio::test]
     async fn audio_inline_data_wire() {
-        for mime in ["audio/wav", "audio/mpeg", "audio/ogg", "audio/pcm; rate=24000"] {
+        for mime in [
+            "audio/wav",
+            "audio/mpeg",
+            "audio/ogg",
+            "audio/pcm; rate=24000",
+        ] {
             let srv = MockServer::start().await;
             Mock::given(method("POST"))
                 .respond_with(sse(&text_response_events("hi")))
@@ -1685,4 +1946,3 @@ mod wire_tests {
         }
     }
 }
-
