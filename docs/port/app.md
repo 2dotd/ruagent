@@ -833,3 +833,38 @@ Deviations:
   crate has no chrono/time-zone dependency; Go formats in the time's own location.
 - `App::export_html` (Go `app.go:2075`) is not wired: the App export method is part of
   the remaining session-lifecycle slice.
+
+## `pkg/replay` → `crates/app/src/replay.rs`
+
+`replay.go` ported 1:1 (TurnsOf, Compare, CompareSessions, PrintResult, sanitize/truncate, 32-level
+sub-session bound, 120-rune / 10-call print caps). `programstatus`, `programresume` and
+`runregistry` already live in `crates/support` (ledgers `docs/port/{programstatus,programresume,runregistry}.md`, done).
+
+Deviations:
+- Go `Result` → `CompareResult` (avoids shadowing `std::result::Result`); JSON tags identical.
+- Go `*session.Session` nil → `Option<&Session>`; Go reads `MessagesSnapshot()` under the session lock, Rust
+  borrows `&Session` (the borrow checker already excludes concurrent writes).
+- Argument equality decodes JSON like Go (`any`, numbers as float64): a custom `json_equal` treats `1` and `1.0`
+  as equal, which plain `serde_json::Value` equality would not.
+- `PrintResult` takes `impl io::Write`; `format_result` returns the same text as a `String`.
+
+| Go test (`replay_test.go`) | Rust test (`replay::tests`) | Status |
+|---|---|---|
+| TestCompare_IdenticalBehaviour | compare_identical_behaviour | ported |
+| TestCompare_ProseIsNeverADivergence | compare_prose_is_never_a_divergence | ported |
+| TestCompare_DifferentToolName | compare_different_tool_name | ported |
+| TestCompare_SameToolDifferentArguments | compare_same_tool_different_arguments | ported |
+| TestCompare_ToolCallOrderMatters | compare_tool_call_order_matters | ported |
+| TestCompare_ReportsFirstDivergenceOnly | compare_reports_first_divergence_only | ported |
+| TestCompare_LengthMismatchAfterMatchingPrefix (2 subtests) | compare_length_mismatch_after_matching_prefix | ported |
+| TestCompare_EmptyRuns | compare_empty_runs | ported |
+| TestTurnsOf | turns_of_extracts_assistant_turns | ported |
+| TestTurnsOf_NilSession | turns_of_nil_session | ported |
+| TestCompareSessions | compare_sessions_by_tool_name | ported |
+| TestPrintResult/identical | print_result_identical | ported |
+| TestPrintResult/divergence names both sides | print_result_divergence_names_both_sides | ported |
+| TestPrintResult/a final answer is labelled | print_result_final_answer_is_labelled | ported |
+| TestPrintResult/control characters are sanitized | print_result_control_characters_are_sanitized | adapted (`\xff` pre-decoded to U+FFFD: Rust strings are UTF-8) |
+| TestPrintResult/huge arguments are truncated | print_result_huge_arguments_are_truncated | ported |
+| TestResult_IsJSONSerializable | result_is_json_serializable | ported |
+| — (edge) | arguments_compare_semantically, sub_sessions_are_walked_in_place, many_calls_are_capped | added |

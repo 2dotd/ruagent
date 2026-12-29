@@ -8,16 +8,17 @@
 pub mod bus;
 pub mod eventmerge;
 pub mod export;
+pub mod replay;
 pub mod side_query;
-pub mod subscriber;
 pub mod stream_guard;
+pub mod subscriber;
 pub mod transcript;
 pub mod undo;
 
 // Added last (files-first discipline): app + test scaffolding.
 pub mod app;
-pub mod tui_adapter;
 #[cfg(test)]
 mod mock;
 #[cfg(test)]
 mod tests;
+pub mod tui_adapter;
