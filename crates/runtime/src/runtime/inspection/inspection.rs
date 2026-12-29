@@ -179,7 +179,7 @@ pub(super) async fn toolset_details(
     }
     let declared = cfg.map(declared_tool_names).unwrap_or_default();
     let mut infos = Vec::with_capacity(tool_sets.len());
-    for ts in tool_sets {
+    for ts in &tool_sets {
         let status = toolset_status(ts).await;
         let tools = match started_tool_names(ctx, ts).await {
             Some(live) => live,
