@@ -774,7 +774,7 @@ fn is_relative_session_ref(ref_: &str) -> bool {
 /// session reference to an actual session ID. Relative refs ("-1" = last
 /// session) resolve against the store's summaries; anything else passes
 /// through unchanged.
-async fn resolve_session_id(store: &dyn Store, ref_: &str) -> std::result::Result<String, String> {
+pub(super) async fn resolve_session_id(store: &dyn Store, ref_: &str) -> std::result::Result<String, String> {
     let Some(offset) = parse_relative_session_ref(ref_) else {
         return Ok(ref_.to_string());
     };
