@@ -425,7 +425,14 @@ where
     let mut cmd = build_command();
     let matches = match cmd.try_get_matches_from_mut(&argv) {
         Ok(m) => m,
-        Err(e) => return report_clap_error(e, io),
+        Err(e) => {
+            if plans::is_plans_invocation(&args) {
+                if let Some(err) = plans::parse_error(&e, &args, io.stderr) {
+                    return Err(err);
+                }
+            }
+            return report_clap_error(e, io);
+        }
     };
     let root = RootCmd::from_arg_matches(&matches).map_err(|e| CliError::usage(e.to_string()))?;
     let flags = root.flags.clone();
@@ -466,6 +473,10 @@ where
     }
 
     let sub = matches.subcommand().map(|(_, m)| m);
+    // cobra validates args before the persistent pre-run.
+    if let Command::Plans(p) = &command {
+        p.pre_validate(io.stderr)?;
+    }
     root_pre_run(&flags, io.stderr)?;
     let mut ctx = Ctx {
         io,

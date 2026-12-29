@@ -17,8 +17,11 @@ fn main() -> ExitCode {
     match ruagent_cli::execute_with_context(context, std::env::args().skip(1), &mut io) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            // cobra prints "Error: <msg>" for every returned error.
-            eprintln!("Error: {e}");
+            // cobra prints "Error: <msg>" for every returned error, except
+            // the ones a command already rendered (SilenceErrors).
+            if !e.is_reported() {
+                eprintln!("Error: {e}");
+            }
             ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(1))
         }
     }

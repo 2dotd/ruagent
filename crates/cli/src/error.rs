@@ -34,11 +34,21 @@ pub enum CliError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+    /// A failure the command already rendered on stderr (Go sets
+    /// `cmd.SilenceErrors` and returns a `cli.StatusError`): `main` exits
+    /// with `code` without printing it again.
+    #[error("{message}")]
+    Reported { code: i32, message: String },
 }
 
 impl CliError {
     pub fn usage(msg: impl Into<String>) -> Self {
         Self::Usage(msg.into())
+    }
+
+    /// True when the failure was already printed by the command.
+    pub fn is_reported(&self) -> bool {
+        matches!(self, Self::Reported { .. })
     }
 
     pub fn not_implemented(command: &str, reason: &str) -> Self {
@@ -52,6 +62,7 @@ impl CliError {
     pub fn exit_code(&self) -> i32 {
         match self {
             Self::Status(s) => s.code,
+            Self::Reported { code, .. } => *code,
             _ => 1,
         }
     }
