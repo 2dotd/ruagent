@@ -494,12 +494,12 @@ impl Agent {
     /// Go `runAgent` (agent.go:876-1029): run a single agent loop and
     /// stream updates to the ACP client.
     async fn run_agent(&self, ctx: &Context, sess: &Session) -> Result<StopReason, RequestError> {
-        // Go agent.go:882-884: the available-commands emission failure is
-        // debug-logged, never fatal; refreshConfiguration stays staged
-        // (docs/port/acp.md).
+        // Go agent.go:882-886: the available-commands emission failure is
+        // debug-logged, never fatal; then the configuration refresh.
         if let Err(err) = self.emit_available_commands(ctx, sess).await {
             tracing::debug!(%err, "ACP available commands emission failed");
         }
+        self.refresh_configuration(ctx, sess).await;
         let run_ctx = ctx.child();
         let Some(rt) = sess.runtime.as_ref() else {
             return Err(wire_error("session has no runtime"));
@@ -576,6 +576,9 @@ impl Agent {
             Ok(result) => result.err(),
             Err(_) => Some(wire_error("context deadline exceeded")),
         };
+        if !ctx.is_cancelled() {
+            self.refresh_configuration(ctx, sess).await;
+        }
         // Go agent.go:904-906: the error is overwritten only when the loop
         // left none and the turn context is still live.
         if ret_err.is_none() && !ctx.is_cancelled() {
@@ -904,6 +907,11 @@ impl Agent {
         if let Err(err) = self.emit_available_commands(ctx, sess).await {
             tracing::debug!(%err, "Failed to emit available commands");
         }
+    }
+
+    /// Go's `a.conn == nil` probe: the live connection, if any.
+    pub(crate) fn connection_opt(&self) -> Option<Arc<AgentSideConnection>> {
+        self.conn.lock().unwrap().as_ref().and_then(Weak::upgrade)
     }
 
     /// Go `a.conn` under `a.mu`: the production wiring always sets it

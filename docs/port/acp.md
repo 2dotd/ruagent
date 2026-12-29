@@ -40,6 +40,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | `resume.go`, `replay.go`, `agent.go` LoadSession/ResumeSession/CloseSession | `resume`, `replay`, `agent` | done (11 + load_test.go 22/22) — configuration snapshot and model-override restore staged |
 | `outcome.go` (pure prompt-outcome helper only) | `outcome` | done (15 tests) — `Prompt` wiring pending |
 | `usage.go` (usage accounting of the acp `Session`) | `usage` | done (7 tests) — `Session`/`Prompt` wiring pending |
+| `configuration.go` (`session/set_config_option`, `session/set_mode`, `config_option_update`/`current_mode_update`, configuration in new/load/resume responses, refresh around turns) | `configuration` | partial (mode selector; 7 tests in `configuration_tests.rs`) — `model`/`thought_level` selectors blocked: `LocalRuntime` has no model switcher (`supports_model_switching` false, no `SetAgentThinkingLevel`/`AgentThinkingConfiguration`/`HasActiveWork`); Rust SQLite store does not persist `safety_policy` |
 | `delete.go` (`UnstableDeleteSession` RPC: single in-flight deletion, descendant guard, close+drain, stored-subtree delete; Stop joins it; session cleanup now calls `Runtime::close` and drains detached) | `delete` | done (13 of 15 Go tests in `delete_tests.rs`) |
 | `list.go` (`ListSessions` RPC + pagination/cursor/path-validation core) | `list`, `agent` | done (8 + 5 RPC tests in `list_rpc_tests.rs`) |
 
@@ -277,20 +278,20 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | commands_test.go | TestRemoteSkillDiscoveryDoesNotAdvertiseAfterAgentSwitch | | pending |
 | commands_test.go | TestInlineSkillCommands | | pending |
 | commands_test.go | TestInlineSkillCommandsUseNextRequestAgent | | pending |
-| configuration_test.go | TestSessionConfigurationPersistenceAndReasoning | | pending |
-| configuration_test.go | TestSessionConfigurationRollbackAndSafety | | pending |
-| configuration_test.go | TestSessionConfigurationRejectsInvalidAndBusyRequests | | pending |
-| configuration_test.go | TestSessionConfigurationCommandSwitchRefreshesSelection | | pending |
-| configuration_test.go | TestSessionConfigurationCloseJoinsPersistence | | pending |
-| configuration_test.go | TestSessionConfigurationExplicitNoneAndDefaultRemainDistinct | | pending |
-| configuration_test.go | TestSessionConfigurationPersistsMatchingRuntimeSelection | | pending |
-| configuration_test.go | TestSessionConfigurationBackgroundWorkBlocksMutationAndHidesVolatileSelectors | | pending |
-| configuration_test.go | TestSessionConfigurationUnsupportedModelKinds | | pending |
-| configuration_test.go | TestSessionConfigurationPostCommitNotificationFailureDoesNotRollback | | pending |
-| configuration_test.go | TestSessionConfigurationModelCancellationRestoresExactProviders | | pending |
-| configuration_test.go | TestSessionConfigurationSelectorsReturnAfterBusyReconnect | | pending |
-| configuration_test.go | TestSessionConfigurationStalePersistedModelFailsColdLoad | | pending |
-| configuration_test.go | TestSessionConfigurationWireContract | | pending |
+| configuration_test.go | TestSessionConfigurationPersistenceAndReasoning | `agent::load_tests::configuration_tests::session_configuration_persistence` | adapted (mode half; model/thought_level selectors blocked on runtime model switcher; in-memory store — Rust SQLite store lacks the `safety_policy` column) |
+| configuration_test.go | TestSessionConfigurationRollbackAndSafety | `agent::load_tests::configuration_tests::session_configuration_rollback_and_safety` | adapted (mode half; model rollback blocked on runtime model switcher) |
+| configuration_test.go | TestSessionConfigurationRejectsInvalidAndBusyRequests | `agent::load_tests::configuration_tests::session_configuration_rejects_invalid_and_busy_requests` | ported (provider-creation counter n/a: no model selector) |
+| configuration_test.go | TestSessionConfigurationCommandSwitchRefreshesSelection |  | blocked (model selector; runtime model switcher unported) |
+| configuration_test.go | TestSessionConfigurationCloseJoinsPersistence | `agent::load_tests::configuration_tests::session_configuration_close_joins_persistence` | ported |
+| configuration_test.go | TestSessionConfigurationExplicitNoneAndDefaultRemainDistinct |  | blocked (thought_level selector; runtime `SetAgentThinkingLevel` unported) |
+| configuration_test.go | TestSessionConfigurationPersistsMatchingRuntimeSelection |  | blocked (model selector; runtime model switcher unported) |
+| configuration_test.go | TestSessionConfigurationBackgroundWorkBlocksMutationAndHidesVolatileSelectors |  | blocked (runtime `HasActiveWork` / background agents unported) |
+| configuration_test.go | TestSessionConfigurationUnsupportedModelKinds |  | blocked (model selector; runtime model switcher unported) |
+| configuration_test.go | TestSessionConfigurationPostCommitNotificationFailureDoesNotRollback | `agent::load_tests::configuration_tests::session_configuration_post_commit_notification_failure_does_not_rollback` | ported |
+| configuration_test.go | TestSessionConfigurationModelCancellationRestoresExactProviders |  | blocked (model selector; runtime model switcher unported) |
+| configuration_test.go | TestSessionConfigurationSelectorsReturnAfterBusyReconnect |  | blocked (runtime `HasActiveWork` + model selectors unported) |
+| configuration_test.go | TestSessionConfigurationStalePersistedModelFailsColdLoad |  | blocked (model-override restore on load unported) |
+| configuration_test.go | TestSessionConfigurationWireContract | `agent::load_tests::configuration_tests::session_configuration_wire_contract` | adapted (mode rows; the model/thought_level rows are blocked on the runtime model switcher) |
 | content_test.go | testPNGBase64 | | pending |
 | content_test.go | TestPromptDocumentsPreservePayloadAndOrder | | pending |
 | content_test.go | TestPromptDocumentMIMEDefaultsAndEmptyResources | | pending |

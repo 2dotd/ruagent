@@ -379,6 +379,7 @@ fn build_session(runtime: Option<Arc<dyn Runtime>>) -> Arc<Session> {
         usage: Mutex::new(UsageTracker::new(TEST_SESSION_ID)),
         title_order: Mutex::new(TitleOrder::default()),
         command_lock: tokio::sync::Mutex::new(()),
+        config: Default::default(),
     })
 }
 

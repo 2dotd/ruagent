@@ -211,6 +211,12 @@ pub(crate) struct DeletionStore {
     pub release: Option<std::sync::Arc<Latch>>,
     pub calls: std::sync::atomic::AtomicI32,
     pub failure: Mutex<Option<String>>,
+    /// Go `failingConfigStore` (configuration_test.go:131): fail
+    /// `UpdateSession` with this message.
+    pub update_failure: Mutex<Option<String>>,
+    /// Go `blockedConfigStore` (configuration_test.go:216): `UpdateSession`
+    /// opens the first latch, then waits on the second.
+    pub update_gate: Option<(std::sync::Arc<Latch>, std::sync::Arc<Latch>)>,
 }
 
 impl DeletionStore {
@@ -221,6 +227,8 @@ impl DeletionStore {
             release: None,
             calls: Default::default(),
             failure: Mutex::new(None),
+            update_failure: Mutex::new(None),
+            update_gate: None,
         }
     }
 
@@ -264,6 +272,13 @@ impl Store for DeletionStore {
         self.inner.delete_session(id).await
     }
     async fn update_session(&self, s: &Session) -> Result<()> {
+        if let Some((entered, release)) = &self.update_gate {
+            entered.open();
+            release.wait().await;
+        }
+        if let Some(err) = self.update_failure.lock().unwrap().clone() {
+            return Err(CoreError::Other(anyhow::anyhow!("{err}")));
+        }
         self.inner.update_session(s).await
     }
     async fn set_session_starred(&self, id: &str, starred: bool) -> Result<()> {

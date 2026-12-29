@@ -378,6 +378,8 @@ pub struct Session {
     /// emission takes it. A tokio mutex because Go holds the lock across
     /// the (awaited) send — a std guard would make the future !Send.
     pub command_lock: tokio::sync::Mutex<()>,
+    /// Go `configEnabled` / `lastConfig` (agent.go:85-86).
+    pub config: crate::configuration::SessionConfigState,
 }
 
 impl Session {
@@ -956,6 +958,7 @@ impl Agent {
                 usage: Mutex::new(crate::usage::UsageTracker::new(session_id.clone())),
                 title_order: Mutex::new(ruagent_runtime::session::TitleOrder::default()),
                 command_lock: tokio::sync::Mutex::new(()),
+                config: crate::configuration::SessionConfigState::enabled(),
             });
             sessions.insert(session_id.clone(), acp_sess);
         }
@@ -969,12 +972,26 @@ impl Agent {
         // Go returns `acp.NewSessionResponse{SessionId, ConfigOptions,
         // Modes}`; the configuration snapshot (agent.go:585) lands with the
         // configuration.go chunk, so Options/Modes stay empty.
+        let config = self.session_configuration(ctx, &session_id);
         Ok(NewSessionResponse {
             meta: None,
-            config_options: Vec::new(),
-            modes: None,
+            config_options: config.options,
+            modes: config.modes,
             session_id,
         })
+    }
+
+    /// The registered session's configuration snapshot (Go computes it
+    /// beside registration, agent.go:588/728, resume.go:94); empty when the
+    /// session is gone.
+    fn session_configuration(
+        &self,
+        ctx: &Context,
+        sid: &str,
+    ) -> crate::configuration::SessionConfiguration {
+        self.get_session(sid)
+            .map(|s| s.configuration(ctx))
+            .unwrap_or_default()
     }
 
     /// Get a session by ID (for testing).
@@ -1341,7 +1358,11 @@ impl Agent {
     /// returned operation handle (`a.finishOperation` defer) do not exist
     /// yet; the remaining guards map Go's plain errors to internal errors
     /// (the SDK's `toReqErr`).
-    fn begin_session_construction(&self, ctx: &Context, _sid: &str) -> Result<(), RequestError> {
+    pub(crate) fn begin_session_construction(
+        &self,
+        ctx: &Context,
+        _sid: &str,
+    ) -> Result<(), RequestError> {
         if *self.stopped.lock().unwrap() {
             return Err(internal_error("agent stopped"));
         }
@@ -1356,6 +1377,20 @@ impl Agent {
             return Err(crate::prompt::cancel_error());
         }
         Ok(())
+    }
+
+    /// Go `reserveReconnect(ctx, s, true)` for setConfiguration
+    /// (configuration.go:213): the loading flag clears on drop.
+    pub(crate) fn reserve_configuration(
+        &self,
+        ctx: &Context,
+        s: &Arc<Session>,
+    ) -> Result<crate::configuration::ConfigurationReservation, RequestError> {
+        let permit = self.reserve_reconnect(ctx, s, true)?;
+        Ok(crate::configuration::ConfigurationReservation::new(
+            Arc::clone(s),
+            permit,
+        ))
     }
 
     /// Go `(*Agent).reserveReconnect` (resume.go:127-165): the reconnect
@@ -1533,6 +1568,7 @@ impl Agent {
             usage: Mutex::new(crate::usage::UsageTracker::new(session_id.to_string())),
             title_order: Mutex::new(ruagent_runtime::session::TitleOrder::default()),
             command_lock: tokio::sync::Mutex::new(()),
+            config: crate::configuration::SessionConfigState::enabled(),
         })
     }
 
@@ -1624,8 +1660,12 @@ impl Agent {
                 return Err(failed);
             }
         }
-        // Go's configuration snapshot + `lastConfig` reset (resume.go:95-100):
-        // staged (configuration.go unported).
+        // Go resume.go:93-97: the response carries a fresh snapshot (the
+        // handler computes it), so the next emission is unconditional.
+        {
+            let _guard = s.command_lock.lock().await;
+            s.config.reset_last();
+        }
         if replay {
             self.replay_loaded_session(ctx, s).await
         } else {
@@ -2060,11 +2100,13 @@ impl SdkAgent for Agent {
             mcp_servers: params.mcp_servers.unwrap_or_default(),
             session_id: params.session_id,
         };
+        let sid = params.session_id.clone();
         self.reconnect_session(&ctx, &params, true).await?;
+        let config = self.session_configuration(&ctx, &sid);
         Ok(LoadSessionResponse {
             meta: None,
-            config_options: Vec::new(),
-            modes: None,
+            config_options: config.options,
+            modes: config.modes,
         })
     }
 
@@ -2077,10 +2119,11 @@ impl SdkAgent for Agent {
     ) -> Result<ResumeSessionResponse, RequestError> {
         tracing::debug!(session_id = %params.session_id, "ACP ResumeSession called");
         self.reconnect_session(&ctx, &params, false).await?;
+        let config = self.session_configuration(&ctx, &params.session_id);
         Ok(ResumeSessionResponse {
             meta: None,
-            config_options: Vec::new(),
-            modes: None,
+            config_options: config.options,
+            modes: config.modes,
         })
     }
 
@@ -2093,22 +2136,22 @@ impl SdkAgent for Agent {
         self.delete_session_rpc(ctx, params).await
     }
 
-    /// Staged: configuration.go is pending.
+    /// Go `(*Agent).SetSessionConfigOption` (configuration.go:170).
     async fn set_session_config_option(
         &self,
-        _: Context,
-        _: SetSessionConfigOptionRequest,
+        ctx: Context,
+        params: SetSessionConfigOptionRequest,
     ) -> Result<SetSessionConfigOptionResponse, RequestError> {
-        Err(staged("session/set_config_option"))
+        self.set_session_config_option_rpc(ctx, params).await
     }
 
-    /// Staged: configuration.go is pending.
+    /// Go `(*Agent).SetSessionMode` (configuration.go:186).
     async fn set_session_mode(
         &self,
-        _: Context,
-        _: SetSessionModeRequest,
+        ctx: Context,
+        params: SetSessionModeRequest,
     ) -> Result<SetSessionModeResponse, RequestError> {
-        Err(staged("session/set_mode"))
+        self.set_session_mode_rpc(ctx, params).await
     }
 
     /// Go `(*Agent).HandleExtensionMethod` (agent.go): `_session/steering`
@@ -2138,14 +2181,6 @@ fn session_hooks(
     ruagent_runtime::runtime::hooks_executor::HooksExecutors::with_stock_registry(team, working_dir)
         .map(|h| Arc::new(h) as Arc<dyn ruagent_runtime::runtime::hooks::HookDispatcher>)
         .map_err(|e| format!("registering hook builtins: {e}"))
-}
-
-/// The staged answer for RPC handlers whose chunk has not landed: an
-/// internal error naming the method.
-fn staged(method: &str) -> RequestError {
-    RequestError::internal_error(Some(serde_json::json!({
-        "error": format!("{method} is not ported yet (staged ruagent-acp; see docs/port/acp.md)")
-    })))
 }
 
 /// Go `hostCredentialsMethod` (authentication.go:17).

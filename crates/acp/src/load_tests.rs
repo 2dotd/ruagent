@@ -539,6 +539,7 @@ fn acp_session(
         usage: Mutex::new(UsageTracker::new(id)),
         title_order: Mutex::new(TitleOrder::default()),
         command_lock: tokio::sync::Mutex::new(()),
+        config: Default::default(),
     })
 }
 
@@ -1883,3 +1884,6 @@ async fn load_cold_replay_failure_closes_candidate() {
 
 #[path = "delete_tests.rs"]
 mod delete_tests;
+
+#[path = "configuration_tests.rs"]
+mod configuration_tests;
