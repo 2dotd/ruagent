@@ -1,21 +1,23 @@
-//! Port of docker-agent `pkg/runtime/modelcatalog` — the wire types and the
-//! pure helpers of `catalog.go`.
+//! Port of docker-agent `pkg/runtime/modelcatalog/catalog.go`.
 //!
-//! Ported: `ModelChoice`, `SessionModelsResponse`, `DecorateModelChoices`,
-//! `isEmbeddingModel`, `mapModelsDevProvider`, `deliverableInputModalities`.
+//! Ported: wire types, choice decoration, credential discovery, models.dev
+//! choice filtering/deduplication, metadata application, and every
+//! `catalog_test.go` scenario.
 //!
-//! Deferred (blocked on pieces owned by other crates — see
-//! `docs/port/runtime.md` "Seams"):
-//! - `Config` / `Store` / `Catalog` and `AvailableModels`: `Store::GetDatabase`
-//!   needs `modelsdev::Database`, `applyCatalogMetadata` needs
-//!   `modelsdev::Model::{Family, Cost}` (ru-model/ru-platform owns modelsdev).
-//! - `getAvailableProviders`: needs `config::DiscoveryAvailableProviders`
-//!   (ru-config does not have it yet).
-//! - `discovery_cache.go`, `dmr_models.go`, `gateway_models.go`: built on the
-//!   Catalog above; gateway discovery also needs the models-gateway client.
+//! Deferred to their own source/test slices: `AvailableModels`, configured
+//! context-window inheritance, live gateway discovery, Docker Model Runner
+//! discovery, and the discovery caches. The platform models.dev record has no
+//! pricing fields yet, so metadata prices remain zero until that type grows
+//! them; `catalog_test.go` does not exercise pricing.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
+use async_trait::async_trait;
+use ruagent_config::latest::{self, ModelConfig, ProviderConfig};
+use ruagent_core::{Context, Result};
+use ruagent_platform::environment::{DynProvider, NoEnvProvider, Provider as EnvProvider};
+use ruagent_platform::modelsdev::{self, Model};
 use serde::{Deserialize, Serialize};
 
 /// Go `modelcatalog.ModelChoice`.
@@ -115,6 +117,58 @@ pub struct SessionModelsResponse {
     pub current_model_ref: String,
     #[serde(default)]
     pub models: Vec<ModelChoice>,
+}
+
+/// Go `modelcatalog.Config`, narrowed to the fields used by `catalog.go` and
+/// its tests. Discovery backends (gateway/DMR) remain separate slices.
+#[derive(Clone)]
+pub struct Config {
+    pub models: BTreeMap<String, ModelConfig>,
+    pub providers: BTreeMap<String, ProviderConfig>,
+    pub models_gateway: String,
+    pub env_provider: DynProvider,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            models: BTreeMap::new(),
+            providers: BTreeMap::new(),
+            models_gateway: String::new(),
+            env_provider: Arc::new(NoEnvProvider),
+        }
+    }
+}
+
+/// Go `modelcatalog.Store`: catalog tests need model lookup plus a complete
+/// database walk. The platform store is flat, so `all_models` is the database
+/// view without introducing a second model representation.
+#[async_trait]
+pub trait Store: Send + Sync {
+    async fn get_model(&self, ctx: &Context, id: &modelsdev::Id) -> Result<Model>;
+    async fn all_models(&self, ctx: &Context) -> Result<Vec<(String, String, Model)>>;
+}
+
+#[async_trait]
+impl Store for modelsdev::Store {
+    async fn get_model(&self, _ctx: &Context, id: &modelsdev::Id) -> Result<Model> {
+        modelsdev::Store::get_model(self, id).map_err(|e| anyhow::anyhow!(e).into())
+    }
+
+    async fn all_models(&self, _ctx: &Context) -> Result<Vec<(String, String, Model)>> {
+        Ok(modelsdev::Store::all_models(self)
+            .into_iter()
+            .map(|(provider, id, model)| (provider.to_string(), id.to_string(), model.clone()))
+            .collect())
+    }
+}
+
+/// Go `modelcatalog.Catalog` fields used by credential filtering and the
+/// models.dev choice builder.
+#[derive(Clone, Default)]
+pub struct Catalog {
+    pub config: Option<Config>,
+    pub store: Option<Arc<dyn Store>>,
 }
 
 /// Go `DecorateModelChoices`: marks the active selection with `is_current`
@@ -237,9 +291,214 @@ pub fn deliverable_input_modalities(provider_id: &str, input: &[String]) -> Vec<
         .collect()
 }
 
+const BEDROCK_CREDENTIAL_INDICATORS: &[&str] = &[
+    "AWS_ACCESS_KEY_ID",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_ROLE_ARN",
+];
+
+fn api_credential_indicators(api_type: &str) -> &'static [&'static str] {
+    match api_type {
+        "google" => &["GOOGLE_GENAI_USE_VERTEXAI"],
+        "amazon-bedrock" => BEDROCK_CREDENTIAL_INDICATORS,
+        _ => &[],
+    }
+}
+
+fn credential_configured(name: &str, value: &str) -> bool {
+    if name == "GOOGLE_GENAI_USE_VERTEXAI" {
+        return matches!(value.to_ascii_lowercase().as_str(), "1" | "t" | "true");
+    }
+    !value.is_empty()
+}
+
+impl Catalog {
+    /// Go `getAvailableProviders`: direct credential discovery, independent
+    /// of a configured models gateway, plus local providers and Anthropic WIF.
+    pub async fn get_available_providers(&self, ctx: &Context) -> HashSet<String> {
+        let Some(config) = &self.config else {
+            return HashSet::new();
+        };
+        let mut available = HashSet::new();
+        for alias in ruagent_platform::catalog::ordered() {
+            let mut configured = false;
+            for key in alias
+                .token_env_vars
+                .iter()
+                .map(String::as_str)
+                .chain(api_credential_indicators(&alias.api_type).iter().copied())
+            {
+                let value = config.env_provider.get(ctx, key).await.unwrap_or_default();
+                if credential_configured(key, &value) {
+                    configured = true;
+                    break;
+                }
+            }
+            if !configured {
+                continue;
+            }
+            let mut resolved = true;
+            for key in ruagent_platform::environment::refs(&alias.base_url) {
+                if config
+                    .env_provider
+                    .get(ctx, &key)
+                    .await
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    resolved = false;
+                    break;
+                }
+            }
+            if resolved {
+                available.insert(alias.name.clone());
+            }
+        }
+
+        for model in config.models.values() {
+            if latest::effective_provider_type(model, &config.providers) == "anthropic"
+                && latest::effective_auth(model, &config.providers).is_some()
+            {
+                available.insert("anthropic".to_string());
+                break;
+            }
+        }
+        available.insert("dmr".to_string());
+        available.insert("ollama".to_string());
+        available
+    }
+
+    /// Go `buildCatalogChoices`: filters the models.dev database by provider
+    /// availability, chat suitability, exclusions, and configured duplicates.
+    pub async fn build_catalog_choices(&self, ctx: &Context) -> Vec<ModelChoice> {
+        let (Some(config), Some(store)) = (&self.config, &self.store) else {
+            return Vec::new();
+        };
+        let Ok(models) = store.all_models(ctx).await else {
+            return Vec::new();
+        };
+
+        let mut existing_refs = HashSet::new();
+        for (name, model) in &config.models {
+            existing_refs.insert(name.clone());
+            if !model.provider.is_empty() && !model.model.is_empty() {
+                let provider = if config.providers.contains_key(&model.provider) {
+                    model.provider.as_str()
+                } else {
+                    modelsdev::canonical_provider_id(&model.provider)
+                };
+                existing_refs.insert(format!("{provider}/{}", model.model));
+            }
+        }
+
+        let available = self.get_available_providers(ctx).await;
+        if available.is_empty() {
+            return Vec::new();
+        }
+
+        let mut choices = Vec::new();
+        for (provider_id, model_id, model) in models {
+            let (provider, supported) = map_models_dev_provider(&provider_id);
+            if !supported || !available.contains(&provider) {
+                continue;
+            }
+            if ruagent_platform::catalog::is_catalog_model_excluded(&provider, &model_id)
+                || !model.modalities.output.iter().any(|m| m == "text")
+                || is_embedding_model(&model.family, &model.name)
+            {
+                continue;
+            }
+            let model_ref = format!("{provider}/{model_id}");
+            if !existing_refs.insert(model_ref.clone()) {
+                continue;
+            }
+            let mut choice = ModelChoice {
+                name: model.name.clone(),
+                r#ref: model_ref,
+                provider,
+                model: model_id,
+                is_catalog: true,
+                ..Default::default()
+            };
+            apply_catalog_metadata(&mut choice, &model);
+            choices.push(choice);
+        }
+        choices
+    }
+
+    /// Go `populateCatalogMetadata`: best-effort metadata lookup.
+    pub async fn populate_catalog_metadata(
+        &self,
+        ctx: &Context,
+        choice: &mut ModelChoice,
+        provider: &str,
+        model: &str,
+    ) {
+        let Some(store) = &self.store else { return };
+        if let Ok(metadata) = store
+            .get_model(ctx, &modelsdev::new_id(provider, model))
+            .await
+        {
+            apply_catalog_metadata(choice, &metadata);
+        }
+    }
+}
+
+/// Go `applyCatalogMetadata`: a model without a price table leaves the
+/// cost fields untouched.
+fn apply_catalog_metadata(choice: &mut ModelChoice, model: &Model) {
+    choice.family = model.family.clone();
+    if let Some(cost) = &model.cost {
+        choice.input_cost = cost.input;
+        choice.output_cost = cost.output;
+        choice.cache_read_cost = cost.cache_read;
+        choice.cache_write_cost = cost.cache_write;
+    }
+    choice.context_limit = model.limit.context;
+    choice.output_limit = model.limit.output;
+    choice.input_modalities =
+        deliverable_input_modalities(&choice.provider, &model.modalities.input);
+    choice.output_modalities = model.modalities.output.clone();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Edge extra: Go copies `Model.Cost` into the choice (catalog.go:454);
+    // no catalog_test.go case supplies pricing.
+    #[test]
+    fn apply_catalog_metadata_copies_cost() {
+        let m = Model {
+            cost: Some(modelsdev::Cost {
+                input: 3.0,
+                output: 15.0,
+                cache_read: 0.3,
+                cache_write: 3.75,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut c = choice("m", "p/m");
+        apply_catalog_metadata(&mut c, &m);
+        assert_eq!(
+            (
+                c.input_cost,
+                c.output_cost,
+                c.cache_read_cost,
+                c.cache_write_cost
+            ),
+            (3.0, 15.0, 0.3, 3.75)
+        );
+
+        let mut c = choice("m", "p/m");
+        c.input_cost = 1.0;
+        apply_catalog_metadata(&mut c, &Model::default());
+        assert_eq!(c.input_cost, 1.0, "no price table leaves costs untouched");
+    }
 
     fn choice(name: &str, r#ref: &str) -> ModelChoice {
         ModelChoice {
@@ -550,38 +809,557 @@ mod tests {
         }
     }
 
-    // Go TestCatalogMetadata_OmitsUnsupportedInputModalities (portable part:
-    // the metadata application itself needs modelsdev::Model::{Family, Cost},
-    // which do not exist yet). The "infer" catalog entry excludes "video",
-    // "google" excludes nothing, and an unknown provider has zero metadata.
-    #[test]
-    fn deliverable_input_modalities_filters_unsupported() {
-        let all: Vec<String> = ["text", "image", "video", "audio", "pdf"]
+    fn env(vars: &[(&str, &str)]) -> DynProvider {
+        Arc::new(ruagent_platform::environment::MapEnvProvider::new(
+            vars.iter().copied(),
+        ))
+    }
+
+    fn store(entries: Vec<(&str, &str, Model)>) -> Arc<dyn Store> {
+        let mut store = modelsdev::Store::new();
+        for (provider, id, model) in entries {
+            store = store.with_model(modelsdev::new_id(provider, id), model);
+        }
+        Arc::new(store)
+    }
+
+    fn text_model(name: &str) -> Model {
+        Model {
+            name: name.to_string(),
+            modalities: modelsdev::Modalities {
+                output: vec!["text".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    // Go TestGetAvailableProviders (8 subcases).
+    #[tokio::test]
+    async fn get_available_providers_table() {
+        let cases = vec![
+            (
+                "only openai key",
+                vec![("OPENAI_API_KEY", "sk-test")],
+                "",
+                vec!["openai", "dmr", "ollama"],
+            ),
+            (
+                "openai and anthropic keys",
+                vec![
+                    ("OPENAI_API_KEY", "sk-test"),
+                    ("ANTHROPIC_API_KEY", "sk-ant-test"),
+                ],
+                "",
+                vec!["openai", "anthropic", "dmr", "ollama"],
+            ),
+            (
+                "with gateway - direct credentials still count",
+                vec![
+                    ("DOCKER_TOKEN", "test-token"),
+                    ("OPENAI_API_KEY", "sk-test"),
+                ],
+                "https://gateway.example.com",
+                vec!["openai", "dmr", "ollama"],
+            ),
+            (
+                "with gateway but no token",
+                vec![("OPENAI_API_KEY", "sk-test")],
+                "https://gateway.example.com",
+                vec!["openai", "dmr", "ollama"],
+            ),
+            (
+                "aws access key for bedrock",
+                vec![("AWS_ACCESS_KEY_ID", "AKIA...")],
+                "",
+                vec!["amazon-bedrock", "dmr", "ollama"],
+            ),
+            (
+                "aws profile for bedrock",
+                vec![("AWS_PROFILE", "my-profile")],
+                "",
+                vec!["amazon-bedrock", "dmr", "ollama"],
+            ),
+            (
+                "aws web identity for bedrock (EKS/IRSA)",
+                vec![("AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/secrets/token")],
+                "",
+                vec!["amazon-bedrock", "dmr", "ollama"],
+            ),
+            (
+                "aws container credentials for bedrock (ECS)",
+                vec![(
+                    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+                    "/v2/credentials/...",
+                )],
+                "",
+                vec!["amazon-bedrock", "dmr", "ollama"],
+            ),
+        ];
+        for (name, vars, gateway, expected) in cases {
+            let catalog = Catalog {
+                config: Some(Config {
+                    env_provider: env(&vars),
+                    models_gateway: gateway.to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let got = catalog
+                .get_available_providers(&Context::background())
+                .await;
+            for provider in expected {
+                assert!(got.contains(provider), "{name}: missing {provider}");
+            }
+        }
+    }
+
+    // Go TestGetAvailableProviders_GatewayDoesNotHardcodeProviders.
+    #[tokio::test]
+    async fn gateway_does_not_hardcode_providers() {
+        let catalog = Catalog {
+            config: Some(Config {
+                env_provider: env(&[("DOCKER_TOKEN", "test-token")]),
+                models_gateway: "https://gateway.example.com".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let got = catalog
+            .get_available_providers(&Context::background())
+            .await;
+        for provider in ["openai", "anthropic", "google", "mistral", "xai"] {
+            assert!(!got.contains(provider), "{provider}");
+        }
+        assert!(got.contains("dmr"));
+        assert!(got.contains("ollama"));
+    }
+
+    // Go TestGetAvailableProviders_TemplatedAlias (4 subcases).
+    #[tokio::test]
+    async fn templated_alias_requires_every_url_variable() {
+        let cases = vec![
+            (
+                "token alone does not advertise Cloudflare",
+                vec![("CLOUDFLARE_API_TOKEN", "cf-test")],
+                vec![],
+                vec!["cloudflare-workers-ai", "cloudflare-ai-gateway"],
+            ),
+            (
+                "token and account id advertise workers-ai but not the gateway",
+                vec![
+                    ("CLOUDFLARE_API_TOKEN", "cf-test"),
+                    ("CLOUDFLARE_ACCOUNT_ID", "acc-123"),
+                ],
+                vec!["cloudflare-workers-ai"],
+                vec!["cloudflare-ai-gateway"],
+            ),
+            (
+                "token, account and gateway ids advertise both",
+                vec![
+                    ("CLOUDFLARE_API_TOKEN", "cf-test"),
+                    ("CLOUDFLARE_ACCOUNT_ID", "acc-123"),
+                    ("CLOUDFLARE_GATEWAY_ID", "gw-9"),
+                ],
+                vec!["cloudflare-workers-ai", "cloudflare-ai-gateway"],
+                vec![],
+            ),
+            (
+                "static-URL alias is still advertised on its token alone",
+                vec![("AI_GATEWAY_API_KEY", "vck-test")],
+                vec!["vercel"],
+                vec![],
+            ),
+        ];
+        for (name, vars, present, absent) in cases {
+            let catalog = Catalog {
+                config: Some(Config {
+                    env_provider: env(&vars),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let got = catalog
+                .get_available_providers(&Context::background())
+                .await;
+            for provider in present {
+                assert!(got.contains(provider), "{name}: missing {provider}");
+            }
+            for provider in absent {
+                assert!(!got.contains(provider), "{name}: unexpected {provider}");
+            }
+        }
+    }
+
+    fn wif_auth() -> latest::AuthConfig {
+        latest::AuthConfig {
+            r#type: latest::AUTH_TYPE_WORKLOAD_IDENTITY_FEDERATION.to_string(),
+            federation: Some(latest::FederationAuthConfig {
+                federation_rule_id: "fdrl_x".to_string(),
+                organization_id: "org".to_string(),
+                identity_token: Some(latest::IdentityTokenSourceConfig {
+                    file: "/t".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        }
+    }
+
+    // Go TestGetAvailableProviders_AnthropicWIF (3 subcases).
+    #[tokio::test]
+    async fn anthropic_wif_marks_provider_available() {
+        let mut model_level = Config {
+            env_provider: env(&[]),
+            ..Default::default()
+        };
+        model_level.models.insert(
+            "claude".to_string(),
+            ModelConfig {
+                provider: "anthropic".to_string(),
+                model: "claude-x".to_string(),
+                auth: Some(wif_auth()),
+                ..Default::default()
+            },
+        );
+        let got = Catalog {
+            config: Some(model_level),
+            ..Default::default()
+        }
+        .get_available_providers(&Context::background())
+        .await;
+        assert!(got.contains("anthropic"), "model-level auth");
+
+        let mut provider_level = Config {
+            env_provider: env(&[]),
+            ..Default::default()
+        };
+        provider_level.providers.insert(
+            "claude".to_string(),
+            ProviderConfig {
+                provider: "anthropic".to_string(),
+                auth: Some(wif_auth()),
+                ..Default::default()
+            },
+        );
+        provider_level.models.insert(
+            "claude".to_string(),
+            ModelConfig {
+                provider: "claude".to_string(),
+                model: "claude-x".to_string(),
+                ..Default::default()
+            },
+        );
+        let got = Catalog {
+            config: Some(provider_level),
+            ..Default::default()
+        }
+        .get_available_providers(&Context::background())
+        .await;
+        assert!(got.contains("anthropic"), "provider-level auth");
+
+        let mut no_auth = Config {
+            env_provider: env(&[]),
+            ..Default::default()
+        };
+        no_auth.models.insert(
+            "claude".to_string(),
+            ModelConfig {
+                provider: "anthropic".to_string(),
+                model: "claude-x".to_string(),
+                ..Default::default()
+            },
+        );
+        let got = Catalog {
+            config: Some(no_auth),
+            ..Default::default()
+        }
+        .get_available_providers(&Context::background())
+        .await;
+        assert!(!got.contains("anthropic"), "no auth and no API key");
+    }
+
+    // Go TestBuildCatalogChoices.
+    #[tokio::test]
+    async fn build_catalog_choices_filters_and_marks_catalog_models() {
+        let catalog = Catalog {
+            store: Some(store(vec![
+                ("openai", "gpt-4o", text_model("GPT-4o")),
+                (
+                    "openai",
+                    "dall-e-3",
+                    Model {
+                        name: "DALL-E 3".to_string(),
+                        modalities: modelsdev::Modalities {
+                            output: vec!["image".to_string()],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "openai",
+                    "text-embedding-3-large",
+                    Model {
+                        name: "Text Embedding 3 Large".to_string(),
+                        family: "text-embedding".to_string(),
+                        modalities: modelsdev::Modalities {
+                            output: vec!["text".to_string()],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "anthropic",
+                    "claude-sonnet-4-0",
+                    text_model("Claude Sonnet 4"),
+                ),
+                ("unsupported", "some-model", text_model("Some Model")),
+            ])),
+            config: Some(Config {
+                env_provider: env(&[
+                    ("OPENAI_API_KEY", "sk-test"),
+                    ("ANTHROPIC_API_KEY", "sk-ant-test"),
+                ]),
+                models: BTreeMap::from([(
+                    "my_model".to_string(),
+                    ModelConfig {
+                        provider: "openai".to_string(),
+                        model: "gpt-4o".to_string(),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            }),
+        };
+        let choices = catalog.build_catalog_choices(&Context::background()).await;
+        let claude = choices
+            .iter()
+            .find(|choice| choice.r#ref == "anthropic/claude-sonnet-4-0")
+            .expect("Claude Sonnet should be included");
+        assert!(claude.is_catalog);
+        assert_eq!(claude.name, "Claude Sonnet 4");
+        assert!(!choices.iter().any(|c| c.r#ref == "openai/dall-e-3"));
+        assert!(
+            !choices
+                .iter()
+                .any(|c| c.r#ref == "openai/text-embedding-3-large")
+        );
+        assert!(!choices.iter().any(|c| c.provider == "unsupported"));
+    }
+
+    // Go TestBuildCatalogChoicesWithDuplicates.
+    #[tokio::test]
+    async fn build_catalog_choices_omits_configured_duplicates() {
+        let catalog = Catalog {
+            store: Some(store(vec![("openai", "gpt-4o", text_model("GPT-4o"))])),
+            config: Some(Config {
+                env_provider: env(&[("OPENAI_API_KEY", "sk-test")]),
+                models: BTreeMap::from([(
+                    "my_gpt4o".to_string(),
+                    ModelConfig {
+                        provider: "openai".to_string(),
+                        model: "gpt-4o".to_string(),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            }),
+        };
+        let choices = catalog.build_catalog_choices(&Context::background()).await;
+        assert!(!choices.iter().any(|c| c.r#ref == "openai/gpt-4o"));
+    }
+
+    // Go TestBuildCatalogChoices_CanonicalProviders (8 subcases).
+    #[tokio::test]
+    async fn build_catalog_choices_canonical_provider_aliases() {
+        for legacy in ["fireworks", "together", "moonshot", "opencode-zen"] {
+            for custom in [false, true] {
+                let canonical = modelsdev::canonical_provider_id(legacy);
+                let alias = ruagent_platform::catalog::find(canonical).unwrap();
+                let token = alias.token_env_vars.first().unwrap().as_str();
+                let mut config = Config {
+                    env_provider: env(&[(token, "test-key")]),
+                    models: BTreeMap::from([(
+                        "mine".to_string(),
+                        ModelConfig {
+                            provider: legacy.to_string(),
+                            model: "configured".to_string(),
+                            ..Default::default()
+                        },
+                    )]),
+                    ..Default::default()
+                };
+                if custom {
+                    config.providers.insert(
+                        legacy.to_string(),
+                        ProviderConfig {
+                            base_url: "https://custom.invalid/v1".to_string(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                let catalog = Catalog {
+                    store: Some(store(vec![
+                        (canonical, "configured", text_model("Configured")),
+                        (canonical, "available", text_model("Available")),
+                    ])),
+                    config: Some(config),
+                };
+                let choices = catalog.build_catalog_choices(&Context::background()).await;
+                assert_eq!(
+                    choices.len(),
+                    if custom { 2 } else { 1 },
+                    "{legacy}/{custom}"
+                );
+                for choice in choices {
+                    assert_eq!(choice.provider, canonical, "{legacy}/{custom}");
+                    if !custom {
+                        assert_eq!(choice.r#ref, format!("{canonical}/available"));
+                    }
+                }
+            }
+        }
+    }
+
+    // Go TestBuildCatalogChoices_OmitsExcludedCatalogModels (2 subcases).
+    #[tokio::test]
+    async fn build_catalog_choices_omits_excluded_models() {
+        let env_config = || {
+            Some(Config {
+                env_provider: env(&[("INFERENCE_API_KEY", "test-key")]),
+                ..Default::default()
+            })
+        };
+
+        // embedded snapshot
+        let snapshot = modelsdev::embedded::snapshot();
+        let entries: Vec<(&str, &str, Model)> = snapshot
+            .providers
+            .iter()
+            .flat_map(|(p, prov)| {
+                prov.models.iter().map(move |(id, m)| {
+                    // The flat platform store has its own `Model`; carry
+                    // the fields the catalog reads.
+                    let model = Model {
+                        id: id.clone(),
+                        name: m.name.clone(),
+                        family: m.family.clone(),
+                        reasoning: m.reasoning,
+                        tool_call: m.tool_call,
+                        cost: m.cost.clone(),
+                        limit: modelsdev::Limit {
+                            context: m.limit.context,
+                            output: m.limit.output,
+                        },
+                        modalities: modelsdev::Modalities {
+                            input: m.modalities.input.clone(),
+                            output: m.modalities.output.clone(),
+                        },
+                    };
+                    (p.as_str(), id.as_str(), model)
+                })
+            })
+            .collect();
+        let r = Catalog {
+            store: Some(store(entries)),
+            config: env_config(),
+        };
+        for choice in r.build_catalog_choices(&Context::background()).await {
+            if choice.provider == "inference" {
+                assert!(
+                    !ruagent_platform::catalog::is_catalog_model_excluded(
+                        "inference",
+                        &choice.model
+                    ),
+                    "stale excluded model {:?} must not surface in runtime picker",
+                    choice.r#ref
+                );
+            }
+        }
+
+        // mixed stale and valid models
+        let entries = [
+            "google/gemma-3",
+            "meta/llama-3.2-1b-instruct",
+            "meta/llama-3.2-3b-instruct",
+            "glm-5.3",
+        ]
+        .into_iter()
+        .map(|id| ("inference", id, text_model("Test Model")))
+        .collect();
+        let r = Catalog {
+            store: Some(store(entries)),
+            config: env_config(),
+        };
+        let mixed = r.build_catalog_choices(&Context::background()).await;
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].r#ref, "inference/glm-5.3");
+    }
+
+    // Go TestCatalogMetadata_OmitsUnsupportedInputModalities.
+    #[tokio::test]
+    async fn catalog_metadata_omits_unsupported_input_modalities() {
+        let all_inputs: Vec<String> = ["text", "image", "video", "audio", "pdf"]
             .iter()
             .map(|s| s.to_string())
             .collect();
+        let gemini = Model {
+            name: "Gemini 3.1 Pro Preview".to_string(),
+            modalities: modelsdev::Modalities {
+                input: all_inputs.clone(),
+                output: vec!["text".to_string()],
+            },
+            ..Default::default()
+        };
+        let catalog = Catalog {
+            store: Some(store(vec![
+                (
+                    "infer",
+                    "infer/gemini-3.1-pro-preview:official",
+                    gemini.clone(),
+                ),
+                ("google", "gemini-3.1-pro-preview", gemini.clone()),
+            ])),
+            config: Some(Config {
+                env_provider: env(&[
+                    ("INFER_API_KEY", "test-key"),
+                    ("GOOGLE_API_KEY", "test-key"),
+                ]),
+                ..Default::default()
+            }),
+        };
 
+        let inputs: BTreeMap<String, Vec<String>> = catalog
+            .build_catalog_choices(&Context::background())
+            .await
+            .into_iter()
+            .map(|choice| (choice.r#ref, choice.input_modalities))
+            .collect();
         assert_eq!(
-            deliverable_input_modalities("infer", &all),
-            vec!["text", "image", "audio", "pdf"],
-            "infer must drop the unsupported video modality"
+            inputs["infer/infer/gemini-3.1-pro-preview:official"],
+            vec!["text", "image", "audio", "pdf"]
         );
-        assert_eq!(
-            deliverable_input_modalities("google", &all),
-            all,
-            "google carries no unsupported modalities"
-        );
+        assert_eq!(inputs["google/gemini-3.1-pro-preview"], all_inputs);
 
-        // The source slice is never mutated (the models.dev entry itself is
-        // left untouched, as in Go).
-        let src = all.clone();
-        let _ = deliverable_input_modalities("no-such-provider", &src);
-        assert_eq!(src, all);
+        let mut configured = ModelChoice {
+            provider: "infer".to_string(),
+            ..Default::default()
+        };
+        catalog
+            .populate_catalog_metadata(
+                &Context::background(),
+                &mut configured,
+                "infer",
+                "infer/gemini-3.1-pro-preview:official",
+            )
+            .await;
         assert_eq!(
-            deliverable_input_modalities("no-such-provider", &all),
-            all,
-            "unknown providers have zero metadata and keep every modality"
+            configured.input_modalities,
+            vec!["text", "image", "audio", "pdf"]
         );
+        assert_eq!(gemini.modalities.input, all_inputs);
     }
 
     // Wire format: Go json tags are the public API of
