@@ -2361,9 +2361,13 @@ mod tests {
         assert!(assistant_at < steer_at);
     }
 
+    /// Both /copy tests swap the process-wide clipboard writer.
+    static CLIPBOARD_SWAP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     // TestCopyCommandCopiesLastAssistantResponse
     #[test]
     fn copy_command_copies_last_assistant_response() {
+        let _swap = CLIPBOARD_SWAP.lock().unwrap_or_else(|e| e.into_inner());
         let mut sess = Session::new();
         sess.add_message(SessionMessage::user("question"));
         sess.add_message(SessionMessage::agent(
@@ -2398,6 +2402,7 @@ mod tests {
     // TestCopyCommandReportsMissingAssistantResponse
     #[test]
     fn copy_command_reports_missing_assistant_response() {
+        let _swap = CLIPBOARD_SWAP.lock().unwrap_or_else(|e| e.into_inner());
         let mut m = bare_model(80);
         let ctx = Context::background();
         m.app = Some(App::new(
