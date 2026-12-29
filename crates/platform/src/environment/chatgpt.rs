@@ -118,11 +118,18 @@ mod tests {
             None
         );
         assert!(!get_explicit_credential(&ctx, &p, CHATGPT_TOKEN_ENV_VAR).await);
-        assert_eq!(
-            ChatGPTLoginProvider::new()
-                .get(&ctx, CHATGPT_TOKEN_ENV_VAR)
-                .await,
-            None
-        );
+
+        // The default source reads the process-global credentials store, which
+        // other tests point at temp files holding tokens: hold their lock and
+        // point it at an empty file so "not logged in" is deterministic.
+        let _guard = crate::test_lock::lock().await;
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let restore =
+            crate::chatgpt::set_credentials_path_for_tests(dir.path().join("chatgpt-auth.json"));
+        let got = ChatGPTLoginProvider::new()
+            .get(&ctx, CHATGPT_TOKEN_ENV_VAR)
+            .await;
+        restore();
+        assert_eq!(got, None);
     }
 }
