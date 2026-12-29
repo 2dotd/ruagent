@@ -28,6 +28,7 @@ pub mod run_loop;
 pub mod session_compaction;
 pub mod streaming;
 pub mod toolexec;
+pub mod transforms;
 
 #[cfg(test)]
 mod compaction_trigger_tests;

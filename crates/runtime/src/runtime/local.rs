@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::budget::BudgetSet;
+use super::transforms::{MessagePreparer, MessageTransform, RegisteredTransform};
 use super::cooldown_manager::Clock;
 use super::event::{AgentDetails, Event, EventSink, Usage};
 use super::fallback::FallbackExecutor;
@@ -208,9 +209,28 @@ pub struct LocalRuntimeBuilder {
     budgets_cfg: BTreeMap<String, BudgetConfig>,
     agent_budgets: BTreeMap<String, Vec<String>>,
     shared_budget: Option<BudgetSet>,
+    transforms: Vec<RegisteredTransform>,
+    models_dev_store: Option<Arc<ruagent_platform::modelsdev::Store>>,
 }
 
 impl LocalRuntimeBuilder {
+    /// Go `WithMessageTransform`: applied to every model call after the
+    /// built-in transforms, in registration order. An empty name is ignored.
+    pub fn with_message_transform(mut self, name: impl Into<String>, transform: MessageTransform) -> Self {
+        let name = name.into();
+        if name.is_empty() {
+            tracing::warn!("Ignoring message transform with empty name");
+            return self;
+        }
+        self.transforms.push(RegisteredTransform { name, transform });
+        self
+    }
+    /// The models.dev store attachment capabilities resolve against (Go
+    /// `modelsStore`); without one the embedded snapshot is used.
+    pub fn with_models_dev_store(mut self, store: Arc<ruagent_platform::modelsdev::Store>) -> Self {
+        self.models_dev_store = Some(store);
+        self
+    }
     pub fn with_current_agent(mut self, name: impl Into<String>) -> Self {
         self.current_agent = name.into();
         self
@@ -382,6 +402,11 @@ impl LocalRuntimeBuilder {
         let mut fallback = FallbackExecutor::new(now.clone());
         fallback.retry_on_rate_limit = self.retry_on_rate_limit;
         fallback.stream_idle_timeout = self.stream_idle_timeout;
+        fallback.prepare = Some(Arc::new(MessagePreparer::new(
+            self.transforms,
+            self.models_dev_store,
+            working_dir.clone(),
+        )));
         let shared_budget = self.shared_budget.map(Arc::new);
         Ok(LocalRuntime {
             inner: Arc::new(Inner {
@@ -454,6 +479,8 @@ impl LocalRuntime {
             budgets_cfg: BTreeMap::new(),
             agent_budgets: BTreeMap::new(),
             shared_budget: None,
+            transforms: Vec::new(),
+            models_dev_store: None,
         }
     }
 

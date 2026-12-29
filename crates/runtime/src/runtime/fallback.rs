@@ -18,6 +18,7 @@ use ruagent_core::{Context, Error, Result};
 use super::cooldown_manager::{Clock, CooldownManager};
 use super::event::{Event, EventSink};
 use super::streaming::{StreamResult, handle_stream, is_stream_idle_error};
+use super::transforms::MessagePreparer;
 use crate::agent::Agent;
 use crate::modelerrors::{self, ContextOverflowError, DEFAULT_COOLDOWN, DEFAULT_RETRIES};
 use crate::session::SharedSession;
@@ -108,6 +109,10 @@ pub struct FallbackExecutor {
     pub cooldowns: CooldownManager,
     /// Go `streamIdleTimeoutFor`; `None` disables the watchdog.
     pub stream_idle_timeout: Option<Duration>,
+    /// Go `prepareMessages` (= `LocalRuntime.prepareMessagesForModel`):
+    /// runs the before_llm_call transforms for each attempt's model. `None`
+    /// sends the messages as given.
+    pub prepare: Option<Arc<MessagePreparer>>,
 }
 
 impl FallbackExecutor {
@@ -116,6 +121,7 @@ impl FallbackExecutor {
             retry_on_rate_limit: false,
             cooldowns: CooldownManager::new(now),
             stream_idle_timeout: None,
+            prepare: None,
         }
     }
 
@@ -230,8 +236,18 @@ impl FallbackExecutor {
         let mut needs_announcement = false;
         let max_attempts = 1 + retries;
 
+        let session_id = sess.read().unwrap().id.clone();
         for chain_idx in start..chain.len() {
             let m = &chain[chain_idx];
+            // Go prepareMessages: transforms see the model this attempt calls.
+            let prepared;
+            let messages: &[Message] = match &self.prepare {
+                Some(p) => {
+                    prepared = p.prepare_for_model(ctx, &session_id, a.name(), &m.provider.id(), messages);
+                    &prepared
+                }
+                None => messages,
+            };
             let mut pending_retry_after = Duration::ZERO;
             for attempt in 0..max_attempts {
                 if ctx.is_cancelled() {
