@@ -1994,6 +1994,43 @@ impl ToolRuntime for CallRuntime<'_> {
     ) -> Result<String> {
         self.c.gate().confirm_and_run(ctx, run, exec).await
     }
+    /// Go `callRuntime.CheckSkillContent` → `toolexec.CheckSkillContent`:
+    /// skill content (and its embedded commands) must pass the
+    /// skill_content_guard hooks before it is used.
+    async fn check_skill_content(
+        &self,
+        ctx: &Context,
+        content: ruagent_core::tools::SkillContent,
+    ) -> Result<()> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let Some(hooks) = &self.c.d.hooks else {
+            return Ok(());
+        };
+        let sid = self.c.sess.read().unwrap().id.clone();
+        let result = hooks
+            .dispatch(
+                ctx,
+                &self.c.d.agent,
+                hooks::EVENT_SKILL_CONTENT_GUARD,
+                hooks::Input {
+                    session_id: sid,
+                    skill: Some(content),
+                    ..Default::default()
+                },
+            )
+            .await;
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        match result {
+            Some(r) if !r.allowed => Err(Error::Other(anyhow::anyhow!(
+                "skill content rejected by policy"
+            ))),
+            _ => Ok(()),
+        }
+    }
     /// Go `callRuntime.RunTool`.
     async fn run_tool(&self, ctx: &Context, tc: ToolCall, tool: Tool) -> Result<ToolCallResult> {
         self.c.run_nested_tool(ctx, tc, tool).await

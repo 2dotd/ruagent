@@ -373,3 +373,106 @@ mod fork_tests {
         assert!(tool_result.contains("summary: done"), "{tool_result}");
     }
 }
+
+/// Key path: skill content must pass the skill_content_guard hooks.
+#[cfg(test)]
+mod guard_tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use ruagent_core::Context;
+    use ruagent_core::chat::MessageRole;
+    use ruagent_core::tools::ToolSet;
+    use ruagent_tools::builtin::skills::{SkillsToolSet, TOOL_NAME_READ_SKILL};
+    use ruagent_tools::skills::Skill;
+
+    use crate::agent::Agent;
+    use crate::runtime::hooks::{self, HookDispatcher, HookResult, Input};
+    use crate::runtime::{LocalRuntime, Runtime};
+    use crate::session::Session;
+    use crate::team::Team;
+    use crate::testutil::{FakeProvider, Script, StreamBuilder};
+
+    struct DenySkills;
+
+    #[async_trait]
+    impl HookDispatcher for DenySkills {
+        fn has(&self, _: &Agent, event: &str) -> bool {
+            event == hooks::EVENT_SKILL_CONTENT_GUARD
+        }
+        async fn dispatch(
+            &self,
+            _: &Context,
+            _: &Agent,
+            event: &str,
+            input: Input,
+        ) -> Option<HookResult> {
+            (event == hooks::EVENT_SKILL_CONTENT_GUARD).then(|| {
+                assert_eq!(input.skill.as_ref().unwrap().name, "notes");
+                HookResult {
+                    allowed: false,
+                    ..Default::default()
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_skill_content_is_not_read() {
+        let skills = SkillsToolSet::new(
+            vec![Skill {
+                name: "notes".into(),
+                description: "Notes".into(),
+                inline_content: "secret playbook".into(),
+                ..Default::default()
+            }],
+            "",
+        );
+        let p = FakeProvider::with_scripts(
+            "p/m",
+            vec![
+                Script::Stream(
+                    StreamBuilder::new()
+                        .add_tool_call_name("c1", TOOL_NAME_READ_SKILL)
+                        .add_tool_call_arguments("c1", r#"{"name":"notes"}"#)
+                        .add_tool_call_stop_with_usage(3, 2),
+                ),
+                Script::Stream(
+                    StreamBuilder::new()
+                        .add_content("ok")
+                        .add_stop_with_usage(3, 2),
+                ),
+            ],
+        );
+        let a = Agent::builder("root", "")
+            .with_model(p)
+            .with_tool_sets([skills as Arc<dyn ToolSet>])
+            .build();
+        let rt = LocalRuntime::builder(Team::new(vec![a]))
+            .with_session_compaction(false)
+            .with_hooks(Arc::new(DenySkills))
+            .build()
+            .unwrap();
+        let sess = Session::new().with_user_message("go").shared();
+        let mut rx = rt.run_stream(&Context::background(), sess.clone());
+        while rx.recv().await.is_some() {}
+        let result = sess
+            .read()
+            .unwrap()
+            .get_all_messages()
+            .into_iter()
+            .find(|m| m.message.role == MessageRole::Tool)
+            .unwrap()
+            .message;
+        assert!(
+            !result.content.contains("secret playbook"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result.is_error || result.content.contains("rejected"),
+            "{}",
+            result.content
+        );
+    }
+}

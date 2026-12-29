@@ -123,6 +123,8 @@ pub(crate) fn to_hooks_input(event: &str, i: Input) -> HInput {
         agent_switch_kind: i.agent_switch_kind,
         prompt_file: i.prompt_file,
         messages: i.messages,
+        skill: i.skill,
+        parent_session_id: i.parent_session_id,
         ..Default::default()
     };
     if !i.tool_response.is_empty() || event == hooks::EVENT_POST_TOOL_USE {

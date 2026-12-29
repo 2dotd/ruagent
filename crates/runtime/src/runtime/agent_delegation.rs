@@ -339,6 +339,7 @@ impl LocalRuntime {
         cfg: SubSessionConfig,
     ) -> Result<ToolCallResult> {
         let child = self.team().agent(&cfg.agent_name)?;
+        let cfg_agent_name = cfg.agent_name.clone();
         let s = new_sub_session(&parent.read().unwrap(), &cfg, &child).shared();
 
         events.emit(Event::agent_switching(true, caller.name(), child.name()));
@@ -378,6 +379,22 @@ impl LocalRuntime {
         ));
 
         let sub = s.read().unwrap().clone();
+        let parent_id = parent.read().unwrap().id.clone();
+        // Go executeSubagentStopHooks: the caller's hooks see the child's
+        // final answer.
+        self.dispatch_hook(
+            ctx,
+            caller,
+            hooks::EVENT_SUBAGENT_STOP,
+            hooks::Input {
+                session_id: sub.id.clone(),
+                parent_session_id: parent_id,
+                agent_name: cfg_agent_name.clone(),
+                stop_response: sub.get_last_assistant_message_content(),
+                ..Default::default()
+            },
+        )
+        .await;
         let (pid, persist) = {
             let mut p = parent.write().unwrap();
             p.add_live_sub_session(sub.clone());

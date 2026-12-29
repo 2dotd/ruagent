@@ -33,6 +33,8 @@ pub const EVENT_ON_AGENT_SWITCH: &str = "on_agent_switch";
 pub const EVENT_BEFORE_AGENT_RUN: &str = "before_agent_run";
 pub const EVENT_AFTER_AGENT_COMPLETE: &str = "after_agent_complete";
 pub const EVENT_PROMPT_FILE_GUARD: &str = "prompt_file_guard";
+pub const EVENT_SKILL_CONTENT_GUARD: &str = "skill_content_guard";
+pub const EVENT_SUBAGENT_STOP: &str = "subagent_stop";
 pub const EVENT_ON_SESSION_RESUME: &str = "on_session_resume";
 pub const EVENT_ON_TOOL_APPROVAL_DECISION: &str = "on_tool_approval_decision";
 pub const EVENT_BEFORE_COMPACTION: &str = "before_compaction";
@@ -99,6 +101,10 @@ pub struct Input {
     pub conversation: Vec<ruagent_hooks::ConversationMessage>,
     /// Go `Messages`: the outgoing conversation (before_llm_call only).
     pub messages: Vec<ruagent_core::chat::Message>,
+    /// Go `Skill` (skill_content_guard).
+    pub skill: Option<ruagent_core::tools::SkillContent>,
+    /// Go `ParentSessionID` (subagent_stop).
+    pub parent_session_id: String,
     /// Go `PromptFile` (prompt_file_guard).
     pub prompt_file: Option<ruagent_hooks::PromptFile>,
     /// Go `FromAgent` / `ToAgent` / `AgentSwitchKind` (on_agent_switch).
