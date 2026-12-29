@@ -3330,6 +3330,7 @@ dependencies = [
  "ruagent-server",
  "ruagent-support",
  "ruagent-teamloader",
+ "ruagent-tools",
  "ruagent-tui",
  "semver",
  "serde",
