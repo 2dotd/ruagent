@@ -222,8 +222,15 @@ impl LocalRuntime {
         session_id: &str,
         message: &str,
     ) {
-        self.notify(ctx, a, hooks::EVENT_NOTIFICATION, session_id, "warning", message)
-            .await;
+        self.notify(
+            ctx,
+            a,
+            hooks::EVENT_NOTIFICATION,
+            session_id,
+            "warning",
+            message,
+        )
+        .await;
     }
 
     pub(crate) async fn dispatch_hook(

@@ -23,23 +23,23 @@ pub mod routing_decision;
 pub mod safety;
 pub mod store;
 pub mod think_scratchpad;
-pub mod todo_lists;
 pub mod title;
+pub mod todo_lists;
 pub mod working_dir;
 
 pub use branch::{
     branch_session, fork_session, generate_branch_title, generate_fork_title, next_fork_title,
 };
 pub use generated_media_manifest::{
-    GeneratedFile, GeneratedMediaBlobStore, GeneratedMediaManifest, ARTIFACT_ROOT_WORKSPACE,
+    ARTIFACT_ROOT_WORKSPACE, GeneratedFile, GeneratedMediaBlobStore, GeneratedMediaManifest,
 };
 pub use safety::{PermissionsConfig, SafetyPolicy};
 pub use title::{
-    TitleOrder, TitleSource, TitleState, AUTO_TITLE_REFINEMENT_TURN, MAX_AUTO_TITLE_ATTEMPTS,
+    AUTO_TITLE_REFINEMENT_TURN, MAX_AUTO_TITLE_ATTEMPTS, TitleOrder, TitleSource, TitleState,
 };
 pub use working_dir::{
-    capture_local_working_dir, is_working_dir_unavailable, resolve_working_dir, Lookup,
-    ERR_WORKING_DIR_UNAVAILABLE,
+    ERR_WORKING_DIR_UNAVAILABLE, Lookup, capture_local_working_dir, is_working_dir_unavailable,
+    resolve_working_dir,
 };
 
 use std::collections::{BTreeMap, HashSet};
@@ -1806,11 +1806,11 @@ fn middle_out_cut(content: &str, keep: usize) -> (usize, usize) {
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod generated_media_manifest_test;
 #[cfg(test)]
 mod session_race_test;
+#[cfg(test)]
+mod tests;
 
 /// Go `min(math.MaxFloat64, cost)`: caps +Inf but, unlike `f64::min`, keeps
 /// NaN so callers can still reject an invalid history.

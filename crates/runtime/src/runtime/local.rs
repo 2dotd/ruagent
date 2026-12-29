@@ -26,20 +26,20 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::budget::BudgetSet;
-use super::model_resolver::ModelResolver;
-use super::transforms::{MessagePreparer, MessageTransform, RegisteredTransform};
 use super::cooldown_manager::Clock;
+use super::evaluator_usage::register_evaluator_hook;
 use super::event::{AgentDetails, Event, EventSink, Usage};
 use super::fallback::FallbackExecutor;
-use super::evaluator_usage::register_evaluator_hook;
 use super::hooks::HookDispatcher;
 use super::hooks_executor::HooksExecutors;
 use super::message_queue::{
     DEFAULT_FOLLOW_UP_QUEUE_CAPACITY, DEFAULT_STEER_QUEUE_CAPACITY, InMemoryMessageQueue,
     MessageQueue, QueueStatus, QueuedMessage, RecallHandler,
 };
+use super::model_resolver::ModelResolver;
 use super::resume::{ElicitationAction, ResumeRequest};
 use super::toolexec::{Approval, NamedChecker, ResumeChannel};
+use super::transforms::{MessagePreparer, MessageTransform, RegisteredTransform};
 use super::{
     CurrentAgentInfo, ERR_FOLLOW_UP_QUEUE_FULL, ERR_STEER_QUEUE_FULL, PermissionsInfo, Runtime,
 };
@@ -237,13 +237,18 @@ impl LocalRuntimeBuilder {
 
     /// Go `WithMessageTransform`: applied to every model call after the
     /// built-in transforms, in registration order. An empty name is ignored.
-    pub fn with_message_transform(mut self, name: impl Into<String>, transform: MessageTransform) -> Self {
+    pub fn with_message_transform(
+        mut self,
+        name: impl Into<String>,
+        transform: MessageTransform,
+    ) -> Self {
         let name = name.into();
         if name.is_empty() {
             tracing::warn!("Ignoring message transform with empty name");
             return self;
         }
-        self.transforms.push(RegisteredTransform { name, transform });
+        self.transforms
+            .push(RegisteredTransform { name, transform });
         self
     }
     /// Resolves model references for per-tool `model:` and skill `model:`
@@ -557,7 +562,11 @@ impl LocalRuntime {
     pub fn resolve_session_agent(&self, sess: &SharedSession) -> Arc<Agent> {
         let names = {
             let s = sess.read().unwrap();
-            [s.route_agent.clone(), s.handoff_agent.clone(), s.agent_name.clone()]
+            [
+                s.route_agent.clone(),
+                s.handoff_agent.clone(),
+                s.agent_name.clone(),
+            ]
         };
         for name in names.iter().filter(|n| !n.is_empty()) {
             if let Ok(a) = self.inner.team.agent(name) {

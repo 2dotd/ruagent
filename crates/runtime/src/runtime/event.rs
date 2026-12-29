@@ -671,7 +671,9 @@ impl Event {
             | Event::Paused { session_id, .. }
             | Event::SessionRecovered { session_id, .. }
             | Event::SessionTitle { session_id, .. } => session_id,
-            Event::SubSessionCompleted { parent_session_id, .. } => parent_session_id,
+            Event::SubSessionCompleted {
+                parent_session_id, ..
+            } => parent_session_id,
             _ => "",
         }
     }
@@ -911,7 +913,12 @@ impl Event {
         Self::shell_event(id, "", output, "", false)
     }
     /// Go `ShellCommandFinished`: `err` becomes the event's error text.
-    pub fn shell_command_finished(id: &str, command: &str, output: &str, err: Option<&str>) -> Self {
+    pub fn shell_command_finished(
+        id: &str,
+        command: &str,
+        output: &str,
+        err: Option<&str>,
+    ) -> Self {
         Self::shell_event(id, command, output, err.unwrap_or_default(), true)
     }
     fn shell_event(id: &str, command: &str, output: &str, error: &str, done: bool) -> Self {
@@ -943,7 +950,12 @@ impl Event {
     }
     /// Go `SessionTitleVersioned`: carries the title version and provenance
     /// so consumers drop stale automatic titles.
-    pub fn session_title_versioned(session_id: &str, title: &str, version: i64, source: &str) -> Self {
+    pub fn session_title_versioned(
+        session_id: &str,
+        title: &str,
+        version: i64,
+        source: &str,
+    ) -> Self {
         Event::SessionTitle {
             ctx: AgentContext::new(""),
             session_id: session_id.into(),
@@ -958,7 +970,12 @@ impl Event {
         session_id: &str,
         position: i64,
     ) -> Self {
-        let mut e = Self::user_message(&msg.content, session_id, msg.multi_content.clone(), position);
+        let mut e = Self::user_message(
+            &msg.content,
+            session_id,
+            msg.multi_content.clone(),
+            position,
+        );
         if let Event::UserMessage { message_id, .. } = &mut e {
             message_id.clone_from(&msg.message_id);
         }

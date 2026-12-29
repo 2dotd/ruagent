@@ -218,8 +218,8 @@ use ruagent_hooks::InstructionContext;
 
 use super::local::LocalRuntime;
 use super::prompt_file_guard::observe_prompt_sources;
-use crate::session::instruction_context::InstructionSource;
 use crate::session::SharedSession;
+use crate::session::instruction_context::InstructionSource;
 
 pub const EVENT_USER_STEERING_MESSAGES_SUBMIT: &str = "user_steering_messages_submit";
 
@@ -293,7 +293,11 @@ pub(crate) fn session_instruction_source(source: &InstructionContext) -> Instruc
 
 /// Go `instructionSource`: joins the non-blank message contents; an empty
 /// join marks the source removed.
-pub(crate) fn instruction_source(key: &str, label: &str, messages: &[ChatMessage]) -> InstructionSource {
+pub(crate) fn instruction_source(
+    key: &str,
+    label: &str,
+    messages: &[ChatMessage],
+) -> InstructionSource {
     let content = messages
         .iter()
         .filter(|m| !m.content.trim().is_empty())
@@ -442,7 +446,12 @@ impl LocalRuntime {
     }
 
     /// Go `executeSessionEndHooks`.
-    pub(crate) async fn execute_session_end_hooks(&self, ctx: &Context, sess: &SharedSession, a: &Agent) {
+    pub(crate) async fn execute_session_end_hooks(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        a: &Agent,
+    ) {
         self.dispatch_hook(
             ctx,
             a,
@@ -491,8 +500,15 @@ impl LocalRuntime {
     ) {
         self.notify(ctx, a, EVENT_NOTIFICATION, session_id, "warning", message)
             .await;
-        self.notify(ctx, a, EVENT_ON_MAX_ITERATIONS, session_id, "warning", message)
-            .await;
+        self.notify(
+            ctx,
+            a,
+            EVENT_ON_MAX_ITERATIONS,
+            session_id,
+            "warning",
+            message,
+        )
+        .await;
     }
 
     /// Go `executeOnAgentSwitchHooks`.
@@ -530,7 +546,10 @@ impl LocalRuntime {
 
     /// Go `fromAgentModels`. Deviation: core providers expose only their
     /// model ID, so `base_url` / `unload_api` stay empty.
-    pub(crate) fn previous_agent_models(&self, from_agent: &str) -> Vec<ruagent_hooks::ModelEndpoint> {
+    pub(crate) fn previous_agent_models(
+        &self,
+        from_agent: &str,
+    ) -> Vec<ruagent_hooks::ModelEndpoint> {
         if from_agent.is_empty() {
             return Vec::new();
         }

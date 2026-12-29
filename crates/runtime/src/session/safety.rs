@@ -76,11 +76,7 @@ pub fn min_safety_policy(a: SafetyPolicy, b: SafetyPolicy) -> SafetyPolicy {
     if a.is_legacy() || b.is_legacy() {
         return SafetyPolicy::Legacy;
     }
-    if a.rank() <= b.rank() {
-        a
-    } else {
-        b
-    }
+    if a.rank() <= b.rank() { a } else { b }
 }
 
 impl Serialize for SafetyPolicy {

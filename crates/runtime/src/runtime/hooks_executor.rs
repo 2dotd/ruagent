@@ -312,14 +312,15 @@ mod tests {
     async fn agents_without_hooks_have_no_opinion() {
         let team = Team::new(vec![Agent::new("root", "")]);
         let h = HooksExecutors::new(&team, ".", None, None);
-        assert!(h
-            .dispatch(
+        assert!(
+            h.dispatch(
                 &Context::background(),
                 &team.agents()[0],
                 hooks::EVENT_STOP,
                 Input::default()
             )
             .await
-            .is_none());
+            .is_none()
+        );
     }
 }

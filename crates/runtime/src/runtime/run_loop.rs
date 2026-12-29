@@ -11,8 +11,8 @@
 //! receiver closes once every sink clone is dropped, after StreamStopped.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use ruagent_core::chat::{FinishReason, Message as ChatMessage, MessageRole};
@@ -22,32 +22,32 @@ use ruagent_core::{Context, Error};
 use tokio::sync::mpsc;
 
 use super::agent_delegation::{
-    HandoffHandler, TransferTaskHandler, TOOL_NAME_HANDOFF, TOOL_NAME_TRANSFER_TASK,
+    HandoffHandler, TOOL_NAME_HANDOFF, TOOL_NAME_TRANSFER_TASK, TransferTaskHandler,
 };
 use super::conversation_state::{ConversationTodoLists, ThoughtAppender};
-use super::prompt_file_guard::observe_prompt_sources;
-use super::routing::{
-    AGENT_SWITCH_KIND_FORCE_HANDOFF, RouteOutcome, RouteState, TURN_END_REASON_FORCE_HANDOFF,
-};
-use super::skill_runner::RunSkillHandler;
-use ruagent_tools::builtin::skills::TOOL_NAME_RUN_SKILL;
-use super::structured_output::{
-    append_structured_output_tool, reminder_messages, structured_output_enabled,
-};
 use super::evaluator_usage::{EvaluatorAccounting, EvaluatorAccountingKey};
 use super::event::{Event, EventSink, MessageUsage};
 use super::fallback::IdleStreamRetryAllowance;
 use super::hooks;
-use super::local::{compute_message_cost, Inner, LocalRuntime, ModelDefinition};
+use super::local::{Inner, LocalRuntime, ModelDefinition, compute_message_cost};
 use super::loop_steps::*;
 use super::message_queue::QueuedMessage;
+use super::prompt_file_guard::observe_prompt_sources;
+use super::routing::{
+    AGENT_SWITCH_KIND_FORCE_HANDOFF, RouteOutcome, RouteState, TURN_END_REASON_FORCE_HANDOFF,
+};
 use super::session_compaction::added_context_tokens;
-use super::streaming::{canonical_tool_name, StreamResult};
+use super::skill_runner::RunSkillHandler;
+use super::streaming::{StreamResult, canonical_tool_name};
+use super::structured_output::{
+    append_structured_output_tool, reminder_messages, structured_output_enabled,
+};
 use super::toolexec::{
     Dispatcher, Emitter, LoopDetector, RuntimeToolHandler, resolve_model_override,
 };
 use crate::agent::Agent;
 use crate::session::{self, SharedSession};
+use ruagent_tools::builtin::skills::TOOL_NAME_RUN_SKILL;
 
 /// Go `defaultLoopThreshold` in runStreamLoop.
 const DEFAULT_LOOP_THRESHOLD: usize = 5;
@@ -484,7 +484,9 @@ impl LocalRuntime {
         let stop = match ls.route.as_mut() {
             None => self.routing_unsupported(&None, &a),
             Some(route) => {
-                let (next, stop) = self.activate_agent(ctx, sess, a.clone(), route, events).await;
+                let (next, stop) = self
+                    .activate_agent(ctx, sess, a.clone(), route, events)
+                    .await;
                 a = next;
                 stop
             }
@@ -558,7 +560,10 @@ impl LocalRuntime {
             };
             // A replayed answer is a completion like any other.
             let content = sess.read().unwrap().get_last_assistant_message_content();
-            match self.route_completion(ctx, sess, &a, &content, route, events).await {
+            match self
+                .route_completion(ctx, sess, &a, &content, route, events)
+                .await
+            {
                 (RouteOutcome::Continued, _) => {}
                 (_, Some(stop)) => {
                     ls.exit_reason = self.stop_routing(ctx, sess, &a, &stop, events).await.into();
@@ -582,7 +587,9 @@ impl LocalRuntime {
             a = self.resolve_session_agent(sess);
             let stop = match ls.route.as_mut() {
                 Some(route) => {
-                    let (next, stop) = self.activate_agent(ctx, sess, a.clone(), route, events).await;
+                    let (next, stop) = self
+                        .activate_agent(ctx, sess, a.clone(), route, events)
+                        .await;
                     a = next;
                     stop
                 }
@@ -810,7 +817,8 @@ impl LocalRuntime {
                 if ctx.is_cancelled() {
                     return Err((TurnControl::Exit, TURN_END_REASON_CANCELED));
                 }
-                self.emit_hook_driven_shutdown(ctx, a, sess, &msg, events).await;
+                self.emit_hook_driven_shutdown(ctx, a, sess, &msg, events)
+                    .await;
                 return Err((TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED));
             }
         };
@@ -818,7 +826,14 @@ impl LocalRuntime {
         // Go executeBeforeLLMCallHooks: a hook may rewrite the outgoing
         // messages (redact_secrets) before the runtime's own transforms.
         let (stop, msg, rewritten) = self
-            .execute_before_llm_call_hooks(ctx, sess, a, &t.model_id.to_string(), ls.iteration, &messages)
+            .execute_before_llm_call_hooks(
+                ctx,
+                sess,
+                a,
+                &t.model_id.to_string(),
+                ls.iteration,
+                &messages,
+            )
             .await;
         if stop {
             tracing::warn!(agent = a.name(), session_id = %sid, reason = %msg, "before_llm_call hook signalled run termination");
@@ -1284,8 +1299,17 @@ impl LocalRuntime {
                 s.agent_name.is_empty() || s.allows_agent_handoffs()
             };
             if routable {
-                self.apply_route(ctx, sess, a, &next, None, AGENT_SWITCH_KIND_FORCE_HANDOFF, None, events)
-                    .await;
+                self.apply_route(
+                    ctx,
+                    sess,
+                    a,
+                    &next,
+                    None,
+                    AGENT_SWITCH_KIND_FORCE_HANDOFF,
+                    None,
+                    events,
+                )
+                .await;
                 return (TurnControl::Continue, TURN_END_REASON_FORCE_HANDOFF);
             }
         }

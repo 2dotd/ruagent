@@ -18,7 +18,7 @@ use ruagent_core::chat::{Message as ChatMessage, MessageRole};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{conversation_items, Session};
+use super::{Session, conversation_items};
 
 /// Go `InstructionSource`: one independently changing piece of trusted
 /// context.
