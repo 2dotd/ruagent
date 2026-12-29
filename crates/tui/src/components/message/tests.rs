@@ -23,20 +23,15 @@ fn run_cmd(cmd: Cmd) -> Option<Msg> {
         .block_on(fut)
 }
 
-// Valid 2x1 RGBA PNG bytes (differentiated by tag byte for distinct hashes).
+// Valid 2x1 RGBA PNG bytes (pixel varies by tag for distinct hashes).
+// DEVIATION: the fake-header PNG this test originally built no longer
+// loads — `image.from_bytes` really decodes now, so encode a real PNG.
 fn test_png_bytes(tag: u8) -> Vec<u8> {
-    // Minimal valid 2x1 RGBA PNG header + IHDR + dummy IDAT + IEND.
-    // image::png_dimensions only checks signature + IHDR width/height.
-    let mut out = vec![
-        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, // signature
-        0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R', // IHDR length + type
-        0x00, 0x00, 0x00, 0x02, // width = 2
-        0x00, 0x00, 0x00, 0x01, // height = 1
-        0x08, 0x06, 0x00, 0x00, 0x00, // 8-bit RGBA
-        0x00, 0x00, 0x00, 0x00, // CRC placeholder
-        tag,
-    ];
-    out.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82]);
+    let mut buf = ::image::RgbaImage::new(2, 1);
+    buf.put_pixel(0, 0, ::image::Rgba([tag, 0, 0, 255]));
+    let mut out = Vec::new();
+    buf.write_to(&mut std::io::Cursor::new(&mut out), ::image::ImageOutputFormat::Png)
+        .expect("encode test png");
     out
 }
 

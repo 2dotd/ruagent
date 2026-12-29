@@ -67,11 +67,9 @@ fn opts(timeout: Duration) -> DriverOptions {
     }
 }
 
-static CLIPBOARD_RW: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
 #[test]
 fn type_and_assert() {
-    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::clipboard::test_lock();
     Driver::with_options(Echo::default(), 80, 24, opts(DEFAULT_WAIT_TIMEOUT))
         .type_text("hi")
         .assert(&*contains("echo: hi"));
@@ -79,23 +77,29 @@ fn type_and_assert() {
 
 #[test]
 fn enter_clears_buffer() {
-    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::clipboard::test_lock();
     let d = Driver::with_options(Echo::default(), 80, 24, DriverOptions::default());
-    d.type_text("hello").assert(&*contains("hello")).enter().assert(&*absent("hello"));
+    d.type_text("hello")
+        .assert(&*contains("hello"))
+        .enter()
+        .assert(&*absent("hello"));
 }
 
 #[test]
 fn wait_for_polls_async_frames() {
-    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::clipboard::test_lock();
     let d = Driver::with_options(Echo::default(), 80, 24, opts(Duration::from_secs(2)));
-    d.press('x' as u32, KeyMod::NONE).wait_for(&*contains("later"));
+    d.press('x' as u32, KeyMod::NONE)
+        .wait_for(&*contains("later"));
 }
 
 #[test]
 fn wait_for_idle() {
-    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::clipboard::test_lock();
     let d = Driver::with_options(Echo::default(), 80, 24, DriverOptions::default());
-    d.press('x' as u32, KeyMod::NONE).wait_for_idle().assert(&*contains("later"));
+    d.press('x' as u32, KeyMod::NONE)
+        .wait_for_idle()
+        .assert(&*contains("later"));
 }
 
 struct QuitModel(Echo);
@@ -105,7 +109,9 @@ impl Model for QuitModel {
         Cmd::none()
     }
     fn update(&mut self, m: Msg) -> Cmd {
-        if m.downcast_ref::<KeyPressMsg>().is_some_and(|k| k.0.code == 'q' as u32) {
+        if m.downcast_ref::<KeyPressMsg>()
+            .is_some_and(|k| k.0.code == 'q' as u32)
+        {
             return crate::tea::quit();
         }
         self.0.handle(m)
@@ -117,8 +123,13 @@ impl Model for QuitModel {
 
 #[test]
 fn send_sync_returns_when_message_quits_program() {
-    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
-    let d = Driver::with_options(QuitModel(Echo::default()), 80, 24, opts(Duration::from_secs(2)));
+    let _g = crate::clipboard::test_lock();
+    let d = Driver::with_options(
+        QuitModel(Echo::default()),
+        80,
+        24,
+        opts(Duration::from_secs(2)),
+    );
     d.press('q' as u32, KeyMod::NONE);
 }
 
@@ -148,7 +159,7 @@ impl Model for ShutdownModel {
 
 #[test]
 fn cleanup_shuts_down_model_after_program_stops() {
-    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::clipboard::test_lock();
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = Arc::new(AtomicBool::new(false));
     {
@@ -172,7 +183,7 @@ fn cleanup_shuts_down_model_after_program_stops() {
 
 #[test]
 fn mouse_helpers() {
-    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::clipboard::test_lock();
     let d = Driver::with_options(Echo::default(), 80, 24, DriverOptions::default());
     d.type_text("target");
     assert_eq!(d.must_find_text("target"), ("echo: ".len() as i32, 0));
@@ -184,10 +195,11 @@ fn mouse_helpers() {
 
 #[test]
 fn clipboard_assertions() {
-    let _g = CLIPBOARD_RW.write().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::clipboard::test_lock();
     let d = Driver::with_options(Echo::default(), 80, 24, DriverOptions::default());
     d.clipboard.lock().unwrap().push("hello clipboard".into());
-    d.wait_for_clipboard("clipboard").assert_clipboard(&*contains("hello"));
+    d.wait_for_clipboard("clipboard")
+        .assert_clipboard(&*contains("hello"));
     crate::clipboard::write("via hook").unwrap();
     assert_eq!(d.clipboard(), "via hook");
 }
@@ -213,7 +225,7 @@ fn matchers_table() {
 
 #[test]
 fn debug_frames_dump() {
-    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::clipboard::test_lock();
     let base = tempfile::tempdir().unwrap();
     let mut d = Driver::with_options(
         Echo::default(),
@@ -228,7 +240,10 @@ fn debug_frames_dump() {
     let dir = d.dump_dir().unwrap().to_path_buf();
     d.stop();
     assert_eq!(dir.parent().unwrap(), base.path());
-    let mut entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    let mut entries: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
     entries.sort();
     assert!(!entries.is_empty());
     let last = std::fs::read_to_string(entries.last().unwrap()).unwrap();
@@ -237,9 +252,10 @@ fn debug_frames_dump() {
 
 #[test]
 fn debug_live_frames() {
-    let _g = CLIPBOARD_RW.read().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::clipboard::test_lock();
     let out: Arc<Mutex<Vec<u8>>> = Arc::default();
-    let writer: Arc<Mutex<dyn std::io::Write + Send>> = Arc::new(Mutex::new(SharedBuf(out.clone())));
+    let writer: Arc<Mutex<dyn std::io::Write + Send>> =
+        Arc::new(Mutex::new(SharedBuf(out.clone())));
     let d = Driver::with_options(
         Echo::default(),
         80,
@@ -282,23 +298,52 @@ fn debug_frame_dumps_are_isolated() {
     assert!(first.err().is_none());
     let mut second = DebugSink::new(&o).unwrap();
     second.frame("second frame");
-    let (d1, d2) = (first.dump_dir.clone().unwrap(), second.dump_dir.clone().unwrap());
+    let (d1, d2) = (
+        first.dump_dir.clone().unwrap(),
+        second.dump_dir.clone().unwrap(),
+    );
     assert_ne!(d1, d2);
     assert_eq!(d1.parent().unwrap(), base.path());
     assert_eq!(std::fs::read_to_string(other).unwrap(), "keep");
-    assert_eq!(std::fs::read_to_string(d1.join("0001.txt")).unwrap(), "first frame");
-    assert_eq!(std::fs::read_to_string(d2.join("0001.txt")).unwrap(), "second frame");
+    assert_eq!(
+        std::fs::read_to_string(d1.join("0001.txt")).unwrap(),
+        "first frame"
+    );
+    assert_eq!(
+        std::fs::read_to_string(d2.join("0001.txt")).unwrap(),
+        "second frame"
+    );
 }
 
-/// Go toggles `-tuitest.update`; the update path is driven by the env var,
-/// so this test checks the compare path against a written golden.
+/// Go `TestAssertGolden_UpdateThenCompare`: with the update flag set the
+/// golden is (re)written; afterward comparison succeeds for the same frame
+/// and fails for a different one.
 #[test]
-fn assert_golden_compare() {
+fn assert_golden_update_then_compare() {
+    struct RestoreUpdate(Option<std::ffi::OsString>);
+
+    impl Drop for RestoreUpdate {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("RUAGENT_TUITEST_UPDATE", value),
+                None => std::env::remove_var("RUAGENT_TUITEST_UPDATE"),
+            }
+        }
+    }
+
+    let _restore = RestoreUpdate(std::env::var_os("RUAGENT_TUITEST_UPDATE"));
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("unit_golden.golden"), "frame-A").unwrap();
-    assert_golden(dir.path(), "unit_golden", "frame-A");
-    let r = std::panic::catch_unwind(|| assert_golden(dir.path(), "unit_golden", "frame-B"));
-    assert!(r.is_err());
-    let r = std::panic::catch_unwind(|| assert_golden(dir.path(), "missing", "x"));
-    assert!(r.is_err());
+    let name = "unit_golden";
+    let path = dir.path().join(format!("{name}.golden"));
+
+    std::env::set_var("RUAGENT_TUITEST_UPDATE", "1");
+    assert_golden(dir.path(), name, "frame-A");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "frame-A");
+
+    std::env::remove_var("RUAGENT_TUITEST_UPDATE");
+    assert_golden(dir.path(), name, "frame-A"); // matches -> no failure
+    let mismatch = std::panic::catch_unwind(|| assert_golden(dir.path(), name, "frame-B"));
+    assert!(mismatch.is_err());
+    let missing = std::panic::catch_unwind(|| assert_golden(dir.path(), "missing", "x"));
+    assert!(missing.is_err());
 }

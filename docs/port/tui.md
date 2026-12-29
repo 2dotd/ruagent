@@ -64,7 +64,7 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
 | `pkg/tui/dialog` (root, in progress) | `tui::dialog` (`base.rs` = `base.go`, `exit_confirmation.rs` = `exit_confirmation.go`, `interrupt_confirmation.rs` = `interrupt_confirmation.go`, `effort_picker.rs` = `effort_picker.go` + `effort_picker_test.rs`, `max_iterations.rs` = `max_iterations.go` + `max_iterations_test.rs`, `readonly_scroll_dialog.rs` = `readonly_scroll_dialog.go`, `skills.rs` = `skills.go` + `skills_test.rs`, `snapshot.rs` = `snapshot.go`, `tour_offer.rs` = `tour_offer.go` + `tour_offer_test.rs`; remaining root dialogs land per file) |
 | `pkg/tui/service` | `tui::service` (`sessionstate.rs` = `SessionState`/`SessionStateReader`/`PauseState`/`SessionTitleEvent`, `staticsessionstate.rs`, `embeddedsessionstate.rs`; `supervisor`/`tabstate`/`tuistate` land with later waves) |
 | `pkg/tui/streamcontent` | `tui::streamcontent` (`Identity`/`Tracker`/`Streams`) |
-| `pkg/tui/image` (partial) | `tui::image` (`Inline` + `RenderMarkers`/`cellSize`/`rowsFor`/FNV marker registry/`SetRenderingEnabled`; PNG loading and the terminal writer land with the image wave) |
+| `pkg/tui/image` | `tui::image` (`image.rs` = `image.go`, `image/probe.rs` = `probe.go`, `image/writer.rs` = `writer.go`; tests in `image_tests.rs`, `probe_tests.rs`, `writer_tests.rs`) |
 | `pkg/tui/messages` | `tui::messages` (`mod.rs` = re-export seam; `session.rs` = `Attachment` from `session.go:10-29` — Step 2 in `qw-a2`; the rest of the Go package (`SendMsg`, session-lifecycle messages, `edit.go`, `input.go`, …) is owned by `glm-c1` per app.md PENDING #6) |
 | `pkg/tui/components/tool` (increment 2, in progress) | `tui::components::tool` (`mod.rs` = `factory.go`, `api.rs` = `api/apitool.go`, `defaulttool.rs` = `defaulttool/render.go`, `inline_images.rs` = `inline_images.go`; batch A landed: `handoff.rs`, `codemode.rs`, `readfile.rs`, `writefile.rs`, `directorytree.rs`, `listdirectory.rs`; batch B landed: `searchfilescontent.rs`, `plantool.rs`, `transfertask.rs`, `readmultiplefiles.rs`, `todotool.rs` (component.go only — sidebar defers to the chat wave); batch C landed: `shell/` (`mod.rs` = `shell.go`, `preview.rs` = `preview.go` + an `x/ansi` `hardwrap` copy); remaining: editfile + the `defaults` bundle) |
 | `github.com/docker/go-units` (`HumanSize`) | `tui::human_size` (decimal base-1000 sizes; every consumer — tool/api, dialog/file_picker, editor — lives in `crates/tui`) |
@@ -179,11 +179,12 @@ renderer is hand-written (no AST library), so they arrive with the widgets.
     the Rust tail start rounds forward to the next `char` boundary (always
     valid UTF-8, same size bound). The unreachable `tailSize <= 0` guard is
     omitted (`MAX_LIVE_TOOL_OUTPUT_SIZE` > label length by construction).
-20. **`tui::image` is partial**: `Inline` plus the marker-rendering
-    subset (`RenderMarkers`/`cellSize`/`rowsFor`, the FNV-1a marker
-    registry and `SetRenderingEnabled`) landed with the tool wave as a
-    factory-test prerequisite; `FromToolResult`, probing, PNG loading
-    and the terminal writer land with the image wave.
+20. **`tui::image`**: `LoadMarkdownReference` is async and takes a
+    `Context` for request cancellation; `load_markdown_reference`'s name
+    fallback uses `Path::file_name`. Markdown image extraction is
+    hand-rolled rather than Goldmark-based. `Writer` takes `&mut self`
+    (borrow checker replaces Go's mutex), owns its output, and its marker
+    rendering is serialized by `image::test_lock` in tests.
 21. **Animation `Scheduler` is dyn-compatible**: Go's `scheduler` interface
     methods are non-generic; Rust's `Fn(SystemTime) -> Msg` was boxed into
     `Arc<dyn Fn(SystemTime) -> Msg + Send + Sync>` for `tick`, so

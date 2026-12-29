@@ -10,10 +10,13 @@ use crate::types::ToolStatus;
 
 use super::super::common::{lock_msg, view_view};
 use super::deferred_tail_reentry_test::{deferred_tail_fixture, test_deferred_tail_image_uri};
+use super::image_lock;
 use super::new_model;
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // serializes the global rendering switch across awaits
 async fn deferred_tail_owner_change_returns_image_load_command() {
+    let _image_lock = image_lock();
     let (mut m, _) = deferred_tail_fixture();
     let uri = test_deferred_tail_image_uri();
     m.append_to_last_message("root", &format!("![deferred image]({uri})"));

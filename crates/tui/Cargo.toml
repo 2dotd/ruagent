@@ -11,6 +11,8 @@ ruagent-config.workspace = true
 ruagent-runtime.workspace = true
 ruagent-support.workspace = true
 ruagent-tools.workspace = true
+# image.LoadMarkdownReference uses httpclient.NewSafeClient (SSRF-guarded).
+ruagent-platform.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 crossterm = "0.28"
@@ -21,6 +23,13 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 regex = "1"
+# image package: url.Parse scheme checks, base64 kitty payloads, and
+# stdimage.Decode/png.Encode. Same image pin and decoder features as
+# ruagent-core plus gif (Go registers _ "image/gif"); cargo feature
+# unification keeps a single image crate build.
+url = "2"
+base64 = "0.22"
+image = { version = "0.24", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 unicode-width = "0.1.14"
 unicode-segmentation = "1.11"
 notify = "6.1"
@@ -31,3 +40,12 @@ syntect = { version = "5.2", default-features = false, features = ["default-synt
 pretty_assertions.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(unix)'.dependencies]
+# image/probe: poll(2) deadline + termios raw mode on a specific fd.
+libc = "0.2"
+
+[target.'cfg(unix)'.dev-dependencies]
+# probe tests: openpty(3) stands in for Go's creack/pty (nix gates the pty
+# module behind the "term" feature; nix 0.32.0 is already in Cargo.lock).
+nix = { version = "0.32", features = ["term"] }

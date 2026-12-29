@@ -30,14 +30,15 @@ fn assistant_session_item(agent: &str, content: &str) -> Item {
 }
 
 fn generated_media_test_image(name: &str) -> tuiimage::Inline {
-    let png_bytes: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
-        b'R', 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
-        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, b'I', b'D', b'A', b'T', 0x08, 0xd7, 0x63, 0xf8,
-        0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00,
-        0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
-    ];
-    tuiimage::from_bytes(name, "image/png", png_bytes).expect("valid png")
+    let mut img = ::image::RgbaImage::new(2, 1);
+    img.put_pixel(0, 0, ::image::Rgba([255, 0, 0, 255]));
+    let mut png_bytes = Vec::new();
+    img.write_to(
+        &mut std::io::Cursor::new(&mut png_bytes),
+        ::image::ImageOutputFormat::Png,
+    )
+    .expect("encode png");
+    tuiimage::from_bytes(name, "image/png", &png_bytes).expect("valid png")
 }
 
 #[test]

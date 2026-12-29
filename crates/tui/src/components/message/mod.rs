@@ -243,9 +243,12 @@ impl MessageView {
         }
         let target_id = self.id;
         tea::Cmd(Some(Box::pin(async move {
+            // Go's message.go passes context.Background() here; cancellation
+            // arrives via the tea loop dropping the Cmd future.
+            let ctx = ruagent_core::context::Context::background();
             let mut loaded = HashMap::new();
             for r in &pending {
-                if let Some(img) = image::load_markdown_reference(r) {
+                if let Some(img) = image::load_markdown_reference(&ctx, r).await {
                     loaded.insert(r.source.clone(), img);
                 }
             }
