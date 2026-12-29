@@ -11,6 +11,18 @@ wasm-bindgen --target web --out-dir web target/wasm32-unknown-unknown/release/ru
 cargo test -p ruagent-wasm
 ```
 
+## Migrated vs left out
+
+Migrated: the event projection the page consumes (every Go event kind,
+including the handoff-from-`agent_info` rule), the confirmation and
+elicitation reply parsing, and `parseConfig`/`listAgents` (`configToMap`)
+on the host, all behind a crate that builds for `wasm32-unknown-unknown`.
+
+Left out (blocked, see the audit below): the in-browser session loop
+(`createSession`, `chat`, abort), browser toolset/provider registries, RAG
+and the small/cloud build profiles. They need the runtime crates to build
+for wasm32.
+
 ## Module map
 
 | Go | Rust | Builds for wasm32 |

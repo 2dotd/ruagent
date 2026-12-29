@@ -11,6 +11,18 @@ Owner: ru-tooling (wave 7). Binary `xtask` (`publish = false`), run with
 | `scripts/wasmpack` | dropped (see below) | — |
 | `scripts/wasmsmall` | dropped (see below) | — |
 
+## Migrated vs left out
+
+Migrated: the cop framework (scopes, test-file and `#[cfg(test)]` skipping,
+`lint:allow`, baseline), the 9 cops that guard repo structure and data
+safety, the whole-repo check (run by `cargo test -p xtask`), and
+`scripts/gotestreport`.
+
+Left out on purpose: Go-concurrency, Go-visibility and bubbletea cops (the
+Rust type system, borrow checker or clippy covers them), the rubocop-go
+shared idiom cops (clippy), and `scripts/wasmpack`/`wasmsmall` (they fix Go
+toolchain artefacts that rustc does not produce).
+
 ## Lint: patterns (Go → Rust)
 
 - `cop.Func{Meta, Scope, Run}` → `trait Cop { name, severity, scope, run }`.

@@ -26,6 +26,18 @@ public library API.
 Agent YAMLs for the MCP demos are in `crates/examples/yaml/` with `go run
 ./examples/X` replaced by `cargo run -q -p ruagent-examples --example X`.
 
+## Migrated vs left out
+
+Migrated: all 11 programs. The four embedding examples with a real
+behaviour of their own (`mcp-events` stdio + HTTP server, `mcp-skills`
+server, the `chat` client, the renderer's MCP server and search) keep that
+logic in `src/` with tests; the model-backed examples are compile-checked.
+
+Left out on purpose: the bubbletea program in `renderer` (no public TUI
+constructor with custom tool renderers yet) and `embeddedchat` loading of
+`agent_source` in `leanapi` (the example loads the team itself). Both are
+gaps in other crates, not example logic.
+
 ## Patterns (Go → Rust)
 
 - `signal.NotifyContext(ctx, SIGINT, SIGTERM)` → `notify_context()`: a
