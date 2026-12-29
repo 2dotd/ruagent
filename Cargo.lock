@@ -3820,6 +3820,7 @@ dependencies = [
  "ruagent-config",
  "ruagent-configload",
  "ruagent-core",
+ "ruagent-model",
  "ruagent-platform",
  "ruagent-runtime",
  "ruagent-server",

@@ -37,6 +37,8 @@ rmcp = { version = "3.17.0", default-features = false, features = ["base64", "se
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 [dev-dependencies]
+# ahphost/agents tests: providers::new_default_registry (Go loaderdefaults.Opts()).
+ruagent-model.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 pretty_assertions.workspace = true
 tempfile.workspace = true
