@@ -4495,6 +4495,7 @@ dependencies = [
  "ipnet",
  "jiff",
  "jsonschema",
+ "libc",
  "markup5ever_rcdom",
  "num-bigint",
  "percent-encoding",

@@ -25,6 +25,22 @@ pub(crate) const MAX_ENCODED_PLAN_SIZE: usize = 6 * MAX_PLAN_CONTENT_SIZE + (10 
 pub const LOCK_FILE_NAME: &str = ".plans.lock";
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
+/// Go `OpenContentFile`: read-only and, on Unix, `O_NONBLOCK`, so a FIFO
+/// without a writer (or a blocking device) cannot hang the open. Callers
+/// validate the returned descriptor (`metadata()` on the handle, not the
+/// path) and reject anything non-regular; reads of regular files are
+/// unaffected by the flag.
+pub fn open_content_file(path: &Path) -> std::io::Result<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    opts.open(path)
+}
+
 /// Go `ErrPlanNotFound` wrapped with the name (`"%w: %q"`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("plan not found: {0:?}")]
@@ -374,7 +390,7 @@ impl FilesystemStorage {
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_default();
         let corrupt = |err: String| other(CorruptPlanError { file: base.clone(), err });
-        let f = match File::open(path) {
+        let f = match open_content_file(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             // Windows refuses to open a directory as a file.

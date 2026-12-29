@@ -491,16 +491,17 @@ fn delete_schema() -> Value {
     }, "required": ["name"]})
 }
 
-/// Go `readPlanFile`: regular files only, bounded by the content cap.
-/// Deviation: Go opens non-blocking to fail fast on FIFOs; here the metadata
-/// check runs on the path before opening.
+/// Go `readPlanFile`: regular files only, bounded by the content cap. The
+/// checks run on the opened descriptor, so a path swapped after a stat
+/// cannot slip a FIFO or device past them.
 fn read_plan_file(path: &str) -> std::result::Result<String, String> {
-    let clean = Path::new(path);
-    let info = match std::fs::metadata(clean) {
-        Ok(i) => i,
+    use std::io::Read;
+    let f = match open_content_file(Path::new(path)) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(format!("file {path:?} does not exist")),
         Err(e) => return Err(format!("reading plan file: {e}")),
     };
+    let info = f.metadata().map_err(|e| format!("reading plan file: {e}"))?;
     if info.is_dir() {
         return Err(format!("path {path:?} is a directory, not a file"));
     }
@@ -513,8 +514,6 @@ fn read_plan_file(path: &str) -> std::result::Result<String, String> {
             info.len()
         ));
     }
-    use std::io::Read;
-    let f = std::fs::File::open(clean).map_err(|e| format!("reading plan file: {e}"))?;
     let mut data = Vec::new();
     f.take(MAX_PLAN_CONTENT_SIZE as u64 + 1)
         .read_to_end(&mut data)
@@ -650,3 +649,7 @@ mod tests;
 #[cfg(test)]
 #[path = "plan_change_tests.rs"]
 mod plan_change_tests;
+
+#[cfg(all(test, unix))]
+#[path = "plan_unix_tests.rs"]
+mod plan_unix_tests;

@@ -70,6 +70,10 @@ ipnet = "2.12"
 jiff = { version = "1.1", default-features = false, features = ["std", "tz-fat", "tzdb-zoneinfo"] }
 iana-time-zone = "0.1"
 
+[target.'cfg(unix)'.dependencies]
+# O_NONBLOCK for plan::open_content_file (already in the lockfile via ruagent-cli).
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 pretty_assertions.workspace = true
