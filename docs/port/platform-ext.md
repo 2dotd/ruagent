@@ -10,8 +10,24 @@ Also owned: `crates/platform/src/httpclient/ssrf.rs` (SSRF dial guard, 9 tests).
 | `pkg/content` (`store.go`, `artifact.go`) | `content`, `content::image` | done |
 | `pkg/gateway` (`types.go`, `catalog.go`) | `gateway` | done |
 | `pkg/remote` (`pull.go`, `push.go`) | `remote` (+ `remote::name` for the go-containerregistry `name` subset, `remote::registry` for the OCI distribution client) | done |
-| `pkg/remote/transport.go` | not ported | deviation: Docker Desktop proxy transport (`desktop/transport`) is not ported; requests go direct |
+| `pkg/remote/transport.go` | not ported | blocked on `ruagent_platform::desktop`: its `new_desktop_transport` has no proxy dialer yet, so requests go direct |
 | `pkg/protect` | `protect` (`key`, `sign`, `encrypt`, `attestation`, `annotations`, `pem`) | done (see "protect" section) |
+
+## Migration status (behaviour first)
+
+Policy from the user: migrate the main behaviour of each Go package, and test only the important paths (core behaviour, wire/config formats, security, error paths that matter), aiming at about 25% of the Go test count. Existing tests are kept until the user confirms deleting them.
+
+| Module | Behaviour migrated | Intentionally left out |
+|---|---|---|
+| `content` | OCI artifact store: store/get/list/delete, tag + digest resolution, metadata, size limit | none |
+| `gateway` | MCP catalog fetch with ETag cache, stale-cache fallback, memoizing `Loader`, server lookup, env vars | Docker Desktop proxy transport (blocked on platform `desktop`) |
+| `remote` | pull/push, anonymous-first then keychain fallback on 401/403/429, Bearer/Basic auth, Docker config keychain + credential helpers, transient retries | Desktop proxy transport (blocked); platform index resolution (no docker-agent caller sets a platform); cross-repo mounts, chunked uploads |
+| `promptfiles`, `snapshot` | full | none |
+| `toolinstall` | aqua registry, version constraints and overrides, archive extraction with zip-bomb/traversal limits, checksums, installer, resolver | Cygwin/PATHEXT lookup details |
+| `worktree` | create/create PR/status/remove, `.worktreeinclude` copy with all safety checks, add serialization | none |
+| `protect` | key parsing, sign/verify, encrypt/decrypt, DSSE + in-toto attestation, annotation protect/verify | P-224, FIDO `sk-*` keys, RSA > 4096 bits |
+
+Test count: 302 Rust tests against ~250 Go tests in the packages this crate owns. That is above the 25% target, because these modules were ported test-by-test before the policy changed.
 
 ## Public API (for `ru-configload` seams)
 
@@ -27,6 +43,8 @@ Also owned: `crates/platform/src/httpclient/ssrf.rs` (SSRF dial guard, 9 tests).
 | `gateway` | 14 | ETag cache, stale cache on failed refresh, server lookup. Go's 21 tests are merged into fewer Rust tests; added this round: `load_from_disk_valid_cache` (`TestLoadFromDisk/valid cache`), `save_to_disk_creates_directory_and_writes_valid_cache`. Skipped: `TestCatalogFetchScenarioHelper` (tests the Go scenario helper itself), `TestLoader_zeroValueUsesProductionFetch` (Rust has no zero-value `Loader`; `Loader::new` is the production fetch) |
 | `remote` | 13 (11 in `tests.rs`, 2 in `registry.rs`) | wiremock fake registry |
 | `platform::httpclient::ssrf` | 9 | in `crates/platform` |
+
+Transient-failure retries (go-containerregistry default transport: 3 attempts, backoff 1s x3, statuses 408/429/500/502/503/504, connect/timeout errors) are ported in `remote::registry::Registry::send_retrying`; `Options::retry_backoff` mirrors `remote.WithRetryBackoff`. Test: `transient_statuses_are_retried`.
 
 Skipped Go tests in `pkg/remote`: `TestMain`/`TestTempHomeIsolation` (Go test harness), `TestPullIntegration` (needs a live registry), `TestSessionFewerRequestsThanCraneCalls` and `TestSessionDigestResolvesPlatformIndex` (crane request-counting and platform index resolution; index resolution is not ported), `TestStoreArtifactCredentialFallbackOnLayerDownload` is covered by `credential_fallback_for_401_403_429`.
 

@@ -3,9 +3,13 @@
 //! blob GET, blob upload and manifest PUT, with Basic and Bearer-token
 //! challenges and a Docker-config keychain.
 //!
+//! Transient failures are retried like go-containerregistry's default
+//! transport: 3 attempts, backoff 1s x3 (no jitter), on 408/429/5xx
+//! gateway statuses and connect/timeout errors.
+//!
 //! Deviations: no `/v2/` ping (auth is negotiated on the first 401), no
-//! automatic retries of transient errors, no cross-repo mounts or chunked
-//! uploads, no platform index resolution.
+//! cross-repo mounts or chunked uploads, no platform index resolution (no
+//! docker-agent caller sets a platform).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -16,6 +20,14 @@ use serde::Deserialize;
 
 use super::name::Reference;
 use crate::content::image::{sha256_digest, Image, Layer, Manifest};
+
+/// go-containerregistry `defaultRetryBackoff` (Duration 1s, Factor 3,
+/// Steps 3; Go's 10% jitter is dropped).
+pub const DEFAULT_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+const RETRY_FACTOR: u32 = 3;
+const RETRY_STEPS: u32 = 3;
+/// go-containerregistry `defaultRetryStatusCodes`.
+const RETRY_STATUS_CODES: [u16; 6] = [408, 429, 500, 502, 503, 504];
 
 pub const ACCEPT_MANIFESTS: &str = "application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json";
 
@@ -49,7 +61,10 @@ pub type Result<T> = std::result::Result<T, RegistryError>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Auth {
     Anonymous,
-    Basic { username: String, password: String },
+    Basic {
+        username: String,
+        password: String,
+    },
     /// A pre-issued registry token.
     Bearer(String),
 }
@@ -88,7 +103,9 @@ struct AuthEntry {
 fn docker_config_path() -> std::path::PathBuf {
     match std::env::var_os("DOCKER_CONFIG") {
         Some(d) => std::path::PathBuf::from(d).join("config.json"),
-        None => ruagent_support::paths::get_home_dir().join(".docker").join("config.json"),
+        None => ruagent_support::paths::get_home_dir()
+            .join(".docker")
+            .join("config.json"),
     }
 }
 
@@ -134,7 +151,12 @@ impl DockerConfigKeychain {
         let entry = cfg.auths.get(key).or_else(|| {
             cfg.auths
                 .iter()
-                .find(|(k, _)| k.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/') == key)
+                .find(|(k, _)| {
+                    k.trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .trim_end_matches('/')
+                        == key
+                })
                 .map(|(_, v)| v)
         });
         if let Some(e) = entry {
@@ -197,6 +219,7 @@ pub struct Registry {
     http: reqwest::Client,
     auth: Auth,
     token: Mutex<Option<String>>,
+    backoff: std::time::Duration,
     /// Requests that reached the registry (observability for tests).
     pub requests: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -211,7 +234,10 @@ fn parse_challenge(h: &str) -> Challenge {
     let mut params = BTreeMap::new();
     for part in rest.split(',') {
         if let Some((k, v)) = part.trim().split_once('=') {
-            params.insert(k.trim().to_ascii_lowercase(), v.trim().trim_matches('"').to_string());
+            params.insert(
+                k.trim().to_ascii_lowercase(),
+                v.trim().trim_matches('"').to_string(),
+            );
         }
     }
     Challenge {
@@ -226,8 +252,47 @@ impl Registry {
             http,
             auth,
             token: Mutex::new(None),
+            backoff: DEFAULT_RETRY_BACKOFF,
             requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    /// Initial retry delay (Go `remote.WithRetryBackoff`); tests shrink it.
+    pub fn with_backoff(mut self, backoff: std::time::Duration) -> Self {
+        self.backoff = backoff;
+        self
+    }
+
+    /// Go `transport.NewRetry`: resends on transient statuses and errors.
+    async fn send_retrying(
+        &self,
+        ctx: &Context,
+        build: &impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response> {
+        let mut delay = self.backoff;
+        for attempt in 1..=RETRY_STEPS {
+            let result = tokio::select! {
+                r = self.apply_auth(build()).send() => r,
+                _ = ctx.cancelled() => return Err(RegistryError::Other("context canceled".into())),
+            };
+            let transient = match &result {
+                Ok(resp) => RETRY_STATUS_CODES.contains(&resp.status().as_u16()),
+                Err(e) => e.is_connect() || e.is_timeout(),
+            };
+            if result.is_ok() {
+                self.count();
+            }
+            if !transient || attempt == RETRY_STEPS {
+                return Ok(result?);
+            }
+            tracing::warn!(attempt, "retrying transient registry failure");
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = ctx.cancelled() => return Err(RegistryError::Other("context canceled".into())),
+            }
+            delay *= RETRY_FACTOR;
+        }
+        unreachable!("the last attempt returns")
     }
 
     fn base(r: &Reference) -> String {
@@ -245,11 +310,20 @@ impl Registry {
         }
     }
 
-    async fn fetch_token(&self, ctx: &Context, ch: &Challenge, r: &Reference, actions: &str) -> Result<bool> {
+    async fn fetch_token(
+        &self,
+        ctx: &Context,
+        ch: &Challenge,
+        r: &Reference,
+        actions: &str,
+    ) -> Result<bool> {
         let Some(realm) = ch.params.get("realm") else {
             return Ok(false);
         };
-        let mut q = vec![("scope".to_string(), format!("repository:{}:{actions}", r.repository))];
+        let mut q = vec![(
+            "scope".to_string(),
+            format!("repository:{}:{actions}", r.repository),
+        )];
         if let Some(s) = ch.params.get("service") {
             q.push(("service".into(), s.clone()));
         }
@@ -270,13 +344,18 @@ impl Registry {
             access_token: String,
         }
         let t: Tok = resp.json().await?;
-        let t = if t.token.is_empty() { t.access_token } else { t.token };
+        let t = if t.token.is_empty() {
+            t.access_token
+        } else {
+            t.token
+        };
         *self.token.lock().unwrap() = Some(t);
         Ok(true)
     }
 
     fn count(&self) {
-        self.requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Sends `build()`, answering one Bearer challenge.
@@ -287,9 +366,10 @@ impl Registry {
         actions: &str,
         build: impl Fn() -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response> {
-        let resp = send(ctx, self.apply_auth(build())).await?;
-        self.count();
-        if resp.status() != reqwest::StatusCode::UNAUTHORIZED || self.token.lock().unwrap().is_some() {
+        let resp = self.send_retrying(ctx, &build).await?;
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED
+            || self.token.lock().unwrap().is_some()
+        {
             return Ok(resp);
         }
         let ch = resp
@@ -299,15 +379,18 @@ impl Registry {
             .map(parse_challenge);
         match ch {
             Some(ch) if ch.scheme == "bearer" && self.fetch_token(ctx, &ch, r, actions).await? => {
-                let resp = send(ctx, self.apply_auth(build())).await?;
-                self.count();
-                Ok(resp)
+                self.send_retrying(ctx, &build).await
             }
             _ => Ok(resp),
         }
     }
 
-    async fn checked(&self, method: &str, url: &str, resp: reqwest::Response) -> Result<reqwest::Response> {
+    async fn checked(
+        &self,
+        method: &str,
+        url: &str,
+        resp: reqwest::Response,
+    ) -> Result<reqwest::Response> {
         if resp.status().is_success() {
             return Ok(resp);
         }
@@ -318,21 +401,27 @@ impl Registry {
     pub async fn head(&self, ctx: &Context, r: &Reference) -> Result<String> {
         let url = format!("{}/manifests/{}", Self::base(r), r.identifier());
         let resp = self
-            .do_request(ctx, r, "pull", || self.http.head(&url).header("Accept", ACCEPT_MANIFESTS))
+            .do_request(ctx, r, "pull", || {
+                self.http.head(&url).header("Accept", ACCEPT_MANIFESTS)
+            })
             .await?;
         let resp = self.checked("HEAD", &url, resp).await?;
         resp.headers()
             .get("Docker-Content-Digest")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
-            .ok_or_else(|| RegistryError::Other("HEAD response missing Docker-Content-Digest".into()))
+            .ok_or_else(|| {
+                RegistryError::Other("HEAD response missing Docker-Content-Digest".into())
+            })
     }
 
     /// Go `remote.Get`.
     pub async fn get_manifest(&self, ctx: &Context, r: &Reference) -> Result<RemoteManifest> {
         let url = format!("{}/manifests/{}", Self::base(r), r.identifier());
         let resp = self
-            .do_request(ctx, r, "pull", || self.http.get(&url).header("Accept", ACCEPT_MANIFESTS))
+            .do_request(ctx, r, "pull", || {
+                self.http.get(&url).header("Accept", ACCEPT_MANIFESTS)
+            })
             .await?;
         let resp = self.checked("GET", &url, resp).await?;
         let media_type = resp
@@ -350,23 +439,36 @@ impl Registry {
         let digest = sha256_digest(&raw);
         if let Some(h) = header_digest.filter(|h| h.starts_with("sha256:")) {
             if h != digest {
-                return Err(RegistryError::Other(format!("manifest digest mismatch: header {h}, content {digest}")));
+                return Err(RegistryError::Other(format!(
+                    "manifest digest mismatch: header {h}, content {digest}"
+                )));
             }
         }
         if r.is_digest() && r.identifier() != digest {
-            return Err(RegistryError::Other(format!("manifest digest {digest} does not match requested {}", r.identifier())));
+            return Err(RegistryError::Other(format!(
+                "manifest digest {digest} does not match requested {}",
+                r.identifier()
+            )));
         }
-        Ok(RemoteManifest { raw, media_type, digest })
+        Ok(RemoteManifest {
+            raw,
+            media_type,
+            digest,
+        })
     }
 
     /// Blob by digest, verified.
     pub async fn get_blob(&self, ctx: &Context, r: &Reference, digest: &str) -> Result<Vec<u8>> {
         let url = format!("{}/blobs/{digest}", Self::base(r));
-        let resp = self.do_request(ctx, r, "pull", || self.http.get(&url)).await?;
+        let resp = self
+            .do_request(ctx, r, "pull", || self.http.get(&url))
+            .await?;
         let resp = self.checked("GET", &url, resp).await?;
         let data = resp.bytes().await?.to_vec();
         if sha256_digest(&data) != digest {
-            return Err(RegistryError::Other(format!("blob {digest}: content digest mismatch")));
+            return Err(RegistryError::Other(format!(
+                "blob {digest}: content digest mismatch"
+            )));
         }
         Ok(data)
     }
@@ -387,7 +489,11 @@ impl Registry {
             });
         }
         Ok(Image {
-            media_type: if man.media_type.is_empty() { m.media_type.clone() } else { man.media_type },
+            media_type: if man.media_type.is_empty() {
+                m.media_type.clone()
+            } else {
+                man.media_type
+            },
             config_media_type: man.config.media_type,
             config,
             layers,
@@ -401,12 +507,16 @@ impl Registry {
     async fn push_blob(&self, ctx: &Context, r: &Reference, data: &[u8]) -> Result<()> {
         let digest = sha256_digest(data);
         let head_url = format!("{}/blobs/{digest}", Self::base(r));
-        let resp = self.do_request(ctx, r, "pull,push", || self.http.head(&head_url)).await?;
+        let resp = self
+            .do_request(ctx, r, "pull,push", || self.http.head(&head_url))
+            .await?;
         if resp.status().is_success() {
             return Ok(());
         }
         let start = format!("{}/blobs/uploads/", Self::base(r));
-        let resp = self.do_request(ctx, r, "pull,push", || self.http.post(&start)).await?;
+        let resp = self
+            .do_request(ctx, r, "pull,push", || self.http.post(&start))
+            .await?;
         let resp = self.checked("POST", &start, resp).await?;
         let loc = resp
             .headers()
@@ -485,19 +595,33 @@ mod tests {
         .unwrap();
         assert_eq!(
             DockerConfigKeychain::resolve_in(&cfg, "https://index.docker.io/v1/"),
-            Auth::Basic { username: "hub".into(), password: "pw".into() }
+            Auth::Basic {
+                username: "hub".into(),
+                password: "pw".into()
+            }
         );
         assert_eq!(
             DockerConfigKeychain::resolve_in(&cfg, "ghcr.io"),
-            Auth::Basic { username: "g".into(), password: "p".into() }
+            Auth::Basic {
+                username: "g".into(),
+                password: "p".into()
+            }
         );
-        assert_eq!(DockerConfigKeychain::resolve_in(&cfg, "quay.io"), Auth::Bearer("tok".into()));
-        assert_eq!(DockerConfigKeychain::resolve_in(&cfg, "other.io"), Auth::Anonymous);
+        assert_eq!(
+            DockerConfigKeychain::resolve_in(&cfg, "quay.io"),
+            Auth::Bearer("tok".into())
+        );
+        assert_eq!(
+            DockerConfigKeychain::resolve_in(&cfg, "other.io"),
+            Auth::Anonymous
+        );
     }
 
     #[test]
     fn challenge_parsing() {
-        let c = parse_challenge(r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:a:pull""#);
+        let c = parse_challenge(
+            r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:a:pull""#,
+        );
         assert_eq!(c.scheme, "bearer");
         assert_eq!(c.params["realm"], "https://auth.docker.io/token");
         assert_eq!(c.params["service"], "registry.docker.io");

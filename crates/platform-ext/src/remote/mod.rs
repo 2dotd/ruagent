@@ -4,8 +4,8 @@
 //! once when the registry answers 401, 403 or 429.
 //!
 //! Deviation: Go routes through `desktop/transport` (Docker Desktop proxy);
-//! not ported, so requests go direct. Retries of transient errors are not
-//! ported either (see [`registry`]).
+//! `ruagent_platform::desktop` has no proxy dialer yet, so requests go
+//! direct. Transient errors are retried (see [`registry`]).
 
 pub mod name;
 pub mod registry;
@@ -16,7 +16,9 @@ use ruagent_core::Context;
 
 use crate::content::{self, Image};
 pub use name::{parse_reference, Reference};
-pub use registry::{Auth, DockerConfigKeychain, Keychain, Registry, RegistryError, StaticKeychain, TransportError};
+pub use registry::{
+    Auth, DockerConfigKeychain, Keychain, Registry, RegistryError, StaticKeychain, TransportError,
+};
 
 /// Go `FullyQualifiedReference`.
 pub fn fully_qualified_reference(r: &str) -> Result<String, String> {
@@ -39,6 +41,8 @@ pub struct Options {
     /// Go `crane.Insecure`: plain HTTP to any registry.
     pub insecure: bool,
     pub http: reqwest::Client,
+    /// Go `remote.WithRetryBackoff`: first delay between transient retries.
+    pub retry_backoff: std::time::Duration,
 }
 
 impl Default for Options {
@@ -48,6 +52,7 @@ impl Default for Options {
             keychain: Arc::new(DockerConfigKeychain),
             insecure: false,
             http: reqwest::Client::new(),
+            retry_backoff: registry::DEFAULT_RETRY_BACKOFF,
         }
     }
 }
@@ -60,7 +65,8 @@ impl Options {
         }
     }
     fn parse(&self, r: &str) -> Result<Reference, String> {
-        let mut p = parse_reference(r).map_err(|e| format!("parsing registry reference {r}: {e}"))?;
+        let mut p =
+            parse_reference(r).map_err(|e| format!("parsing registry reference {r}: {e}"))?;
         p.insecure = self.insecure;
         Ok(p)
     }
@@ -89,7 +95,7 @@ impl Session {
         Self {
             opts: opts.clone(),
             reference: reference.clone(),
-            reg: Registry::new(opts.http.clone(), Auth::Anonymous),
+            reg: Registry::new(opts.http.clone(), Auth::Anonymous).with_backoff(opts.retry_backoff),
             fell_back: false,
         }
     }
@@ -107,7 +113,8 @@ impl Session {
             return;
         }
         let auth = self.opts.keychain.resolve(&self.reference);
-        self.reg = Registry::new(self.opts.http.clone(), auth);
+        self.reg =
+            Registry::new(self.opts.http.clone(), auth).with_backoff(self.opts.retry_backoff);
         self.fell_back = true;
     }
 
@@ -164,7 +171,12 @@ fn not_pushed_by_us(local_ref: &str, in_store: bool) -> String {
 
 /// Go `Pull`: returns the digest stored locally under the fully qualified
 /// reference. Unchanged remote digests short-circuit unless `force`.
-pub async fn pull(ctx: &Context, registry_ref: &str, force: bool, opts: &Options) -> Result<String, String> {
+pub async fn pull(
+    ctx: &Context,
+    registry_ref: &str,
+    force: bool,
+    opts: &Options,
+) -> Result<String, String> {
     let r = opts.parse(registry_ref)?;
     let local_ref = r.name();
     let mut s = Session::new(opts, &r);
@@ -214,7 +226,8 @@ pub async fn push(ctx: &Context, reference: &str, opts: &Options) -> Result<(), 
     }
     let img = img.with_artifact_type("application/vnd.docker.agent.config.v1+json");
     let r = opts.parse(reference)?;
-    let reg = Registry::new(opts.http.clone(), opts.keychain.resolve(&r));
+    let reg = Registry::new(opts.http.clone(), opts.keychain.resolve(&r))
+        .with_backoff(opts.retry_backoff);
     reg.push(ctx, &r, &img)
         .await
         .map_err(|e| format!("pushing image to registry {reference}: {e}"))?;
