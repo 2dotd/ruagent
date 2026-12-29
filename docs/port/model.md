@@ -1,4 +1,4 @@
-LOGIC: 787/796 Go funcs = 98.9% (kr-5 audit: every non-test func in `pkg/model/provider/**`, `pkg/modelsgateway`, `pkg/rag/{prompts,types}`, `pkg/evaluator/provider` checked against `crates/model` + `crates/platform`; not migrated: `instrument.go` 7 funcs, blocked on the unported `pkg/telemetry/genai` in `crates/platform`, and 2 SDK/log-only funcs, Anthropic `contentModeOptions` and `thinkingTransformations`)
+LOGIC: 794/796 Go funcs = 99.7% (kr-5 audit: every non-test func in `pkg/model/provider/**`, `pkg/modelsgateway`, `pkg/rag/{prompts,types}`, `pkg/evaluator/provider` checked against `crates/model` + `crates/platform`; not migrated: 2 SDK/log-only funcs, Anthropic `contentModeOptions` and `thinkingTransformations`)
 
 # Port: `crates/model` (owner: ru-model; wave-3 gaps: ru-memory-model)
 
@@ -1056,9 +1056,10 @@ merged Beta/standard variants, SDK marshalling helpers or Go-only plumbing.
 - options, providerutil, base, defaults: no logic gaps found.
 
 Intentionally left out:
-- `instrument.go` (OTel spans around providers, embeddings and rerank) and Anthropic `contentModeOptions`: telemetry only, no tracing exporter is wired in the Rust runtime yet.
+- Anthropic `contentModeOptions`: it only sets the Go SDK's own OpenTelemetry content mode; the Rust client has no SDK spans.
+- `instrument.go` → `provider::instrument` (kr-5): `create_direct_provider` wraps every leaf provider (the rule-based router stays bare, as in Go) so chat streams emit the `chat {model}` span and metrics, embeddings an `embeddings` span and rerank a `rerank` span, via `ruagent_platform::telemetry::genai`. One wrapper forwards `as_embedding`/`as_batch_embedding`/`as_reranking` only when the inner provider answers them, and `as_any` returns the inner provider (Go `Unwrap`). Rust-only: Go's `tracedServingStream`/`tracedServedStream` need no counterpart, the serving model is read through `RoutedStream`/`ServedStream` before the trait object. Test: `instrument::tests::chat_embedding_and_error_spans`.
 - Anthropic `thinkingTransformations`: a log-only warning; the accumulator does not read `input_transformations`.
-- `instrument.go`: blocked, it needs `pkg/telemetry/genai` (GenAI semconv spans and metrics), which `crates/platform` has not ported.
+
 - Go tests that only re-check ported behaviour through another harness (remaining features_integration/beta_client rows, oaistream attachments/repro rows, base/options/providerutil rows): not ported one by one under the 25% test-scope policy.
 
 ### anthropic/federation (kr-5)

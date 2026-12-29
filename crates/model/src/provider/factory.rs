@@ -274,8 +274,9 @@ impl Registry {
         };
         let mut p = factory(ctx.clone(), enhanced, env, opts).await?;
         p.set_dispatch_config(construction);
-        // Instrumentation wrapper (instrument.go) lands in wave 4.
-        Ok(p)
+        // Go: leaf providers are wrapped with the GenAI semconv tracer; the
+        // rule-based router stays bare (its routes come through here).
+        Ok(crate::provider::instrument::instrument_provider(p))
     }
 
     fn attach_rebuilder(
