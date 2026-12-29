@@ -1,10 +1,10 @@
 //! Port of `pkg/tools/builtin/shell` (`shell.go`, `types`). Tool-name
 //! constants are frozen API.
 //!
-//! Deviations: the sudo askpass bridge (`askpass.go`, Unix only) is not
-//! ported, so `sudo_askpass` is accepted and ignored; process-group
+//! Deviations: process-group
 //! termination shells out to `kill`/`taskkill` instead of syscalls.
 
+pub mod askpass;
 pub mod script_shell;
 pub mod types;
 
@@ -48,6 +48,9 @@ pub struct ShellToolSet {
     working_dir: PathBuf,
     sudo_askpass: bool,
     elicitation: Mutex<Option<ElicitationHandler>>,
+    /// Go `askpass`: started lazily by the first sudo command.
+    #[cfg(unix)]
+    askpass: Mutex<Option<Arc<askpass::AskpassServer>>>,
     me: std::sync::Weak<ShellToolSet>,
 }
 
@@ -74,6 +77,8 @@ impl ShellToolSet {
             working_dir,
             sudo_askpass,
             elicitation: Mutex::new(None),
+            #[cfg(unix)]
+            askpass: Mutex::new(None),
             me: me.clone(),
         })
     }
@@ -107,6 +112,62 @@ impl ShellToolSet {
         self.sudo_askpass
     }
 
+    /// Go `currentElicitationHandler`.
+    pub fn current_elicitation_handler(&self) -> Option<ElicitationHandler> {
+        self.elicitation.lock().unwrap().clone()
+    }
+
+    /// Go `askpassActive`: enabled in config, supported here, and an
+    /// interactive handler can answer the prompt.
+    pub fn askpass_active(&self) -> bool {
+        self.sudo_askpass && askpass::askpass_supported() && self.current_elicitation_handler().is_some()
+    }
+
+    /// Go `applyAskpass`: the command to run and the bridge env to add. A
+    /// no-op (no server started) unless the flow is active and the command
+    /// invokes sudo.
+    fn apply_askpass(&self, ctx: &Context, command: &str) -> (String, Vec<(String, String)>) {
+        if !self.askpass_active() || !askpass::command_invokes_sudo(command) {
+            return (command.to_string(), Vec::new());
+        }
+        #[cfg(unix)]
+        if let Some(srv) = self.ensure_askpass(ctx) {
+            return (askpass::wrap_sudo_command(command, &self.shell), srv.env());
+        }
+        let _ = ctx;
+        (command.to_string(), Vec::new())
+    }
+
+    /// Go `ensureAskpass`: a failed start is retried by the next command.
+    #[cfg(unix)]
+    fn ensure_askpass(&self, ctx: &Context) -> Option<Arc<askpass::AskpassServer>> {
+        let mut slot = self.askpass.lock().unwrap();
+        if let Some(srv) = slot.as_ref() {
+            return Some(srv.clone());
+        }
+        let me = self.me.clone();
+        let source: askpass::HandlerSource =
+            Arc::new(move || me.upgrade().and_then(|s| s.current_elicitation_handler()));
+        match askpass::AskpassServer::start(ctx, source) {
+            Ok(srv) => {
+                *slot = Some(srv.clone());
+                Some(srv)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to start sudo askpass helper; sudo will run without it");
+                None
+            }
+        }
+    }
+
+    /// Go `stopAskpass`: a later command may start a fresh server.
+    fn stop_askpass(&self) {
+        #[cfg(unix)]
+        if let Some(srv) = self.askpass.lock().unwrap().take() {
+            srv.close();
+        }
+    }
+
     /// Go `resolveWorkDir`.
     pub fn resolve_work_dir(&self, cwd: &str) -> PathBuf {
         if cwd.is_empty() || cwd == "." {
@@ -137,8 +198,9 @@ impl ShellToolSet {
     }
 
     async fn run_native(&self, ctx: &Context, rt: &dyn ToolRuntime, command: &str, cwd: &Path, timeout: Duration) -> String {
+        let (command, askpass_env) = self.apply_askpass(ctx, command);
         let mut cmd = tokio::process::Command::new(&self.shell);
-        cmd.args(&self.shell_args_prefix).arg(command);
+        cmd.args(&self.shell_args_prefix).arg(&command);
         if !self.env.is_empty() {
             cmd.env_clear();
             for kv in &self.env {
@@ -147,6 +209,7 @@ impl ShellToolSet {
                 }
             }
         }
+        cmd.envs(askpass_env);
         if !cwd.as_os_str().is_empty() {
             cmd.current_dir(cwd);
         }
@@ -407,7 +470,7 @@ impl Instructable for ShellToolSet {
 }
 
 impl Elicitable for ShellToolSet {
-    /// Kept for the (unported) sudo askpass flow; idempotent.
+    /// Feeds the sudo askpass prompt; idempotent.
     fn set_elicitation_handler(&self, h: Option<ElicitationHandler>) {
         *self.elicitation.lock().unwrap() = h;
     }
@@ -419,6 +482,7 @@ impl Startable for ShellToolSet {
         Ok(())
     }
     async fn stop(&self, _: &Context) -> Result<()> {
+        self.stop_askpass();
         Ok(())
     }
 }
