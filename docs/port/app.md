@@ -884,7 +884,7 @@ Migrated in this pass (Go `pkg/app/app.go` → `src/app.rs`):
 - Tests added in `tests/commands.rs`: command expansion (simple, extra-args, plain, unknown, agent-only forwarding) and the HTML export round trip.
 
 Deliberately left out (no Rust counterpart yet, or owned elsewhere):
-- Skills: `CurrentAgentSkills`, `ResolveSkillCommand`, `SkillCommandFork`, `RunSkillFork` (+ `skills_fork_test.go`). The runtime trait has no `CurrentAgentSkillsToolset`, and the fork launch (child-session dispatch) belongs to the runtime lane. `resolve_input` therefore skips the skill step, which is Go's nil-toolset path.
+- Skills: `RunSkillFork` (+ `skills_fork_test.go`). The fork launch (child-session dispatch) belongs to the runtime lane. `CurrentAgentSkills`, `ResolveSkillCommand` (Go's exact `<skill name=…>` wrapping) and `SkillCommandFork` are now migrated on top of the new `Runtime::current_agent_skills_toolset` capability. `resolve_input` tries skills first, as Go does. Tested in `tests/commands.rs`, including the two `TestApp_ResolveSkillCommand_*` cases.
 - `InjectUserMessage`, `SendFirstMessage`: these emit TUI `messages.SendMsg`, but the Rust bus carries only `runtime::Event`. They belong with the TUI integration.
 - `PrepareSideQuery`, `ContextBreakdown`, `RefreshModelsCatalog`, `AgentConfigInfo`, `CurrentModelConfigs`: these need runtime capabilities (side-query runner, context breakdown, model catalog refresh, agent config) that are not ported in `crates/runtime`.
 - Session-scoped command resolution (`ResolveInputForSession`, Go `SessionAgentCommands`/`SessionAgentTools` with todo-list binding): commands always resolve against the current agent.

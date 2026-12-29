@@ -1219,12 +1219,66 @@ impl App {
         ))
     }
 
-    /// Go `ResolveInput`: skill commands first, then agent commands. The
-    /// runtime trait exposes no skills toolset yet (Go's
-    /// `CurrentAgentSkillsToolset` nil branch), so this is agent commands
-    /// only — ledger.
+    /// Go `ResolveInput`: skill commands first, then agent commands.
     pub fn resolve_input(&self, ctx: &Context, input: &str) -> String {
-        self.resolve_command(ctx, input)
+        match self.resolve_skill_command(ctx, input) {
+            Err(err) => format!("Error loading skill: {err}"),
+            Ok(resolved) if !resolved.is_empty() => resolved,
+            Ok(_) => self.resolve_command(ctx, input),
+        }
+    }
+
+    /// Go `CurrentAgentSkills`: the available skills when skills are enabled
+    /// for the current agent.
+    pub fn current_agent_skills(&self) -> Vec<ruagent_tools::skills::Skill> {
+        self.runtime
+            .current_agent_skills_toolset()
+            .map(|st| st.skills())
+            .unwrap_or_default()
+    }
+
+    /// Go `ResolveSkillCommand`: `/skill-name args` → the skill body wrapped
+    /// for the agent; `""` when input is not a (non-fork) skill command.
+    /// Fork-mode skills are routed by the chat layer via
+    /// [`App::skill_command_fork`] instead.
+    pub fn resolve_skill_command(&self, ctx: &Context, input: &str) -> anyhow::Result<String> {
+        let Some((skill, arg)) = self.find_skill_command(input) else {
+            return Ok(String::new());
+        };
+        if skill.is_fork() {
+            return Ok(String::new());
+        }
+        let content = self
+            .runtime
+            .read_skill_content(ctx, &self.session(), &skill.name)
+            .map_err(|err| anyhow::anyhow!("reading skill {:?}: {err}", skill.name))?;
+        Ok(if arg.is_empty() {
+            format!(
+                "Use the following skill.\n\n<skill name={:?}>\n{content}\n</skill>",
+                skill.name
+            )
+        } else {
+            format!(
+                "Use the following skill.\n\nUser's request: {arg}\n\n<skill name={:?}>\n{content}\n</skill>",
+                skill.name
+            )
+        })
+    }
+
+    /// Go `SkillCommandFork`: `(skill, task)` when input is a slash command
+    /// for a `context: fork` skill.
+    pub fn skill_command_fork(&self, input: &str) -> Option<(String, String)> {
+        let (skill, arg) = self.find_skill_command(input)?;
+        skill.is_fork().then_some((skill.name, arg))
+    }
+
+    /// Shared `/name args` → skill lookup of the two Go skill resolvers.
+    fn find_skill_command(&self, input: &str) -> Option<(ruagent_tools::skills::Skill, String)> {
+        let rest = input.strip_prefix('/')?;
+        let st = self.runtime.current_agent_skills_toolset()?;
+        let (cmd, arg) = rest.split_once(' ').unwrap_or((rest, ""));
+        let skill = st.skills().into_iter().find(|s| s.name == cmd)?;
+        Some((skill, arg.trim().to_string()))
     }
 
     /// Go `AttachedFiles`: the current session's attached file paths (the

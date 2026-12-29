@@ -27,6 +27,12 @@ use ruagent_support::effort::Level;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+/// Skills toolset + `(name, body)` pairs served by `read_skill_content`.
+type MockSkills = (
+    Arc<ruagent_tools::builtin::skills::SkillsToolSet>,
+    Vec<(String, String)>,
+);
+
 /// Go `liveSessionsMockRuntime` state.
 struct LiveMock {
     rows: Vec<LiveSession>,
@@ -127,6 +133,8 @@ pub(crate) struct MockRuntime {
     mirrors_elicitation: bool,
     /// Go `remoteRuntimeMarker.IsRemoteRuntime` for remote-shaped mocks.
     remote: bool,
+    /// Skills toolset + skill bodies for `read_skill_content`.
+    skills: Option<MockSkills>,
     /// Go `mockRuntime`'s agent info commands (command-resolution tests).
     commands: ruagent_config::types::Commands,
     /// Go `thinkingLevelsMockRuntime`: levels + resolver error text.
@@ -167,6 +175,7 @@ impl MockRuntime {
             mirrors_elicitation: false,
             remote: false,
             commands: Default::default(),
+            skills: None,
             thinking: None,
             live: None,
             resolver: None,
@@ -174,6 +183,19 @@ impl MockRuntime {
             resumed_tool_calls: Mutex::new(Vec::new()),
             teardown: None,
         }
+    }
+
+    /// A skills toolset whose `read_skill_content` returns `bodies[name]`.
+    pub fn with_skills(
+        mut self,
+        skills: Vec<ruagent_tools::skills::Skill>,
+        bodies: Vec<(String, String)>,
+    ) -> Self {
+        self.skills = Some((
+            ruagent_tools::builtin::skills::SkillsToolSet::new(skills, "/"),
+            bodies,
+        ));
+        self
     }
 
     /// Agent slash commands reported through `current_agent_info`.
@@ -660,6 +682,23 @@ impl Runtime for MockRuntime {
     }
     fn is_remote_runtime(&self) -> bool {
         self.remote
+    }
+    fn current_agent_skills_toolset(
+        &self,
+    ) -> Option<Arc<ruagent_tools::builtin::skills::SkillsToolSet>> {
+        self.skills.as_ref().map(|(st, _)| Arc::clone(st))
+    }
+    fn read_skill_content(
+        &self,
+        _ctx: &Context,
+        _sess: &SharedSession,
+        name: &str,
+    ) -> Result<String> {
+        self.skills
+            .as_ref()
+            .and_then(|(_, bodies)| bodies.iter().find(|(n, _)| n == name))
+            .map(|(_, body)| body.clone())
+            .ok_or_else(|| ruagent_core::Error::Other(anyhow::anyhow!("skill not found")))
     }
     fn current_agent_thinking_levels(&self, _ctx: &Context) -> Option<Vec<Level>> {
         self.thinking.as_ref().map(|(levels, _)| levels.clone())
