@@ -191,6 +191,19 @@ pub struct SkillContent {
 pub type ConfirmedExec =
     Box<dyn FnOnce(Context, ConfirmedRun) -> BoxFuture<'static, Result<String>> + Send>;
 
+/// Go `tools.ScratchpadAppender`: an optional host-owned, conversation-scoped
+/// think store. `owner` identifies the calling toolset instance, not a
+/// caller-supplied namespace. Returns every thought kept so far, in order.
+#[async_trait]
+pub trait ScratchpadAppender: Send + Sync {
+    async fn append_thought(
+        &self,
+        ctx: &Context,
+        owner: &(dyn Any + Send + Sync),
+        thought: &str,
+    ) -> Result<Vec<String>>;
+}
+
 /// Go `tools.Runtime`. Implementations must stay valid after the handler returns.
 #[async_trait]
 pub trait ToolRuntime: Send + Sync {
@@ -227,6 +240,18 @@ pub trait ToolRuntime: Send + Sync {
     /// for a shared handle; `None` keeps the runtime request-scoped.
     fn shared(&self) -> Option<Arc<dyn ToolRuntime>> {
         None
+    }
+    /// Go type-asserts the runtime to `tools.ScratchpadAppender`.
+    fn scratchpad(&self) -> Option<&dyn ScratchpadAppender> {
+        None
+    }
+    /// Whether the runtime is conversation-scoped, so the think tool must
+    /// fail rather than drop thoughts when [`Self::scratchpad`] is `None`.
+    /// Go treats every runtime but `NopRuntime` as scoped; the default is
+    /// `false` so hosts that have not wired a scratchpad keep ephemeral
+    /// thoughts.
+    fn scratchpad_scoped(&self) -> bool {
+        false
     }
 }
 
