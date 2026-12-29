@@ -1,7 +1,15 @@
-//! Subset of docker-agent `pkg/modelsdev`: `ID`, canonical provider IDs and an
+//! Subset of docker-agent `pkg/modelsdev`: `ID`, canonical provider IDs, cost
+//! tables (`types.go` costs, `catalog_cost.go`, `service_tier.go`) and an
 //! in-memory `Store` with alias resolution (the HTTP-fetching catalogue is
 //! deferred), plus the catalogue wire types (`types`), the embedded
 //! snapshot (`embedded`) and its generator (`internal::gen`).
+
+mod catalog_cost;
+mod service_tier;
+#[cfg(test)]
+mod service_tier_test;
+
+pub use types::{Cost, CostTier, Rates, TierSpec};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -79,6 +87,8 @@ pub struct Model {
     pub family: String,
     pub reasoning: bool,
     pub tool_call: bool,
+    /// Go `Model.Cost` (`*Cost`; nil = unpriced).
+    pub cost: Option<Cost>,
     pub limit: Limit,
     pub modalities: Modalities,
 }
@@ -99,11 +109,17 @@ impl Store {
         self
     }
 
-    pub fn get_model(&self, id: &Id) -> Result<&Model, String> {
+    /// Go `GetModel`: returns a copy (Go `*Model` over a value copy) whose
+    /// cost carries the catalogue corrections (`forModel`) and, for exact
+    /// matches, the derived fast-tier premium (`withFastPricing`).
+    pub fn get_model(&self, id: &Id) -> Result<Model, String> {
         if id.provider.is_empty() || id.model.is_empty() {
             return Err(format!("invalid model ID: {:?}", id_string(id)));
         }
-        if let Some(m) = self.models.get(id) {
+        if let Some(mut m) = self.lookup_model(id) {
+            m.cost = m
+                .cost
+                .map(|c| c.with_fast_pricing(self, id).into_owned());
             return Ok(m);
         }
         // Go `Store.GetModel` (store.go:329): a legacy alias provider falls
@@ -112,11 +128,19 @@ impl Store {
         // error text; this flat store keeps the single error message.
         let canonical = canonical_provider_id(&id.provider);
         if canonical != id.provider {
-            if let Some(m) = self.models.get(&new_id(canonical, &id.model)) {
+            if let Some(m) = self.lookup_model(&new_id(canonical, &id.model)) {
                 return Ok(m);
             }
         }
         Err(format!("model {id} not found"))
+    }
+
+    /// Go `lookupModel` (catalogue-cost correction only; the bedrock/ovh
+    /// ID fallbacks belong to the deferred fetch catalogue).
+    fn lookup_model(&self, id: &Id) -> Option<Model> {
+        let mut m = self.models.get(id)?.clone();
+        m.cost = m.cost.map(|c| c.for_model(id).into_owned());
+        Some(m)
     }
 
     /// Go `db.Providers` walk (`cmd/root/models.go` collectModels): every

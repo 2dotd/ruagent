@@ -67,8 +67,12 @@ pub struct Model {
 }
 
 /// Go `Cost`: base rates and optional context tiers, USD per 1M tokens.
-/// Go's unexported `fastMultiplier` is derived by `store.go` lookups and is
-/// not part of the wire shape.
+///
+/// Deviations: Go's unexported `fastMultiplier` is `pub fast_multiplier`
+/// (serde-skipped, not part of the wire shape) so other crates can build
+/// `Cost` literals with `..Default::default()`; only `Store::get_model` sets
+/// it. Derivations (`for_model`, `for_service_tier`, `with_fast_pricing`)
+/// return `Cow::Borrowed` where Go returns the same `*Cost`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Cost {
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -81,6 +85,9 @@ pub struct Cost {
     pub cache_write: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tiers: Vec<CostTier>,
+    /// Derived at lookup from matching catalogue price tables; 0 = none.
+    #[serde(skip)]
+    pub fast_multiplier: f64,
 }
 
 /// Go `Rates`: a single price band, USD per 1M tokens.
@@ -134,12 +141,16 @@ impl Cost {
             });
         match best {
             Some(t) => t.rates,
-            None => Rates {
-                input: self.input,
-                output: self.output,
-                cache_read: self.cache_read,
-                cache_write: self.cache_write,
-            },
+            None => self.base_rates(),
+        }
+    }
+
+    pub(super) fn base_rates(&self) -> Rates {
+        Rates {
+            input: self.input,
+            output: self.output,
+            cache_read: self.cache_read,
+            cache_write: self.cache_write,
         }
     }
 }
@@ -185,6 +196,7 @@ impl Database {
                         family: m.family.clone(),
                         reasoning: m.reasoning,
                         tool_call: m.tool_call,
+                        cost: m.cost.clone(),
                         limit: super::Limit {
                             context: m.limit.context,
                             output: m.limit.output,
