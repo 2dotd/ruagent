@@ -1,4 +1,5 @@
-//! Port of docker-agent `pkg/plans/service_test.go`.
+//! Port of docker-agent `pkg/plans/service_test.go` and
+//! `service_symlink_test.go` (unix only, like Go's `!windows` build tag).
 //!
 //! Go's `errors.As(&*XError)` becomes a match on [`PlansError`]; Go's
 //! `errors.Is(err, base)` walks the `#[source]` chain for the test's
@@ -1244,4 +1245,106 @@ impl Storage for MemStorage {
         plans.remove(name);
         Ok(true)
     }
+}
+
+// --- service_symlink_test.go (Go `//go:build !windows`) ------------------------
+
+/// Go `symlinkedDestination`: a regular file plus a symlink pointing at it.
+#[cfg(unix)]
+fn symlinked_destination(dir: &Path, target_content: &str) -> (PathBuf, PathBuf) {
+    let target = dir.join("target.md");
+    std::fs::write(&target, target_content).unwrap();
+    let link = dir.join("link.md");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    (link, target)
+}
+
+// Go TestService_ExportRefusesSymlinkDestination: a non-force export treats
+// an existing symlink like any existing destination.
+#[cfg(unix)]
+#[tokio::test]
+async fn service_export_refuses_symlink_destination() {
+    let (svc, _dir) = new_test_service();
+    must_create(&svc, "p", "new body").await;
+    let out = tempfile::tempdir().unwrap();
+    let (link, target) = symlinked_destination(out.path(), "precious");
+
+    let err = svc
+        .export(&ctx(), export_req("p", &link, false))
+        .await
+        .unwrap_err();
+    assert!(validation_message(err).contains("already exists"));
+
+    let info = std::fs::symlink_metadata(&link).unwrap();
+    assert!(
+        info.file_type().is_symlink(),
+        "the refused export must leave the symlink a symlink"
+    );
+    assert_eq!(std::fs::read_link(&link).unwrap(), target);
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "precious",
+        "the refused export must not write through the symlink"
+    );
+}
+
+// Go TestService_ExportRefusesDanglingSymlinkDestination: the stat
+// pre-check cannot see a dangling link, but the no-replace publication
+// still refuses the existing entry.
+#[cfg(unix)]
+#[tokio::test]
+async fn service_export_refuses_dangling_symlink_destination() {
+    let (svc, _dir) = new_test_service();
+    must_create(&svc, "p", "new body").await;
+
+    let out = tempfile::tempdir().unwrap();
+    let link = out.path().join("link.md");
+    std::os::unix::fs::symlink(out.path().join("missing.md"), &link).unwrap();
+
+    let err = svc
+        .export(&ctx(), export_req("p", &link, false))
+        .await
+        .unwrap_err();
+    assert!(validation_message(err).contains("already exists"));
+
+    let info = std::fs::symlink_metadata(&link).unwrap();
+    assert!(
+        info.file_type().is_symlink(),
+        "the refused export must leave the dangling link entry in place"
+    );
+    assert_eq!(
+        entries(out.path()),
+        ["link.md"],
+        "the refused export must clean up its temp file"
+    );
+}
+
+// Go TestService_ExportForceReplacesSymlinkEntryNotTarget: a force export
+// publishes by rename, so the link entry becomes a regular file and its
+// former target is untouched.
+#[cfg(unix)]
+#[tokio::test]
+async fn service_export_force_replaces_symlink_entry_not_target() {
+    let (svc, _dir) = new_test_service();
+    must_create(&svc, "p", "new body").await;
+    let out = tempfile::tempdir().unwrap();
+    let (link, target) = symlinked_destination(out.path(), "precious");
+
+    let result = svc
+        .export(&ctx(), export_req("p", &link, true))
+        .await
+        .unwrap();
+    assert_eq!(result.bytes_written, "new body".len());
+
+    let info = std::fs::symlink_metadata(&link).unwrap();
+    assert!(
+        info.file_type().is_file(),
+        "force must replace the symlink entry itself, not write through it"
+    );
+    assert_eq!(std::fs::read_to_string(&link).unwrap(), "new body");
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "precious",
+        "the symlink target must be untouched"
+    );
 }
