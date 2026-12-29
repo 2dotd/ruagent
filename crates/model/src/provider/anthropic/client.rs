@@ -353,19 +353,6 @@ impl Client {
             || fast_mode_enabled(&c.provider_opts)
     }
 
-    fn warn_strict_tools(&self) {
-        if self
-            .cfg
-            .model_config
-            .provider_opts
-            .contains_key("strict_tools")
-        {
-            tracing::warn!(
-                "Anthropic: strict_tools is not supported yet; tools are sent without strict"
-            );
-        }
-    }
-
     fn apply_sampling(&self, body: &mut Map<String, Value>, thinking: bool) {
         let c = &self.cfg.model_config;
         if !thinking && !rejects_sampling(&c.model) {
@@ -409,8 +396,17 @@ impl Client {
         }
 
         let tools = self.tools_with_supported_deferral(tools, messages);
-        let all_tools = convert_tools(&tools)?;
-        self.warn_strict_tools();
+        let mut all_tools = convert_tools(&tools)?;
+        if let Some(sel) = super::strict_tools::strict_tools_opt(&c.provider_opts) {
+            // The Beta path also charges the output schema against the budget.
+            let output = beta
+                .then(|| self.cfg.model_options.structured_output())
+                .flatten()
+                .map(|so| serde_json::to_value(&so.schema))
+                .transpose()?;
+            sel.apply(&mut all_tools, output.as_ref())
+                .map_err(Error::Provider)?;
+        }
         let converted = self.convert_messages(messages, &tools, beta)?;
         if converted.is_empty() {
             return Err(Error::Provider(
