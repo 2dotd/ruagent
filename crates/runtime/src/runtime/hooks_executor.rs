@@ -121,6 +121,7 @@ pub(crate) fn to_hooks_input(event: &str, i: Input) -> HInput {
         from_agent: i.from_agent,
         to_agent: i.to_agent,
         agent_switch_kind: i.agent_switch_kind,
+        prompt_file: i.prompt_file,
         ..Default::default()
     };
     if !i.tool_response.is_empty() || event == hooks::EVENT_POST_TOOL_USE {
@@ -174,6 +175,13 @@ pub(crate) fn from_hooks_result(r: ruagent_hooks::HookResult) -> HookResult {
         metadata: r.metadata.map(|m| m.into_iter().collect()),
         exit_code: r.exit_code,
         transition: r.transition,
+        failed_builtins: r
+            .failed_hooks
+            .iter()
+            .filter(|h| h.r#type == ruagent_hooks::HOOK_TYPE_BUILTIN)
+            .map(|h| h.command.clone())
+            .collect(),
+        instruction_context: r.instruction_context,
     }
 }
 

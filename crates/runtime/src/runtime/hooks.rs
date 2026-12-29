@@ -32,6 +32,7 @@ pub const EVENT_ON_MAX_ITERATIONS: &str = "on_max_iterations";
 pub const EVENT_ON_AGENT_SWITCH: &str = "on_agent_switch";
 pub const EVENT_BEFORE_AGENT_RUN: &str = "before_agent_run";
 pub const EVENT_AFTER_AGENT_COMPLETE: &str = "after_agent_complete";
+pub const EVENT_PROMPT_FILE_GUARD: &str = "prompt_file_guard";
 pub const EVENT_ON_SESSION_RESUME: &str = "on_session_resume";
 pub const EVENT_ON_TOOL_APPROVAL_DECISION: &str = "on_tool_approval_decision";
 pub const EVENT_BEFORE_COMPACTION: &str = "before_compaction";
@@ -96,6 +97,8 @@ pub struct Input {
     pub previous_output: String,
     pub output: String,
     pub conversation: Vec<ruagent_hooks::ConversationMessage>,
+    /// Go `PromptFile` (prompt_file_guard).
+    pub prompt_file: Option<ruagent_hooks::PromptFile>,
     /// Go `FromAgent` / `ToAgent` / `AgentSwitchKind` (on_agent_switch).
     pub from_agent: String,
     pub to_agent: String,
@@ -128,6 +131,12 @@ pub struct HookResult {
     pub exit_code: i32,
     /// Go `Result.Transition`: a control hook's route request.
     pub transition: Option<ruagent_hooks::Transition>,
+    /// Go `Result.InstructionContext`: the instruction sources hooks
+    /// reported (prompt files, dynamic context).
+    pub instruction_context: Vec<ruagent_hooks::InstructionContext>,
+    /// Commands of the builtin hooks that failed (Go `Result.FailedHooks`,
+    /// builtin entries only).
+    pub failed_builtins: Vec<String>,
 }
 
 impl Default for HookResult {
@@ -147,6 +156,8 @@ impl Default for HookResult {
             metadata: None,
             exit_code: 0,
             transition: None,
+            instruction_context: Vec::new(),
+            failed_builtins: Vec::new(),
         }
     }
 }

@@ -25,6 +25,7 @@ use super::agent_delegation::{
     HandoffHandler, TransferTaskHandler, TOOL_NAME_HANDOFF, TOOL_NAME_TRANSFER_TASK,
 };
 use super::conversation_state::{ConversationTodoLists, ThoughtAppender};
+use super::prompt_file_guard::observe_prompt_sources;
 use super::routing::{
     AGENT_SWITCH_KIND_FORCE_HANDOFF, RouteOutcome, RouteState, TURN_END_REASON_FORCE_HANDOFF,
 };
@@ -69,6 +70,9 @@ pub(crate) struct LoopState {
     exit_reason: String,
     finish_reason: Option<FinishReason>,
     idle_retry: Option<IdleStreamRetryAllowance>,
+    /// Prompt-file instruction sources from session_start / user_prompt
+    /// hooks, checked by the prompt_file_guard before each model call.
+    prompt_sources: Vec<ruagent_hooks::InstructionContext>,
     /// Go `loopState.Route`: the hook-routed invocation, if routed.
     route: Option<RouteState>,
     /// Go `StructuredOutputReminders`: transient reminders injected since
@@ -401,6 +405,7 @@ impl LocalRuntime {
             prev_agent_name: String::new(),
             structured_output_reminders: 0,
             route: None,
+            prompt_sources: Vec::new(),
             prev_turn_made_tool_calls: false,
             session_start_msgs: Vec::new(),
             user_prompt_msgs: Vec::new(),
@@ -531,6 +536,7 @@ impl LocalRuntime {
             )
             .await;
         ls.session_start_msgs = context_messages(&start);
+        ls.prompt_sources = observe_prompt_sources(&start, self.has_prompt_file_guard(&a));
 
         // Go loop.go:451: surface the run budget from the first frame,
         // before any model call, so the configured ceilings are visible
@@ -578,6 +584,8 @@ impl LocalRuntime {
                 }
             }
             ls.user_prompt_msgs = context_messages(&r);
+            let guard = self.has_prompt_file_guard(&a);
+            ls.prompt_sources.extend(observe_prompt_sources(&r, guard));
         }
 
         events.emit(Event::stream_started(&sid, a.name()));
@@ -825,6 +833,17 @@ impl LocalRuntime {
         extras.extend(ls.user_prompt_msgs.iter().cloned());
         extras.extend(context_messages(&turn_start));
         extras.extend(reminder_messages(ls.structured_output_reminders));
+        // Go messagesWithDynamicContext: prompt files must pass the guard
+        // before anything is assembled for the model.
+        let mut sources = ls.prompt_sources.clone();
+        sources.extend(observe_prompt_sources(&turn_start, self.has_prompt_file_guard(a)));
+        if let Err(msg) = self.check_prompt_files(ctx, sess, a, &sources).await {
+            if ctx.is_cancelled() {
+                return Err((TurnControl::Exit, TURN_END_REASON_CANCELED));
+            }
+            self.emit_hook_driven_shutdown(ctx, a, sess, &msg, events).await;
+            return Err((TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED));
+        }
         let messages = sess.read().unwrap().get_messages_with_extras(a, &extras);
 
         let before = self

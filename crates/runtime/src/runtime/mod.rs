@@ -24,6 +24,7 @@ pub mod message_queue;
 pub mod modelcatalog;
 pub mod payload;
 pub mod pricing;
+pub(crate) mod prompt_file_guard;
 pub mod resume;
 pub(crate) mod routing;
 pub mod run_loop;
