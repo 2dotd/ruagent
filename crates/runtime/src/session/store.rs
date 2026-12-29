@@ -545,7 +545,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     permissions TEXT DEFAULT '',
     -- Go migration 026 adds the column nullable (`TEXT DEFAULT '{}'`), so
     -- legacy rows may carry NULL; readers decode NULL/blank as empty.
-    attributes TEXT DEFAULT '{}'
+    attributes TEXT DEFAULT '{}',
+    -- Go migration 022: the instruction-context JSON; '' = none.
+    instruction_context TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS session_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -669,6 +671,7 @@ fn migrate_title_and_model_state(conn: &Connection) -> Result<()> {
         ("agent_model_overrides", "TEXT NOT NULL DEFAULT '{}'"),
         ("custom_models_used", "TEXT NOT NULL DEFAULT '[]'"),
         ("permissions", "TEXT DEFAULT ''"),
+        ("instruction_context", "TEXT DEFAULT ''"),
     ];
     for (col, decl) in NEW_COLUMNS {
         if !columns.iter().any(|c| c == col) {
@@ -708,6 +711,11 @@ fn upsert_meta(conn: &Connection, s: &Session, parent: Option<&str>) -> Result<(
         Some(p) => serde_json::to_string(p)?,
         None => String::new(),
     };
+    // Go sessionPersistedFieldsOf: a nil instruction context persists as ''.
+    let instruction_context = match &s.instruction_context {
+        Some(state) => serde_json::to_string(state)?,
+        None => String::new(),
+    };
     // Go addSessionTx persists Session.ParentID; add_sub_session passes the
     // parent row explicitly.
     let parent_id = parent
@@ -719,8 +727,9 @@ fn upsert_meta(conn: &Connection, s: &Session, parent: Option<&str>) -> Result<(
         "INSERT INTO sessions (id, origin, title, title_source, title_version, title_auto_attempts, title_refined,
                                created_at, tools_approved, hide_tool_results, working_dir,
                                max_iterations, starred, input_tokens, output_tokens, cost, parent_id,
-                               agent_model_overrides, custom_models_used, attributes, permissions)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                               agent_model_overrides, custom_models_used, attributes, permissions,
+                               instruction_context)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
          ON CONFLICT(id) DO UPDATE SET
            title = CASE
              WHEN sessions.title_source = 'manual' AND excluded.title_source != 'manual' THEN sessions.title
@@ -749,7 +758,8 @@ fn upsert_meta(conn: &Connection, s: &Session, parent: Option<&str>) -> Result<(
            agent_model_overrides=excluded.agent_model_overrides,
            custom_models_used=excluded.custom_models_used,
            attributes=excluded.attributes,
-           permissions=excluded.permissions",
+           permissions=excluded.permissions,
+           instruction_context=excluded.instruction_context",
         params![
             s.id,
             s.origin,
@@ -771,7 +781,8 @@ fn upsert_meta(conn: &Connection, s: &Session, parent: Option<&str>) -> Result<(
             overrides,
             custom,
             attrs,
-            permissions
+            permissions,
+            instruction_context
         ],
     )
     .map_err(sql_err)?;
@@ -1028,7 +1039,7 @@ fn load_session(conn: &Connection, id: &str) -> Result<Session> {
             "SELECT origin, title, created_at, tools_approved, hide_tool_results, working_dir, max_iterations,
                     starred, input_tokens, output_tokens, cost, COALESCE(parent_id, ''), attributes,
                     title_source, title_version, title_auto_attempts, title_refined,
-                    agent_model_overrides, custom_models_used, permissions
+                    agent_model_overrides, custom_models_used, permissions, instruction_context
              FROM sessions WHERE id = ?1",
             params![id],
             |r| {
@@ -1053,6 +1064,7 @@ fn load_session(conn: &Connection, id: &str) -> Result<Session> {
                     r.get::<_, String>(17)?,
                     r.get::<_, String>(18)?,
                     r.get::<_, Option<String>>(19)?,
+                    r.get::<_, Option<String>>(20)?,
                 ))
             },
         )
@@ -1090,6 +1102,15 @@ fn load_session(conn: &Connection, id: &str) -> Result<Session> {
     if let Some(text) = row.19.as_deref().filter(|t| !t.is_empty()) {
         s.permissions = Some(serde_json::from_str(text).map_err(|e| {
             CoreError::Other(anyhow::anyhow!("unmarshaling session permissions: {e}"))
+        })?);
+    }
+    // Go loadSession (store.go:871-878): a non-empty column decodes into the
+    // instruction context; malformed JSON is an error.
+    if let Some(text) = row.20.as_deref().filter(|t| !t.is_empty()) {
+        s.instruction_context = Some(serde_json::from_str(text).map_err(|e| {
+            CoreError::Other(anyhow::anyhow!(
+                "unmarshaling session instruction context: {e}"
+            ))
         })?);
     }
 

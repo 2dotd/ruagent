@@ -25,6 +25,8 @@ chrono = { version = "0.4.38", default-features = false, features = ["clock", "s
 regex = "1.10.6"
 rand = "0.8.5"
 rusqlite = { version = "0.32.1", features = ["bundled"] }
+# Go `instructionValue` content hashes (crypto/sha256); same pin as core.
+sha2 = "0.10"
 
 [dev-dependencies]
 pretty_assertions.workspace = true

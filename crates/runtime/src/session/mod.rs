@@ -13,6 +13,7 @@
 
 pub mod branch;
 pub mod generated_media_manifest;
+pub mod instruction_context;
 pub mod safety;
 pub mod store;
 pub mod think_scratchpad;
@@ -384,6 +385,11 @@ pub struct Session {
     /// wins. Not persisted: set per run.
     #[serde(skip)]
     pub client_tools: Vec<Tool>,
+    /// Go `InstructionContext` (`json:"instruction_context,omitempty"`):
+    /// the cache-stable snapshot and chronological updates for dynamic
+    /// system context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction_context: Option<instruction_context::InstructionContextState>,
 }
 
 /// Go `[]tools.ToolSet` for [`Session::extra_tool_sets`]. Toolsets have no
@@ -461,6 +467,7 @@ impl Session {
             disable_structured_output: false,
             extra_tool_sets: ExtraToolSets::default(),
             client_tools: Vec::new(),
+            instruction_context: None,
         }
     }
 
@@ -1053,20 +1060,72 @@ impl Session {
         self.get_messages_and_last_summary(a, extra).0
     }
 
-    /// Go `getMessages`: invariant system prompts (cache checkpoint), turn
-    /// extras (second checkpoint), summary, conversation, then trimming,
-    /// truncation, normalization, sanitization and the tool-result cap.
+    /// Go `GetMessagesWithoutInstructionContext`: the legacy prompt where
+    /// dynamic context arrives as extra system messages.
+    pub fn get_messages_without_instruction_context(
+        &self,
+        a: &Agent,
+        extra: &[ChatMessage],
+    ) -> Vec<ChatMessage> {
+        self.assemble_messages(a, None, extra).0
+    }
+
+    /// Go `GetMessagesAndItemCount`.
+    pub fn get_messages_and_item_count(&self, a: &Agent) -> (Vec<ChatMessage>, usize) {
+        let state = self.instruction_context_snapshot();
+        self.get_messages_with_instruction_context(a, state.as_ref())
+    }
+
+    /// Go `GetMessagesWithInstructionContext`: assembles from an explicitly
+    /// checked instruction snapshot; returns the conversation item count the
+    /// history snapshot held.
+    pub fn get_messages_with_instruction_context(
+        &self,
+        a: &Agent,
+        state: Option<&instruction_context::InstructionContextState>,
+    ) -> (Vec<ChatMessage>, usize) {
+        let (messages, _, count) = self.assemble_messages(a, state, &[]);
+        (messages, count)
+    }
+
+    /// Go `ItemCount`: the number of conversation items.
+    pub fn item_count(&self) -> usize {
+        conversation_items(&self.messages).len()
+    }
+
+    /// Go `GetMessagesAndLastSummary`.
     pub fn get_messages_and_last_summary(
         &self,
         a: &Agent,
         extra: &[ChatMessage],
     ) -> (Vec<ChatMessage>, String) {
+        let (messages, summary, _) =
+            self.assemble_messages(a, self.instruction_context.as_ref(), extra);
+        (messages, summary)
+    }
+
+    /// Go `getMessages`: invariant system prompts and the frozen instruction
+    /// snapshot (cache checkpoint), turn extras (second checkpoint), summary,
+    /// conversation with instruction updates interleaved at their observed
+    /// positions, then trimming, truncation, normalization, sanitization and
+    /// the tool-result cap.
+    fn assemble_messages(
+        &self,
+        a: &Agent,
+        state: Option<&instruction_context::InstructionContextState>,
+        extra: &[ChatMessage],
+    ) -> (Vec<ChatMessage>, String, usize) {
         let mut messages = build_invariant_system_messages(a);
         mark_last_cache_control(&mut messages);
 
         let items = conversation_items(&self.messages);
+        let (instruction_initial, instruction_updates) =
+            instruction_context::instruction_messages(state);
         let (last, start) = Self::summary_start(items);
         let summary = last.map(|i| items[i].summary.clone()).unwrap_or_default();
+
+        messages.extend(instruction_initial);
+        mark_last_cache_control(&mut messages);
 
         if !extra.is_empty() {
             let from = messages.len();
@@ -1083,8 +1142,19 @@ impl Session {
         if let Some(li) = last {
             messages.push(self.summary_message(&items[li]));
         }
-        for item in items.iter().skip(start) {
-            if let Some(m) = &item.message {
+        let mut updates = instruction_updates
+            .into_iter()
+            .skip_while(|u| u.position < start)
+            .peekable();
+        for i in start..=items.len() {
+            while let Some(update) = updates.next_if(|u| u.position == i) {
+                messages.push(ChatMessage {
+                    role: MessageRole::User,
+                    content: update.content,
+                    ..Default::default()
+                });
+            }
+            if let Some(m) = items.get(i).and_then(|item| item.message.as_ref()) {
                 if !is_usage_only_message(&m.message) {
                     messages.push(m.message.clone());
                 }
@@ -1104,7 +1174,7 @@ impl Session {
                 cap_tool_result_content(m, self.max_tool_result_tokens);
             }
         }
-        (messages, summary)
+        (messages, summary, items.len())
     }
 }
 

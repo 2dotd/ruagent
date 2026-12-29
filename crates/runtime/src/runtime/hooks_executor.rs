@@ -186,9 +186,10 @@ impl HookDispatcher for HooksExecutors {
             Ok(r) => {
                 // Go observeInstructions().legacyMessages(): available,
                 // non-removed, non-marker sources with content become system
-                // messages appended to the additional context. The full
-                // instruction-context state machine (session
-                // PrepareInstructionContext) is not ported yet.
+                // messages appended to the additional context. The session
+                // state machine is ported (session::instruction_context);
+                // the runtime's PrepareInstructionContext call (hooks.go:325)
+                // is not wired yet.
                 let instructions: Vec<String> = r
                     .instruction_context
                     .iter()
