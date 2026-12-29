@@ -13,3 +13,9 @@ Lint/ToolArgumentsViaAIJSON crates/tools/src/builtin/shell/script_shell.rs
 # background_jobs, datetime, git, lsp, mcp, open_url, rag, script,
 # session_context are in the schema but not yet in default_toolset_creators().
 Lint/ToolsetSchemaRegistrySync crates/teamloader/src/toolsets/creators.rs
+# Intentional click-zone/layout caches written in view(); Go suppresses the
+# same spots with //rubocop:disable Lint/TUIViewPurity.
+Lint/TUIViewPurity crates/tui/src/components/tabbar/mod.rs
+Lint/TUIViewPurity crates/tui/src/components/workblock/mod.rs
+Lint/TUIViewPurity crates/tui/src/dialog/elicitation.rs
+Lint/TUIViewPurity crates/tui/src/dialog/settings.rs

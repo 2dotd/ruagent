@@ -541,3 +541,137 @@ fn repo_is_lint_clean() {
         .collect();
     assert!(fresh.is_empty(), "new lint offenses:\n{}", fresh.join("\n"));
 }
+
+// ---- hook_config_sync / otel_tracer_name / tui_view_purity / tui_key_bindings ----
+
+#[test]
+fn hook_config_sync_reports_both_directions() {
+    use super::hook_config_sync::{HookConfigSync, CONFIG, HOOK_TYPES};
+    let root = tempfile::tempdir().unwrap();
+    let types = root.path().join(HOOK_TYPES);
+    std::fs::create_dir_all(types.parent().unwrap()).unwrap();
+    std::fs::write(&types, "string_type!(\n    EventType {\n        PRE_TOOL_USE = \"pre_tool_use\",\n        STOP = \"stop\",\n        PRE_TOOL_USE_PRE_YOLO = \"pre_tool_use_pre_yolo\",\n    }\n);\n").unwrap();
+    let ok = "pub struct HooksConfig { pub pre_tool_use: M, #[serde(rename = \"stop\")] pub on_stop: D }";
+    assert!(run_named(&HookConfigSync, root.path(), CONFIG, ok).is_empty());
+    let bad = "pub struct HooksConfig { pub pre_tool_use: M, pub extra: D }";
+    let msgs: Vec<String> = run_named(&HookConfigSync, root.path(), CONFIG, bad)
+        .into_iter()
+        .map(|o| o.message)
+        .collect();
+    assert_eq!(msgs.len(), 2);
+    assert!(msgs[0].contains("STOP=\"stop\""));
+    assert!(msgs[1].contains("extra json:\"extra\""));
+}
+
+// Go TestOTelTracerName{FlagsCagent, FlagsWrongName, AllowsVersionAppName}.
+#[test]
+fn otel_tracer_names() {
+    use super::otel_tracer_name::OtelTracerName;
+    let cagent = run_default(
+        &OtelTracerName,
+        r#"fn t() { let _ = global::tracer("cagent"); }"#,
+    );
+    assert!(cagent[0].message.contains("APP_NAME"));
+    assert_eq!(
+        run_default(
+            &OtelTracerName,
+            r#"fn t() { let _ = global::tracer("other"); }"#
+        )
+        .len(),
+        1
+    );
+    assert!(run_default(
+        &OtelTracerName,
+        "fn t() { let _ = global::tracer(APP_NAME); }"
+    )
+    .is_empty());
+    let scoped = r#"const NAME: &str = "github.com/docker/docker-agent/pkg/telemetry/genai"; fn t() { let _ = global::tracer(NAME); }"#;
+    assert!(run_default(&OtelTracerName, scoped).is_empty());
+    let local_bad = r#"const NAME: &str = "mine"; fn t() { let _ = global::tracer(NAME); }"#;
+    assert_eq!(run_default(&OtelTracerName, local_bad).len(), 1);
+}
+
+#[test]
+fn tui_view_purity_flags_receiver_writes() {
+    use super::tui::TuiViewPurity;
+    let path = "crates/tui/src/c.rs";
+    let bad = "impl M { fn view(&mut self) -> String { self.n = 1; String::new() } }";
+    assert_eq!(run(&TuiViewPurity, path, bad).len(), 1);
+    let cache = "impl M { fn view(&mut self) -> String { self.zones = Vec::new(); self.zones.push(1); String::new() } }";
+    assert!(run(&TuiViewPurity, path, cache).is_empty());
+    assert!(run(
+        &TuiViewPurity,
+        path,
+        "impl M { fn update(&mut self) -> String { self.n = 1; String::new() } }"
+    )
+    .is_empty());
+    assert!(run(&TuiViewPurity, "crates/core/src/c.rs", bad).is_empty());
+}
+
+// Go TestTUIKeyBindings{FlagsNamedKeyStringCases, FlagsModifiedNamedKeyStringCases,
+// AllowsRuneKeyStringCases, FlagsNamedKeyComparisons, AllowsRuneKeyComparisons,
+// AllowsNonStringSwitches, IgnoresFilesOutsideTUI}.
+#[test]
+fn tui_key_bindings() {
+    use super::tui::TuiKeyBindings;
+    let path = "crates/tui/src/d.rs";
+    let named = r#"fn u(msg: K) { match msg.to_string().as_str() { "enter" | "ctrl+c" => {}, "x" => {}, _ => {} } }"#;
+    assert_eq!(run(&TuiKeyBindings, path, named).len(), 2);
+    assert_eq!(
+        run(
+            &TuiKeyBindings,
+            path,
+            r#"fn u(msg: K) { if msg.to_string() == "esc" {} }"#
+        )
+        .len(),
+        1
+    );
+    assert!(run(
+        &TuiKeyBindings,
+        path,
+        r#"fn u(msg: K) { if msg.to_string() == "r" {} }"#
+    )
+    .is_empty());
+    assert!(run(
+        &TuiKeyBindings,
+        path,
+        r#"fn u(s: &str) { match s { "enter" => {}, _ => {} } }"#
+    )
+    .is_empty());
+    assert!(run(
+        &TuiKeyBindings,
+        "crates/core/src/d.rs",
+        r#"fn u(m: K) { if m.to_string() == "esc" {} }"#
+    )
+    .is_empty());
+}
+
+// Go TestSilentLimitedRead (key rows).
+#[test]
+fn silent_limited_read() {
+    use super::silent_limited_read::SilentLimitedRead;
+    let bad = "fn f(r: R, p: &Path) { let mut b = Vec::new(); r.take(10).read_to_end(&mut b).unwrap(); fs::write(p, &b).unwrap(); }";
+    assert_eq!(run_default(&SilentLimitedRead, bad).len(), 1);
+    let probe = "fn f(r: R, p: &Path) { let mut b = Vec::new(); r.take(LIMIT + 1).read_to_end(&mut b).unwrap(); fs::write(p, &b).unwrap(); }";
+    assert!(run_default(&SilentLimitedRead, probe).is_empty());
+    let checked = "fn f(r: R, p: &Path) { let mut b = Vec::new(); r.take(10).read_to_end(&mut b).unwrap(); if b.len() >= 10 { return; } fs::write(p, &b).unwrap(); }";
+    assert!(run_default(&SilentLimitedRead, checked).is_empty());
+    let no_sink = "fn f(r: R) -> Vec<u8> { let mut b = Vec::new(); r.take(10).read_to_end(&mut b).unwrap(); b }";
+    assert!(run_default(&SilentLimitedRead, no_sink).is_empty());
+}
+
+// Go TestSessionStateAccessors.
+#[test]
+fn session_state_accessors() {
+    use super::session_state_accessors::SessionStateAccessors;
+    let src = "fn f(s: &mut Session) { s.agent_model_overrides.clear(); let _ = s.title.clone(); }";
+    let o = run_default(&SessionStateAccessors, src);
+    assert_eq!(o.len(), 1);
+    assert!(o[0].message.contains("set_agent_model_override"));
+    assert!(run(
+        &SessionStateAccessors,
+        "crates/runtime/src/session/mod.rs",
+        src
+    )
+    .is_empty());
+}

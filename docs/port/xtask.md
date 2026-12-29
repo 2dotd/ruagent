@@ -1,4 +1,4 @@
-LOGIC: 13/36 Go source files = 36% (all repo-structure/data-safety cops, the runner and gotestreport; the other 23 files are Go-concurrency/Go-idiom/bubbletea cops and Go-toolchain wasm scripts, intentionally not migrated — see triage below)
+LOGIC: 19/20 applicable Go source files = 95% (lint runner, scopes and 17 cops incl. HookConfigSync, OTelTracerName, SessionStateAccessors, SilentLimitedRead, TUIViewPurity, TUIKeyBindings; scripts/gotestreport). Not ported: tui_animation_duration.go (needs type-aware inter-procedural analysis). N/A, excluded (16 of 36): Go-concurrency cops (channel_direction, split_goroutine_lifetime, bounded_command_pipe_lifetime, drain_run_stream_before_release, exclusive_stream_lease), Go-only config/layout cops (config_package_name, config_version_constant, config_version_import, config_latest_tag_consistency, configpath), runtime_session_scoped, and scripts/wasmpack + scripts/wasmsmall (4 files) — see triage below.
 
 # `crates/xtask` — port of docker-agent `lint/` and `scripts/*`
 
@@ -51,7 +51,7 @@ toolchain artefacts that rustc does not produce).
 | ConfigVersionImport | dropped | Rust frozen versions are data tables in one module, not one package per version importing the previous one; there is no import chain to break |
 | ConfigPackageName, ConfigVersionConstant | dropped | no per-version packages/`const Version` in the Rust layout (version number is the table key) |
 | ConfigLatestTagConsistency | dropped | Go `json`/`yaml` struct tags can disagree; serde uses one attribute set for both formats |
-| HookConfigSync | dropped (owned elsewhere) | `crates/config` hook-event ↔ `HooksConfig` sync is covered by the config crate's own tests (`hook_events.rs`) |
+| HookConfigSync | ported | `hook_config_sync`: `EventType` constants in `crates/hooks/src/types.rs` ↔ `HooksConfig` fields (serde names); runtime-internal `pre_tool_use_pre_yolo` exempt (a Go `var`) |
 | HookBuiltinsRegistered | ported | `hook_builtins::HookBuiltinsRegistered` on `crates/hooks/src/builtins/mod.rs`; `snapshot.rs`/`keep_awake.rs` exempt as in Go |
 | HookBuiltinsDocumented | ported | schema half always; the `docs/configuration/hooks/index.md` half only when that file exists (docker-agent docs site is not in this repo) |
 | ToolsetSchemaRegistrySync | ported | `default_toolset_creators()` keys ↔ `agent-schema.json` `Toolset` type enums |
@@ -60,14 +60,15 @@ toolchain artefacts that rustc does not produce).
 | HTTPClientTransport | adapted | `reqwest::Client::new()/default()` and `reqwest::get` (default client) outside httpclient/oauthflow/fake/desktop |
 | ToolArgumentsViaAIJSON | ported | `serde_json::from_*` on `<x>.function.arguments` outside model/tui |
 | EnvironmentVariablePrefix | ported | unpaired `CAGENT_*` literals |
-| OTelTracerName | dropped | no OpenTelemetry tracer instrumentation in the Rust workspace (`tracing` spans have no tracer-name scope) |
-| RuntimeSessionScoped | dropped | Go needs a `GetSessionID` method per event struct; Rust `Event` is one enum and `session_id` access is a single exhaustive `match` checked by the compiler |
-| SessionStateAccessors | dropped | Go-visibility rule; Rust field privacy (`pub(crate)`) enforces it at compile time |
-| TUIViewPurity | dropped | `View()` mutation; Rust render fns take `&self`, so the borrow checker enforces purity |
-| TUIKeyBindings, TUIAnimationDuration | dropped | bubbletea-specific (`KeyPressMsg.String`, tick counters); the ratatui port has no equivalent API |
+| OTelTracerName | adapted | `otel_tracer_name`: `global::tracer(..)` takes `APP_NAME` or a named const holding a `github.com/docker/docker-agent/pkg/...` scope (Go scope names kept for trace compatibility); flags `"cagent"` and inline literals |
+| RuntimeSessionScoped | N/A | Go needs a `GetSessionID` method per event struct for the `SessionScoped` type assertion; Rust has one `Event` enum and no such trait or assertion |
+| SessionStateAccessors | ported | `session_state_accessors`: `agent_model_overrides` / `custom_models_used` only through the accessors outside `crates/runtime/src/session` |
+| TUIViewPurity | ported | `tui::TuiViewPurity`: Rust `view(&mut self) -> String` can mutate, so the contract needs the cop; `Vec::new()`/`vec![]`/`Default::default()` cache resets allowed |
+| TUIKeyBindings | ported | `tui::TuiKeyBindings`: `x.to_string()`/`.string()` compared with or matched on a named key (or a modifier combo) in `crates/tui`/`crates/leantui`; use `key::matches` |
+| TUIAnimationDuration | not ported (applicable) | needs a type-aware, inter-procedural link from tick handlers to renderers; no syn equivalent. The one applicable cop left |
 | ChannelDirection | dropped | Go channel capabilities; Rust splits `Sender`/`Receiver` by type |
 | SplitGoroutineLifetime (disabled in Go too), BoundedCommandPipeLifetime, DrainRunStreamBeforeRelease, ExclusiveStreamLease | dropped | Go goroutine/channel/pipe lifetime analyses; tokio tasks, `JoinHandle`, owned receivers and `Drop` cover these by construction |
-| SilentLimitedRead | dropped | `io.LimitReader` truncation; Rust reads are bounded via explicit `take()` + length checks reviewed per crate, and the inter-procedural flow analysis has no cheap syn equivalent |
+| SilentLimitedRead | adapted | `silent_limited_read`: `Read::take(n)` into a buffer later `fs::write`n with no `len()` check; `take(limit + 1)` probes allowed (per-function, syntactic instead of Go's CFG walk) |
 | rubocop-go shared cops (`NewLint*`: wrap errors, maps/slices helpers, slog, WaitGroup.Go, …) | dropped | Go-idiom cops; `clippy -D warnings` is the Rust analogue |
 
 ## Lint: test ledger (Go `lint/*_test.go`, 95 funcs, one row each)
@@ -124,20 +125,20 @@ toolchain artefacts that rustc does not produce).
 | http_client_transport_test.go | TestHTTPClientTransportAllowsTests | `http_allows_tests` | ported |  |
 | http_client_transport_test.go | TestFoo | — | skipped | fixture: Go source inside the TestHTTPClientTransportAllowsTests snippet, not a test |
 | http_client_transport_test.go | TestHTTPClientTransportAllowsFakePackage | `http_allows_fake_package` | ported |  |
-| otel_tracer_name_test.go | TestOTelTracerNameFlagsCagent | — | skipped | cop dropped: no OpenTelemetry tracers in the Rust workspace |
-| otel_tracer_name_test.go | TestOTelTracerNameFlagsLocalAppName | — | skipped | cop dropped: no OpenTelemetry tracers in the Rust workspace |
-| otel_tracer_name_test.go | TestOTelTracerNameAllowsVersionAppName | — | skipped | cop dropped: no OpenTelemetry tracers in the Rust workspace |
-| otel_tracer_name_test.go | TestOTelTracerNameFlagsWrongName | — | skipped | cop dropped: no OpenTelemetry tracers in the Rust workspace |
-| otel_tracer_name_test.go | TestOTelTracerNameRunnerAllowsRootAppName | — | skipped | cop dropped: no OpenTelemetry tracers in the Rust workspace |
+| otel_tracer_name_test.go | TestOTelTracerNameFlagsCagent | `otel_tracer_names` | adapted | rows folded into one Rust test |
+| otel_tracer_name_test.go | TestOTelTracerNameFlagsLocalAppName | `otel_tracer_names` | adapted | rows folded into one Rust test |
+| otel_tracer_name_test.go | TestOTelTracerNameAllowsVersionAppName | `otel_tracer_names` | adapted | rows folded into one Rust test |
+| otel_tracer_name_test.go | TestOTelTracerNameFlagsWrongName | `otel_tracer_names` | adapted | rows folded into one Rust test |
+| otel_tracer_name_test.go | TestOTelTracerNameRunnerAllowsRootAppName | `otel_tracer_names` | adapted | rows folded into one Rust test |
 | registrations_test.go | TestCopRegistrations | `registrations_are_unique` | adapted | registry is `lint::cops()` |
-| session_state_accessors_test.go | TestSessionStateAccessors | — | skipped | dropped: Go-visibility rule; Rust field privacy enforces it at compile time |
+| session_state_accessors_test.go | TestSessionStateAccessors | `session_state_accessors` | adapted | field-name match instead of type resolution |
 | shared_cops_test.go | TestOutsideFrozenConfig | `test_path_detection` | adapted | scope helpers (`is_test_path`, `under_dir`) instead of the frozen-config regexp |
-| silent_limited_read_test.go | TestSilentLimitedRead | — | skipped | dropped: io.LimitReader truncation analysis is inter-procedural Go SSA; no syn equivalent |
-| silent_limited_read_test.go | TestSilentLimitedReadFileCanGrowAfterStat | — | skipped | dropped: io.LimitReader truncation analysis is inter-procedural Go SSA; no syn equivalent |
-| silent_limited_read_test.go | TestSilentLimitedReadResponseBodyHonorsContentLength | — | skipped | dropped: io.LimitReader truncation analysis is inter-procedural Go SSA; no syn equivalent |
-| silent_limited_read_test.go | TestSilentLimitedReadScope | — | skipped | dropped: io.LimitReader truncation analysis is inter-procedural Go SSA; no syn equivalent |
-| silent_limited_read_test.go | TestSilentLimitedReadFetchAndStore | — | skipped | dropped: io.LimitReader truncation analysis is inter-procedural Go SSA; no syn equivalent |
-| silent_limited_read_test.go | TestSilentLimitedReadSuppressions | — | skipped | dropped: io.LimitReader truncation analysis is inter-procedural Go SSA; no syn equivalent |
+| silent_limited_read_test.go | TestSilentLimitedRead | `silent_limited_read` | adapted | key rows; syntactic per-function analysis |
+| silent_limited_read_test.go | TestSilentLimitedReadFileCanGrowAfterStat | — | skipped | CFG-specific case of the Go analysis; suppression is the shared `lint:allow`, tested by `allow_marker_suppresses_offense` |
+| silent_limited_read_test.go | TestSilentLimitedReadResponseBodyHonorsContentLength | `silent_limited_read` | adapted | key rows; syntactic per-function analysis |
+| silent_limited_read_test.go | TestSilentLimitedReadScope | — | skipped | CFG-specific case of the Go analysis; suppression is the shared `lint:allow`, tested by `allow_marker_suppresses_offense` |
+| silent_limited_read_test.go | TestSilentLimitedReadFetchAndStore | `silent_limited_read` | adapted | key rows; syntactic per-function analysis |
+| silent_limited_read_test.go | TestSilentLimitedReadSuppressions | — | skipped | CFG-specific case of the Go analysis; suppression is the shared `lint:allow`, tested by `allow_marker_suppresses_offense` |
 | split_goroutine_lifetime_test.go | TestSplitGoroutineLifetime | — | skipped | Go-concurrency cop dropped (disabled in Go too): tokio JoinHandle/Drop own task lifetime |
 | split_goroutine_lifetime_test.go | TestSplitGoroutineLifetimeAcrossFiles | — | skipped | Go-concurrency cop dropped (disabled in Go too): tokio JoinHandle/Drop own task lifetime |
 | split_goroutine_lifetime_test.go | TestSplitGoroutineLifetimeSkipsTestsAndGenerated | — | skipped | Go-concurrency cop dropped (disabled in Go too): tokio JoinHandle/Drop own task lifetime |
@@ -162,17 +163,17 @@ toolchain artefacts that rustc does not produce).
 | toolset_schema_registry_sync_test.go | TestToolsetSchemaRegistrySyncIgnoresOtherFiles | `toolset_sync_ignores_other_files` | ported |  |
 | toolset_schema_registry_sync_test.go | TestToolsetRegistryKeysExtraction | `toolset_registry_keys_extraction` | ported |  |
 | tui_animation_duration_test.go | TestTUIAnimationDuration | — | skipped | dropped: bubbletea tick-counter rule; ratatui port has no equivalent API |
-| tui_key_bindings_test.go | TestTUIKeyBindingsFlagsNamedKeyStringCases | — | skipped | dropped: bubbletea KeyPressMsg.String rule; no equivalent in the crossterm port |
-| tui_key_bindings_test.go | TestTUIKeyBindingsFlagsModifiedNamedKeyStringCases | — | skipped | dropped: bubbletea KeyPressMsg.String rule; no equivalent in the crossterm port |
-| tui_key_bindings_test.go | TestTUIKeyBindingsAllowsRuneKeyStringCases | — | skipped | dropped: bubbletea KeyPressMsg.String rule; no equivalent in the crossterm port |
-| tui_key_bindings_test.go | TestTUIKeyBindingsFlagsNamedKeyComparisons | — | skipped | dropped: bubbletea KeyPressMsg.String rule; no equivalent in the crossterm port |
-| tui_key_bindings_test.go | TestTUIKeyBindingsAllowsRuneKeyComparisons | — | skipped | dropped: bubbletea KeyPressMsg.String rule; no equivalent in the crossterm port |
-| tui_key_bindings_test.go | TestTUIKeyBindingsAllowsNonStringSwitches | — | skipped | dropped: bubbletea KeyPressMsg.String rule; no equivalent in the crossterm port |
-| tui_key_bindings_test.go | TestTUIKeyBindingsIgnoresFilesOutsideTUI | — | skipped | dropped: bubbletea KeyPressMsg.String rule; no equivalent in the crossterm port |
+| tui_key_bindings_test.go | TestTUIKeyBindingsFlagsNamedKeyStringCases | `tui_key_bindings` | adapted | rows folded into one Rust test |
+| tui_key_bindings_test.go | TestTUIKeyBindingsFlagsModifiedNamedKeyStringCases | `tui_key_bindings` | adapted | rows folded into one Rust test |
+| tui_key_bindings_test.go | TestTUIKeyBindingsAllowsRuneKeyStringCases | `tui_key_bindings` | adapted | rows folded into one Rust test |
+| tui_key_bindings_test.go | TestTUIKeyBindingsFlagsNamedKeyComparisons | `tui_key_bindings` | adapted | rows folded into one Rust test |
+| tui_key_bindings_test.go | TestTUIKeyBindingsAllowsRuneKeyComparisons | `tui_key_bindings` | adapted | rows folded into one Rust test |
+| tui_key_bindings_test.go | TestTUIKeyBindingsAllowsNonStringSwitches | `tui_key_bindings` | adapted | rows folded into one Rust test |
+| tui_key_bindings_test.go | TestTUIKeyBindingsIgnoresFilesOutsideTUI | `tui_key_bindings` | adapted | rows folded into one Rust test |
 
-Rust-only tests (no Go counterpart): `atomic_write_binding_is_function_scoped`, `http_ignores_unrelated_client_types`, `config_versions_ignores_other_files`, `hook_builtins_documented_reports_schema_gaps`, `allow_marker_suppresses_offense`, `baseline_filters_known_offenses`, `repo_is_lint_clean` (the Go `task lint` integration run).
+Rust-only tests (no Go counterpart): `hook_config_sync_reports_both_directions`, `tui_view_purity_flags_receiver_writes`, `atomic_write_binding_is_function_scoped`, `http_ignores_unrelated_client_types`, `config_versions_ignores_other_files`, `hook_builtins_documented_reports_schema_gaps`, `allow_marker_suppresses_offense`, `baseline_filters_known_offenses`, `repo_is_lint_clean` (the Go `task lint` integration run).
 
-Totals: 95 Go funcs (91 `Test*`, 4 `Benchmark*`): 29 ported, 7 adapted, 59 skipped with reason (3 of them are fixture snippets, not tests).
+Totals: 95 Go funcs (91 `Test*`, 4 `Benchmark*`): 29 ported, 23 adapted, 43 skipped with reason (3 of them are fixture snippets, not tests).
 
 ## Baseline (offenses in other crates, at port time)
 

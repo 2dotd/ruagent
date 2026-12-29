@@ -12,10 +12,15 @@ pub mod atomic_state_write;
 pub mod config_versions_registered;
 pub mod environment_variable_prefix;
 pub mod hook_builtins;
+pub mod hook_config_sync;
 pub mod http_client_transport;
+pub mod otel_tracer_name;
+pub mod session_state_accessors;
+pub mod silent_limited_read;
 pub mod state_path_via_paths_package;
 pub mod tool_arguments_via_aijson;
 pub mod toolset_schema_registry_sync;
+pub mod tui;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -228,6 +233,12 @@ pub fn cops() -> Vec<&'static dyn Cop> {
         &http_client_transport::HttpClientTransport,
         &toolset_schema_registry_sync::ToolsetSchemaRegistrySync,
         &state_path_via_paths_package::StatePathViaPathsPackage,
+        &hook_config_sync::HookConfigSync,
+        &otel_tracer_name::OtelTracerName,
+        &tui::TuiViewPurity,
+        &tui::TuiKeyBindings,
+        &silent_limited_read::SilentLimitedRead,
+        &session_state_accessors::SessionStateAccessors,
     ]
 }
 
