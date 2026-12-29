@@ -50,7 +50,6 @@ mod work_projection_test;
 pub(super) static STICKY_TEST_LOCK: Mutex<()> = Mutex::new(());
 pub(super) static CLIPBOARD_TEST_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
-pub(super) static IMAGE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 pub(super) fn sticky_lock() -> MutexGuard<'static, ()> {
     STICKY_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner())
@@ -61,7 +60,7 @@ pub(super) async fn clipboard_lock() -> tokio::sync::MutexGuard<'static, ()> {
 }
 
 pub(super) fn image_lock() -> MutexGuard<'static, ()> {
-    IMAGE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+    crate::image::test_lock()
 }
 
 pub(super) fn new_state() -> Arc<dyn SessionState> {

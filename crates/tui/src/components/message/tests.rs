@@ -197,6 +197,7 @@ fn test_assistant_rendered_segments_match_view_across_streaming_boundaries_and_w
 
 #[test]
 fn test_assistant_markdown_image_renders_inline() {
+    let _image = crate::image::test_lock();
     let _guard = styles::test_lock();
     image::set_rendering_enabled(true);
 
@@ -535,6 +536,7 @@ fn test_assistant_rendered_segments_rebuild_header_on_width_change() {
 
 #[test]
 fn test_assistant_media_renders_inline_after_text() {
+    let _image = crate::image::test_lock();
     let _guard = styles::test_lock();
     image::set_rendering_enabled(true);
 
@@ -559,6 +561,7 @@ fn test_assistant_media_renders_inline_after_text() {
 
 #[test]
 fn test_assistant_media_only_replaces_spinner_with_visible_content() {
+    let _image = crate::image::test_lock();
     let _guard = styles::test_lock();
     image::set_rendering_enabled(true);
 
@@ -581,6 +584,7 @@ fn test_assistant_media_only_replaces_spinner_with_visible_content() {
 
 #[test]
 fn test_assistant_media_graphics_disabled_shows_fallback() {
+    let _image = crate::image::test_lock();
     let _guard = styles::test_lock();
     image::set_rendering_enabled(false);
 
@@ -605,6 +609,7 @@ fn test_assistant_media_graphics_disabled_shows_fallback() {
 
 #[test]
 fn test_assistant_media_unrenderable_image_shows_fallback() {
+    let _image = crate::image::test_lock();
     let _guard = styles::test_lock();
     image::set_rendering_enabled(true);
 
@@ -625,6 +630,7 @@ fn test_assistant_media_unrenderable_image_shows_fallback() {
 
 #[test]
 fn test_image_rendering_change_invalidates_message_cache() {
+    let _image = crate::image::test_lock();
     let _guard = styles::test_lock();
     image::set_rendering_enabled(false);
     let inline = test_inline_image("generated.png");
@@ -677,6 +683,7 @@ fn test_append_content_preserves_split_image_opener_and_exact_content() {
 
 #[test]
 fn test_append_content_split_image_schedules_and_renders_inline() {
+    let _image = crate::image::test_lock();
     let _guard = styles::test_lock();
     image::set_rendering_enabled(true);
     let uri = test_image_uri(2);
@@ -827,6 +834,7 @@ fn test_append_content_image_scan_offset_is_utf8_safe() {
 
 #[test]
 fn test_image_labels_are_sanitized() {
+    let _image = crate::image::test_lock();
     let _guard = styles::test_lock();
     image::set_rendering_enabled(true);
     let uri = test_image_uri(7);

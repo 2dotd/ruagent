@@ -42,6 +42,14 @@ pub fn set_rendering_enabled(enabled: bool) {
     RENDERING_DISABLED.store(!enabled, Ordering::Relaxed);
 }
 
+/// Serializes tests that flip [`set_rendering_enabled`]: the switch is
+/// process-wide, and tests in several modules toggle it.
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// `RenderMarkers`: renders a compact marker on every occupied row. The
 /// normal TUI resolves these after viewport clipping, which lets it crop
 /// images that are partially scrolled off-screen without copying PNG

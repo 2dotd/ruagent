@@ -3,6 +3,7 @@
 mod attention;
 mod command_palette;
 pub mod common;
+mod cost;
 #[allow(clippy::module_inception)]
 mod dialog;
 mod effort_picker;
@@ -33,6 +34,7 @@ pub mod base;
 
 pub use attention::{new_attention_dialog, new_attention_dialog_with_meta};
 pub use command_palette::{is_command_palette, new_command_palette_dialog};
+pub use cost::new_cost_dialog;
 pub use dialog::{
     new, new_with_animation, uses_native_text_selection, BroadcastMsg, CloseLoginDialogMsg,
     CloseLogoutDialogMsg, ClosePlanDetailMsg, Manager,
