@@ -1319,6 +1319,12 @@ New `tui/routing.rs` (from `tui.go` `update`, `dispatch.go`, `handlers.go`):
   / `App::resolve_command` / `App::execute_mcp_prompt`; not done here
   because the disk rule limits builds to `ruagent-tui`.
 
+- Themes (`tui/theme.rs`): `ChangeThemeMsg` (auto-theme toggle, load
+  error notice, persisted via `save_theme_to_user_config`), `ThemePreviewMsg`
+  (unknown refs ignored), `ThemeCancelPreviewMsg`, and `ThemeChangedMsg`
+  now restyles dialogs plus every tab's page and editor (was: active page
+  only). Left out: DEC 2031 mode toggling, theme file watcher retarget.
+
 Deviation: `replaceActiveSession` does not respawn the workspace runtime
 when the loaded session's working dir differs (no `ReplaceRunnerApp` in
 the Rust supervisor yet). Still left out at the root: context breakdown, side query, plans, login/logout dialogs

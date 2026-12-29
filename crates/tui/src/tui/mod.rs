@@ -12,6 +12,7 @@ mod tabs;
 pub mod terminal;
 #[cfg(test)]
 mod tests;
+mod theme;
 
 pub use app::TuiApp;
 pub use model::{

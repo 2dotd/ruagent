@@ -305,7 +305,7 @@ fn routed_global_and_action_messages() {
     assert!(!m.open_theme_picker().is_none());
 }
 
-fn routing_model() -> super::AppModel {
+pub(super) fn routing_model() -> super::AppModel {
     let app: Arc<dyn TuiApp> = Arc::new(MockTuiApp::default());
     let mut m = new(&Context::background(), None, app, "/work/app", None, vec![]);
     let _ = m.update(tea::msg(WindowSizeMsg {

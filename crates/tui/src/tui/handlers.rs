@@ -19,11 +19,10 @@ use crate::messages::{
     RequestFocusMsg, SendMsg, SetSessionTitleMsg, SetThinkingLevelMsg, ShowContextDialogMsg,
     ShowPermissionsDialogMsg, ShowPlanBrowserMsg, ShowSkillsDialogMsg, ShowSnapshotsDialogMsg,
     ShowToolsDialogMsg, SpawnSessionMsg, StartShellMsg, StartupPromptsMsg, SwitchAgentMsg,
-    ThemeChangedMsg, ToggleSessionStarMsg, ToggleYoloMsg,
+    ToggleSessionStarMsg, ToggleYoloMsg,
 };
 use crate::page::chat::ChatApp;
 use crate::service::SessionState;
-use crate::styles;
 use crate::tea::{self, Cmd, QuitMsg};
 
 use super::model::{AppModel, FocusedPanel};
@@ -265,12 +264,6 @@ impl AppModel {
                 FocusPanel::SidebarTitle => FocusedPanel::Content,
             };
             return Some(self.set_panel_focus(target));
-        }
-
-        if msg.is::<ThemeChangedMsg>() {
-            styles::apply_theme(Some(styles::current_theme()));
-            self.status_bar.invalidate_cache();
-            return Some(self.update_active_tab(tea::msg(ThemeChangedMsg)));
         }
 
         if let Some(sp) = msg.downcast_ref::<StartupPromptsMsg>() {
