@@ -25,6 +25,7 @@ mod theme_picker;
 #[cfg(test)]
 mod theme_refresh_test;
 pub mod toolconfirmation;
+mod tools;
 mod tour_offer;
 mod url_elicitation;
 
@@ -51,5 +52,6 @@ pub use side_query::{new_side_query_dialog, SideQueryRunner, SideQueryUpdateMsg}
 pub use skills::new_skills_dialog;
 pub use snapshot::new_snapshots_dialog;
 pub use theme_picker::{new_theme_picker_dialog, ThemeChoice};
+pub use tools::new_tools_dialog;
 pub use tour_offer::{new_tour_offer_dialog, TourOfferChoice, TourOfferResultMsg};
 pub use url_elicitation::{new_url_elicitation_dialog, UrlElicitationDialog};
