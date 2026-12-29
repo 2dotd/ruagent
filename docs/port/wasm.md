@@ -1,3 +1,5 @@
+LOGIC: 27/88 Go funcs = 31% (event projection, reply/options parsing, documents caps, configToMap/parseConfig/listAgents, the full browser config audit and profile tables; the 61 left are the in-browser session loop, browser registries and providers, blocked on wasm32 builds of the runtime crates)
+
 # `crates/wasm` — port of docker-agent `cmd/wasm`
 
 Owner: ru-tooling (wave 7). Package `ruagent-wasm` (`cdylib` + `rlib`,
@@ -13,7 +15,11 @@ cargo test -p ruagent-wasm
 
 ## Migrated vs left out
 
-Migrated: the event projection the page consumes (every Go event kind,
+Migrated: the session options parser with the document caps (1000 docs,
+16 MiB), the browser config audit (the security boundary: stdio/catalog MCP,
+local-only MCP fields, memory/cache/prompt-file paths, non-http openapi specs,
+non-builtin or host-touching hooks, RAG docs/database/VCS) with the default,
+small and rag profiles, the event projection the page consumes (every Go event kind,
 including the handoff-from-`agent_info` rule), the confirmation and
 elicitation reply parsing, and `parseConfig`/`listAgents` (`configToMap`)
 on the host, all behind a crate that builds for `wasm32-unknown-unknown`.
@@ -30,6 +36,8 @@ for wasm32.
 | `events.go` (`eventProjector`) | `events.rs` (`Projector`, over wire-JSON runtime events) | yes |
 | `handle.go` `parseDecision`, `parseElicitationAnswer` | `answers.rs` | yes |
 | `main.go` `parseConfigJS`, `listAgentsJS`; `bridge.go` `configToMap` | `config.rs` (feature `native`) | no (blocked) |
+| `main.go` `parseSessionOptions`, `jsDocuments`; `bridge.go` `jsObjectToStringMap`, `boolField` | `options.rs` | yes |
+| `runtime.go` `checkBrowserConfig`, `checkHooks`; `toolsets.go` `checkBrowserToolset`, `checkRemoteMCP`, `checkMemory`; `rag.go` `checkRAG`; `small_off.go`/`small.go` `checkOpenAPI`, `browserBuiltinHooks`, profile split | `audit.rs` (feature `native`, `Profile`) | no (needs config) |
 | `main.go` JS registration | `bindings.rs` (`EventProjector`, `parseDecision`, `parseElicitationAnswer`) | yes |
 | `runtime.go`, `session.go`, `handle.go` (sessions), `bridge.go` (chat/abort/awaitJS), `providers.go`, `toolsets.go`, `cloud*.go`, `vertex.go`, `rag*.go`, `small*.go` | — | blocked |
 
@@ -72,6 +80,9 @@ watchers in `ruagent-support` behind a default `native` feature.
 
 ## Deviations
 
+- `check_openapi` expands `${env.X}`/`${X}` from the session env before the
+  scheme check; Go uses the JavaScript `${...}` expander (goja), which is not ported.
+
 - The Go wasm binary embeds the whole runtime (`createSession`, `chat`);
   the Rust wasm build exports only the portable projector and reply
   parsers until the audit items above land.
@@ -90,6 +101,12 @@ watchers in `ruagent-support` behind a default `native` feature.
 | TestProjectFallbackUsageAndElicitation | `project_fallback_usage_and_elicitation` | ported (elicitation built as wire JSON: Rust event lacks `meta`) |
 | TestReasoningResetAndDeltaMessageIdentity | `reasoning_reset_and_delta_message_identity` | ported |
 | bridge_test.go TestParseDecisionAndElicitationAnswer | `answers::tests::parse_decision_and_elicitation_answer` | ported |
+| runtime_test.go TestOpenSessionRejectsUnsupportedConfig | `audit::tests::rejects_host_only_config` | adapted (key rows, on the audit directly) |
+| runtime_test.go TestOpenSessionAcceptsRemoteMCPAndBuiltinHooks | `audit::tests::accepts_remote_mcp_and_browser_hooks` | adapted |
+| runtime_test.go TestCheckRemoteMCPRejectsMissingURL | `audit::tests::rejects_host_only_config` (bare-struct assert) | ported |
+| rag_test.go (key rows) | `audit::tests::rag_requires_session_documents_and_no_persistence` | adapted |
+| bridge_test.go TestJSDocuments | `options::tests::documents_enforce_types_and_limits` | adapted |
+| — | `options::tests::parses_options`, `audit::tests::unknown_agent_and_errors_are_joined` | added |
 | — | `config::tests::{parse_config_maps_agents_and_models, list_agents_keeps_declaration_order, errors_are_prefixed, legacy_versions_are_upgraded}` | added (Go has no direct test) |
 | bridge_test.go (12 others: compat chat, awaitJS, jsDocuments, notify/emit) | — | blocked: need `chat`/session in wasm |
 | runtime_test.go (28), runtime_wasm_test.go (1) | — | blocked: embedded session loop |

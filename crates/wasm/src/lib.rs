@@ -5,6 +5,10 @@
 //!   form, into the JS events the page sees.
 //! - [`answers`] (Go `handle.go` `parseDecision`/`parseElicitationAnswer`)
 //!   reads the page's replies.
+//! - [`options`] (Go `parseSessionOptions`/`jsDocuments`) reads the
+//!   session options object.
+//! - [`audit`] (Go `checkBrowserConfig` & co.) rejects config the browser
+//!   cannot honour, behind `native`.
 //! - [`config`] (Go `parseConfigJS`/`listAgentsJS`/`configToMap`), behind
 //!   the `native` feature.
 //! - [`bindings`]: the `wasm-bindgen` exports, wasm32 only.
@@ -14,7 +18,10 @@
 
 pub mod answers;
 pub mod events;
+pub mod options;
 
+#[cfg(feature = "native")]
+pub mod audit;
 #[cfg(feature = "native")]
 pub mod config;
 

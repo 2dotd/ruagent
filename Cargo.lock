@@ -4578,14 +4578,18 @@ name = "ruagent-wasm"
 version = "0.1.0"
 dependencies = [
  "pretty_assertions",
+ "regex",
  "ruagent-config",
  "ruagent-configload",
  "ruagent-core",
+ "ruagent-hooks",
+ "ruagent-rag",
  "ruagent-runtime",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
  "tokio",
+ "url",
  "wasm-bindgen",
 ]
 

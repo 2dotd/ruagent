@@ -1,3 +1,5 @@
+LOGIC: 13/36 Go source files = 36% (all repo-structure/data-safety cops, the runner and gotestreport; the other 23 files are Go-concurrency/Go-idiom/bubbletea cops and Go-toolchain wasm scripts, intentionally not migrated — see triage below)
+
 # `crates/xtask` — port of docker-agent `lint/` and `scripts/*`
 
 Owner: ru-tooling (wave 7). Binary `xtask` (`publish = false`), run with

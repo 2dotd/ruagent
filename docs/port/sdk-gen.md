@@ -1,3 +1,5 @@
+LOGIC: 52/98 Go funcs = 53% (every emitter, encoding and collectToolsets; the 46 left are the Go reflection builder in schema.go/gosrc.go/overrides.go/toolsetconfig.go, replaced by reading the published schemas)
+
 # `crates/sdk-gen` — port of docker-agent `sdk/typescript/gen`
 
 Owner: ru-tooling (wave 7). Package `ruagent-sdk-gen` (lib + `sdk-gen` bin,

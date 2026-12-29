@@ -1,3 +1,5 @@
+LOGIC: 38/39 Go funcs = 97% (only the renderer's bubbletea wiring `newRepoRenderer` is left: no public TUI constructor with tool renderers)
+
 # `crates/examples` — port of docker-agent `examples/` (Go programs)
 
 Owner: ru-tooling (wave 7). Package `ruagent-examples` (`publish = false`).
