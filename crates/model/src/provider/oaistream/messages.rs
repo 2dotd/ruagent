@@ -3,6 +3,7 @@
 
 use ruagent_core::chat::{Document, Message, MessagePart, MessagePartType, MessageRole};
 
+use super::attachments::OpenAIDocuments;
 use super::types::{
     AssistantMessage, ChatMessage, Content, ContentPart, FunctionCallParam, ToolCallParam,
 };
@@ -34,7 +35,7 @@ impl DocumentConverter for DropDocuments {
 
 /// Go `convertMultiContentWithCaps` / `ConvertMultiContent`.
 pub fn convert_multi_content(parts: &[MessagePart], mc: &ModelCapabilities) -> Vec<ContentPart> {
-    convert_multi_content_with(parts, mc, &DropDocuments)
+    convert_multi_content_with(parts, mc, &OpenAIDocuments)
 }
 
 pub fn convert_multi_content_with(
@@ -85,7 +86,7 @@ pub fn convert_messages_with_transform(
     mc: &ModelCapabilities,
     transform: Option<Transform<'_>>,
 ) -> Vec<ChatMessage> {
-    convert_messages_full(messages, mc, &DropDocuments, transform)
+    convert_messages_full(messages, mc, &OpenAIDocuments, transform)
 }
 
 /// [`convert_messages_with_transform`] with an explicit document converter.

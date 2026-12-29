@@ -2,6 +2,7 @@
 //! and Responses API over SSE). See docs/port/model.md for what is pending.
 
 pub mod chatgpt;
+mod attachments;
 pub mod client;
 mod embed;
 #[cfg(test)]
@@ -20,6 +21,8 @@ pub mod ws;
 #[cfg(test)] mod catalog_alias_tests;
 #[cfg(test)] mod chat_tools_reasoning_tests;
 #[cfg(test)] mod sse_comment_tests;
+#[cfg(test)] mod tool_deferrals_tests;
+#[cfg(test)] mod tool_search_tests;
 #[cfg(test)] mod wrap_transport_tests;
 
 pub use client::Client;

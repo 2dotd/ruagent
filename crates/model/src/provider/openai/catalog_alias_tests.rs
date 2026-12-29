@@ -11,17 +11,13 @@
 //!   an in-memory `Store`, so the rows synthesise the same entries. Limits
 //!   chosen so the output-limit → context-clamp path is exercised
 //!   (output 32_768 > context 16_384 − 1_024 ⇒ want 15_360).
-//! - Go asserts supported images arrive on the wire as `image_url` data-URL
-//!   parts. The Rust openai converter still uses `DropDocuments` until the
-//!   `pkg/attachment` DocumentConverter seam lands, so the rows assert the
-//!   decision-driving `Client::caps()` instead, and that the payload carries
-//!   no image parts at all (current behaviour). Tighten when the converter
-//!   lands: the `want_images` rows must then expect the two data URLs.
+//! - Go asserts supported images arrive as `image_url` data-URL parts; the
+//!   Rust attachment converter now pins those same two wire values.
 //! - wiremock rebuilds origin-form request URLs as `http://localhost{path}`,
 //!   so Go's full-URL assert becomes a path + Host header assert.
 
-use super::*;
 use super::client::tests::{sse, CHAT_SSE};
+use super::*;
 use crate::config::environment::MapEnvProvider;
 use crate::config::{CapabilitiesConfig, ModelConfigExt};
 use crate::modelinfo::resolve_caps;
@@ -40,12 +36,20 @@ use wiremock::{Mock, MockServer};
 
 /// Go provider table: (configured, catalog, model).
 const PROVIDERS: [(&str, &str, &str); 9] = [
-    ("fireworks", "fireworks-ai", "accounts/fireworks/models/kimi-k3"),
+    (
+        "fireworks",
+        "fireworks-ai",
+        "accounts/fireworks/models/kimi-k3",
+    ),
     ("together", "togetherai", "Qwen/Qwen3.8-Flash"),
     ("moonshot", "moonshotai", "kimi-k3"),
     ("opencode-zen", "opencode", "kimi-k3"),
     ("ovhcloud", "ovhcloud", "Qwen3.5-397B-A17B"),
-    ("fireworks-ai", "fireworks-ai", "accounts/fireworks/models/kimi-k3"),
+    (
+        "fireworks-ai",
+        "fireworks-ai",
+        "accounts/fireworks/models/kimi-k3",
+    ),
     ("togetherai", "togetherai", "Qwen/Qwen3.8-Flash"),
     ("moonshotai", "moonshotai", "kimi-k3"),
     ("opencode", "opencode", "kimi-k3"),
@@ -66,7 +70,10 @@ const VISION_LIMIT: Limit = Limit {
     context: 16_384,
     output: 32_768,
 };
-const NO_LIMIT: Limit = Limit { context: 0, output: 0 };
+const NO_LIMIT: Limit = Limit {
+    context: 0,
+    output: 0,
+};
 const VISION: &[&str] = &["text", "image"];
 const TEXT: &[&str] = &["text"];
 
@@ -277,7 +284,9 @@ async fn run_case(provider: (&'static str, &'static str, &'static str), mode: &s
         "{label}"
     );
     assert_eq!(
-        req.headers.get("authorization").and_then(|v| v.to_str().ok()),
+        req.headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok()),
         Some("Bearer fake-configured-token"),
         "{label}"
     );
@@ -313,7 +322,18 @@ async fn run_case(provider: (&'static str, &'static str, &'static str), mode: &s
             }
         }
     }
-    assert!(image_urls.is_empty(), "{label}: {image_urls:?}");
+    if c.want_images {
+        assert_eq!(
+            image_urls,
+            vec![
+                json!("data:image/png;base64,AQ=="),
+                json!("data:image/png;base64,Ag=="),
+            ],
+            "{label}: {image_urls:?}"
+        );
+    } else {
+        assert!(image_urls.is_empty(), "{label}: {image_urls:?}");
+    }
     assert!(tool_image_urls.is_empty(), "{label}: {tool_image_urls:?}");
 }
 
@@ -344,16 +364,10 @@ fn unknown_alias_provider_has_no_canonical_fallback() {
         },
     );
     // The legacy alias does fall back to the canonical entry.
-    assert!(
-        resolve_caps(Some(&store), &new_id("fireworks", "kimi-k3"), None)
-            .supports_image()
-    );
+    assert!(resolve_caps(Some(&store), &new_id("fireworks", "kimi-k3"), None).supports_image());
     // An unrelated provider name has no mapping and no exact entry.
     assert!(store.get_model(&new_id("mystery", "kimi-k3")).is_err());
-    assert!(
-        !resolve_caps(Some(&store), &new_id("mystery", "kimi-k3"), None)
-            .supports_image()
-    );
+    assert!(!resolve_caps(Some(&store), &new_id("mystery", "kimi-k3"), None).supports_image());
 }
 
 /// Edge case Go doesn't cover: an empty model name is an invalid ID — no

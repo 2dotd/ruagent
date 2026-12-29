@@ -19,6 +19,7 @@ use ruagent_core::{Context, Error, Result};
 use ruagent_support::modelerrors::{self, StatusError};
 use serde_json::{json, Map, Value};
 
+use super::attachments::convert_document;
 use super::client::{
     clamp_max_tokens, openai_reasoning_effort, sends_real_none_effort, service_tier, Client,
     NO_THINKING_MIN_OUTPUT_TOKENS,
@@ -48,10 +49,6 @@ fn easy_message(role: &str, content: &str) -> Value {
     json!({"role": role, "content": content})
 }
 
-fn warn_document_dropped(name: &str) {
-    tracing::warn!(doc = %name, "attachment dropped: document attachments are not supported yet");
-}
-
 impl Client {
     /// Go `convertToolResultOutput`: multimodal output stays with its call ID.
     fn convert_tool_result_output(&self, msg: &Message) -> Value {
@@ -77,7 +74,7 @@ impl Client {
                 }
                 Some(MessagePartType::Document) => {
                     if let Some(doc) = &part.document {
-                        warn_document_dropped(&doc.name);
+                        content.extend(convert_document(doc, &self.caps()));
                     }
                 }
                 _ => {}
@@ -131,7 +128,7 @@ impl Client {
                                 }
                                 Some(MessagePartType::Document) => {
                                     if let Some(doc) = &part.document {
-                                        warn_document_dropped(&doc.name);
+                                        parts.extend(convert_document(doc, &self.caps()));
                                     }
                                 }
                                 _ => {}

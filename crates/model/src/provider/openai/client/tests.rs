@@ -64,6 +64,15 @@ pub(crate) async fn client(cfg: ModelConfig, opts: Vec<Opt>) -> Client {
     .unwrap()
 }
 
+/// Builds a client, then replaces only its model config. This mirrors Go
+/// tests that construct a `Client` struct directly, including providers whose
+/// production constructor is not available yet.
+pub(crate) async fn unchecked_client(cfg: ModelConfig) -> Client {
+    let mut client = client(ModelConfig::new("openai", "gpt-5.4"), vec![]).await;
+    client.cfg.model_config = cfg;
+    client
+}
+
 pub(crate) async fn drain(
     c: &Client,
     messages: &[Message],

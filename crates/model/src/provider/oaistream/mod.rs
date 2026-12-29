@@ -3,6 +3,7 @@
 //! wrapping, error-body middleware, reasoning replay policy).
 
 pub mod adapter;
+mod attachments;
 pub mod messages;
 pub mod middleware;
 pub mod reasoning_replay;
