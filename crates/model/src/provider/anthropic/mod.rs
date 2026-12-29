@@ -4,6 +4,8 @@
 //! fallback attribution, federation, documents, rerank).
 
 pub mod adapter;
+#[cfg(any(test, feature = "anthropictest"))]
+pub mod anthropictest;
 pub mod client;
 pub mod convert;
 pub mod fallbacks;

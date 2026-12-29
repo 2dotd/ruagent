@@ -27,6 +27,10 @@ hex = "0.4"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 uuid = { version = "1.10", features = ["v4", "v5"] }
 
+[features]
+# Go `anthropictest`: scripted Anthropic SSE server for other crates' tests.
+anthropictest = []
+
 [dev-dependencies]
 pretty_assertions.workspace = true
 tempfile.workspace = true

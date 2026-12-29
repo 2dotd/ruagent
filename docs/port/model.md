@@ -356,7 +356,7 @@ Deviations: (1) UUIDv5 uses `uuid::Uuid::new_v5` — Go `googleuuid.NewSHA1(name
 | token_key_test.go, auth_test.go, title_retry_test.go | client::tests::{test_new_client_token_key, auth_config_rows, test_generating_title_disables_retries_and_fallbacks} | ported; WIF rows assert the typed "not supported yet" error |
 | tool_result_attachments_test.go | convert::tests::test_parallel_tool_attachments_stay_in_native_results | ported subset (image rows); document rows pending (`pkg/attachment`) |
 | schema_order_test.go TestConvertTools_PreservesRootDefsNonStrict | convert::tests::test_convert_parameters_to_schema | ported; WriteFile rows skipped (filesystem toolset) |
-| strict_tools_test.go, conversation_updates_test.go, system_context_test.go, compaction_test.go, server_fallback_test.go, fallback_billing_test.go, sticky_attribution_test.go, features_integration_test.go, content_capture_test.go, request_logging_test.go, generated_media_placeholder_test.go, attachments_test.go, beta_client_test.go, beta_converter_test.go, wrap_transport_test.go, vertex/, anthropictest/ | — | pending (features listed in Deviation 24; `opencode_test.go` → `### opencode session header (qw-b2)` below) |
+| strict_tools_test.go, conversation_updates_test.go, system_context_test.go, compaction_test.go, server_fallback_test.go, fallback_billing_test.go, sticky_attribution_test.go, features_integration_test.go, content_capture_test.go, request_logging_test.go, generated_media_placeholder_test.go, attachments_test.go, beta_client_test.go, beta_converter_test.go, wrap_transport_test.go | — | pending (features listed in Deviation 24; `opencode_test.go` → `### opencode session header (qw-b2)` below) |
 | — | client::tests::{streams_text_with_standard_headers, beta_path_headers_and_structured_output, sampling_and_top_k_follow_thinking, http_error_is_wrapped_with_request_id_and_retry_after, claude5_rejects_prefill, fallbacks_param_on_the_beta_path, registry_builds_the_anthropic_client}, adapter::tests::{in_band_error_event_maps_to_status, ping_is_skipped_and_unknown_delta_errors, fallback_marker_supersedes_tool_calls, cut_off_tool_input_is_recorded_as_empty_object}, providerutil::tests::test_final_assistant_prefill | new |
 
 ### rulebased (qw-b4, round 3)
@@ -914,6 +914,19 @@ Fixes the ported tests surfaced: usage parsing rejects non-object `usage` values
 
 Deviations: `TestEvaluateTruncatedResponse` and the cancellation "body" phase use a raw `TcpListener`, because hyper cannot send a short body under a larger `Content-Length`. Go's invalid-value cases (channels, NaN, marshal errors) cannot be built as `serde_json::Value`, so they are not ported.
 
+
+### anthropic/anthropictest (kr-8) — `provider::anthropic::anthropictest::{server_test,sticky_test}` (5)
+
+`anthropictest` (server.go, billing.go, recovery.go, sticky.go) → `provider::anthropic::anthropictest`: the scripted Messages API SSE server and the reply builders (`text_reply`, `thinking_text_reply`, `compaction_reply`, `fallback_{before_output,mid_output,chain}_reply`, `sticky_reply`, `fallback_billing_reply` + `BillingHop`, `recovery_tool_reply`, `truncate`, `sticky_{truncated,message_usage}_reply`). Compiled for this crate's tests and behind the `anthropictest` feature for other crates' tests (Go: test-only package). Fixture JSON is written like Go's `json.Marshal` of maps (sorted keys, HTML-safe escapes).
+
+Deviations: Go's `httptest.Server` is a minimal HTTP/1.1 server on a tokio listener (one request per connection, `Content-Length` bodies, which reqwest sends); it stops on drop. The SDK's `BetaMessage.Accumulate` is the adapter's `Accumulator`, which now also mirrors the SDK's fallback relabel (last marker's `to` model), `usage.iterations`, `stop_reason`/`stop_details` and `compaction_delta`.
+
+| Go test | Rust test | Status |
+|---|---|---|
+| server_test.go TestServerRepliesAndRecords | server_test::test_server_replies_and_records | ported (+ path assert) |
+| server_test.go TestFallbackRepliesAccumulate (3 rows) | server_test::test_fallback_replies_accumulate | adapted: the reply is fetched from the server and fed to `Accumulator` (the SDK accumulator); model relabel, marker count and non-empty iterations asserted per row |
+| sticky_test.go TestTruncate | sticky_test::test_truncate | ported |
+| — | server_test::{last_reply_repeats, compaction_and_billing_replies_accumulate} | new: reply repetition and non-JSON bodies; every other builder parses and accumulates |
 
 ### anthropic/federation (kr-5)
 

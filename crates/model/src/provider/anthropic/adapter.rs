@@ -115,18 +115,24 @@ impl WireUsage {
 
 /// SDK `Message` accumulation over raw JSON.
 #[derive(Debug, Default)]
-struct Accumulator {
-    id: String,
-    model: String,
-    content: Vec<Value>,
+pub(crate) struct Accumulator {
+    pub(crate) id: String,
+    /// Relabelled by each fallback marker: the last hop's target served.
+    pub(crate) model: String,
+    pub(crate) content: Vec<Value>,
     /// Streamed tool input per block; `None` until the first delta.
     inputs: Vec<Option<String>>,
-    usage: WireUsage,
+    pub(crate) usage: WireUsage,
+    /// `usage.iterations`: per-model server-tool iterations.
+    pub(crate) iterations: Vec<Value>,
+    pub(crate) stop_reason: String,
+    /// `delta.stop_details` (`null` when the turn carries none).
+    pub(crate) stop_details: Value,
     diagnostics: Option<Value>,
 }
 
 impl Accumulator {
-    fn accumulate(&mut self, kind: &str, ev: &Value) -> std::result::Result<(), String> {
+    pub(crate) fn accumulate(&mut self, kind: &str, ev: &Value) -> std::result::Result<(), String> {
         match kind {
             "message_start" => {
                 let msg = ev.get("message").cloned().unwrap_or(Value::Null);
@@ -146,8 +152,22 @@ impl Accumulator {
                 }
             }
             "message_delta" => {
+                // stop_reason and stop_details are always sent; null is their
+                // final value when the turn carries none.
+                self.stop_reason = ev
+                    .pointer("/delta/stop_reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.stop_details = ev
+                    .pointer("/delta/stop_details")
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 if let Some(u) = ev.get("usage") {
                     self.usage.merge(u, true);
+                    if let Some(Value::Array(iterations)) = u.get("iterations") {
+                        self.iterations = iterations.clone();
+                    }
                 }
                 if let Some(d) = ev.pointer("/delta/diagnostics").filter(|d| !d.is_null()) {
                     self.diagnostics = Some(d.clone());
@@ -161,8 +181,15 @@ impl Accumulator {
                         self.content.len()
                     ));
                 }
-                self.content
-                    .push(ev.get("content_block").cloned().unwrap_or(Value::Null));
+                let block = ev.get("content_block").cloned().unwrap_or(Value::Null);
+                // The final hop's fallback marker names the serving model;
+                // the SDK relabels the snapshot to match (last marker wins).
+                if str_of(&block, "type") == "fallback" {
+                    if let Some(to) = block.pointer("/to/model").and_then(Value::as_str) {
+                        self.model = to.to_owned();
+                    }
+                }
+                self.content.push(block);
                 self.inputs.push(None);
             }
             "content_block_delta" => {
@@ -190,6 +217,15 @@ impl Accumulator {
                         match b.entry("citations").or_insert_with(|| Value::Array(vec![])) {
                             Value::Array(a) => a.push(citation),
                             other => *other = Value::Array(vec![citation]),
+                        }
+                    }
+                    ("compaction_delta", Some(b)) => {
+                        // The SDK only overlays non-empty values on the block.
+                        for key in ["content", "encrypted_content"] {
+                            let s = str_of(&delta, key);
+                            if !s.is_empty() {
+                                b.insert(key.into(), Value::String(s));
+                            }
                         }
                     }
                     _ => {}
