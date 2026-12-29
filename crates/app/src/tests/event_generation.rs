@@ -1,20 +1,10 @@
 //! Ports of docker-agent `pkg/app/event_generation_test.go`. Ledger:
 //! `docs/port/app.md`.
 //!
-//! Ported now (5 of 7): replacement discards old throttled content and a
-//! late stop, retire discards raw + throttled deliveries, routing retains
-//! origin when retirement races mapping, a retired conversation's
-//! elicitation is cancelled rather than delivered, and retire cancels
-//! pending elicitations.
-//!
-//! Blocked on the frozen `Runtime` trait (ledger PENDING #2), not ported:
-//! - `TestDetachedCallbacksKeepOriginAcrossReplacement` and
-//!   `TestCanceledDetachedAccountingStillDeliversWithOriginalGeneration`
-//!   need Start to PREFER `OnBackgroundEventWithContext` /
-//!   `OnElicitationRequestWithContext` when the runtime implements them
-//!   (Go's type assertion). The trait's defaults are no-ops, so App cannot
-//!   distinguish "not implemented" from "implemented" — the runtime crate
-//!   needs a probe method first.
+//! All 7 cases ported. The two detached-callback cases drive the
+//! origin-preserving sinks (`OnBackgroundEventWithContext` /
+//! `OnElicitationRequestWithContext`) captured by `MockRuntime` (Go
+//! `contextualEventsRuntime`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,12 +12,13 @@ use std::time::Duration;
 
 use ruagent_core::context::Context;
 use ruagent_runtime::runtime::event::AgentContext;
+use ruagent_runtime::runtime::event::Usage;
 use ruagent_runtime::runtime::{ElicitationAction, Event};
 
 use crate::app::{App, Opt};
 use crate::mock::MockRuntime;
 use crate::subscriber::SubscribeOptions;
-use crate::tests::support::{new_app, test_session, Gate, wait_until};
+use crate::tests::support::{new_app, test_session, wait_until, Gate};
 
 /// A reliable subscription that records every delivered event into `got`
 /// and signals `ready` after registration (Go's
@@ -44,9 +35,13 @@ fn spawn_reliable_subscriber(
     let sub_ready = Arc::clone(&ready);
     std::thread::spawn(move || {
         let opts = SubscribeOptions::new().with_subscription_ready(move || sub_ready.open());
-        sub_app.subscribe_reliable(&sub_ctx, move |event| {
-            sub_got.lock().expect("got lock poisoned").push(event);
-        }, opts);
+        sub_app.subscribe_reliable(
+            &sub_ctx,
+            move |event| {
+                sub_got.lock().expect("got lock poisoned").push(event);
+            },
+            opts,
+        );
     });
 }
 
@@ -83,7 +78,10 @@ fn replacement_discards_old_throttled_content_and_late_stop() {
 
     let sid = app.session().read().expect("session lock").id.clone();
     let old_ctx = app.event_context(&ctx);
-    app.send_event(&old_ctx, Event::agent_choice("root", &sid, "OLD-ANSWER", "old"));
+    app.send_event(
+        &old_ctx,
+        Event::agent_choice("root", &sid, "OLD-ANSWER", "old"),
+    );
     // Go: synctest.Wait(); require.Empty(t, got, "fixture must leave text in
     // the throttle buffer")
     std::thread::sleep(Duration::from_millis(50));
@@ -108,7 +106,10 @@ fn replacement_discards_old_throttled_content_and_late_stop() {
         "both new-conversation events to arrive",
     );
     let got = got.lock().expect("got lock poisoned").clone();
-    assert_eq!(got[0], want, "the late stop must not resurrect the old answer");
+    assert_eq!(
+        got[0], want,
+        "the late stop must not resurrect the old answer"
+    );
     match &got[1] {
         Event::StreamStopped { reason, .. } => assert_eq!(reason, "normal"),
         other => panic!("expected stream_stopped, got {}", other.kind()),
@@ -125,7 +126,10 @@ fn retire_events_discards_raw_and_throttled_deliveries() {
     let sid = app.session().read().expect("session lock").id.clone();
 
     let old_ctx = app.event_context(&ctx);
-    app.send_event(&old_ctx, Event::agent_choice("root", &sid, "RAW-OLD-ANSWER", "old"));
+    app.send_event(
+        &old_ctx,
+        Event::agent_choice("root", &sid, "RAW-OLD-ANSWER", "old"),
+    );
     app.retire_events();
 
     let got = Arc::new(Mutex::new(Vec::<Event>::new()));
@@ -182,9 +186,13 @@ fn routing_retains_origin_when_retirement_races_mapping() {
                 sub_recorded.store(generation, Ordering::SeqCst);
                 Some(event)
             });
-        sub_app.subscribe_reliable(&sub_ctx, move |event| {
-            sub_got.lock().expect("got lock poisoned").push(event);
-        }, opts);
+        sub_app.subscribe_reliable(
+            &sub_ctx,
+            move |event| {
+                sub_got.lock().expect("got lock poisoned").push(event);
+            },
+            opts,
+        );
     });
     ready.wait(&ctx.cancel);
 
@@ -220,10 +228,7 @@ fn retired_conversation_elicitation_is_cancelled_not_delivered() {
     let old_ctx = app.event_context(&ctx);
     app.retire_events();
 
-    app.send_event(
-        &old_ctx,
-        elicitation_request("late", "old", "worker"),
-    );
+    app.send_event(&old_ctx, elicitation_request("late", "old", "worker"));
     // Go: require.Empty(t, events) — the retired request never enters the bus.
     assert_eq!(
         app.bus_pending(),
@@ -242,7 +247,11 @@ fn retired_conversation_elicitation_is_cancelled_not_delivered() {
         elicitation_request("fresh", "new", "root"),
     );
     // Go: require.Len(t, events, 1)
-    assert_eq!(app.bus_pending(), 1, "a fresh elicitation must reach the bus");
+    assert_eq!(
+        app.bus_pending(),
+        1,
+        "a fresh elicitation must reach the bus"
+    );
     // Go: require.Equal(t, []string{"old"}, rt.resumedIDs) — unchanged.
     assert_eq!(
         rt.resumed_calls().len(),
@@ -269,7 +278,90 @@ fn retire_events_cancels_pending_elicitations() {
     app.retire_events();
 
     // Go: require.Equal(t, 1, rt.cancelAll)
-    assert_eq!(rt.cancel_elicit_count(), 1, "retire must cancel elicitations");
+    assert_eq!(
+        rt.cancel_elicit_count(),
+        1,
+        "retire must cancel elicitations"
+    );
 
+    ctx.cancel.cancel();
+}
+
+/// Go `TestDetachedCallbacksKeepOriginAcrossReplacement`: detached callbacks
+/// carrying a retired conversation's origin are dropped (background stop) or
+/// cancelled (elicitation); only the current conversation's request arrives.
+#[test]
+fn detached_callbacks_keep_origin_across_replacement() {
+    let ctx = Context::background().child();
+    let rt = Arc::new(MockRuntime::new());
+    let app = App::new(&ctx, rt.clone(), test_session(), Vec::<Opt>::new());
+    app.start(&ctx);
+    let got = Arc::new(Mutex::new(Vec::<Event>::new()));
+    let ready = Gate::new();
+    spawn_reliable_subscriber(&app, &ctx, Arc::clone(&got), Arc::clone(&ready));
+    wait_until(|| ready.is_open(), "subscription ready");
+    let background = rt
+        .background_ctx_handler()
+        .expect("contextual background sink");
+    let elicitation = rt
+        .elicitation_ctx_handler()
+        .expect("contextual elicitation sink");
+
+    let old = app.event_context(&ctx);
+    app.replace_session(&ctx, test_session());
+    background(
+        &old,
+        Event::stream_stopped("old-child", "root", "normal", None),
+    );
+    elicitation(&old, elicitation_request("OLD REQUEST", "old", "root"));
+    let current = app.event_context(&ctx);
+    let request = elicitation_request("CURRENT REQUEST", "new", "root");
+    elicitation(&current, request.clone());
+
+    wait_until(
+        || !got.lock().expect("got lock poisoned").is_empty(),
+        "the current request",
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(*got.lock().expect("got lock poisoned"), vec![request]);
+    ctx.cancel.cancel();
+}
+
+/// Go `TestCanceledDetachedAccountingStillDeliversWithOriginalGeneration`:
+/// a canceled origin still delivers (WithoutCancel) under its own
+/// generation, until that generation is retired.
+#[test]
+fn canceled_detached_accounting_still_delivers_with_original_generation() {
+    let ctx = Context::background().child();
+    let rt = Arc::new(MockRuntime::new());
+    let app = App::new(&ctx, rt.clone(), test_session(), Vec::<Opt>::new());
+    app.start(&ctx);
+    let got = Arc::new(Mutex::new(Vec::<Event>::new()));
+    let ready = Gate::new();
+    spawn_reliable_subscriber(&app, &ctx, Arc::clone(&got), Arc::clone(&ready));
+    wait_until(|| ready.is_open(), "subscription ready");
+    let background = rt
+        .background_ctx_handler()
+        .expect("contextual background sink");
+
+    let origin = app.event_context(&ctx).child();
+    origin.cancel.cancel();
+    for _ in 0..100 {
+        background(
+            &origin,
+            Event::token_usage("child", "root", Usage::default()),
+        );
+    }
+    wait_until(
+        || got.lock().expect("got lock poisoned").len() == 100,
+        "all 100 accounting events",
+    );
+    app.retire_events();
+    background(
+        &origin,
+        Event::token_usage("child", "root", Usage::default()),
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(got.lock().expect("got lock poisoned").len(), 100);
     ctx.cancel.cancel();
 }

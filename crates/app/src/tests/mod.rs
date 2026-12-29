@@ -2,6 +2,7 @@
 //! `docs/port/app.md` (test map).
 
 mod app;
+mod attachments;
 mod event_generation;
 mod event_lifecycle;
 mod fanout;

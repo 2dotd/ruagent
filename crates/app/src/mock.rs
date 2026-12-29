@@ -17,8 +17,8 @@ use ruagent_core::context::Context;
 use ruagent_core::tools::Tool;
 use ruagent_core::Result;
 use ruagent_runtime::runtime::{
-    CurrentAgentInfo, ElicitationAction, Event, EventSink, QueuedMessage, ResumeRequest, Runtime,
-    ERR_UNSUPPORTED,
+    ContextSinkHandler, CurrentAgentInfo, ElicitationAction, Event, EventSink, QueuedMessage,
+    ResumeRequest, Runtime, ERR_UNSUPPORTED,
 };
 use ruagent_runtime::session::{store::InMemorySessionStore, store::Store, Message, SharedSession};
 use tokio::sync::mpsc;
@@ -86,6 +86,10 @@ pub(crate) struct MockRuntime {
     /// App.Start registers, so tests can drive the sink directly.
     background_handler: Mutex<Option<EventHandler>>,
     elicitation_handler: Mutex<Option<EventHandler>>,
+    /// Go `contextualEventsRuntime.background` / `.elicitation`: the
+    /// origin-preserving sinks App.Start registers.
+    background_ctx_handler: Mutex<Option<ContextSinkHandler>>,
+    elicitation_ctx_handler: Mutex<Option<ContextSinkHandler>>,
     /// Counts `EmitStartupInfo` calls. The Go mock is a no-op, but App
     /// wiring (Start / reEmitStartupInfo) still invokes it; counting keeps
     /// the re-emit path observable from tests.
@@ -130,6 +134,8 @@ impl MockRuntime {
             behavior: Mutex::new(RunStreamBehavior::Closed),
             background_handler: Mutex::new(None),
             elicitation_handler: Mutex::new(None),
+            background_ctx_handler: Mutex::new(None),
+            elicitation_ctx_handler: Mutex::new(None),
             startup_emits: AtomicUsize::new(0),
             startup_capture: None,
             supports_model_switching: false,
@@ -317,6 +323,22 @@ impl MockRuntime {
         self.elicitation_handler
             .lock()
             .expect("elicitation handler lock poisoned")
+            .clone()
+    }
+
+    /// Go `contextualEventsRuntime.background`.
+    pub(crate) fn background_ctx_handler(&self) -> Option<ContextSinkHandler> {
+        self.background_ctx_handler
+            .lock()
+            .expect("background ctx handler lock poisoned")
+            .clone()
+    }
+
+    /// Go `contextualEventsRuntime.elicitation`.
+    pub(crate) fn elicitation_ctx_handler(&self) -> Option<ContextSinkHandler> {
+        self.elicitation_ctx_handler
+            .lock()
+            .expect("elicitation ctx handler lock poisoned")
             .clone()
     }
 
@@ -525,6 +547,19 @@ impl Runtime for MockRuntime {
             .elicitation_handler
             .lock()
             .expect("elicitation handler lock poisoned") = handler;
+    }
+    // Go `contextualEventsRuntime`: captures the origin-preserving sinks.
+    fn on_background_event_with_context(&self, handler: Option<ContextSinkHandler>) {
+        *self
+            .background_ctx_handler
+            .lock()
+            .expect("background ctx handler lock poisoned") = handler;
+    }
+    fn on_elicitation_request_with_context(&self, handler: Option<ContextSinkHandler>) {
+        *self
+            .elicitation_ctx_handler
+            .lock()
+            .expect("elicitation ctx handler lock poisoned") = handler;
     }
     // Go `composedElicitationMockRuntime.MirrorsElicitationOnRunStream`:
     // the marker interface method (empty body in Go; the interface presence

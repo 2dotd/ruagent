@@ -218,6 +218,43 @@ pub(crate) struct ActiveTitleJob {
 #[error("title generation in progress, please wait")]
 pub struct TitleGeneratingError;
 
+/// Go `resolveAttachedFile`: maps user input to one recorded attachment
+/// path.
+pub(crate) fn resolve_attached_file(attached: &[String], path: &str) -> anyhow::Result<String> {
+    let path = path.trim();
+    if path.is_empty() {
+        anyhow::bail!("no file specified");
+    }
+    if attached.is_empty() {
+        anyhow::bail!("no files are attached to this session");
+    }
+    if attached.iter().any(|p| p == path) {
+        return Ok(path.to_string());
+    }
+    if let Ok(abs) = std::path::absolute(path) {
+        let abs = abs.to_string_lossy();
+        if let Some(p) = attached.iter().find(|p| **p == abs) {
+            return Ok(p.clone());
+        }
+    }
+    let matches: Vec<&String> = attached
+        .iter()
+        .filter(|c| {
+            std::path::Path::new(c.as_str())
+                .file_name()
+                .is_some_and(|b| b == path)
+        })
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => anyhow::bail!("file is not attached to this session: {path}"),
+        many => anyhow::bail!(
+            "{path:?} matches {} attached files, use the full path",
+            many.len()
+        ),
+    }
+}
+
 /// Go `App`.
 pub struct App {
     /// Go `operation atomic.Uint64`.
@@ -458,24 +495,39 @@ impl App {
 
             // Go: background events are forwarded with `backgroundCtx`,
             // which is `eventContext(ctx)` only for runtimes implementing
-            // RetireBackgroundEvents. The frozen Runtime trait has neither
-            // that nor `OnBackgroundEventWithContext` (ledger PENDING #2),
-            // so Go's own fallback applies: the raw Start ctx.
+            // RetireBackgroundEvents (probed via `is_remote_runtime`, ledger
+            // DEVIATIONS). Go prefers `OnBackgroundEventWithContext` when the
+            // runtime implements it; the trait defaults are no-ops, so both
+            // are registered — plain first, then contextual — and a runtime
+            // implementing both keeps the contextual one (LocalRuntime's
+            // setters clear each other, runtime.go:1457-1470).
             let weak = Arc::downgrade(&this);
-            let bg_ctx = ctx.clone();
+            let bg_ctx = if this.runtime.is_remote_runtime() {
+                this.event_context(ctx)
+            } else {
+                ctx.clone()
+            };
             this.runtime
                 .on_background_event(Some(Arc::new(move |event: Event| {
                     if let Some(app) = weak.upgrade() {
                         app.send_event(&bg_ctx, event);
                     }
                 })));
+            let weak = Arc::downgrade(&this);
+            this.runtime.on_background_event_with_context(Some(Arc::new(
+                move |origin: &Context, event: Event| {
+                    if let Some(app) = weak.upgrade() {
+                        // Go: a.sendEvent(context.WithoutCancel(origin), event)
+                        app.send_event(&origin.without_cancel(), event);
+                    }
+                },
+            )));
 
             // Go: forward elicitation requests raised anywhere in the
             // runtime — including background-job sub-sessions whose
             // RunStream has no live UI reading their own events channel —
-            // so they always reach the TUI as a dialog (#3584). Go prefers
-            // `OnElicitationRequestWithContext` (PENDING #2 — the trait
-            // lacks it), whose fallback is exactly this raw-ctx sink.
+            // so they always reach the TUI as a dialog (#3584). Same
+            // plain-then-contextual registration as the background sink.
             let weak = Arc::downgrade(&this);
             let elicitation_ctx = ctx.clone();
             this.runtime
@@ -484,6 +536,15 @@ impl App {
                         app.send_event(&elicitation_ctx, event);
                     }
                 })));
+            let weak = Arc::downgrade(&this);
+            this.runtime
+                .on_elicitation_request_with_context(Some(Arc::new(
+                    move |origin: &Context, event: Event| {
+                        if let Some(app) = weak.upgrade() {
+                            app.send_event(origin, event);
+                        }
+                    },
+                )));
         });
     }
 
@@ -960,6 +1021,36 @@ impl App {
     }
 
     // --- permissions (Go app.go PermissionsInfo / HasPermissions) ---------
+
+    /// Go `DropAttachedFile`: removes one recorded attachment (matched by
+    /// exact path, absolute path, or unique base name) and syncs the store.
+    /// Go's "no active session" branch has no Rust counterpart (the session
+    /// field is non-nullable).
+    pub fn drop_attached_file(&self, _ctx: &Context, path: &str) -> anyhow::Result<String> {
+        let sess = self.session();
+        let attached = sess
+            .read()
+            .expect("session lock poisoned")
+            .attached_files_snapshot();
+        let resolved = resolve_attached_file(&attached, path)?;
+        let snapshot = {
+            let mut guard = sess.write().expect("session lock poisoned");
+            if !guard.remove_attached_file(&resolved) {
+                anyhow::bail!("file is not attached to this session: {resolved}");
+            }
+            guard.clone()
+        };
+        let store = self.runtime.session_store();
+        if let Err(err) = Self::block_on(store.update_session(&snapshot)) {
+            tracing::warn!(
+                session_id = %snapshot.id,
+                path = %resolved,
+                error = %err,
+                "Failed to sync session store after dropping attachment"
+            );
+        }
+        Ok(resolved)
+    }
 
     /// Go `PermissionsInfo`: combined permissions info from team and
     /// session. `None` when no permissions are configured at either level.
