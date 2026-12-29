@@ -150,6 +150,11 @@ impl ModelOverrideSnapshot {
     pub fn is_empty(&self) -> bool {
         self.0.is_none()
     }
+
+    /// Go `snapshot == other`: identity of the stored override.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        same_ptr(&self.0, &other.0)
+    }
 }
 
 fn same_ptr(

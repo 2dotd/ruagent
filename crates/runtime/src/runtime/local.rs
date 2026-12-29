@@ -170,6 +170,8 @@ pub(crate) struct Inner {
     /// `started` stays false until `ensure_budget` installs the run's set;
     /// shared children (compaction, delegation) start with the root's set.
     pub(crate) budget: Mutex<BudgetSlot>,
+    /// Go `directElicitation` (`WithElicitationHandler`).
+    pub(crate) direct_elicitation: Option<ruagent_tools::elicitation::ElicitationHandler>,
 }
 
 /// Go `LocalRuntime`'s budget slot pair (`budgetStarted`, `budget`).
@@ -211,9 +213,20 @@ pub struct LocalRuntimeBuilder {
     shared_budget: Option<BudgetSet>,
     transforms: Vec<RegisteredTransform>,
     models_dev_store: Option<Arc<ruagent_platform::modelsdev::Store>>,
+    direct_elicitation: Option<ruagent_tools::elicitation::ElicitationHandler>,
 }
 
 impl LocalRuntimeBuilder {
+    /// Go `WithElicitationHandler` (runtime.go:500): toolset elicitations
+    /// during a run go to `handler` instead of the embedder's event path.
+    pub fn with_elicitation_handler(
+        mut self,
+        handler: Option<ruagent_tools::elicitation::ElicitationHandler>,
+    ) -> Self {
+        self.direct_elicitation = handler;
+        self
+    }
+
     /// Go `WithMessageTransform`: applied to every model call after the
     /// built-in transforms, in registration order. An empty name is ignored.
     pub fn with_message_transform(mut self, name: impl Into<String>, transform: MessageTransform) -> Self {
@@ -447,6 +460,7 @@ impl LocalRuntimeBuilder {
                     started: shared_budget.is_some(),
                     set: shared_budget,
                 }),
+                direct_elicitation: self.direct_elicitation,
             }),
         })
     }
@@ -481,6 +495,7 @@ impl LocalRuntime {
             shared_budget: None,
             transforms: Vec::new(),
             models_dev_store: None,
+            direct_elicitation: None,
         }
     }
 
@@ -964,6 +979,21 @@ impl Runtime for LocalRuntime {
     }
 
     fn run_stream(&self, ctx: &Context, sess: SharedSession) -> mpsc::UnboundedReceiver<Event> {
+        let scoped;
+        let ctx = match &self.inner.direct_elicitation {
+            // Go loop.go:456: the run's toolsets elicit through the scope.
+            Some(handler) => {
+                scoped = ruagent_tools::elicitation::with_handler_scope(
+                    ctx,
+                    ruagent_tools::elicitation::HandlerScope {
+                        elicitation: Some(handler.clone()),
+                        oauth_success: None,
+                    },
+                );
+                &scoped
+            }
+            None => ctx,
+        };
         self.run_stream_with(ctx, sess, None)
     }
 

@@ -22,6 +22,7 @@ pub mod loop_steps;
 pub mod mcp;
 pub mod message_queue;
 pub mod modelcatalog;
+pub mod model_switcher;
 pub mod payload;
 pub mod pricing;
 pub(crate) mod prompt_file_guard;
@@ -41,6 +42,8 @@ mod compaction_trigger_tests;
 mod contract;
 #[cfg(test)]
 mod conversation_state_tests;
+#[cfg(test)]
+mod direct_elicitation_tests;
 #[cfg(test)]
 mod overflow_compaction_tests;
 
