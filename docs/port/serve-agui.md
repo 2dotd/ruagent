@@ -36,6 +36,7 @@ Port of docker-agent `pkg/agui` (the AG-UI protocol server) plus its
 | `translator` | `agui/translator.go` | **done** (13 tests: 12/12 `translator_test.go` + the terminal-events half of `TestTranslator_UsageOnTerminalEvents`; `validateSequence` deferred — no Rust SDK) |
 | `sse` | ag-ui Go SDK `pkg/encoding/sse/writer.go` | **done** (12 tests; docker-agent uses only `NewSSEWriter`/`WithLogger`/`WriteEvent`) |
 | `server` | `agui/server.go` | in progress — `sse` landed first |
+| `server/test_helpers` | `agui/helpers_test.go` | **ported, unregistered** — server-independent scripted provider, stream builders, wire/SSE helpers and renderer; waits for `server.rs` before a `mod` line |
 
 ## Test ledger
 
@@ -344,6 +345,105 @@ content negotiation are unused and not ported. The SDK's `writer_test.go`
 | `TestNewSSEWriter` / `TestSSEWriter_WithLogger` | **deferred** — no encoder/logger fields; logging is `tracing` (global) |
 | `TestSSEWriter_WriteEventWithNegotiation` / `TestSSEWriter_WriteErrorEvent` / `TestCustomEvent` / `TestSSEWriter_Flushing` / `TestSSEWriter_HTTPFlusherFallback` / `TestGetCurrentTimestamp` | **deferred** — unused by `docker-agent`; flushing and timestamps are the caller's/wire's (the server never sets a timestamp) |
 
+## Server end-to-end ownership (`s-4`)
+
+The shared harness leaf is `agui/server/test_helpers.rs`, ported from
+`helpers_test.go` but deliberately not declared until `server.rs` compiles.
+`MockStream`, `ScriptedProvider`, `script`, `delta`, `stop`, `text`,
+`tool_call`, `single_agent_team`, `user_input`, `WireEvent`,
+`pending_tool_calls`, `read_events`, and `render` mirror their Go
+counterparts. Server-bound `testServer`/`startServer`/`exchange`/`post`/`run`
+will be added against the core's actual API after it lands; no placeholder API
+is declared in the meantime. `helpers_test.go` has no `Test*` functions.
+
+### `attachments_test.go` (22 Go tests)
+
+Planned Rust names are under `agui::server::tests::attachments`. Existing
+function-level content coverage remains listed because it is the completed
+half of the same Go test; “waiting” means the full HTTP/runtime assertion is
+not representable before the server and full input decoder land.
+
+| Go test | Rust mapping / current status |
+|---|---|
+| `TestAttachments_ImageReachesTheModel` | `image_reaches_the_model`: content half `content::tests::attachments_image_part_materializes`; E2E waiting on server + input + modality plumbing |
+| `TestAttachments_ImageOnly` | `image_only`: waiting on server + input + modality plumbing |
+| `TestAttachments_MediaKinds` (8 subcases) | `media_kinds` with `pdf`, `text_document`, `json_document`, `audio`, `audio_document`, `video`, `image_data_uri`, `percent_encoded_data_uri`; decode/materialize half is in `content::tests`; provider half waiting on server + input + modality plumbing |
+| `TestAttachments_BatchKeepsTheOrder` | `batch_keeps_the_order`: waiting on server + input |
+| `TestAttachments_BatchNumbersPartsAcrossMessages` | `batch_numbers_parts_across_messages`: function-level half `content::tests::attachments_batch_numbers_parts`; HTTP half waiting on server + input |
+| `TestAttachments_HooksSeeTextDocuments` | `hooks_see_text_documents`: blocked by the unported runtime message-transform/hook chain |
+| `TestAttachments_TextDocumentStaysOutOfContent` | `text_document_stays_out_of_content`: function-level half `content::tests::attachments_text_only`; persistence/retry half waiting on server + input |
+| `TestAttachments_UnusablePartsAreSkipped` (14 subcases) | `unusable_parts_are_skipped` with the Go table intact; function-level decode/materialize/skip-reason coverage is in `content::tests`; HTTP warning/redaction half waiting on server + input |
+| `TestAttachments_OversizedDataIsSkipped` | `content::tests::skip_reason_maps_errors` plus promptattach bounds: complete function-level port (Go deliberately bypasses HTTP) |
+| `TestAttachments_SkippedAndUsedParts` | `content::tests::{attachments_skipped_part,attachments_image_part_materializes}`: complete function-level mechanics; E2E waiting on server + input |
+| `TestAttachments_TextOnlyModel` | `text_only_model`: waiting on server + input + modality plumbing |
+| `TestAttachments_MediaOnlyMessageForATextOnlyModel` | `media_only_message_for_a_text_only_model`: waiting on server + input + modality plumbing |
+| `TestAttachments_SurviveRestart` | `survive_restart`: waiting on server + input; SQLite store exists |
+| `TestAttachments_ResentHistoryWithoutMedia` | `resent_history_without_media`: waiting on server + full fresh-message decoding |
+| `TestAttachments_RetryKeepsThem` | `retry_keeps_them`: waiting on server + input |
+| `TestAttachments_BlockedPromptKeepsThemFromTheModel` | `blocked_prompt_keeps_them_from_the_model`: blocked by runtime hook plumbing |
+| `TestAttachments_FrontendToolResult` | `frontend_tool_result`: waiting on server + input + frontend-tool server half + modality plumbing |
+| `TestAttachments_RequestSizeLimit` | `request_size_limit`: waiting on server body-limit middleware |
+| `TestAttachments_NonPositiveRequestSizeLimit` | `non_positive_request_size_limit`: waiting on server body-limit middleware |
+| `TestAttachments_InvalidPartChangesNothing` (2 subcases) | `invalid_part_changes_nothing`: refusal half `content::tests::{decode_part_source_refusals,decode_content_list_and_error_numbering}`; transaction half waiting on server + input |
+| `TestAttachments_MediaPartLimit` (6 subcases) | `media_part_limit` with `user_messages`, `tool_results_and_user_messages`, `results_of_earlier_calls_of_the_turn`, `a_stored_prompt_and_a_new_one`, `skipped_sources`, `resume`; counting half `content::tests::count_media_and_has_content`; E2E waiting on server + input |
+| `TestInterop_SDKClientSendsAttachments` | blocked: no independent AG-UI SDK client/decoder in Rust, plus modality plumbing is absent |
+
+### `interop_test.go` (6 Go tests)
+
+These tests specifically require a client/decoder and sequence validator the
+server did not write. Re-decoding with `agui::events::Event` would weaken the
+assertion and is not treated as a port.
+
+| Go test | Rust mapping / current status |
+|---|---|
+| `TestInterop_SDKClientConsumesStream` | blocked: independent AG-UI SDK client and `ValidateSequence` absent |
+| `TestInterop_SDKClientResolvesInterrupt` | blocked: same SDK requirement; also waits on approval server half |
+| `TestInterop_ReferenceClientMovesPastAnExpiredInterrupt` | blocked: same SDK requirement; also waits on approval eviction/server half |
+| `TestInterop_ReferenceClientAnswersAFrontendCall` | blocked: same SDK requirement; also waits on frontend-tool server half |
+| `TestInterop_ReusedCallIDAcrossRuns` (`same turn`, `new turns`) | blocked: same SDK requirement; also waits on frontend-tool server half |
+| `TestInterop_SDKClientDecodesPendingToolCalls` | blocked: independent SDK outcome decoder/validator absent |
+
+### `ts_replay_test.go` (4 Go tests)
+
+| Go test | Rust mapping / current status |
+|---|---|
+| `TestTSReplay` | blocked: `examples/ag-ui/replay/replay.mjs` and its Node package are absent from ruagent |
+| `TestTSReplayAttachments` | blocked: `attachments.mjs`/Node package absent; modality plumbing also absent |
+| `TestTSReplayConformance` | blocked: `conformance.mjs`/Node package absent; context transform chain also absent |
+| `TestTSReplayState` | blocked: `state.mjs`/Node package absent; state server half also pending |
+
+### `conformance_test.go` (25 Go tests)
+
+Planned server tests are under `agui::server::tests::conformance`.
+
+| Go test | Rust mapping / current status |
+|---|---|
+| `TestVersion_EveryRunStartedDeclaresIt` | `every_run_started_declares_the_version`: wire half `version::run_started_tests::run_started_carries_the_declaration`; E2E waiting on server/resume |
+| `TestVersion_InputDeclaration` (6 accepted/warned + 4 refused cases) | `version::tests::input_declaration`: complete function-level port |
+| `TestVersion_LongDeclarationIsCut` | `version::tests::long_declaration_is_cut`: complete function-level port |
+| `TestInput_UnknownRoleIsDropped` | `unknown_role_is_dropped`: waiting on full input decoder + server |
+| `TestInput_WarningsAreBounded` | `warnings_are_bounded`: waiting on full input decoder + server |
+| `TestInput_WarningsLeaveRoomForNotices` | `warnings_leave_room_for_notices`: waiting on full input decoder + server/state notice |
+| `TestInput_DroppedMessagesAreBoundedAtDecoding` | `dropped_messages_are_bounded_at_decoding`: waiting on full input decoder (function-level; no server needed) |
+| `TestInput_UnknownPartIsSkipped` | `unknown_part_is_skipped`: content decode half exists; warning/storage half waiting on full input decoder + server |
+| `TestInput_IgnoredFieldsOfAnyValue` | `ignored_fields_of_any_value`: waiting on streaming/full input decoder + server |
+| `TestTranslator_UsageOnTerminalEvents` | `usage::tests::terminal_sum_per_provider_and_model` + `translator::tests::usage_on_terminal_events`: complete function-level port |
+| `TestTranslator_UsageNeverNegative` | `usage::tests::never_negative`: complete function-level port |
+| `TestTranslator_UsageOmitsUnreportedCounts` | `usage::tests::omits_unreported_counts`; `usage_omits_unreported_counts_on_wire` waits on server |
+| `TestUsage_SubAgentsAndResume` | `usage_sub_agents_and_resume`: waiting on server/sub-agent/resume integration |
+| `TestUsage_OnRunError` | `usage_on_run_error`: waiting on server runtime integration |
+| `TestUsage_ServerFallbackHops` | blocked: runtime `MessageUsage` does not propagate per-hop attempts (deviation 4) |
+| `TestUsage_Compaction` | `usage::tests::compaction_and_evaluation_counted`; exact server half blocked by absent native-provider compaction |
+| `TestContext_ShownOnEveryCallNotStored` | transform half `context::tests::transform_shows_context_once`; E2E blocked by absent runtime transform chain |
+| `TestContext_NotInStoredProviderState` | blocked: Anthropic cache-preserving request-state replay is not ported |
+| `TestContext_NotGivenToHarness` | blocked: external harness driver is not ported |
+| `TestContext_NotInNativeCompaction` | blocked: native-provider compaction and runtime transform chain are not ported |
+| `TestContext_ReplacedOnResume` | unit half `context::tests::resume_replaces_and_cache_bypasses`; E2E blocked by runtime transform chain |
+| `TestContext_BypassesResponseCache` | unit half `context::tests::resume_replaces_and_cache_bypasses`; E2E blocked by runtime transform chain/response-cache integration |
+| `TestContext_Bounds` (4 bounds + 2 shape refusals) | `context::tests::{bounds,shape_refusals}`: complete function-level port |
+| `TestContext_RedactedFromRequestLogs` | transform half `context::tests::transform_shows_context_once`; redaction half blocked because `attachment.RedactPayloads` is absent |
+| `TestContext_NotLogged` | `context_not_logged`: blocked until the server and runtime transform chain can exercise a real context-bearing run |
+
 ## Deviations from Go
 
 1. **jsonpatch `MAX_DEPTH` = 1000** (Go: 10000). Rust thread stacks do not
@@ -409,9 +509,21 @@ content negotiation are unused and not ported. The SDK's `writer_test.go`
     public by qw-d3 at `a9724bb`). A `mime`-crate stand-in was tried and
     dropped before landing: it parses `image/svg+xml` with subtype `svg`,
     losing the `+xml` suffix the SVG-as-text refusal depends on.
+19. **test provider capability access.** Go's provider contract exposes
+    `BaseConfig()`, which lets `scriptedProvider` declare image/PDF/audio/video
+    support. Rust's `ruagent_core::provider::Provider` exposes no equivalent.
+    The helper retains the exact capability value for future server tests,
+    but attachment E2E tests remain blocked until production code has a real
+    capability accessor; the test helper does not substitute one.
 
 ## Blocked / waiting on other modules
 
+- `server.rs` core and its test-facing construction API (s-1): the
+  server-independent helper leaf is ready but intentionally unregistered.
 - `input.rs` full decoding: unblocked (`promptattach` landed, `0840e54`;
   `content.rs` done) — in progress.
 - `crates/runtime` message-transform chain: `transforms` seam stands in.
+- Independent AG-UI SDK decoder/sequence validator: blocks exact interop
+  ports; using the server's own event enum would not test interoperability.
+- `examples/ag-ui/replay` Node assets: absent from ruagent, blocking the four
+  opt-in TypeScript replay tests.
