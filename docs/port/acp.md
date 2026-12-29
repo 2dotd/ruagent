@@ -107,7 +107,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
   slog-buffer assertions (e.g. `TestExtensionMethods_UnknownNotification_DoesNotLog`)
   are replaced by handler-invocation assertions.
 
-## Migration status (2027 direction: logic first, tests for important paths)
+## Migration status (logic first, tests for important paths)
 
 Migrated logic: every `pkg/acp` RPC (initialize, authenticate, logout,
 session new/load/resume/close/list/delete/prompt/cancel/set_mode/
