@@ -162,7 +162,7 @@ fn pre_run(rt: &RuntimeConfigFlags) -> Result<()> {
 }
 
 impl DebugCmd {
-    pub fn run(self, _ctx: &mut Ctx<'_, '_>) -> Result<()> {
+    pub fn run(self, ctx: &mut Ctx<'_, '_>) -> Result<()> {
         let ni = |c: &str| {
             Err(CliError::not_implemented(
                 c,
@@ -199,10 +199,22 @@ impl DebugCmd {
                 "debug auth",
                 "Docker Desktop auth is a later wave",
             )),
-            DebugSubcommand::Oauth { .. } => Err(CliError::not_implemented(
-                "debug oauth",
-                "the MCP OAuth token store requires ruagent-mcp",
-            )),
+            DebugSubcommand::Oauth { command } => match command {
+                OauthSubcommand::List { json } => super::debug_oauth::run_list(ctx.out(), json),
+                OauthSubcommand::Remove { resource_url } => {
+                    super::debug_oauth::run_remove(ctx.out(), &resource_url)
+                }
+                OauthSubcommand::Login {
+                    agent_file,
+                    mcp_name,
+                    runtime,
+                } => {
+                    let mut rc = RuntimeConfig::from(&runtime);
+                    gateway_pre_run(&mut rc, &userconfig::load)?;
+                    let context = ctx.context.clone();
+                    super::debug_oauth::run_login(&context, ctx.out(), &rc, &agent_file, &mcp_name)
+                }
+            },
         }
     }
 }

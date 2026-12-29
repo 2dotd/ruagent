@@ -8,6 +8,8 @@ pub mod board;
 mod catalog_fallback_test;
 pub mod completion;
 pub mod debug;
+pub mod debug_auth;
+pub mod debug_oauth;
 pub mod doctor;
 pub mod eval;
 #[cfg(test)]

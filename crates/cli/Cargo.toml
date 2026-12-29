@@ -21,6 +21,10 @@ ruagent-leantui = { path = "../leantui" }
 ruagent-tui = { path = "../tui" }
 ruagent-teamloader.workspace = true
 ruagent-tools.workspace = true
+# debug oauth (cmd/root/debug_oauth.rs): token store + standalone login.
+ruagent-mcp.workspace = true
+# debug auth (cmd/root/debug_auth.rs): unverified JWT segments.
+base64 = "0.22"
 ruagent-support.workspace = true
 ruagent-config.workspace = true
 ruagent-configload.workspace = true
