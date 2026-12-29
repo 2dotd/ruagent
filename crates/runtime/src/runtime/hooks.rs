@@ -30,6 +30,8 @@ pub const EVENT_STOP: &str = "stop";
 pub const EVENT_ON_ERROR: &str = "on_error";
 pub const EVENT_ON_MAX_ITERATIONS: &str = "on_max_iterations";
 pub const EVENT_ON_AGENT_SWITCH: &str = "on_agent_switch";
+pub const EVENT_BEFORE_AGENT_RUN: &str = "before_agent_run";
+pub const EVENT_AFTER_AGENT_COMPLETE: &str = "after_agent_complete";
 pub const EVENT_ON_SESSION_RESUME: &str = "on_session_resume";
 pub const EVENT_ON_TOOL_APPROVAL_DECISION: &str = "on_tool_approval_decision";
 pub const EVENT_BEFORE_COMPACTION: &str = "before_compaction";
@@ -86,6 +88,18 @@ pub struct Input {
     /// (`notification` events; `on_error` fills these from `error_message`).
     pub notification_level: String,
     pub notification_message: String,
+    /// Go `hooks.Input` routing fields (before_agent_run /
+    /// after_agent_complete).
+    pub invocation_id: String,
+    pub step_id: String,
+    pub task_input: String,
+    pub previous_output: String,
+    pub output: String,
+    pub conversation: Vec<ruagent_hooks::ConversationMessage>,
+    /// Go `FromAgent` / `ToAgent` / `AgentSwitchKind` (on_agent_switch).
+    pub from_agent: String,
+    pub to_agent: String,
+    pub agent_switch_kind: String,
 }
 
 /// The subset of Go `hooks.Result` the runtime reads.
@@ -112,6 +126,8 @@ pub struct HookResult {
     /// Go `Result.ExitCode`: worst exit code (0 success, 2 blocking, -1 exec
     /// failure). Only meaningful with `allowed == false`.
     pub exit_code: i32,
+    /// Go `Result.Transition`: a control hook's route request.
+    pub transition: Option<ruagent_hooks::Transition>,
 }
 
 impl Default for HookResult {
@@ -130,6 +146,7 @@ impl Default for HookResult {
             updated_tool_documents: None,
             metadata: None,
             exit_code: 0,
+            transition: None,
         }
     }
 }
@@ -145,4 +162,10 @@ pub trait HookDispatcher: Send + Sync {
         event: &str,
         input: Input,
     ) -> Option<HookResult>;
+
+    /// Go `hooks.Executor.Has` for `agent`'s executor: whether any hook is
+    /// configured for `event`. Dispatchers that cannot tell report `false`.
+    fn has(&self, _agent: &Agent, _event: &str) -> bool {
+        false
+    }
 }

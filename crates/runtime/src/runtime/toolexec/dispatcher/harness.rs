@@ -896,6 +896,7 @@ pub fn empty_result() -> hooks::HookResult {
         updated_tool_documents: None,
         metadata: None,
         exit_code: 0,
+        transition: None,
     }
 }
 

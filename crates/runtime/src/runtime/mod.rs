@@ -25,6 +25,7 @@ pub mod modelcatalog;
 pub mod payload;
 pub mod pricing;
 pub mod resume;
+pub(crate) mod routing;
 pub mod run_loop;
 pub mod session_compaction;
 pub(crate) mod skill_runner;

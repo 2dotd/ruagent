@@ -513,11 +513,16 @@ impl LocalRuntime {
             .expect("team validated at build")
     }
 
-    /// Go `resolveSessionAgent`: a pinned session runs its own agent.
+    /// Go `agentRouter.ResolveSession`: a routed session's activated agent,
+    /// then a session-local handoff, then the pinned agent, then the
+    /// runtime's current agent.
     pub fn resolve_session_agent(&self, sess: &SharedSession) -> Arc<Agent> {
-        let pinned = sess.read().unwrap().agent_name.clone();
-        if !pinned.is_empty() {
-            if let Ok(a) = self.inner.team.agent(&pinned) {
+        let names = {
+            let s = sess.read().unwrap();
+            [s.route_agent.clone(), s.handoff_agent.clone(), s.agent_name.clone()]
+        };
+        for name in names.iter().filter(|n| !n.is_empty()) {
+            if let Ok(a) = self.inner.team.agent(name) {
                 return a;
             }
         }

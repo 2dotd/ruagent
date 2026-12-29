@@ -25,6 +25,9 @@ use super::agent_delegation::{
     HandoffHandler, TransferTaskHandler, TOOL_NAME_HANDOFF, TOOL_NAME_TRANSFER_TASK,
 };
 use super::conversation_state::{ConversationTodoLists, ThoughtAppender};
+use super::routing::{
+    AGENT_SWITCH_KIND_FORCE_HANDOFF, RouteOutcome, RouteState, TURN_END_REASON_FORCE_HANDOFF,
+};
 use super::skill_runner::RunSkillHandler;
 use ruagent_tools::builtin::skills::TOOL_NAME_RUN_SKILL;
 use super::structured_output::{
@@ -66,6 +69,8 @@ pub(crate) struct LoopState {
     exit_reason: String,
     finish_reason: Option<FinishReason>,
     idle_retry: Option<IdleStreamRetryAllowance>,
+    /// Go `loopState.Route`: the hook-routed invocation, if routed.
+    route: Option<RouteState>,
     /// Go `StructuredOutputReminders`: transient reminders injected since
     /// the last accepted structured output; reset on agent switch.
     structured_output_reminders: i32,
@@ -286,7 +291,7 @@ impl LocalRuntime {
     }
 
     /// Go `emitHookDrivenShutdown`.
-    async fn emit_hook_driven_shutdown(
+    pub(crate) async fn emit_hook_driven_shutdown(
         &self,
         ctx: &Context,
         a: &Agent,
@@ -395,6 +400,7 @@ impl LocalRuntime {
             overflow_compactions: 0,
             prev_agent_name: String::new(),
             structured_output_reminders: 0,
+            route: None,
             prev_turn_made_tool_calls: false,
             session_start_msgs: Vec::new(),
             user_prompt_msgs: Vec::new(),
@@ -496,6 +502,22 @@ impl LocalRuntime {
             events.emit(e);
         }
 
+        // Go runStreamLoop: routed conversations restart at the entry agent
+        // and let before_agent_run pick the agent that runs.
+        ls.route = self.start_routing(sess);
+        let stop = match ls.route.as_mut() {
+            None => self.routing_unsupported(&None, &a),
+            Some(route) => {
+                let (next, stop) = self.activate_agent(ctx, sess, a.clone(), route, events).await;
+                a = next;
+                stop
+            }
+        };
+        if let Some(stop) = stop {
+            ls.exit_reason = self.stop_routing(ctx, sess, &a, &stop, events).await.into();
+            return;
+        }
+
         let start = self
             .dispatch_hook(
                 ctx,
@@ -569,7 +591,19 @@ impl LocalRuntime {
         // Go runStreamLoop: on a response-cache hit the stored answer is
         // replayed and the model skipped.
         if self.try_replay_cached_response(ctx, sess, &a, events).await {
-            return;
+            let Some(route) = ls.route.as_mut() else {
+                return;
+            };
+            // A replayed answer is a completion like any other.
+            let content = sess.read().unwrap().get_last_assistant_message_content();
+            match self.route_completion(ctx, sess, &a, &content, route, events).await {
+                (RouteOutcome::Continued, _) => {}
+                (_, Some(stop)) => {
+                    ls.exit_reason = self.stop_routing(ctx, sess, &a, &stop, events).await.into();
+                    return;
+                }
+                _ => return,
+            }
         }
 
         loop {
@@ -584,6 +618,18 @@ impl LocalRuntime {
             }
 
             a = self.resolve_session_agent(sess);
+            let stop = match ls.route.as_mut() {
+                Some(route) => {
+                    let (next, stop) = self.activate_agent(ctx, sess, a.clone(), route, events).await;
+                    a = next;
+                    stop
+                }
+                None => self.routing_unsupported(&None, &a),
+            };
+            if let Some(stop) = stop {
+                ls.exit_reason = self.stop_routing(ctx, sess, &a, &stop, events).await.into();
+                return;
+            }
             if a.name() != ls.prev_agent_name {
                 ls.prev_turn_made_tool_calls = false;
                 ls.structured_output_reminders = 0;
@@ -1232,11 +1278,42 @@ impl LocalRuntime {
         tracing::debug!(agent = a.name(), "Conversation stopped");
         self.execute_stop_hooks(ctx, sess, a, &answer.content).await;
 
+        // Go afterAnswer: routed conversations decide continuation here;
+        // otherwise an agent's force_handoff routes on natural stop.
+        if let Some(route) = ls.route.as_mut() {
+            match self
+                .route_completion(ctx, sess, a, &answer.content, route, events)
+                .await
+            {
+                (RouteOutcome::Continued, _) => {
+                    return (TurnControl::Continue, TURN_END_REASON_CONTINUE);
+                }
+                (RouteOutcome::Stopped(_), Some(stop)) => {
+                    return (
+                        TurnControl::Exit,
+                        self.stop_routing(ctx, sess, a, &stop, events).await,
+                    );
+                }
+                _ => {}
+            }
+        } else if let Some(next) = a.force_handoff() {
+            let routable = {
+                let s = sess.read().unwrap();
+                s.agent_name.is_empty() || s.allows_agent_handoffs()
+            };
+            if routable {
+                self.apply_route(ctx, sess, a, &next, None, AGENT_SWITCH_KIND_FORCE_HANDOFF, None, events)
+                    .await;
+                return (TurnControl::Continue, TURN_END_REASON_FORCE_HANDOFF);
+            }
+        }
+
         // Re-check the steer queue: closes the race with the mid-loop drain.
         if let Some((_, stop)) = self.drain_steered(ctx, sess, a, ls, events).await {
             if stop {
                 return (TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED);
             }
+            self.restart_routing(sess, &mut ls.route);
             let added = added_context_tokens(&sess.read().unwrap(), before);
             self.check_compaction(ctx, sess, a, t.context_limit, added, events)
                 .await;
@@ -1264,6 +1341,7 @@ impl LocalRuntime {
                 return (TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED);
             }
             ls.user_prompt_msgs = context_messages(&r);
+            self.restart_routing(sess, &mut ls.route);
             let added = added_context_tokens(&sess.read().unwrap(), before);
             self.check_compaction(ctx, sess, a, t.context_limit, added, events)
                 .await;

@@ -14,6 +14,7 @@
 pub mod branch;
 pub mod generated_media_manifest;
 pub mod instruction_context;
+pub mod routing_decision;
 pub mod safety;
 pub mod store;
 pub mod think_scratchpad;
@@ -389,6 +390,17 @@ pub struct Session {
     /// exact); extra toolsets are always kept.
     #[serde(skip)]
     pub allowed_tools: Vec<String>,
+    /// Go `routed` (unexported): the conversation is hook-routed; agents
+    /// switch per session, never through the runtime's current agent.
+    #[serde(skip)]
+    pub routed: bool,
+    /// Go `routeAgent` (unexported): the agent a route activated.
+    #[serde(skip)]
+    pub route_agent: String,
+    /// Go routing-decision items (`Item.RoutingDecision`). Deviation: kept
+    /// beside the items and not persisted (see docs/port/runtime.md).
+    #[serde(skip)]
+    pub routing_decisions: Vec<routing_decision::RoutingDecision>,
     /// Go `ClientTools` (`json:"-"`, session.go:465-468): tools the client
     /// application runs, offered to the agents of this session only
     /// (sub-sessions do not inherit them). An agent tool of the same name
@@ -489,6 +501,9 @@ impl Session {
             disable_structured_output: false,
             extra_tool_sets: ExtraToolSets::default(),
             allowed_tools: Vec::new(),
+            routed: false,
+            route_agent: String::new(),
+            routing_decisions: Vec::new(),
             client_tools: Vec::new(),
             instruction_context: None,
         }

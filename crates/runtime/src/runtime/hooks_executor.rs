@@ -112,6 +112,15 @@ pub(crate) fn to_hooks_input(event: &str, i: Input) -> HInput {
         approval_decision: i.decision,
         approval_source: i.decision_source,
         safety_label: i.safety_label,
+        invocation_id: i.invocation_id,
+        step_id: i.step_id,
+        task_input: i.task_input,
+        previous_output: i.previous_output,
+        output: i.output,
+        conversation: i.conversation,
+        from_agent: i.from_agent,
+        to_agent: i.to_agent,
+        agent_switch_kind: i.agent_switch_kind,
         ..Default::default()
     };
     if !i.tool_response.is_empty() || event == hooks::EVENT_POST_TOOL_USE {
@@ -164,11 +173,18 @@ pub(crate) fn from_hooks_result(r: ruagent_hooks::HookResult) -> HookResult {
         // Go `map[string]string` → the seam's ordered map.
         metadata: r.metadata.map(|m| m.into_iter().collect()),
         exit_code: r.exit_code,
+        transition: r.transition,
     }
 }
 
 #[async_trait]
 impl HookDispatcher for HooksExecutors {
+    fn has(&self, agent: &Agent, event: &str) -> bool {
+        self.by_agent
+            .get(agent.name())
+            .is_some_and(|e| e.has(&EventType::new(event)))
+    }
+
     async fn dispatch(
         &self,
         ctx: &Context,
