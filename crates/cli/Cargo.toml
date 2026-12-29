@@ -24,8 +24,7 @@ ruagent-support.workspace = true
 ruagent-config.workspace = true
 ruagent-configload.workspace = true
 ruagent-runtime.workspace = true
-# plans (cmd/root/plans.rs): the shared plan storage and its content cap.
-ruagent-tools.workspace = true
+# plans (cmd/root/plans.rs): plan timestamps.
 chrono = { version = "0.4.38", default-features = false, features = ["clock", "std"] }
 ruagent-model.workspace = true
 ruagent-hooks.workspace = true
