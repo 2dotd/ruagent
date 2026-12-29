@@ -1144,3 +1144,7 @@ mod tests;
 #[cfg(test)]
 #[path = "agentsignore_tests.rs"]
 mod agentsignore_tests;
+
+#[cfg(test)]
+#[path = "paths_tests.rs"]
+mod paths_tests;
