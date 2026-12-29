@@ -881,6 +881,17 @@ impl Runtime for LocalRuntime {
     ) -> Option<Arc<ruagent_tools::builtin::skills::SkillsToolSet>> {
         super::skill_runner::agent_skills_toolset(&self.current_agent())
     }
+    /// Go `RunSkillFork` (see `skill_fork_entry`).
+    async fn run_skill_fork_for_session(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        args: ruagent_tools::builtin::skills::RunSkillArgs,
+        events: &EventSink,
+    ) -> Result<ruagent_core::tools::ToolCallResult> {
+        self.run_skill_fork_standalone(ctx, sess, args, events)
+            .await
+    }
     fn current_agent_info(&self, _ctx: &Context) -> CurrentAgentInfo {
         let a = self.current_agent();
         CurrentAgentInfo {

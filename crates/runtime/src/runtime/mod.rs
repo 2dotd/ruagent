@@ -31,6 +31,7 @@ pub mod resume;
 pub(crate) mod routing;
 pub mod run_loop;
 pub mod session_compaction;
+pub(crate) mod skill_fork_entry;
 pub(crate) mod skill_runner;
 pub mod streaming;
 pub mod structured_output;
@@ -328,6 +329,19 @@ pub trait Runtime: Send + Sync {
     /// Go `RefreshModelsCatalog` (optional, LocalRuntime only): forces a
     /// models.dev catalog refetch. Default: unsupported (remote runtimes).
     async fn refresh_models_catalog(&self, _ctx: &Context) -> Result<()> {
+        Err(unsupported())
+    }
+    /// Go `RunSkillFork`: runs a `context: fork` skill as an isolated
+    /// sub-session (slash-command entry, no tool call). Named differently
+    /// from `LocalRuntime`'s internal `run_skill_fork` (the tool-call path).
+    /// Default: unsupported (remote runtimes).
+    async fn run_skill_fork_for_session(
+        &self,
+        _ctx: &Context,
+        _sess: &SharedSession,
+        _args: ruagent_tools::builtin::skills::RunSkillArgs,
+        _events: &EventSink,
+    ) -> Result<ruagent_core::tools::ToolCallResult> {
         Err(unsupported())
     }
     /// Go `CurrentAgentSkillsToolset`: the active agent's skills toolset,
