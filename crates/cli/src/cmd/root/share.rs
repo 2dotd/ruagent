@@ -1,5 +1,5 @@
-//! Port of `cmd/root/share.go`, `push.go`, `pull.go` (flag surface and the
-//! key/encrypt precondition). OCI transport is a later wave.
+//! Port of `cmd/root/share.go`, `push.go`, `pull.go` (flag surface); the
+//! push/pull handlers live in `share_run`.
 
 use clap::{Args, Subcommand};
 
@@ -116,19 +116,23 @@ impl PushCmd {
 }
 
 impl ShareCmd {
-    pub fn run(self, _ctx: &mut Ctx<'_, '_>) -> Result<()> {
+    pub fn run(self, ctx: &mut Ctx<'_, '_>) -> Result<()> {
+        let context = ctx.context.clone();
         match self.command {
             ShareSubcommand::Push(c) => {
                 c.validate()?;
-                Err(CliError::not_implemented(
-                    "share push",
-                    "OCI registry support is a later wave",
-                ))
+                super::share_run::run_push(
+                    &context,
+                    ctx.out(),
+                    &c.agent_file,
+                    &c.registry_ref,
+                    &c.key,
+                    c.encrypt,
+                )
             }
-            ShareSubcommand::Pull(_) => Err(CliError::not_implemented(
-                "share pull",
-                "OCI registry support is a later wave",
-            )),
+            ShareSubcommand::Pull(c) => {
+                super::share_run::run_pull(&context, ctx.out(), &c.registry_ref, c.force, &c.key)
+            }
         }
     }
 }

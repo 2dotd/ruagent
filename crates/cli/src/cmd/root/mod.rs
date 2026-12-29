@@ -49,6 +49,7 @@ pub mod serve;
 pub mod sessions;
 pub mod setup;
 pub mod share;
+mod share_run;
 pub mod toolsets;
 pub mod version;
 
