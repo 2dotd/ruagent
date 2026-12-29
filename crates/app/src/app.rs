@@ -1227,6 +1227,99 @@ impl App {
         ))
     }
 
+    /// Go `RunSkillFork`: runs a `context: fork` skill (see
+    /// [`App::skill_command_fork`]) as an isolated sub-session, forwarding its
+    /// events. Failures surface as an `Error` event; a stream stop is
+    /// synthesized when the fork never emitted one so the session goes idle.
+    /// Go's `cancel` parameter folds into `ctx.cancel` (as in [`App::run`]).
+    pub fn run_skill_fork(
+        self: &Arc<Self>,
+        ctx: &Context,
+        skill_name: &str,
+        task: &str,
+        _attachments: &[Attachment],
+    ) {
+        let ctx = self.operation_context(ctx);
+        let ctx = self.ensure_event_context(&ctx);
+        *self.run_cancel.lock().expect("run cancel lock poisoned") = Some(ctx.cancel.clone());
+        let sess = self.session();
+        let this = Arc::clone(self);
+        let args = ruagent_tools::builtin::skills::RunSkillArgs {
+            name: skill_name.to_string(),
+            task: task.to_string(),
+        };
+        std::thread::Builder::new()
+            .name("app-skill-fork".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("app skill-fork runtime");
+                rt.block_on(async {
+                    let skill = args.name.clone();
+                    let (sink, mut rx) = EventSink::channel();
+                    let runtime = Arc::clone(&this.runtime);
+                    let fork_ctx = ctx.clone();
+                    let fork_sess = Arc::clone(&sess);
+                    let fork = tokio::spawn(async move {
+                        runtime
+                            .run_skill_fork_for_session(&fork_ctx, &fork_sess, args, &sink)
+                            .await
+                    });
+                    // Unlike forward_run_stream_events' root-only rule, every
+                    // event here belongs to the fork's own sub-session.
+                    let (mut saw_stop, mut last_session_id, mut agent_name) =
+                        (false, String::new(), String::new());
+                    while let Some(event) = rx.recv().await {
+                        if let Some(id) = bus::session_id_of(&event).filter(|id| !id.is_empty()) {
+                            last_session_id = id.to_string();
+                        }
+                        if !event.agent_name().is_empty() {
+                            agent_name = event.agent_name().to_string();
+                        }
+                        let is_stop = matches!(event, Event::StreamStopped { .. });
+                        saw_stop |= is_stop;
+                        if ctx.is_cancelled() {
+                            if is_stop {
+                                this.send_event(&ctx.without_cancel(), event);
+                            }
+                            continue;
+                        }
+                        this.send_event(&ctx, event);
+                    }
+                    let failure = match fork.await {
+                        Ok(Ok(result)) if result.is_error => Some(result.output),
+                        Ok(Ok(_)) => None,
+                        Ok(Err(err)) if Self::is_unsupported(&err) => Some(format!(
+                            "Skill {skill:?} cannot run: this runtime does not support fork-mode skills."
+                        )),
+                        Ok(Err(err)) => Some(format!("Skill {skill:?} failed: {err}")),
+                        Err(join) => Some(format!("Skill {skill:?} failed: {join}")),
+                    };
+                    let failed = failure.is_some();
+                    if let Some(message) = failure {
+                        this.send_event(
+                            &ctx,
+                            Event::Error {
+                                session_id: String::new(),
+                                error: message,
+                                code: String::new(),
+                            },
+                        );
+                    }
+                    if !saw_stop {
+                        let id = if last_session_id.is_empty() {
+                            sess.read().expect("session lock poisoned").id.clone()
+                        } else {
+                            last_session_id
+                        };
+                        this.synthesize_stream_stopped(&ctx, &id, &agent_name, failed);
+                    }
+                });
+            })
+            .expect("spawn app skill-fork thread");
+    }
+
     /// Go `ResolveInput`: skill commands first, then agent commands.
     pub fn resolve_input(&self, ctx: &Context, input: &str) -> String {
         match self.resolve_skill_command(ctx, input) {

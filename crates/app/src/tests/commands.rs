@@ -140,3 +140,126 @@ fn inject_user_message_emits_send_msg() {
     assert_eq!(got[0].content, "do the thing");
     assert!(got[0].recall);
 }
+
+fn fork_app(
+    rt: MockRuntime,
+) -> (
+    Arc<App>,
+    Arc<MockRuntime>,
+    ruagent_runtime::session::SharedSession,
+) {
+    let rt = Arc::new(rt);
+    let mut session = Session::new();
+    session.add_message(Message::user("hi there"));
+    let sess = Arc::new(RwLock::new(session));
+    let app = App::new(
+        &Context::background(),
+        rt.clone(),
+        Arc::clone(&sess),
+        Vec::<Opt>::new(),
+    );
+    (app, rt, sess)
+}
+
+fn fork_runtime() -> MockRuntime {
+    MockRuntime::new().with_skills(vec![skill("commit", "fork")], Vec::new())
+}
+
+fn stops_until_quiet(app: &App) -> Vec<ruagent_runtime::runtime::Event> {
+    let mut stops = Vec::new();
+    while let Some(stamped) = app.bus_recv(std::time::Duration::from_millis(300)) {
+        if matches!(
+            stamped.event,
+            ruagent_runtime::runtime::Event::StreamStopped { .. }
+        ) {
+            stops.push(stamped.event);
+        }
+    }
+    stops
+}
+
+/// Go `TestApp_SlashSkill_ForkContext_DispatchesToRunSkillFork`.
+#[test]
+fn fork_skill_dispatches_to_run_skill_fork() {
+    let (app, rt, sess) = fork_app(fork_runtime());
+    let ctx = Context::background();
+    assert_eq!(
+        app.skill_command_fork("/commit please commit"),
+        Some(("commit".into(), "please commit".into()))
+    );
+    // Fork skills are never inlined into the parent.
+    assert_eq!(
+        app.resolve_input(&ctx, "/commit please commit"),
+        "/commit please commit"
+    );
+
+    app.run_skill_fork(&ctx.child(), "commit", "please commit", &[]);
+    assert_eq!(
+        stops_until_quiet(&app).len(),
+        1,
+        "the fork's own stop is not duplicated"
+    );
+    assert_eq!(
+        rt.fork_calls(),
+        vec![("commit".into(), "please commit".into())]
+    );
+    assert_eq!(
+        sess.read().unwrap().get_all_messages().len(),
+        1,
+        "parent session unchanged"
+    );
+    assert!(Arc::ptr_eq(&app.session(), &sess));
+}
+
+/// Go `TestApp_RunSkillFork_SynthesizesStreamStoppedWhenMissing`.
+#[test]
+fn fork_without_stop_synthesizes_one() {
+    let (app, _, sess) = fork_app(fork_runtime().fork_without_stop());
+    app.run_skill_fork(
+        &Context::background().child(),
+        "commit",
+        "please commit",
+        &[],
+    );
+    let stops = stops_until_quiet(&app);
+    assert_eq!(
+        stops.len(),
+        1,
+        "exactly one StreamStoppedEvent must be synthesized"
+    );
+    let ruagent_runtime::runtime::Event::StreamStopped {
+        session_id,
+        reason,
+        ctx,
+        ..
+    } = &stops[0]
+    else {
+        unreachable!()
+    };
+    assert_eq!(reason, "normal");
+    assert_eq!(session_id, &sess.read().unwrap().id);
+    assert_eq!(ctx.agent_name, "mock");
+}
+
+/// Edge: runtimes without fork support report an Error event, then stop.
+#[test]
+fn fork_on_unsupported_runtime_reports_error() {
+    let (app, _, _) = fork_app(MockRuntime::new());
+    app.run_skill_fork(&Context::background().child(), "commit", "", &[]);
+    let mut saw_error = false;
+    let mut stops = 0;
+    while let Some(stamped) = app.bus_recv(std::time::Duration::from_millis(300)) {
+        match &stamped.event {
+            ruagent_runtime::runtime::Event::Error { error, .. } => {
+                saw_error = error.contains("does not support fork-mode skills")
+            }
+            ruagent_runtime::runtime::Event::StreamStopped { reason, .. } => {
+                stops += 1;
+                assert_eq!(reason, "error");
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_error);
+    assert_eq!(stops, 1);
+}

@@ -1,4 +1,4 @@
-LOGIC: 163/168 Go funcs (pkg/app/**, pkg/replay; non-test) = 97%. Not migrated: SendFirstMessage (needs pkg/cli PrepareSessionUserMessage, which lives in the higher crates/cli), CurrentModelConfigs, ContextBreakdown, PrepareSideQuery (stub only), RunSkillFork (runtime-side capabilities not ported).
+LOGIC: 164/168 Go funcs (pkg/app/**, pkg/replay; non-test) = 98%. Not migrated: SendFirstMessage (needs pkg/cli PrepareSessionUserMessage, which lives in the higher crates/cli), CurrentModelConfigs, ContextBreakdown, PrepareSideQuery (stub only), (runtime-side capabilities not ported). RunSkillFork migrated (runtime `run_skill_fork_for_session` + App drain/synthesize-stop/error reporting; tests port `TestApp_SlashSkill_ForkContext_DispatchesToRunSkillFork` and `TestApp_RunSkillFork_SynthesizesStreamStoppedWhenMissing`).
 
 # Port ledger: `pkg/app` → `crates/app`
 

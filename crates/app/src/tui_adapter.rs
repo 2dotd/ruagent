@@ -232,11 +232,12 @@ impl ChatApp for AppTuiAdapter {
 
     fn run_skill_fork(
         &self,
-        _ctx: &Context,
-        _skill_name: &str,
-        _task: &str,
-        _attachments: &[Attachment],
+        ctx: &Context,
+        skill_name: &str,
+        task: &str,
+        attachments: &[Attachment],
     ) {
+        self.0.run_skill_fork(ctx, skill_name, task, attachments);
     }
 
     fn current_agent_commands(&self, ctx: &Context) -> HashMap<String, Command> {

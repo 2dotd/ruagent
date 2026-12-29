@@ -135,6 +135,9 @@ pub(crate) struct MockRuntime {
     remote: bool,
     /// Skills toolset + skill bodies for `read_skill_content`.
     skills: Option<MockSkills>,
+    /// Go `skillFakeRuntime.calls` / `.skipStop`: RunSkillFork recording.
+    fork_calls: Mutex<Vec<(String, String)>>,
+    fork_skip_stop: bool,
     /// Go `mockRuntime`'s agent info commands (command-resolution tests).
     commands: ruagent_config::types::Commands,
     /// Go `thinkingLevelsMockRuntime`: levels + resolver error text.
@@ -176,6 +179,8 @@ impl MockRuntime {
             remote: false,
             commands: Default::default(),
             skills: None,
+            fork_calls: Mutex::new(Vec::new()),
+            fork_skip_stop: false,
             thinking: None,
             live: None,
             resolver: None,
@@ -196,6 +201,17 @@ impl MockRuntime {
             bodies,
         ));
         self
+    }
+
+    /// Go `skillFakeRuntime.skipStop`: the fork emits no StreamStopped.
+    pub fn fork_without_stop(mut self) -> Self {
+        self.fork_skip_stop = true;
+        self
+    }
+
+    /// Go `skillFakeRuntime.recordedCalls`: `(name, task)` per fork run.
+    pub(crate) fn fork_calls(&self) -> Vec<(String, String)> {
+        self.fork_calls.lock().unwrap().clone()
     }
 
     /// Agent slash commands reported through `current_agent_info`.
@@ -687,6 +703,25 @@ impl Runtime for MockRuntime {
         &self,
     ) -> Option<Arc<ruagent_tools::builtin::skills::SkillsToolSet>> {
         self.skills.as_ref().map(|(st, _)| Arc::clone(st))
+    }
+    // Go `skillFakeRuntime.RunSkillFork`: records the call and (unless
+    // `skipStop`) emits the fork's StreamStopped.
+    async fn run_skill_fork_for_session(
+        &self,
+        _ctx: &Context,
+        sess: &SharedSession,
+        args: ruagent_tools::builtin::skills::RunSkillArgs,
+        events: &EventSink,
+    ) -> Result<ruagent_core::tools::ToolCallResult> {
+        if self.skills.is_none() {
+            return Err(ruagent_runtime::runtime::unsupported());
+        }
+        self.fork_calls.lock().unwrap().push((args.name, args.task));
+        if !self.fork_skip_stop {
+            let id = sess.read().unwrap().id.clone();
+            events.emit(Event::stream_stopped(&id, "", "", None));
+        }
+        Ok(ruagent_core::tools::ToolCallResult::success("done"))
     }
     fn read_skill_content(
         &self,
