@@ -7,6 +7,7 @@ pub mod adapter;
 pub mod client;
 pub mod convert;
 pub mod fallbacks;
+pub mod federation;
 pub mod replay;
 pub mod thinking;
 pub mod vertex;

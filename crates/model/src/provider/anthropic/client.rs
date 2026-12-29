@@ -67,12 +67,7 @@ struct GatewayBearer(String);
 
 #[async_trait]
 impl Middleware for GatewayBearer {
-    async fn handle(
-        &self,
-        ctx: &Context,
-        mut req: reqwest::Request,
-        next: Next<'_>,
-    ) -> HttpResult {
+    async fn handle(&self, ctx: &Context, mut req: reqwest::Request, next: Next<'_>) -> HttpResult {
         let value = format!("Bearer {}", self.0)
             .parse()
             .map_err(|e: http::header::InvalidHeaderValue| HttpError::Other(e.to_string()))?;
@@ -178,9 +173,7 @@ impl Client {
             // Go `option.WithAuthToken`: the gateway bearer rides alongside
             // `x-api-key`.
             if !conn.auth_token.is_empty() {
-                http = http.with_middleware(Arc::new(GatewayBearer(
-                    conn.auth_token.clone(),
-                )));
+                http = http.with_middleware(Arc::new(GatewayBearer(conn.auth_token.clone())));
             }
             tracing::debug!(model = %cfg.model, "Anthropic client created successfully");
             return Ok(Self {
@@ -200,6 +193,15 @@ impl Client {
             if auth.federation.is_none() {
                 return Err(Error::Provider("anthropic: workload_identity_federation block is required when auth.type is workload_identity_federation".into()));
             }
+            tracing::debug!(
+                federation_rule_id = %auth.federation.as_ref().map(|f| f.federation_rule_id.as_str()).unwrap_or_default(),
+                "Anthropic client using workload identity federation"
+            );
+            // Go client.go:222: build the options so config errors surface
+            // first; the token exchange (anthropic-sdk-go) is not ported.
+            super::federation::request_options(auth.federation.as_ref(), env.clone()).map_err(
+                |e| Error::Provider(format!("anthropic workload identity federation: {e}")),
+            )?;
             return Err(Error::Provider(
                 "anthropic: workload identity federation is not supported yet".into(),
             ));

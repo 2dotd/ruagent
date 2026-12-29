@@ -182,7 +182,7 @@ async fn auth_config_rows() {
         let mut c = ModelConfig::new("anthropic", "claude-sonnet-4-6");
         let mut a: AuthConfig = serde_json::from_value(json!({"type": kind})).unwrap();
         if federation {
-            a.federation = serde_json::from_value(json!({"federation_rule_id": "r", "organization_id": "o", "service_account_id": "s"})).unwrap();
+            a.federation = serde_json::from_value(json!({"federation_rule_id": "r", "organization_id": "o", "service_account_id": "s", "identity_token": {"env": "ID_TOKEN"}})).unwrap();
         }
         c.auth = Some(a);
         c
