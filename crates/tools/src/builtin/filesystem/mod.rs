@@ -561,9 +561,21 @@ impl FilesystemToolSet {
         }
     }
 
-    /// Go `readImageFile`. Deviation: no resizing (chat image pipeline not
-    /// ported); images above the provider limit are refused.
+    /// Go `readImageFile` with `chat.ResizeImage`.
     fn read_image(&self, resolved: &Path, original: &str, mime: &'static str) -> ToolCallResult {
+        self.read_image_with(resolved, original, mime, ruagent_core::chat::resize_image)
+    }
+
+    /// Go `readImageFile`: images over the provider limits are resized; a
+    /// dimension-policy rejection is final, any other resize failure falls
+    /// back to the original when it fits.
+    fn read_image_with(
+        &self,
+        resolved: &Path,
+        original: &str,
+        mime: &'static str,
+        resize: impl Fn(&[u8], &str) -> std::result::Result<ruagent_core::chat::ImageResizeResult, ruagent_core::chat::ResizeImageError>,
+    ) -> ToolCallResult {
         let data = match self.read(resolved) {
             Ok(d) => d,
             Err(e) => {
@@ -576,26 +588,54 @@ impl FilesystemToolSet {
                 )
             }
         };
-        if data.len() > MAX_IMAGE_BYTES {
-            return meta(
-                err(format!(
-                    "Error: Image file too large ({} bytes, max {MAX_IMAGE_BYTES} bytes)",
-                    data.len()
-                )),
-                &ReadFileMeta {
-                    path: original.into(),
-                    error: "image too large".into(),
+        let resized = match resize(&data, mime) {
+            Ok(r) => r,
+            Err(e @ ruagent_core::chat::ResizeImageError::Dimensions { .. }) => {
+                return meta(
+                    err(e.to_string()),
+                    &ReadFileMeta {
+                        path: original.into(),
+                        error: e.to_string(),
+                        ..Default::default()
+                    },
+                );
+            }
+            Err(e) => {
+                if data.len() > MAX_IMAGE_BYTES {
+                    return meta(
+                        err(format!(
+                            "Error: Image file too large ({} bytes, max {MAX_IMAGE_BYTES} bytes)",
+                            data.len()
+                        )),
+                        &ReadFileMeta {
+                            path: original.into(),
+                            error: "image too large".into(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                tracing::warn!(path = original, error = %e, "Image resize failed, sending original (within limits)");
+                ruagent_core::chat::ImageResizeResult {
+                    data,
+                    mime_type: mime.into(),
                     ..Default::default()
-                },
-            );
+                }
+            }
+        };
+        let mut output = format!(
+            "Read image file {original} [{}] ({} bytes)",
+            resized.mime_type,
+            resized.data.len()
+        );
+        let note = ruagent_core::chat::format_dimension_note(&resized);
+        if !note.is_empty() {
+            output.push('\n');
+            output.push_str(&note);
         }
-        let mut r = ToolCallResult::success(format!(
-            "Read image file {original} [{mime}] ({} bytes)",
-            data.len()
-        ));
+        let mut r = ToolCallResult::success(output);
         r.images = vec![MediaContent {
-            data: base64::engine::general_purpose::STANDARD.encode(&data),
-            mime_type: mime.into(),
+            data: base64::engine::general_purpose::STANDARD.encode(&resized.data),
+            mime_type: resized.mime_type,
         }];
         meta(
             r,
@@ -928,6 +968,7 @@ fn image_mime(p: &Path) -> Option<&'static str> {
 }
 
 /// Go `isBinaryContent`: NUL bytes or non-text content.
+/// Go `isBinaryContent`: a NUL byte, or a non-`text/` sniffed type.
 fn is_binary(header: &[u8]) -> bool {
     if header.is_empty() {
         return false;
@@ -935,11 +976,7 @@ fn is_binary(header: &[u8]) -> bool {
     if header.contains(&0) {
         return true;
     }
-    match std::str::from_utf8(header) {
-        Ok(_) => false,
-        // A multi-byte character cut by the sniff window is still text.
-        Err(e) => e.error_len().is_some(),
-    }
+    !ruagent_core::chat::detect_content_type(header).starts_with("text/")
 }
 
 const INSTRUCTIONS: &str = "## Filesystem Tools
@@ -1148,3 +1185,7 @@ mod agentsignore_tests;
 #[cfg(test)]
 #[path = "paths_tests.rs"]
 mod paths_tests;
+
+#[cfg(test)]
+#[path = "filesystem_go_tests.rs"]
+mod filesystem_go_tests;

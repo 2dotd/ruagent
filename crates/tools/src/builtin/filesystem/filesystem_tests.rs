@@ -205,7 +205,13 @@ fn is_binary_content_rows() {
     assert!(!is_binary(b""));
     assert!(!is_binary(b"plain text\n"));
     assert!(is_binary(b"a\0b"));
-    assert!(is_binary(&[0xFF, 0xFE, 0x41, 0x42, 0x80, 0x80, 0x80]));
+    // Go `TestIsBinaryContent` rows.
+    assert!(!is_binary("Résumé\n".as_bytes()));
+    assert!(is_binary(&[0x7f, b'E', b'L', b'F', 0, 1, 1, 0]));
+    assert!(is_binary(b"\x89PNG\r\n\x1a\n"));
+    assert!(is_binary(b"%PDF-1.7\nfindme\n"));
+    // A UTF-16 BOM sniffs as text/plain in Go's DetectContentType.
+    assert!(!is_binary(&[0xFF, 0xFE, 0x41, 0x42]));
     assert!(!is_binary("éé".as_bytes().split_last().unwrap().1), "truncated multibyte is text");
 }
 
