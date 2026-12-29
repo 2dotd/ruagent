@@ -3,6 +3,7 @@
 pub mod agent_delegation;
 pub mod artifacts;
 pub mod budget;
+pub mod commands;
 pub mod cooldown_manager;
 pub mod evaluator_usage;
 pub mod event;
@@ -11,6 +12,7 @@ pub mod fallback;
 pub mod hooks;
 pub mod hooks_executor;
 pub mod inspection;
+pub mod jscommands;
 pub mod local;
 pub mod loop_steps;
 pub mod mcp;
