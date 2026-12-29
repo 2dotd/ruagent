@@ -6,6 +6,9 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
+use ruagent_core::context::Context;
+use ruagent_core::tools::{Tool, ToolSet};
 use ruagent_runtime::session::SharedSession;
 
 use crate::agui::jsonpatch::{self, Value};
@@ -13,6 +16,13 @@ use crate::agui::state::{
     state_dropped_warning, SharedState, StateToolSet, MAX_STATE_BYTES, STATE_DISABLED_WARNING,
 };
 use crate::agui::translator::Translator;
+
+#[async_trait]
+impl ToolSet for StateToolSet {
+    async fn tools(&self, _ctx: &Context) -> ruagent_core::Result<Vec<Tool>> {
+        Ok(StateToolSet::tools(self))
+    }
+}
 
 /// The shared state owned by one live (possibly parked) run.
 #[derive(Clone, Default)]
@@ -38,6 +48,17 @@ impl RunState {
             state: Arc::clone(state),
             sess: session,
         })
+    }
+
+    /// Installs the run's state tools on the thread session. Session forks
+    /// deliberately drop `extra_tool_sets`, so sub-agents do not receive
+    /// these tools.
+    pub fn install_tools(&self, session: &SharedSession) -> bool {
+        let Some(tool_set) = self.tool_set(Arc::clone(session)) else {
+            return false;
+        };
+        session.write().unwrap().extra_tool_sets.0 = vec![Arc::new(tool_set)];
+        true
     }
 
     /// Gives the translator the state whose changes it must stream.
@@ -288,6 +309,28 @@ mod tests {
         let run_state = RunState::new(true, value(r#"{"plan":1}"#), false);
         assert!(run_state.tool_set(Arc::clone(&sess)).is_some());
         assert!(sess.read().unwrap().get_all_messages().is_empty());
+        assert!(run_state.install_tools(&sess));
+        assert!(sess.read().unwrap().get_all_messages().is_empty());
+
+        let tool_set = sess.read().unwrap().extra_tool_sets.0[0].clone();
+        let tools = tool_set.tools(&Context::background()).await.unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["set_shared_state", "update_shared_state"]
+        );
+
+        let fork = ruagent_runtime::session::branch::fork_session(&sess.read().unwrap(), 0)
+            .expect("fork session");
+        assert!(
+            fork.extra_tool_sets.0.is_empty(),
+            "sub-sessions get no state tools"
+        );
+
+        let disabled = RunState::new(false, value("{}"), true);
+        assert!(!disabled.install_tools(&sess));
     }
 
     // Go TestState_FailedFlushKeepsTheChange: taking without delivery makes

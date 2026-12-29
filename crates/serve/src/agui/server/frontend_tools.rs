@@ -27,6 +27,7 @@ use crate::agui::frontend_tools::{
 };
 use crate::agui::input::ToolMessage;
 use crate::agui::state::STATE_TOOL_NAMES;
+use crate::agui::translator::SaveCalls;
 
 impl ToolResultMessage for ToolMessage {
     fn tool_call_id(&self) -> &str {
@@ -192,6 +193,29 @@ pub fn reserved_wire_ids(sess: &Session, client_ids: &[String]) -> HashSet<Strin
         .collect()
 }
 
+/// Installs the frontend tools decoded for this run. Runtime session forks
+/// deliberately drop `client_tools`, so sub-agents never receive them.
+pub fn install_frontend_tools(sess: &SharedSession, tools: &[Tool]) {
+    sess.write().unwrap().client_tools = tools.to_vec();
+}
+
+/// Matches and durably stores the frontend results of one request before the
+/// run starts. Validation changes nothing; a write failure leaves the first
+/// unwritten result and every later result pending for a retry.
+pub async fn match_and_store_results(
+    store: &dyn Store,
+    sess: &SharedSession,
+    thread_id: &str,
+    results: &[ToolMessage],
+) -> Result<Answers, String> {
+    let answers = {
+        let session = sess.read().unwrap();
+        match_tool_results(&session, results)?
+    };
+    store_answers(store, sess, thread_id, &answers).await?;
+    Ok(answers)
+}
+
 /// Applies Go `callSaver`'s merge to the in-memory session and returns the
 /// snapshot that must be written to the store. A resumed run may submit its
 /// paused calls again, so records with the same wire ID are replaced.
@@ -203,6 +227,49 @@ pub fn record_calls(sess: &mut Session, records: Vec<CallRecord>) -> Result<Sess
     let raw = serde_json::to_string(&kept).map_err(|error| error.to_string())?;
     sess.set_attribute(CALLS_ATTRIBUTE, raw);
     Ok(sess.clone())
+}
+
+/// Go `callSaver`, split at the translator's synchronous callback boundary:
+/// merge the records into the live session, then persist that exact snapshot.
+pub async fn save_call_records(
+    store: &dyn Store,
+    sess: &SharedSession,
+    records: Vec<CallRecord>,
+) -> Result<(), String> {
+    let snapshot = {
+        let mut session = sess.write().unwrap();
+        record_calls(&mut session, records)?
+    };
+    store
+        .update_session(&snapshot)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Go `callSaver`: a translator callback that updates the live session and
+/// durably writes the same snapshot before the terminal event is built.
+/// Rust stores are async while the translated callback is synchronous, so
+/// persistence runs on a short-lived runtime on another thread; this avoids
+/// nesting or blocking the request's Tokio executor.
+pub fn call_saver(store: Arc<dyn Store>, sess: SharedSession) -> SaveCalls {
+    Arc::new(move |records| {
+        let snapshot = {
+            let mut session = sess.write().unwrap();
+            record_calls(&mut session, records)?
+        };
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?;
+            runtime
+                .block_on(store.update_session(&snapshot))
+                .map_err(|error| error.to_string())
+        })
+        .join()
+        .map_err(|_| "failed to store the tool calls: persistence thread panicked".to_string())?
+    })
 }
 
 /// Go `storeAnswers`: stores tool results in order, then appends each one to
@@ -501,6 +568,26 @@ mod tests {
         assert!(result.message.is_error);
     }
 
+    #[test]
+    fn empty_successful_result_uses_the_runtime_placeholder() {
+        let sess = pending_session();
+        let message = ResultMessage {
+            call: "w1".into(),
+            index: 3,
+            parts: Vec::new(),
+            error: false,
+            error_text: String::new(),
+        };
+        let answers = match_tool_results(&sess, &[message]).unwrap();
+        let result = answers
+            .results
+            .iter()
+            .find(|result| result.message.tool_call_id == "c1")
+            .unwrap();
+        assert_eq!(result.message.content, EMPTY_TOOL_RESULT);
+        assert!(!result.message.is_error);
+    }
+
     // Go TestFrontendTools_RejectsInvalidAnswers: unknown and non-pending
     // wire IDs are distinct errors, while a stored result is history.
     #[test]
@@ -576,6 +663,130 @@ mod tests {
         assert_eq!(stored.get_all_messages().len(), 1);
     }
 
+    #[tokio::test]
+    async fn store_answers_failure_keeps_the_live_session_unchanged() {
+        let store = InMemorySessionStore::new();
+        let sess = Arc::new(RwLock::new(Session::new()));
+        let answers = Answers {
+            results: vec![frontend_result("root", "c1", "done", false)],
+            ..Answers::default()
+        };
+        let error = store_answers(&store, &sess, "thread-1", &answers)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "failed to store the tool results");
+        assert!(sess.read().unwrap().get_all_messages().is_empty());
+    }
+
+    #[tokio::test]
+    async fn match_and_store_results_is_the_request_boundary() {
+        let store = InMemorySessionStore::new();
+        let sess = Arc::new(RwLock::new(pending_session()));
+        let initial = sess.read().unwrap().clone();
+        store.add_session(&initial).await.unwrap();
+        let message = ToolMessage {
+            tool_call_id: "w1".into(),
+            index: 4,
+            parts: vec![ContentPart {
+                kind: "text".into(),
+                text: "picked".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let answers = match_and_store_results(&store, &sess, "thread-1", &[message])
+            .await
+            .unwrap();
+        assert_eq!(answers.given, 1);
+        assert_eq!(answers.answered, ["w1"]);
+        assert_eq!(answers.unanswered[0].wire, "w2");
+        let session_id = sess.read().unwrap().id.clone();
+        let stored = store.get_session(&session_id).await.unwrap();
+        assert_eq!(stored.get_all_messages().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn call_records_are_persisted_with_the_live_session() {
+        let store = InMemorySessionStore::new();
+        let sess = Arc::new(RwLock::new(pending_session()));
+        let initial = sess.read().unwrap().clone();
+        store.add_session(&initial).await.unwrap();
+        save_call_records(
+            &store,
+            &sess,
+            vec![CallRecord {
+                wire: "w1".into(),
+                agent: "root".into(),
+                id: "replacement".into(),
+                frontend: false,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let session_id = sess.read().unwrap().id.clone();
+        let stored = store.get_session(&session_id).await.unwrap();
+        let records = stored_calls(&stored);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].wire, "w2");
+        assert_eq!(records[1].id, "replacement");
+    }
+
+    #[tokio::test]
+    async fn translator_call_saver_is_durable_before_returning() {
+        let store = Arc::new(InMemorySessionStore::new());
+        let sess = Arc::new(RwLock::new(pending_session()));
+        let initial = sess.read().unwrap().clone();
+        store.add_session(&initial).await.unwrap();
+        let saver = call_saver(store.clone(), Arc::clone(&sess));
+        saver(vec![CallRecord {
+            wire: "w3".into(),
+            agent: "root".into(),
+            id: "c3".into(),
+            frontend: true,
+        }])
+        .unwrap();
+
+        let session_id = sess.read().unwrap().id.clone();
+        let stored = store.get_session(&session_id).await.unwrap();
+        assert!(stored_calls(&stored)
+            .iter()
+            .any(|record| record.wire == "w3"));
+    }
+
+    #[test]
+    fn frontend_result_materializes_document_parts() {
+        let sess = pending_session();
+        let message = ResultMessage {
+            call: "w1".into(),
+            index: 5,
+            parts: vec![ContentPart {
+                kind: "document".into(),
+                mime_type: "text/plain".into(),
+                data: b"hello document".to_vec(),
+                ..Default::default()
+            }],
+            error: false,
+            error_text: String::new(),
+        };
+        let answers = match_tool_results(&sess, &[message]).unwrap();
+        let result = answers
+            .results
+            .iter()
+            .find(|result| result.message.tool_call_id == "c1")
+            .unwrap();
+        assert_eq!(result.message.multi_content.len(), 2);
+        assert_eq!(
+            result.message.multi_content[0].kind,
+            Some(MessagePartType::Text)
+        );
+        assert_eq!(
+            result.message.multi_content[1].kind,
+            Some(MessagePartType::Document)
+        );
+    }
+
     fn named_tool(name: &str) -> Tool {
         Tool {
             name: name.into(),
@@ -637,5 +848,19 @@ mod tests {
         for id in ["w1", "w2", "c1", "c2", "legacy", "client"] {
             assert!(ids.contains(id), "missing {id}: {ids:?}");
         }
+    }
+
+    #[test]
+    fn frontend_tools_are_installed_only_on_the_thread_session() {
+        let sess = Arc::new(RwLock::new(Session::new()));
+        install_frontend_tools(&sess, &[named_tool("pick_date")]);
+        assert_eq!(sess.read().unwrap().client_tools[0].name, "pick_date");
+
+        let fork = ruagent_runtime::session::branch::fork_session(&sess.read().unwrap(), 0)
+            .expect("fork session");
+        assert!(
+            fork.client_tools.is_empty(),
+            "sub-sessions get no frontend tools"
+        );
     }
 }
