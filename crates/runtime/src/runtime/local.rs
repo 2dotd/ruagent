@@ -29,7 +29,9 @@ use super::budget::BudgetSet;
 use super::cooldown_manager::Clock;
 use super::event::{AgentDetails, Event, EventSink, Usage};
 use super::fallback::FallbackExecutor;
+use super::evaluator_usage::register_evaluator_hook;
 use super::hooks::HookDispatcher;
+use super::hooks_executor::HooksExecutors;
 use super::message_queue::{
     DEFAULT_FOLLOW_UP_QUEUE_CAPACITY, DEFAULT_STEER_QUEUE_CAPACITY, InMemoryMessageQueue,
     MessageQueue, QueueStatus, QueuedMessage, RecallHandler,
@@ -136,6 +138,13 @@ pub(crate) struct Inner {
     pub(crate) steer_queue: Arc<dyn MessageQueue>,
     pub(crate) follow_up_queue: Arc<dyn MessageQueue>,
     pub(crate) hooks: Option<Arc<dyn HookDispatcher>>,
+    /// Go `hooksExecByAgent`: the executors `build` assembled, `None` when
+    /// the embedder supplied its own dispatcher through `with_hooks`. Only
+    /// tests read it: dispatch goes through `hooks`.
+    #[cfg(test)]
+    pub(crate) hooks_executors: Option<Arc<HooksExecutors>>,
+    /// Go `workingDir`: defaults to the process cwd (`NewLocalRuntime`).
+    pub(crate) working_dir: String,
     pub(crate) approval: Option<Arc<dyn Approval>>,
     pub(crate) permissions: Vec<NamedChecker>,
     pub(crate) permissions_info: Option<PermissionsInfo>,
@@ -188,6 +197,9 @@ pub struct LocalRuntimeBuilder {
     steer_queue: Option<Arc<dyn MessageQueue>>,
     follow_up_queue: Option<Arc<dyn MessageQueue>>,
     hooks: Option<Arc<dyn HookDispatcher>>,
+    hooks_registry: Option<Arc<ruagent_hooks::Registry>>,
+    working_dir: String,
+    env: Option<Vec<String>>,
     approval: Option<Arc<dyn Approval>>,
     permissions: Vec<NamedChecker>,
     permissions_info: Option<PermissionsInfo>,
@@ -247,6 +259,23 @@ impl LocalRuntimeBuilder {
         self
     }
     /// Go `WithToolApproval`.
+    /// Go `WithWorkingDir`: the directory hooks run in. Defaults to the
+    /// process cwd.
+    pub fn with_working_dir(mut self, dir: impl Into<String>) -> Self {
+        self.working_dir = dir.into();
+        self
+    }
+    /// Go `WithEnv`: the environment variables for hooks execution.
+    pub fn with_env(mut self, env: Vec<String>) -> Self {
+        self.env = Some(env);
+        self
+    }
+    /// Go `WithHooksRegistry`: an embedder registry (e.g. with the snapshot
+    /// builtin pre-registered); the runtime registers its builtins on top.
+    pub fn with_hooks_registry(mut self, registry: Arc<ruagent_hooks::Registry>) -> Self {
+        self.hooks_registry = Some(registry);
+        self
+    }
     pub fn with_tool_approval(mut self, a: Arc<dyn Approval>) -> Self {
         self.approval = Some(a);
         self
@@ -316,6 +345,39 @@ impl LocalRuntimeBuilder {
                 a.name()
             )));
         }
+        // Go: default the working directory to the process cwd so builtin
+        // hooks that look up files (add_prompt_files) find them.
+        let working_dir = if self.working_dir.is_empty() {
+            std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            self.working_dir
+        };
+        // Go `buildHooksExecutors`. Deviation: an explicit `with_hooks`
+        // dispatcher (a Rust test seam) replaces the built executors.
+        #[cfg_attr(not(test), allow(unused_variables))]
+        let (hooks, hooks_executors) = match self.hooks {
+            Some(h) => (Some(h), None),
+            None => {
+                let registry = self
+                    .hooks_registry
+                    .unwrap_or_else(|| Arc::new(ruagent_hooks::Registry::new()));
+                ruagent_hooks::builtins::register_runtime(&registry)
+                    .map_err(|e| Error::Other(anyhow::anyhow!("register builtin hooks: {e}")))?;
+                register_evaluator_hook(&registry, &self.team);
+                let executors = Arc::new(HooksExecutors::new(
+                    &self.team,
+                    &working_dir,
+                    self.env,
+                    Some(registry),
+                ));
+                (
+                    Some(executors.clone() as Arc<dyn HookDispatcher>),
+                    Some(executors),
+                )
+            }
+        };
         let now = self.now.unwrap_or_else(|| Arc::new(Utc::now));
         let mut fallback = FallbackExecutor::new(now.clone());
         fallback.retry_on_rate_limit = self.retry_on_rate_limit;
@@ -339,7 +401,10 @@ impl LocalRuntimeBuilder {
                 follow_up_queue: self.follow_up_queue.unwrap_or_else(|| {
                     Arc::new(InMemoryMessageQueue::new(DEFAULT_FOLLOW_UP_QUEUE_CAPACITY))
                 }),
-                hooks: self.hooks,
+                hooks,
+                #[cfg(test)]
+                hooks_executors,
+                working_dir,
                 approval: self.approval,
                 permissions: self.permissions,
                 permissions_info: self.permissions_info,
@@ -378,6 +443,9 @@ impl LocalRuntime {
             steer_queue: None,
             follow_up_queue: None,
             hooks: None,
+            hooks_registry: None,
+            working_dir: String::new(),
+            env: None,
             approval: None,
             permissions: Vec::new(),
             permissions_info: None,
@@ -391,6 +459,18 @@ impl LocalRuntime {
 
     pub fn team(&self) -> &Team {
         &self.inner.team
+    }
+
+    /// Go `workingDir`.
+    pub fn working_dir(&self) -> &str {
+        &self.inner.working_dir
+    }
+
+    /// Go `hooksExec`: the pre-built executor for `a`, `None` for an agent
+    /// without one or when `with_hooks` replaced the executors.
+    #[cfg(test)]
+    pub(crate) fn hooks_exec(&self, a: &Agent) -> Option<&ruagent_hooks::Executor> {
+        self.inner.hooks_executors.as_ref()?.get(a.name())
     }
 
     pub(crate) fn current_name(&self) -> String {
@@ -999,3 +1079,7 @@ impl Runtime for LocalRuntime {
         Err(super::unsupported())
     }
 }
+
+#[cfg(test)]
+#[path = "hooks_wiring_tests.rs"]
+mod hooks_wiring_tests;

@@ -74,6 +74,12 @@ impl HooksExecutors {
             .collect();
         Self { by_agent }
     }
+
+    /// The executor built for `agent`, if it has hooks.
+    #[cfg(test)]
+    pub(crate) fn get(&self, agent: &str) -> Option<&Executor> {
+        self.by_agent.get(agent)
+    }
 }
 
 /// Field-by-field mapping of the runtime's [`Input`] onto Go `hooks.Input`.
@@ -254,15 +260,14 @@ mod tests {
     async fn agents_without_hooks_have_no_opinion() {
         let team = Team::new(vec![Agent::new("root", "")]);
         let h = HooksExecutors::new(&team, ".", None, None);
-        assert!(
-            h.dispatch(
+        assert!(h
+            .dispatch(
                 &Context::background(),
                 &team.agents()[0],
                 hooks::EVENT_STOP,
                 Input::default()
             )
             .await
-            .is_none()
-        );
+            .is_none());
     }
 }
