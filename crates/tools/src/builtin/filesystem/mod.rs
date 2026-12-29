@@ -1140,3 +1140,7 @@ impl CoreToolSet for FilesystemToolSet {
 #[cfg(test)]
 #[path = "filesystem_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "agentsignore_tests.rs"]
+mod agentsignore_tests;

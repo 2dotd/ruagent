@@ -17,21 +17,36 @@ pub struct PostEditConfig {
 }
 
 /// Go `runPostEditCommands`.
-pub async fn run(ctx: &Context, working_dir: &Path, cmds: &[PostEditConfig], file: &Path) -> Result<(), String> {
+pub async fn run(
+    ctx: &Context,
+    working_dir: &Path,
+    cmds: &[PostEditConfig],
+    file: &Path,
+) -> Result<(), String> {
     let rel = if working_dir.as_os_str().is_empty() {
         file.to_path_buf()
     } else {
-        file.strip_prefix(working_dir).map(Path::to_path_buf).unwrap_or_else(|_| file.to_path_buf())
+        file.strip_prefix(working_dir)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| file.to_path_buf())
     };
     let rel = rel.to_string_lossy().replace('\\', "/");
     for pe in cmds {
         if !match_post_edit(&pe.path, &rel, file) {
             continue;
         }
-        let abs = std::path::absolute(file).map_err(|e| format!("resolving post-edit file path: {e}"))?;
+        // Go `exec.CommandContext` never starts a command once ctx is done.
+        if ctx.is_cancelled() {
+            return Err("context canceled".into());
+        }
+        let abs =
+            std::path::absolute(file).map_err(|e| format!("resolving post-edit file path: {e}"))?;
         let (shell, prefix) = detect_shell();
         let mut cmd = tokio::process::Command::new(shell);
-        cmd.args(prefix).arg(&pe.cmd).env("file", &abs).kill_on_drop(true);
+        cmd.args(prefix)
+            .arg(&pe.cmd)
+            .env("file", &abs)
+            .kill_on_drop(true);
         if !working_dir.as_os_str().is_empty() {
             cmd.current_dir(working_dir);
         }
@@ -41,8 +56,18 @@ pub async fn run(ctx: &Context, working_dir: &Path, cmds: &[PostEditConfig], fil
         };
         match status {
             Ok(s) if s.success() => {}
-            Ok(s) => return Err(format!("post-edit command failed for {}: {s}", file.display())),
-            Err(e) => return Err(format!("post-edit command failed for {}: {e}", file.display())),
+            Ok(s) => {
+                return Err(format!(
+                    "post-edit command failed for {}: {s}",
+                    file.display()
+                ))
+            }
+            Err(e) => {
+                return Err(format!(
+                    "post-edit command failed for {}: {e}",
+                    file.display()
+                ))
+            }
         }
     }
     Ok(())
@@ -50,8 +75,15 @@ pub async fn run(ctx: &Context, working_dir: &Path, cmds: &[PostEditConfig], fil
 
 fn match_post_edit(pattern: &str, rel: &str, file: &Path) -> bool {
     let pattern = pattern.replace('\\', "/");
-    let base = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let target = if pattern.contains('/') { rel.to_string() } else { base };
+    let base = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let target = if pattern.contains('/') {
+        rel.to_string()
+    } else {
+        base
+    };
     match path_match(&pattern, &target) {
         Ok(m) => m,
         Err(_) => {
@@ -62,28 +94,5 @@ fn match_post_edit(pattern: &str, rel: &str, file: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pattern_targets() {
-        let f = Path::new("/w/src/main.go");
-        assert!(match_post_edit("*.go", "src/main.go", f));
-        assert!(match_post_edit("src/*.go", "src/main.go", f));
-        assert!(!match_post_edit("lib/*.go", "src/main.go", f));
-        assert!(!match_post_edit("[", "src/main.go", f));
-    }
-
-    #[tokio::test]
-    async fn runs_matching_command_with_file_env() {
-        let d = tempfile::tempdir().unwrap();
-        let file = d.path().join("a.txt");
-        std::fs::write(&file, "x").unwrap();
-        let cmd = if cfg!(windows) { "Set-Content -Path ($env:file + '.done') -Value ok" } else { "echo ok > \"$file.done\"" };
-        let cmds = [PostEditConfig { path: "*.txt".into(), cmd: cmd.into() }];
-        run(&Context::background(), d.path(), &cmds, &file).await.unwrap();
-        assert!(d.path().join("a.txt.done").exists());
-        let failing = [PostEditConfig { path: "*.txt".into(), cmd: "exit 3".into() }];
-        assert!(run(&Context::background(), d.path(), &failing, &file).await.unwrap_err().contains("post-edit command failed"));
-    }
-}
+#[path = "postedit_tests.rs"]
+mod tests;
