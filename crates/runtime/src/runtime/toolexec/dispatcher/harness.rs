@@ -657,6 +657,8 @@ pub fn new_dispatcher(
         handlers: HashMap::new(),
         resume,
         prepare_confirmation: None,
+        todo_lists: None,
+        todo_order: Default::default(),
     }
 }
 

@@ -17,6 +17,7 @@
 //! `UpdateTodoList` runtime capabilities (no stores wired), OpenTelemetry
 //! spans.
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -27,6 +28,7 @@ use ruagent_core::chat::{
     Message as ChatMessage, MessageImageUrl, MessagePart, MessagePartType, MessageRole,
     decode_base64_bounded, detect_mime_type_by_content,
 };
+use ruagent_core::tools::todo::{ConversationLists, List, ListUpdate};
 use ruagent_core::tools::{
     Capability, DocumentContent, Tool, ToolCall, ToolCallResult, ToolRuntime,
 };
@@ -191,6 +193,23 @@ pub struct Dispatcher {
     /// answers it. The locked receiver is handed over because the lock is
     /// held while it runs.
     pub prepare_confirmation: Option<PrepareConfirmation>,
+    /// Go `TodoLists`: binds the todo lists of this batch's conversation to
+    /// its tool calls; `None` leaves todo tools on their own storage.
+    pub todo_lists: Option<Arc<dyn ConversationLists>>,
+    /// Go `todoOrder`: keeps todo results in the order their lists changed.
+    pub todo_order: TodoOrder,
+}
+
+/// Go `Dispatcher.todoOrder`: while a call holds it, the batch's other calls
+/// stay off the todo lists until that call's result is recorded.
+#[derive(Clone, Default)]
+pub struct TodoOrder(Arc<Mutex<()>>);
+
+/// One call's hold on [`TodoOrder`] (Go `todoOrderHeld`/`todoOrderDone`).
+#[derive(Default)]
+pub(crate) struct TodoHold {
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    done: bool,
 }
 
 /// Go `PrepareConfirmation`: the runtime wires `armResume` (drop stale
@@ -238,6 +257,7 @@ impl Dispatcher {
                     cause,
                 );
                 let out = c.process(batch).await;
+                c.release_todo_order();
                 let set = if out.canceled {
                     Some(BatchCause::CanceledByUser)
                 } else if out.stop_run {
@@ -348,6 +368,9 @@ pub(crate) struct Call<'a> {
     /// consume it. None until computed; a rewrite resets it.
     label: Option<Label>,
 
+    /// Go `todoOrderMu` + its state.
+    todo_hold: StdMutex<TodoHold>,
+
     pub(crate) cause: &'a StdMutex<Option<BatchCause>>,
 }
 
@@ -385,8 +408,34 @@ impl<'a> Call<'a> {
             guard_result: None,
             rewritten_input_ask: false,
             label: None,
+            todo_hold: StdMutex::new(TodoHold::default()),
             cause,
         }
+    }
+
+    /// Go `holdTodoOrder`: keeps the batch's other calls off the todo lists
+    /// until this call's result is recorded. A nested call records none.
+    async fn hold_todo_order(&self) {
+        {
+            let h = self.todo_hold.lock().unwrap();
+            if self.out_of_band || h.guard.is_some() || h.done {
+                return;
+            }
+        }
+        let guard = self.d.todo_order.0.clone().lock_owned().await;
+        let mut h = self.todo_hold.lock().unwrap();
+        // Released (or held by a concurrent use of this call's runtime)
+        // while waiting: the guard drops here.
+        if !h.done && h.guard.is_none() {
+            h.guard = Some(guard);
+        }
+    }
+
+    /// Go `releaseTodoOrder`.
+    fn release_todo_order(&self) {
+        let mut h = self.todo_hold.lock().unwrap();
+        h.guard = None;
+        h.done = true;
     }
 
     fn agent(&self) -> &str {
@@ -1705,6 +1754,7 @@ impl<'a> Call<'a> {
             .emitter
             .add_message(ctx, self.sess, m, self.agent())
             .await;
+        self.release_todo_order();
     }
 
     /// Go `callRuntime.gate`.
@@ -1939,10 +1989,53 @@ impl ToolRuntime for CallRuntime<'_> {
     fn supports(&self, capability: Capability) -> bool {
         match capability {
             Capability::Output => true,
-            // Go: d.Recall / d.TodoLists when wired; neither is yet.
-            Capability::Recall | Capability::TodoLists => false,
+            // Go: d.Recall when wired; it is not yet.
+            Capability::Recall => false,
+            Capability::TodoLists => self.c.d.todo_lists.is_some(),
         }
     }
+    fn todo_lists(&self) -> Option<&dyn ConversationLists> {
+        self.c
+            .d
+            .todo_lists
+            .as_ref()
+            .map(|_| self as &dyn ConversationLists)
+    }
+}
+
+/// Go `callRuntime.UpdateTodoList` / `ReadTodoList`: the dispatcher's lists,
+/// taken in batch order.
+#[async_trait]
+impl ConversationLists for CallRuntime<'_> {
+    async fn update_todo_list(
+        &self,
+        ctx: &Context,
+        owner: &(dyn Any + Send + Sync),
+        update: ListUpdate<'_>,
+    ) -> Result<List> {
+        let lists = self
+            .c
+            .d
+            .todo_lists
+            .as_ref()
+            .ok_or_else(todo_lists_unavailable)?;
+        self.c.hold_todo_order().await;
+        lists.update_todo_list(ctx, owner, update).await
+    }
+    async fn read_todo_list(&self, ctx: &Context, owner: &(dyn Any + Send + Sync)) -> Result<List> {
+        let lists = self
+            .c
+            .d
+            .todo_lists
+            .as_ref()
+            .ok_or_else(todo_lists_unavailable)?;
+        self.c.hold_todo_order().await;
+        lists.read_todo_list(ctx, owner).await
+    }
+}
+
+fn todo_lists_unavailable() -> Error {
+    Error::Other(anyhow::anyhow!("todo lists unavailable in this runtime"))
 }
 
 #[cfg(test)]
@@ -1961,3 +2054,5 @@ mod phases_tests;
 mod redaction_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod todo_order_tests;

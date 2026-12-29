@@ -50,6 +50,8 @@ async fn dispatcher_client_executed_call_is_handed_to_the_client() {
         handlers: HashMap::new(),
         resume: Arc::new(ResumeChannel::default()),
         prepare_confirmation: None,
+        todo_lists: None,
+        todo_order: Default::default(),
     };
     let sess = Session::new()
         .with_safety_policy(SafetyPolicy::Autonomous)

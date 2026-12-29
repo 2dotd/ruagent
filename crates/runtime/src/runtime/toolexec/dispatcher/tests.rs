@@ -32,6 +32,8 @@ fn dispatcher(em: Arc<Rec>) -> Dispatcher {
         handlers: HashMap::new(),
         resume: Arc::new(ResumeChannel::default()),
         prepare_confirmation: None,
+        todo_lists: None,
+        todo_order: Default::default(),
     }
 }
 

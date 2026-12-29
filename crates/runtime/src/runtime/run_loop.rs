@@ -1035,6 +1035,8 @@ impl LocalRuntime {
             resume: self.inner.resume.clone(),
             // Go `PrepareConfirmation: r.armResume`.
             prepare_confirmation: Some(Arc::new(|rx| while rx.try_recv().is_ok() {})),
+            todo_lists: None,
+            todo_order: Default::default(),
         };
         let (stop_run, stop_msg) = d.process(&ctx, sess, calls, tools).await;
 
