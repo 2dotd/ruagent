@@ -21,6 +21,7 @@ mod embedded_state_test;
 mod final_answer_test;
 mod generated_media_test;
 mod hover_stream_regression_test;
+mod inline_edit_blink_test;
 mod message_group_test;
 mod messages_test;
 mod reasoning_reset_test;

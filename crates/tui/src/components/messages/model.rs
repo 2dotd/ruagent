@@ -1425,6 +1425,7 @@ impl Model {
         self.refresh_palette_generations();
         if self.inline_edit_blink_flag.swap(false, Ordering::SeqCst) {
             self.inline_edit_blink_dirty = true;
+            self.visual_generation += 1;
         }
         if !self.render_dirty
             && (!self.rendered_lines.is_empty() || self.active_segments.is_some())
@@ -2974,6 +2975,16 @@ impl Model {
         self.inline_edit_msg_index >= 0
     }
 
+    /// Go `CursorInput`: the inline-edit textarea while editing.
+    pub fn cursor_input(&mut self) -> Option<&mut dyn input::Cursor> {
+        if !self.is_inline_editing() {
+            return None;
+        }
+        self.inline_edit_textarea
+            .as_mut()
+            .map(|ta| ta as &mut dyn input::Cursor)
+    }
+
     fn commit_inline_edit(&mut self) -> Cmd {
         if self.inline_edit_msg_index < 0 {
             return Cmd::none();
@@ -3491,4 +3502,10 @@ fn handoff_message(d: Option<&RoutingDecision>) -> Option<Message> {
         },
         ToolStatus::Completed,
     ))
+}
+
+impl input::CursorOwner for Model {
+    fn cursor_input(&mut self) -> Option<&mut dyn input::Cursor> {
+        Model::cursor_input(self)
+    }
 }

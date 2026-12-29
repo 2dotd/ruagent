@@ -1,14 +1,24 @@
-//! Port of `docker-agent/pkg/tui/core/input/input.go` (subset needed by
-//! `sidebar`'s inline title editor).
+//! Port of `docker-agent/pkg/tui/core/input/input.go`: text inputs with
+//! independently blinking cursors.
+//!
+//! Deviations: Go addresses a [`BlinkMsg`] to the input's pointer; inputs
+//! here are values that move, so each one carries a unique blink id
+//! instead. Deadlines read the tokio clock, so paused-time tests stand in
+//! for Go's `synctest`. Focusing an input still shows its caret (the
+//! port's callers predate `expose`); `expose` takes over once called.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::styles::{self, InputStyles};
 use crate::tea::{
-    Cmd, KeyMod, KeyPressMsg, Msg, PasteMsg, KEY_BACKSPACE, KEY_DELETE, KEY_DOWN, KEY_END,
+    self, Cmd, KeyMod, KeyPressMsg, Msg, PasteMsg, KEY_BACKSPACE, KEY_DELETE, KEY_DOWN, KEY_END,
     KEY_ENTER, KEY_HOME, KEY_LEFT, KEY_RIGHT, KEY_UP,
 };
 
@@ -19,6 +29,134 @@ pub enum EchoMode {
     Normal,
     Password,
     None,
+}
+
+const BLINK_INTERVAL: Duration = Duration::from_millis(500);
+
+static NEXT_BLINK_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Go `blink`: an input's blink phase and its outstanding timer event.
+#[derive(Debug, Clone)]
+pub struct Blink {
+    id: u64,
+    pending: Option<u64>,
+    deadline: Option<Instant>,
+}
+
+impl Default for Blink {
+    fn default() -> Self {
+        Self {
+            id: NEXT_BLINK_ID.fetch_add(1, Ordering::Relaxed),
+            pending: None,
+            deadline: None,
+        }
+    }
+}
+
+impl Blink {
+    /// Go `blink.next`: schedules the timer event for the current deadline.
+    fn next(&mut self) -> Cmd {
+        let msg = BlinkMsg {
+            target: self.id,
+            token: NEXT_BLINK_ID.fetch_add(1, Ordering::Relaxed),
+        };
+        self.pending = Some(msg.token);
+        // Go's tea.Tick starts its timer when the command is made, not
+        // when it runs; sleep until that fixed instant.
+        let fire_at = self.deadline.unwrap_or_else(Instant::now);
+        Cmd::new(async move {
+            tokio::time::sleep_until(fire_at).await;
+            Some(tea::msg(msg))
+        })
+    }
+}
+
+/// Go `Cursor`: the visibility surface of an input. The parent chooses
+/// which focused input is exposed; the input controls the blink phase and
+/// timing.
+pub trait Cursor {
+    fn focused(&self) -> bool;
+    fn virtual_cursor(&self) -> bool;
+    fn set_virtual_cursor(&mut self, enabled: bool);
+    fn cursor_blink(&mut self) -> &mut Blink;
+}
+
+/// Go `CursorOwner`: exposes the focused input of a component, if any.
+pub trait CursorOwner {
+    fn cursor_input(&mut self) -> Option<&mut dyn Cursor>;
+}
+
+/// Go `BlinkMsg`: an addressed cursor timer event. Only the input that
+/// scheduled it may apply it, and only while that input is still exposed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlinkMsg {
+    target: u64,
+    token: u64,
+}
+
+impl BlinkMsg {
+    /// Go `BlinkMsg.Apply`: advances the cursor if this is still its
+    /// current timer event.
+    pub fn apply(&self, active: Option<&mut dyn Cursor>) -> Cmd {
+        let Some(active) = active else {
+            return Cmd::none();
+        };
+        let b = active.cursor_blink();
+        if b.id != self.target || b.pending != Some(self.token) || !active.focused() {
+            return Cmd::none();
+        }
+        let now = Instant::now();
+        if active.cursor_blink().deadline.map_or(true, |d| now >= d) {
+            let visible = !active.virtual_cursor();
+            set_visible(active, visible);
+            active.cursor_blink().deadline = Some(now + BLINK_INTERVAL);
+        }
+        active.cursor_blink().next()
+    }
+}
+
+/// Go `Expose`: starts a fresh cycle when an input becomes visible, and
+/// retires the old cycle without disturbing local focus, selection, or
+/// text. (Go's `previous == current` no-op cannot arise: the borrows are
+/// exclusive.)
+pub fn expose(previous: Option<&mut dyn Cursor>, current: Option<&mut dyn Cursor>) -> Cmd {
+    if let Some(previous) = previous {
+        previous.cursor_blink().pending = None;
+        set_visible(previous, false);
+    }
+    let Some(current) = current else {
+        return Cmd::none();
+    };
+    set_visible(current, true);
+    let b = current.cursor_blink();
+    b.deadline = Some(Instant::now() + BLINK_INTERVAL);
+    b.next()
+}
+
+fn is_exposed(c: &mut dyn Cursor) -> bool {
+    c.cursor_blink().pending.is_some() && c.focused()
+}
+
+/// Go `wake`: refreshes the visible period without replacing the
+/// outstanding timer.
+fn wake(c: &mut dyn Cursor) {
+    if is_exposed(c) {
+        set_visible(c, true);
+        c.cursor_blink().deadline = Some(Instant::now() + BLINK_INTERVAL);
+    }
+}
+
+/// Go `wakeOnInput`: activity wakes the cursor even when the key or paste
+/// changed nothing.
+fn wake_on_input(c: &mut dyn Cursor, msg: &Msg) {
+    if msg.is::<KeyPressMsg>() || msg.is::<PasteMsg>() {
+        wake(c);
+    }
+}
+
+fn set_visible(c: &mut dyn Cursor, visible: bool) {
+    // Both inputs notify their change hook from `set_virtual_cursor`.
+    c.set_virtual_cursor(visible);
 }
 
 /// Single-line text input (`input.Text`).
@@ -36,6 +174,7 @@ pub struct Text {
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     styles: InputStyles,
     styles_configured: bool,
+    blink: Blink,
 }
 
 impl std::fmt::Debug for Text {
@@ -62,13 +201,21 @@ impl Text {
         if self.char_limit > 0 && s.chars().count() > self.char_limit {
             s = s.chars().take(self.char_limit).collect();
         }
+        let (before, pos) = (std::mem::take(&mut self.value), self.cursor);
         self.value = s;
         self.cursor = self.value.chars().count();
         self.notify_change();
+        if self.cursor != pos || self.value != before {
+            wake(self);
+        }
     }
 
     pub fn cursor_end(&mut self) {
+        let pos = self.cursor;
         self.cursor = self.value.chars().count();
+        if self.cursor != pos {
+            wake(self);
+        }
     }
 
     pub fn position(&self) -> usize {
@@ -132,6 +279,12 @@ impl Text {
     }
 
     pub fn update(&mut self, msg: &Msg) -> Cmd {
+        let cmd = self.update_value(msg);
+        wake_on_input(self, msg);
+        cmd
+    }
+
+    fn update_value(&mut self, msg: &Msg) -> Cmd {
         if !self.focused {
             return Cmd::none();
         }
@@ -396,6 +549,7 @@ pub struct Area {
     virtual_cursor: bool,
     selection: Option<(Position, Position)>,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    blink: Blink,
 }
 
 impl Default for Area {
@@ -439,6 +593,7 @@ impl Area {
             virtual_cursor: false,
             selection: None,
             on_change: None,
+            blink: Blink::default(),
         }
     }
 
@@ -447,6 +602,30 @@ impl Area {
     }
 
     pub fn set_value(&mut self, value: &str) {
+        let (before, pos) = (self.value(), self.position());
+        self.set_value_inner(value);
+        if self.position() != pos || self.value() != before {
+            wake(self);
+        }
+    }
+
+    fn position(&self) -> Position {
+        Position {
+            row: self.row,
+            col: self.col,
+        }
+    }
+
+    /// Go `Area.move`: wakes the caret when apply moved it.
+    fn moved(&mut self, apply: impl FnOnce(&mut Self)) {
+        let pos = self.position();
+        apply(self);
+        if self.position() != pos {
+            wake(self);
+        }
+    }
+
+    fn set_value_inner(&mut self, value: &str) {
         let normalized = value.replace("\r\n", "\n").replace('\r', "\n");
         let mut lines: Vec<String> = normalized.split('\n').map(String::from).collect();
         if lines.is_empty() {
@@ -461,6 +640,14 @@ impl Area {
     }
 
     pub fn reset(&mut self) {
+        let changed = self.position() != Position::default() || self.value() != "";
+        self.reset_inner();
+        if changed {
+            wake(self);
+        }
+    }
+
+    fn reset_inner(&mut self) {
         self.lines = vec![String::new()];
         self.row = 0;
         self.col = 0;
@@ -470,6 +657,10 @@ impl Area {
     }
 
     pub fn insert_string(&mut self, s: &str) {
+        self.moved(|a| a.insert_string_inner(s));
+    }
+
+    fn insert_string_inner(&mut self, s: &str) {
         if s.is_empty() {
             return;
         }
@@ -566,10 +757,10 @@ impl Area {
         }
     }
 
+    /// Go `WakeCursor`: refreshes the caret when the owner handles input
+    /// outside `update`.
     pub fn wake_cursor(&mut self) {
-        if self.focused {
-            self.set_virtual_cursor(true);
-        }
+        wake(self);
     }
 
     pub fn on_cursor_change<F>(&mut self, f: F)
@@ -670,6 +861,10 @@ impl Area {
     }
 
     pub fn move_to_begin(&mut self) {
+        self.moved(Self::move_to_begin_inner);
+    }
+
+    fn move_to_begin_inner(&mut self) {
         self.row = 0;
         self.col = 0;
         self.selection = None;
@@ -677,6 +872,10 @@ impl Area {
     }
 
     pub fn move_to_end(&mut self) {
+        self.moved(Self::move_to_end_inner);
+    }
+
+    fn move_to_end_inner(&mut self) {
         self.row = self.lines.len().saturating_sub(1);
         self.col = self.lines[self.row].chars().count();
         self.selection = None;
@@ -694,6 +893,10 @@ impl Area {
     }
 
     pub fn cursor_up(&mut self) {
+        self.moved(Self::cursor_up_inner);
+    }
+
+    fn cursor_up_inner(&mut self) {
         if self.row > 0 {
             self.row -= 1;
             self.col = self.col.min(self.lines[self.row].chars().count());
@@ -702,6 +905,10 @@ impl Area {
     }
 
     pub fn cursor_down(&mut self) {
+        self.moved(Self::cursor_down_inner);
+    }
+
+    fn cursor_down_inner(&mut self) {
         if self.row + 1 < self.lines.len() {
             self.row += 1;
             self.col = self.col.min(self.lines[self.row].chars().count());
@@ -710,7 +917,7 @@ impl Area {
     }
 
     pub fn set_cursor_column(&mut self, col: usize) {
-        self.col = col.min(self.lines[self.row].chars().count());
+        self.moved(|a| a.col = col.min(a.lines[a.row].chars().count()));
     }
 
     fn notify_change(&self) {
@@ -772,6 +979,12 @@ impl Area {
     }
 
     pub fn update(&mut self, msg: &Msg) -> Cmd {
+        let cmd = self.update_value(msg);
+        wake_on_input(self, msg);
+        cmd
+    }
+
+    fn update_value(&mut self, msg: &Msg) -> Cmd {
         if !self.focused {
             return Cmd::none();
         }
@@ -868,7 +1081,6 @@ impl Area {
             self.insert_string(&k.0.text);
         }
         self.ensure_cursor_visible();
-        self.wake_cursor();
         Cmd::none()
     }
 
@@ -913,3 +1125,29 @@ impl Area {
         rendered.join("\n")
     }
 }
+
+macro_rules! impl_cursor {
+    ($t:ty) => {
+        impl Cursor for $t {
+            fn focused(&self) -> bool {
+                <$t>::focused(self)
+            }
+            fn virtual_cursor(&self) -> bool {
+                <$t>::virtual_cursor(self)
+            }
+            fn set_virtual_cursor(&mut self, enabled: bool) {
+                <$t>::set_virtual_cursor(self, enabled)
+            }
+            fn cursor_blink(&mut self) -> &mut Blink {
+                &mut self.blink
+            }
+        }
+    };
+}
+
+impl_cursor!(Text);
+impl_cursor!(Area);
+
+#[cfg(test)]
+#[path = "input_test.rs"]
+mod input_test;
