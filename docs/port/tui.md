@@ -1,6 +1,6 @@
-LOGIC: 232/255 = 91.0%
+LOGIC: 235/255 = 92.2%
 
-Counting rule (scope `pkg/tui/**`, 255 non-test `.go` files): a file counts as migrated when its main logic has a Rust counterpart; partially ported files count as not migrated. Not migrated: `tui.go (partial)`, `handlers.go (partial)`, `attention.go`, `help.go`, `image_support.go`, `markdown_display.go`, `notification_avoidance.go`, `notification_clipboard.go`, `plans.go`, `plans_sidebar.go`, `program_resume.go`, `program_status.go`, `scrollbar_pointer.go`, `sidebar_resize.go`, `startup.go`, `tour.go`, `visibility.go`, `components/tool/editfile/editfile.go`, `components/tool/editfile/render.go`, `components/tool/editfile/wordiff.go (tokenizer only)`, `components/editor/clipboard_image_darwin.go`, `components/editor/clipboard_image_unix.go`, `components/editor/clipboard_image_windows.go`.
+Counting rule (scope `pkg/tui/**`, 255 non-test `.go` files): a file counts as migrated when its main logic has a Rust counterpart; partially ported files count as not migrated. Not migrated: `tui.go (partial)`, `handlers.go (partial)`, `attention.go`, `help.go`, `image_support.go`, `markdown_display.go`, `notification_avoidance.go`, `notification_clipboard.go`, `plans.go`, `plans_sidebar.go`, `program_resume.go`, `program_status.go`, `scrollbar_pointer.go`, `sidebar_resize.go`, `startup.go`, `tour.go`, `visibility.go`, `components/editor/clipboard_image_darwin.go`, `components/editor/clipboard_image_unix.go`, `components/editor/clipboard_image_windows.go`.
 
 # crates/tui (`ruagent-tui`) — renderers
 
@@ -1349,6 +1349,24 @@ external editor, shell handoff, tour.
 Tests (`tui/tests.rs`, 10 + `tui/settings.rs` 2): URL placeholder escaping, agent command URL/switch guard, unsupported pause/restart/MCP notices, settings apply/save, elicitation resume, paste routing, clipboard target routing,
 attach-file picker/attach/failure, last-tab close, pending restore,
 unsupported-dialog notices.
+
+### edit_file view (code migration, wt/w-tui)
+
+`components/tool/editfile/{mod.rs,render.rs,wordiff.rs}` now port
+`editfile.go`, `render.go` and the rest of `wordiff.go`: header (friendly
+header or name + home-shortened path), one-line errors, hidden-results
+mode, unified diff (dual line numbers from 60 columns, wrapped
+continuation rows), split diff (falls back to unified under 80 columns),
+hunk headers, `Diff truncated`, collapsed `+N / -M` summary, confirmation
+preview computed from the file on disk, word-level emphasis (Dice
+similarity ≥ 0.40, ≤ 5 islands, indentation never emphasized), render cache
+per tool call cleared on theme change; registered for `edit_file` in the
+default registry. The syntect highlighter of the markdown renderer was
+extracted into `codeblock::highlight_token_types` (markdown output
+unchanged). Deviations: syntect instead of chroma lexers; token LCS
+instead of Go's Myers `lcs` (tie-breaking may differ); cache cleared when
+full instead of LRU. Tests (3): word-diff gating, unified/split/counts,
+collapsed + confirmation preview.
 
 ## Deferred (next round / later waves)
 

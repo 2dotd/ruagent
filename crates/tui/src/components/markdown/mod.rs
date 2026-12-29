@@ -6,7 +6,7 @@
 //! inline rendering in `inline`, code blocks/highlighting/finalization in
 //! `codeblock`, SGR replay in `sgr`, sanitization in `sanitize`.
 
-mod codeblock;
+pub(crate) mod codeblock;
 mod incremental;
 mod inline;
 mod sanitize;

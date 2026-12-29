@@ -53,7 +53,7 @@ fn syntax_set() -> &'static SyntaxSet {
 }
 
 /// `lexers.Get(lang)` then `lexers.Match("file." + lang)`.
-fn find_syntax(lang: &str) -> Option<&'static SyntaxReference> {
+pub(crate) fn find_syntax(lang: &str) -> Option<&'static SyntaxReference> {
     if lang.is_empty() {
         return None;
     }
@@ -124,6 +124,112 @@ fn token_type(stack: &ScopeStack) -> TokenType {
     TokenType::Text
 }
 
+/// The token stream behind code-block highlighting: `None` means render the
+/// code plain (unknown language, embedded SGR, or a parse failure). Shared
+/// with the edit_file diff view.
+pub(crate) fn highlight_token_types(code: &str, lang: &str) -> Option<Vec<(TokenType, String)>> {
+    let plain = || None;
+    // Lexers would split trusted SGR across tokens; its styling replaces highlighting.
+    let Some(syntax) = find_syntax(lang) else {
+        return plain();
+    };
+    if code.contains('\x1b') {
+        return plain();
+    }
+    let ss = syntax_set();
+    let mut state = ParseState::new(syntax);
+    let mut stack = ScopeStack::new();
+    let mut raw: Vec<(TokenType, &str)> = Vec::new();
+    for line in syntect::util::LinesWithEndings::from(code) {
+        let Ok(ops) = state.parse_line(line, ss) else {
+            return plain();
+        };
+        let mut pos = 0;
+        for (at, op) in ops {
+            if at > pos {
+                raw.push((token_type(&stack), &line[pos..at]));
+                pos = at;
+            }
+            if stack.apply(&op).is_err() {
+                return plain();
+            }
+        }
+        if pos < line.len() {
+            raw.push((token_type(&stack), &line[pos..]));
+        }
+    }
+    // chroma lexers emit whitespace between code tokens as Text, except
+    // inside strings and comments; split it out so wrapping (which
+    // breaks per token) matches.
+    let mut split: Vec<(TokenType, &str)> = Vec::with_capacity(raw.len());
+    for (t, text) in raw {
+        let keeps_ws = t.category() == TokenType::Comment || t.sub_category() == TokenType::LiteralString;
+        if keeps_ws {
+            split.push((t, text));
+            continue;
+        }
+        // Text and names: whitespace becomes Text and ASCII punctuation
+        // Punctuation, as chroma's lexers tokenize them.
+        let plainish = t == TokenType::Text || t.category() == TokenType::Name;
+        let class = |c: char| -> TokenType {
+            if c.is_whitespace() {
+                TokenType::Text
+            } else if plainish && c.is_ascii_punctuation() && c != '_' {
+                TokenType::Punctuation
+            } else {
+                t
+            }
+        };
+        let mut start = 0;
+        let mut cur: Option<TokenType> = None;
+        let mut url_end = 0;
+        for (i, c) in text.char_indices() {
+            if i < url_end {
+                continue;
+            }
+            // Keep auto-link URLs in one piece so they stay detectable.
+            let rest = &text[i..];
+            let k = if rest.starts_with("https://") || rest.starts_with("http://") {
+                url_end = i + find_url_end(rest).max(1);
+                TokenType(i32::MIN)
+            } else {
+                class(c)
+            };
+            if cur.is_some_and(|w| w != k) || k == TokenType(i32::MIN) {
+                if i > start {
+                    split.push((cur.unwrap(), &text[start..i]));
+                }
+                start = i;
+            }
+            if k == TokenType(i32::MIN) {
+                split.push((t, &text[i..url_end]));
+                start = url_end;
+                cur = None;
+                continue;
+            }
+            cur = Some(k);
+        }
+        if let Some(k) = cur {
+            if start < text.len() {
+                split.push((k, &text[start..]));
+            }
+        }
+    }
+    // chroma.Coalesce: merge adjacent tokens of the same type.
+    let mut merged: Vec<(TokenType, String)> = Vec::new();
+    for (t, text) in split {
+        if text.is_empty() {
+            continue;
+        }
+        match merged.last_mut() {
+            Some((lt, lv)) if *lt == t => lv.push_str(text),
+            _ => merged.push((t, text.to_string())),
+        }
+    }
+    Some(merged)
+}
+
+
 impl Parser<'_> {
     fn syntax_highlight(&self, code: &str, lang: &str) -> Vec<Token> {
         let key = (lang.to_string(), code.to_string());
@@ -141,116 +247,19 @@ impl Parser<'_> {
     }
 
     fn do_syntax_highlight(&self, code: &str, lang: &str) -> Vec<Token> {
-        let plain = || {
-            vec![Token {
+        match highlight_token_types(code, lang) {
+            None => vec![Token {
                 text: code.to_string(),
                 style: self.get_code_style(TokenType::None),
-            }]
-        };
-        // Lexers would split trusted SGR across tokens; its styling replaces highlighting.
-        let Some(syntax) = find_syntax(lang) else {
-            return plain();
-        };
-        if code.contains('\x1b') {
-            return plain();
+            }],
+            Some(tokens) => tokens
+                .into_iter()
+                .map(|(t, text)| Token {
+                    text,
+                    style: self.get_code_style(t),
+                })
+                .collect(),
         }
-        let ss = syntax_set();
-        let mut state = ParseState::new(syntax);
-        let mut stack = ScopeStack::new();
-        let mut raw: Vec<(TokenType, &str)> = Vec::new();
-        for line in syntect::util::LinesWithEndings::from(code) {
-            let Ok(ops) = state.parse_line(line, ss) else {
-                return plain();
-            };
-            let mut pos = 0;
-            for (at, op) in ops {
-                if at > pos {
-                    raw.push((token_type(&stack), &line[pos..at]));
-                    pos = at;
-                }
-                if stack.apply(&op).is_err() {
-                    return plain();
-                }
-            }
-            if pos < line.len() {
-                raw.push((token_type(&stack), &line[pos..]));
-            }
-        }
-        // chroma lexers emit whitespace between code tokens as Text, except
-        // inside strings and comments; split it out so wrapping (which
-        // breaks per token) matches.
-        let mut split: Vec<(TokenType, &str)> = Vec::with_capacity(raw.len());
-        for (t, text) in raw {
-            let keeps_ws = t.category() == TokenType::Comment || t.sub_category() == TokenType::LiteralString;
-            if keeps_ws {
-                split.push((t, text));
-                continue;
-            }
-            // Text and names: whitespace becomes Text and ASCII punctuation
-            // Punctuation, as chroma's lexers tokenize them.
-            let plainish = t == TokenType::Text || t.category() == TokenType::Name;
-            let class = |c: char| -> TokenType {
-                if c.is_whitespace() {
-                    TokenType::Text
-                } else if plainish && c.is_ascii_punctuation() && c != '_' {
-                    TokenType::Punctuation
-                } else {
-                    t
-                }
-            };
-            let mut start = 0;
-            let mut cur: Option<TokenType> = None;
-            let mut url_end = 0;
-            for (i, c) in text.char_indices() {
-                if i < url_end {
-                    continue;
-                }
-                // Keep auto-link URLs in one piece so they stay detectable.
-                let rest = &text[i..];
-                let k = if rest.starts_with("https://") || rest.starts_with("http://") {
-                    url_end = i + find_url_end(rest).max(1);
-                    TokenType(i32::MIN)
-                } else {
-                    class(c)
-                };
-                if cur.is_some_and(|w| w != k) || k == TokenType(i32::MIN) {
-                    if i > start {
-                        split.push((cur.unwrap(), &text[start..i]));
-                    }
-                    start = i;
-                }
-                if k == TokenType(i32::MIN) {
-                    split.push((t, &text[i..url_end]));
-                    start = url_end;
-                    cur = None;
-                    continue;
-                }
-                cur = Some(k);
-            }
-            if let Some(k) = cur {
-                if start < text.len() {
-                    split.push((k, &text[start..]));
-                }
-            }
-        }
-        // chroma.Coalesce: merge adjacent tokens of the same type.
-        let mut merged: Vec<(TokenType, String)> = Vec::new();
-        for (t, text) in split {
-            if text.is_empty() {
-                continue;
-            }
-            match merged.last_mut() {
-                Some((lt, lv)) if *lt == t => lv.push_str(text),
-                _ => merged.push((t, text.to_string())),
-            }
-        }
-        merged
-            .into_iter()
-            .map(|(t, text)| Token {
-                text,
-                style: self.get_code_style(t),
-            })
-            .collect()
     }
 
     fn get_code_style(&self, t: TokenType) -> AnsiStyle {
@@ -469,7 +478,7 @@ impl CodeWriter<'_> {
     }
 }
 
-fn chroma_to_lipgloss(t: TokenType, style: &chroma::Style) -> Style {
+pub(crate) fn chroma_to_lipgloss(t: TokenType, style: &chroma::Style) -> Style {
     let entry = style.get(t);
     let mut s = lipgloss::new_style();
     if let Some((r, g, b)) = entry.colour {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use ruagent_tools::builtin::{
     filesystem::{
-        TOOL_NAME_DIRECTORY_TREE, TOOL_NAME_LIST_DIRECTORY, TOOL_NAME_READ_FILE,
+        TOOL_NAME_DIRECTORY_TREE, TOOL_NAME_EDIT_FILE, TOOL_NAME_LIST_DIRECTORY, TOOL_NAME_READ_FILE,
         TOOL_NAME_READ_MULTIPLE_FILES, TOOL_NAME_SEARCH_FILES_CONTENT, TOOL_NAME_WRITE_FILE,
     },
     handoff::TOOL_NAME_HANDOFF,
@@ -23,15 +23,13 @@ use ruagent_tools::builtin::{
 };
 
 use crate::components::tool::{
-    codemode, directorytree, handoff, listdirectory, plantool, readfile, readmultiplefiles,
+    codemode, directorytree, editfile, handoff, listdirectory, plantool, readfile, readmultiplefiles,
     searchfilescontent, shell, todotool, transfertask, userprompt, writefile, Builder, Registry,
 };
 
 /// Creates an independent registry with all builtin renderers (`defaults.NewRegistry`).
-/// Note: `editfile` view is not ported yet (`editfile::wordiff` only), so `edit_file`
-/// is not registered here yet.
 pub fn new_registry() -> Registry {
-    let builders: [(&str, Builder); 20] = [
+    let builders: [(&str, Builder); 21] = [
         (
             "run_tools_with_javascript",
             Arc::new(|ar, msg, ss| Some(codemode::new(ar, msg, ss))),
@@ -43,6 +41,10 @@ pub fn new_registry() -> Registry {
         (
             TOOL_NAME_HANDOFF,
             Arc::new(|ar, msg, ss| Some(handoff::new(ar, msg, ss))),
+        ),
+        (
+            TOOL_NAME_EDIT_FILE,
+            Arc::new(|ar, msg, ss| Some(editfile::new(ar, msg, ss))),
         ),
         (
             TOOL_NAME_WRITE_FILE,
@@ -117,6 +119,7 @@ pub fn new_registry() -> Registry {
     for (key, b) in builders {
         r.register_builtin(key, b);
     }
+    r.register_cache_invalidator(Arc::new(editfile::render::invalidate_caches));
     r
 }
 
