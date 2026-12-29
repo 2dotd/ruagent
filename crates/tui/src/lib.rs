@@ -24,10 +24,12 @@ pub mod internal;
 pub mod lipgloss;
 pub mod markdowntransform;
 pub mod messages;
+pub mod page;
 pub mod service;
 pub mod streamcontent;
 pub mod styles;
 pub mod tea;
+pub mod tui;
 // Test-only harness (Go pkg/tui/tuitest); needs the `tempfile` dev-dep.
 #[cfg(test)]
 pub mod tuitest;

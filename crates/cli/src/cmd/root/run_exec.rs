@@ -325,8 +325,9 @@ impl RunCmd {
         // Go handleExecMode (run.go:1145): a read-only session needs the TUI
         // to display anything.
         let use_tui = !f.exec && (f.force_tui || stdout_tty);
-        let use_lean_tui = f.lean || use_tui;
-        if f.session_read_only && !use_lean_tui {
+        let use_lean_tui = f.lean;
+        let use_any_tui = use_tui || use_lean_tui;
+        if f.session_read_only && !use_any_tui {
             return Err(CliError::usage(
                 "--session-read-only cannot be used with --exec: there is nothing to display without a TUI",
             ));
@@ -367,9 +368,18 @@ impl RunCmd {
 
         let res = if use_lean_tui {
             // Go cmd/root/run.go:640-665 & :1257-1295 (`runLeanTUI`).
-            // Deviation: until the full TUI is ported, interactive runs without
-            // `--exec` also dispatch to `ruagent_leantui::run`.
             run_lean_tui(
+                &gctx,
+                f,
+                rt.clone(),
+                sess.clone(),
+                &sess_wd,
+                messages,
+                &mut reader,
+            )
+            .await
+        } else if use_tui {
+            run_full_tui(
                 &gctx,
                 f,
                 rt.clone(),
@@ -406,7 +416,7 @@ impl RunCmd {
         // the worktree: there is no safe moment to prompt, and silently
         // discarding work would be surprising. The worktree is left in
         // place for later inspection.
-        if use_tui && res.is_ok() {
+        if use_any_tui && res.is_ok() {
             if let Some(wt) = &created_worktree {
                 // Go run.go :675-687 — the interactive session is over; a
                 // fresh context because the run may have exited via a
@@ -642,6 +652,55 @@ pub(super) async fn run_lean_tui(
     )
     .await
     .map_err(|e| RunError::Runtime(format!("{e:#}")))
+}
+
+/// Go `cmd/root/run.go` full TUI path: builds `App` + `AppTuiAdapter` and
+/// drives `ruagent_tui::tui::run`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_full_tui(
+    ctx: &Context,
+    f: &RunExecFlags,
+    rt: Arc<dyn Runtime>,
+    sess: ruagent_runtime::session::SharedSession,
+    sess_working_dir: &str,
+    messages: &[String],
+    stdin: &mut impl Read,
+) -> std::result::Result<(), RunError> {
+    let mut opts = Vec::new();
+    if let Some(gen) = rt.title_generator(ctx) {
+        opts.push(AppOpt::with_title_generator(Arc::new(gen)));
+    }
+    if let Some(first) = read_initial_message(messages, stdin)? {
+        opts.push(AppOpt::first_message(first));
+    }
+    if !f.attach.is_empty() {
+        opts.push(AppOpt::first_message_attachment(f.attach.clone()));
+    }
+    if messages.len() > 1 {
+        opts.push(AppOpt::queued_messages(messages[1..].to_vec()));
+    }
+    let app = App::new(ctx, rt, sess, opts);
+    let tui_app = ruagent_app::tui_adapter::AppTuiAdapter::into_tui_app(app);
+
+    let wd = if sess_working_dir.is_empty() {
+        std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        sess_working_dir.to_string()
+    };
+
+    let settings = ruagent_platform::userconfig::get();
+    let show_banner = settings.get_show_banner();
+    let tui_opts = vec![
+        ruagent_tui::tui::with_app_name(f.app_name.clone()),
+        ruagent_tui::tui::with_disabled_commands(f.disable_commands.clone()),
+        ruagent_tui::tui::with_show_banner_opt(show_banner),
+    ];
+
+    ruagent_tui::tui::run(ctx, None, tui_app, wd, None, tui_opts)
+        .await
+        .map_err(|e| RunError::Runtime(format!("{e:#}")))
 }
 
 /// Go `session.parseRelativeSessionRef` (pkg/session/store.go:44-58):

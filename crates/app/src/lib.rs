@@ -15,6 +15,7 @@ pub mod undo;
 
 // Added last (files-first discipline): app + test scaffolding.
 pub mod app;
+pub mod tui_adapter;
 #[cfg(test)]
 mod mock;
 #[cfg(test)]

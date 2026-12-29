@@ -3314,6 +3314,7 @@ dependencies = [
  "ruagent-server",
  "ruagent-support",
  "ruagent-teamloader",
+ "ruagent-tui",
  "semver",
  "serde",
  "serde_json",
@@ -3970,6 +3971,8 @@ dependencies = [
 name = "ruagent-tui"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "crossterm",
  "notify 6.1.1",
  "pretty_assertions",
  "rand 0.8.8",

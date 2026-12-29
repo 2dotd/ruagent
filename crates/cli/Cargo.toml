@@ -18,6 +18,7 @@ path = "src/main.rs"
 ruagent-core.workspace = true
 ruagent-app.workspace = true
 ruagent-leantui = { path = "../leantui" }
+ruagent-tui = { path = "../tui" }
 ruagent-teamloader.workspace = true
 ruagent-support.workspace = true
 ruagent-config.workspace = true

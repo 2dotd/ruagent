@@ -37,6 +37,23 @@ impl Default for InterfaceSettings {
     }
 }
 
+/// The sound fields of `userconfig.Settings`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SoundSettings {
+    pub sound: bool,
+    pub sound_threshold: i64,
+}
+
+impl SoundSettings {
+    pub fn effective_threshold_secs(self) -> u64 {
+        if self.sound_threshold <= 0 {
+            10
+        } else {
+            self.sound_threshold as u64
+        }
+    }
+}
+
 /// Access to the persisted user settings.
 pub trait UserConfigStore: Send + Sync {
     /// `userconfig.Get()`: current settings, empty on failure.
@@ -52,6 +69,10 @@ pub trait UserConfigStore: Send + Sync {
     /// `settings.GetSplitDiffView` / `settings.GetExpandThinking`.
     fn interface(&self) -> InterfaceSettings {
         InterfaceSettings::default()
+    }
+    /// `settings.GetSound` / `settings.GetSoundThreshold`.
+    fn sound(&self) -> SoundSettings {
+        SoundSettings::default()
     }
 }
 
@@ -70,4 +91,9 @@ pub(crate) fn store() -> Option<Arc<dyn UserConfigStore>> {
 /// when no store is installed.
 pub fn interface_settings() -> InterfaceSettings {
     store().map(|s| s.interface()).unwrap_or_default()
+}
+
+/// `userconfig.Get()` sound fields.
+pub fn sound_settings() -> SoundSettings {
+    store().map(|s| s.sound()).unwrap_or_default()
 }

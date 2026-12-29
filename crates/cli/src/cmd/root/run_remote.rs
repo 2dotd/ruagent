@@ -22,7 +22,7 @@ use tracing::debug;
 use super::flags::RuntimeConfig;
 use super::run::{parse_on_event_flags, RunCmd};
 use super::run_event_hooks::EventHooks;
-use super::run_exec::{exec_cli_config, loader_runtime_config, run_lean_tui};
+use super::run_exec::{exec_cli_config, loader_runtime_config, run_full_tui, run_lean_tui};
 use super::run_listen::{start_session_coordinator, CoordinatorWiring};
 use super::run_state::RunFlags;
 use super::Ctx;
@@ -135,8 +135,9 @@ impl RunCmd {
         let mut printer = Printer::new(&mut *io.stdout, stdout_tty);
 
         let use_tui = !f.exec && (f.force_tui || stdout_tty);
-        let use_lean_tui = f.lean || use_tui;
-        if f.session_read_only && !use_lean_tui {
+        let use_lean_tui = f.lean;
+        let use_any_tui = use_tui || use_lean_tui;
+        if f.session_read_only && !use_any_tui {
             return Err(CliError::usage(
                 "--session-read-only cannot be used with --exec: there is nothing to display without a TUI",
             ));
@@ -178,6 +179,17 @@ impl RunCmd {
         let res = if use_lean_tui {
             // Go cmd/root/run.go:640-665 & :1257-1295 (`runLeanTUI`).
             run_lean_tui(
+                &gctx,
+                f,
+                rt.clone(),
+                sess.clone(),
+                &sess_wd,
+                messages,
+                &mut reader,
+            )
+            .await
+        } else if use_tui {
+            run_full_tui(
                 &gctx,
                 f,
                 rt.clone(),
