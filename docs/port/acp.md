@@ -23,8 +23,8 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | SDK `testdata/json_golden/` (33 files) + `json_parity_test.go` | `sdk::types_tests` + `testdata/json_golden/` | done (5 tests) |
 | acp-go-sdk `extensions.go` | `sdk::extensions` | done (13 tests) |
 | acp-go-sdk `agent_gen.go` (agent-side dispatch), `client_gen.go` (client side) | `sdk::agent`, `sdk::client` | done (9 + 2 tests) |
-| `agent.go` (session path resolution: `resolveSessionPath`, `defaultWorkingDir`, `workspaceSnapshot`, `pathRoots`, `dedupePaths`, `resolveWorkingDir`; Agent layer: `Agent` struct, `NewAgent`, `NewSession` RPC, session-lifecycle skeleton, `loadTeam` seam; `Initialize`/`Authenticate`/`Logout` RPCs + `session/cancel` cancel plumbing) | `agent` | done (12 tests: Go tests 1:1 + edge) — remaining: `LoadSession`/`Steer`/`CloseSession` RPC handlers, full `lifecycle.go` operation tracking, `Stop` draining pending (real `teamloader` wiring landed in chunk 4's `run.rs`) |
-| `run.go`, `registry.go` (`Run` entry: source resolve + SQLite store + agent/connection + shutdown joins; `createToolsetRegistry`: ACP toolset registry wrap) | `run`, `registry` | done (5 tests: 1 Go test 1:1 + 4 edge) — elicitation transport wrapper (`NewConnection`), terminal/filesystem toolset branches staged. CLI wiring landed (chunk 5): `crates/cli` `serve acp` → `AcpCmd::serve` bridges the process streams through duplex pipes and calls `ruagent_acp::run` (see `docs/port/cli.md` § serve acp wiring) |
+| `agent.go` (session path resolution, `Agent`/`NewAgent`, `NewSession`/`LoadSession`/`ResumeSession`/`CloseSession`/`Cancel`/`Prompt`, `Initialize`/`Authenticate`/`Logout`, session lifecycle and operation tracking, `Stop`) | `agent` | done — Stop joins sessions, operations and deletion; agent-wide operations other than reconnects/constructions/deletion are not enrolled |
+| `run.go`, `registry.go` (`Run` entry: source resolve + SQLite store + agent/connection + shutdown joins; `createToolsetRegistry` with the filesystem and client-terminal branches) | `run`, `registry` | done — the elicitation transport wrapper (`NewConnection`) is blocked with elicitation.go |
 | `agent.go` NewSession request validation (`resolveWorkingDir`/`validateWorkingDir`/`resolveAdditionalDirectories` → -32602, construction admission via `beginSessionConstruction` + a cancellable operation) | `agent` | done (`configuration_tests::new_session_validates_workspace`) |
 | `tracing.go` (`startACPRequest` on the session RPCs, `traceMeta` on `session/update`, `fs/*`, `terminal/*`) | `trace_context` | done (2 tests) — no OpenTelemetry SDK: W3C traceparent/tracestate pass-through with a fresh child span ID; baggage never forwarded |
 | `elicitation.go`, `elicitation_transport.go` | — | blocked: the Rust `LocalRuntime` has no elicitation-handler option / elicitation bridge, and `elicitationform` lives in `crates/serve` (above acp in the DAG) |
@@ -106,6 +106,32 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 - **`SetLogger` not ported**: the Rust SDK layer has no logging sink; Go
   slog-buffer assertions (e.g. `TestExtensionMethods_UnknownNotification_DoesNotLog`)
   are replaced by handler-invocation assertions.
+
+## Migration status (2027 direction: logic first, tests for important paths)
+
+Migrated logic: every `pkg/acp` RPC (initialize, authenticate, logout,
+session new/load/resume/close/list/delete/prompt/cancel/set_mode/
+set_config_option, `_session/steering`), the prompt turn machinery with
+slash-command dispatch, replay, usage/outcome, tool-call wire layer,
+client filesystem and client terminal toolsets, client MCP servers,
+configuration (safety mode), W3C trace-context propagation.
+
+Intentionally left out or blocked:
+- `elicitation.go`, `elicitation_transport.go`: blocked — `LocalRuntime`
+  has no elicitation-handler option and `elicitationform` lives in
+  `crates/serve`.
+- `model` / `thought_level` configuration selectors, model-override restore
+  on load, `modelAuthenticationError`: blocked — no runtime model switcher.
+- Edit-completion diff (`fileChange` metadata): `ToolCallResult.meta` is a
+  serialized value in Rust, so attaching file contents would persist them
+  (Go keeps it presentation-only); left out on purpose.
+- Logout runs its drain synchronously; sticky `cleanupErr` is not kept.
+- Rust SQLite store does not persist `safety_policy` (runtime crate).
+
+Tests: per the 25% direction, new work only adds important-path tests;
+existing tests are kept. Ledger rows still marked `pending` below are Go
+cases intentionally not ported (their code paths are migrated unless the
+row's file is listed as blocked above).
 
 ## Test ledger
 
