@@ -16,7 +16,7 @@ use crate::service::SessionStateReader;
 use crate::styles;
 use crate::types::{Message, ToolStatus};
 
-mod preview;
+pub(crate) mod preview;
 
 pub(crate) use preview::command_preview;
 // Test-only re-exports (Go's tests live in the same package).

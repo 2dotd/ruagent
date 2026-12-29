@@ -484,3 +484,96 @@ async fn manager_dismisses_side_query() {
         assert!(!mgr.open(), "{name}");
     }
 }
+
+#[test]
+fn manager_moves_scrollbar_animation_with_working_dir_section() {
+    use crate::dialog::working_dir_picker::{
+        new_working_dir_picker_dialog, DirSection, WorkingDirPickerDialog,
+    };
+    use crate::messages::WheelCoalescedMsg;
+    use crate::tea::KEY_TAB;
+
+    let _guard = crate::styles::test_lock();
+    let favorites: Vec<String> = (0..40).map(|i| format!("/pinned/{i:02}")).collect();
+    let clock = animation::Runtime::with_scheduler(Arc::new(DialogScrollbarClock::new(
+        UNIX_EPOCH + Duration::from_secs(1),
+    )));
+    let mut mgr_box = super::new_with_animation(Arc::clone(&clock));
+    let mgr = mgr_box
+        .as_any_mut()
+        .downcast_mut::<DialogManager>()
+        .unwrap();
+
+    let _ = mgr.update(Box::new(WindowSizeMsg {
+        width: 80,
+        height: 30,
+    }));
+    let d = new_working_dir_picker_dialog(Vec::new(), favorites, None, "/");
+    let _ = mgr.update(Box::new(OpenDialogMsg {
+        model: d,
+        originating_event: None,
+    }));
+    let _ = mgr.update(Box::new(KeyPressMsg(Key::new(KEY_TAB, KeyMod::SHIFT))));
+    let _ = mgr.view();
+
+    {
+        let top = mgr
+            .top_dialog()
+            .unwrap()
+            .as_any_mut()
+            .downcast_mut::<WorkingDirPickerDialog>()
+            .unwrap();
+        assert_eq!(top.section, DirSection::Pinned);
+        assert!(
+            top.pinned_scroll.needs_scrollbar(),
+            "the fixture must overflow"
+        );
+    }
+
+    let _ = mgr.update(Box::new(WheelCoalescedMsg {
+        delta: 1,
+        x: 0,
+        y: 0,
+    }));
+    {
+        let top = mgr
+            .top_dialog()
+            .unwrap()
+            .as_any_mut()
+            .downcast_mut::<WorkingDirPickerDialog>()
+            .unwrap();
+        assert!(top.pinned_scroll.scroll_offset() > 0);
+    }
+    assert!(
+        clock.has_active(),
+        "the active section reveals its scrollbar"
+    );
+
+    let _ = mgr.update(Box::new(KeyPressMsg(Key::new(KEY_TAB, KeyMod::NONE))));
+    {
+        let top = mgr
+            .top_dialog()
+            .unwrap()
+            .as_any_mut()
+            .downcast_mut::<WorkingDirPickerDialog>()
+            .unwrap();
+        assert_eq!(top.section, DirSection::Browse);
+    }
+    assert!(
+        !clock.has_active(),
+        "leaving a section releases its scrollbar ticks"
+    );
+
+    let _ = mgr.update(Box::new(KeyPressMsg(Key::new(KEY_TAB, KeyMod::SHIFT))));
+    let _ = mgr.update(Box::new(WheelCoalescedMsg {
+        delta: 1,
+        x: 0,
+        y: 0,
+    }));
+    assert!(clock.has_active());
+    mgr.clear_scrollbar_pointer();
+    assert!(
+        !clock.has_active(),
+        "pane and focus changes clear the active section"
+    );
+}

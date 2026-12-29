@@ -217,7 +217,7 @@ fn format_toolset_status(
     out
 }
 
-fn toolset_kind_label(kind: &str) -> &str {
+pub(crate) fn toolset_kind_label(kind: &str) -> &str {
     if kind.is_empty() {
         "Built-in"
     } else {

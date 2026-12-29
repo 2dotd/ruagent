@@ -11,7 +11,9 @@ use crate::dialog::base::close_dialog_cmd;
 use crate::dialog::command_palette::CommandPaletteDialog;
 use crate::dialog::common::dialog::Dialog;
 use crate::dialog::exit_confirmation::ExitConfirmationDialog;
+use crate::dialog::file_picker::FilePickerDialog;
 use crate::dialog::help_search::{match_shortcuts, HelpBindingMatch, HelpRank, HelpSpan};
+use crate::dialog::model_picker::ModelPickerDialog;
 use crate::dialog::picker::PickerKeyMap;
 use crate::dialog::readonly_scroll_dialog::{ReadOnlyScrollDialog, ReadOnlyScrollDialogSize};
 use crate::dialog::theme_picker::ThemePickerDialog;
@@ -423,8 +425,20 @@ pub fn context_help(d: &mut dyn Dialog) -> HelpSection {
     if let Some(cp) = any.downcast_ref::<CommandPaletteDialog>() {
         return picker("Command palette", &cp.core.key_map, "Run selected command");
     }
+    if let Some(mp) = any.downcast_ref::<ModelPickerDialog>() {
+        let mut sec = picker("Model picker", &mp.core.key_map, "Choose selected model");
+        sec.bindings.push(mp.refresh.clone());
+        return sec;
+    }
     if let Some(tp) = any.downcast_ref::<ThemePickerDialog>() {
         return picker("Theme picker", &tp.core.key_map, "Apply selected theme");
+    }
+    if let Some(fp) = any.downcast_ref::<FilePickerDialog>() {
+        return picker(
+            "File picker",
+            &fp.core.key_map,
+            "Open selected file or directory",
+        );
     }
     if let Some(ec) = any.downcast_ref::<ExitConfirmationDialog>() {
         return HelpSection {

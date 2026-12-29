@@ -192,10 +192,8 @@ pub(crate) fn highlight_source(source: &str, language: &str) -> String {
     for (t, text) in merged {
         // TabWidth(-1) equivalent: prefix/suffix wrapping leaves the
         // token text (tabs included) untouched.
-        let ansi = crate::components::markdown::build_ansi_style(&chroma_to_lipgloss(
-            t,
-            &chroma_style,
-        ));
+        let ansi =
+            crate::components::markdown::build_ansi_style(&chroma_to_lipgloss(t, &chroma_style));
         for (i, line) in text.split('\n').enumerate() {
             if i > 0 {
                 result.push('\n');
@@ -265,8 +263,12 @@ fn token_type(stack: &ScopeStack) -> TokenType {
         ("punctuation", TokenType::Punctuation),
     ];
     static COMPILED: OnceLock<Vec<(Scope, TokenType)>> = OnceLock::new();
-    let rules =
-        COMPILED.get_or_init(|| RULES.iter().map(|(p, t)| (Scope::new(p).unwrap(), *t)).collect());
+    let rules = COMPILED.get_or_init(|| {
+        RULES
+            .iter()
+            .map(|(p, t)| (Scope::new(p).unwrap(), *t))
+            .collect()
+    });
     for scope in stack.as_slice().iter().rev() {
         if let Some((_, t)) = rules.iter().find(|(p, _)| p.is_prefix_of(*scope)) {
             return *t;
@@ -310,13 +312,18 @@ pub(crate) fn command_preview(command: &str, width: isize) -> (String, bool) {
         highlight_source(command, "bash")
     };
     let available_width = std::cmp::max(
-        width - styles::current().tool_call_result.get_horizontal_frame_size() as isize,
+        width
+            - styles::current()
+                .tool_call_result
+                .get_horizontal_frame_size() as isize,
         1,
     );
     let highlighted = highlighted.replace('\t', "    ");
-    let preview = styles::current()
-        .tool_call_result
-        .render(&hardwrap(&highlighted, available_width as usize, true));
+    let preview = styles::current().tool_call_result.render(&hardwrap(
+        &highlighted,
+        available_width as usize,
+        true,
+    ));
     (preview, true)
 }
 
@@ -392,7 +399,7 @@ fn skip_escape(b: &[u8], i: usize) -> Option<usize> {
 /// `ansi.Hardwrap(s, limit, preserveSpace)`: wraps to `limit` cells breaking
 /// word boundaries, preserving ANSI escape codes and wide characters.
 /// Newlines in the input start new rows.
-fn hardwrap(s: &str, limit: usize, preserve_space: bool) -> String {
+pub(crate) fn hardwrap(s: &str, limit: usize, preserve_space: bool) -> String {
     if limit < 1 {
         return s.to_string();
     }

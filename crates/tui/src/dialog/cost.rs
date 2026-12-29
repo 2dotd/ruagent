@@ -787,7 +787,7 @@ pub(crate) fn render_usage_line(
     )
 }
 
-fn section_style() -> Style {
+pub(crate) fn section_style() -> Style {
     let st = styles::current();
     st.base_style
         .clone()
@@ -795,11 +795,11 @@ fn section_style() -> Style {
         .foreground(st.text_secondary)
 }
 
-fn label_style() -> Style {
+pub(crate) fn label_style() -> Style {
     styles::current().base_style.clone().bold(true)
 }
 
-fn value_style() -> Style {
+pub(crate) fn value_style() -> Style {
     let st = styles::current();
     st.base_style.clone().foreground(st.text_secondary)
 }
@@ -828,7 +828,7 @@ pub(crate) fn cost_percentage_style(percentage: f64) -> Style {
     ))
 }
 
-fn accent_style() -> Style {
+pub(crate) fn accent_style() -> Style {
     let st = styles::current();
     st.base_style.clone().foreground(st.highlight)
 }
@@ -874,7 +874,7 @@ pub(crate) fn format_duration(d: Duration) -> String {
     format!("{h}h {m}m")
 }
 
-fn pad_right(s: &str) -> String {
+pub(crate) fn pad_right(s: &str) -> String {
     pad_to_width(s, 8)
 }
 

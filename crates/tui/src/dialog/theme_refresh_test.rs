@@ -9,6 +9,7 @@ use crate::dialog::dialog::{new as new_dialog_manager, DialogManager};
 use crate::dialog::elicitation::{new_elicitation_dialog, ElicitationDialog};
 use crate::dialog::help::{new_help_dialog, HelpDialog};
 use crate::dialog::mcp_prompt_input::{new_mcp_prompt_input_dialog, McpPromptInputDialog};
+use crate::dialog::model_picker::{new_model_picker_dialog, ModelPickerDialog};
 use crate::messages::ThemeChangedMsg;
 use crate::styles::{self, InputStyles};
 
@@ -71,6 +72,37 @@ fn dialog_text_inputs_refresh_on_theme_change() {
     let _ = hd.update(Box::new(ThemeChangedMsg));
     let h = hd.as_any_mut().downcast_mut::<HelpDialog>().unwrap();
     assert_eq!(h.input.styles(), styles::current().dialog_input_style);
+
+    styles::apply_theme(Some(Arc::new(styles::default_theme())));
+    let mut md = new_model_picker_dialog(Vec::new());
+    let before = switch_to_contrasting_theme();
+    let m = md.as_any_mut().downcast_mut::<ModelPickerDialog>().unwrap();
+    assert_eq!(m.core.text_input.styles(), before);
+    let _ = md.update(Box::new(ThemeChangedMsg));
+    let m = md.as_any_mut().downcast_mut::<ModelPickerDialog>().unwrap();
+    assert_eq!(
+        m.core.text_input.styles(),
+        styles::current().dialog_input_style
+    );
+
+    styles::apply_theme(Some(Arc::new(styles::default_theme())));
+    let fp_dir = tempfile::TempDir::new().unwrap();
+    let mut fd = crate::dialog::new_file_picker_dialog(&fp_dir.path().to_string_lossy());
+    let before = switch_to_contrasting_theme();
+    let f = fd
+        .as_any_mut()
+        .downcast_mut::<crate::dialog::file_picker::FilePickerDialog>()
+        .unwrap();
+    assert_eq!(f.core.text_input.styles(), before);
+    let _ = fd.update(Box::new(ThemeChangedMsg));
+    let f = fd
+        .as_any_mut()
+        .downcast_mut::<crate::dialog::file_picker::FilePickerDialog>()
+        .unwrap();
+    assert_eq!(
+        f.core.text_input.styles(),
+        styles::current().dialog_input_style
+    );
 }
 
 #[test]
