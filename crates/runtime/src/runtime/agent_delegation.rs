@@ -292,15 +292,13 @@ impl RuntimeToolHandler for HandoffHandler {
         let next = self.rt.team().agent(&p.agent)?;
         let sid = sess.read().unwrap().id.clone();
         self.rt
-            .dispatch_hook(
+            .execute_on_agent_switch_hooks(
                 ctx,
                 &self.caller,
-                hooks::EVENT_ON_AGENT_SWITCH,
-                hooks::Input {
-                    session_id: sid,
-                    reason: "handoff".into(),
-                    ..Default::default()
-                },
+                &sid,
+                ca,
+                next.name(),
+                hooks::AGENT_SWITCH_KIND_HANDOFF,
             )
             .await;
         self.rt.switch_agent(ca, &next, &self.events).await;
@@ -342,7 +340,19 @@ impl LocalRuntime {
         let cfg_agent_name = cfg.agent_name.clone();
         let s = new_sub_session(&parent.read().unwrap(), &cfg, &child).shared();
 
+        // Go `swapCurrentAgent`: AgentSwitching + on_agent_switch on entry,
+        // their mirror on return.
+        let parent_sid = parent.read().unwrap().id.clone();
         events.emit(Event::agent_switching(true, caller.name(), child.name()));
+        self.execute_on_agent_switch_hooks(
+            ctx,
+            caller,
+            &parent_sid,
+            caller.name(),
+            child.name(),
+            hooks::AGENT_SWITCH_KIND_TRANSFER_TASK,
+        )
+        .await;
         let model = self
             .effective_model_id(&child)
             .map(|m| m.to_string())
@@ -364,6 +374,15 @@ impl LocalRuntime {
             events.emit(e);
         }
 
+        self.execute_on_agent_switch_hooks(
+            ctx,
+            caller,
+            &parent_sid,
+            child.name(),
+            caller.name(),
+            hooks::AGENT_SWITCH_KIND_TRANSFER_TASK_RETURN,
+        )
+        .await;
         events.emit(Event::agent_switching(false, child.name(), caller.name()));
         let back = self.resolve_session_agent(parent);
         let model = self
@@ -382,17 +401,13 @@ impl LocalRuntime {
         let parent_id = parent.read().unwrap().id.clone();
         // Go executeSubagentStopHooks: the caller's hooks see the child's
         // final answer.
-        self.dispatch_hook(
+        self.execute_subagent_stop_hooks(
             ctx,
+            &parent_id,
+            &sub.id,
             caller,
-            hooks::EVENT_SUBAGENT_STOP,
-            hooks::Input {
-                session_id: sub.id.clone(),
-                parent_session_id: parent_id,
-                agent_name: cfg_agent_name.clone(),
-                stop_response: sub.get_last_assistant_message_content(),
-                ..Default::default()
-            },
+            &cfg_agent_name,
+            &sub.get_last_assistant_message_content(),
         )
         .await;
         let (pid, persist) = {

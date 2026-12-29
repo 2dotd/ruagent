@@ -398,19 +398,8 @@ impl LocalRuntime {
             TRANSITION_ACTION_ROUTE
         };
         let sid = sess.read().unwrap().id.clone();
-        self.dispatch_hook(
-            ctx,
-            from,
-            hooks::EVENT_ON_AGENT_SWITCH,
-            hooks::Input {
-                session_id: sid.clone(),
-                from_agent: from.name().to_string(),
-                to_agent: next.name().to_string(),
-                agent_switch_kind: action.to_string(),
-                ..Default::default()
-            },
-        )
-        .await;
+        self.execute_on_agent_switch_hooks(ctx, from, &sid, from.name(), next.name(), action)
+            .await;
         self.switch_session_agent(sess, next, events);
         if phase != hooks::EVENT_BEFORE_AGENT_RUN {
             let note = session::Message::implicit_user(forced_handoff_note(from.name()));

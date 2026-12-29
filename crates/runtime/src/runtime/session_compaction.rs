@@ -112,29 +112,17 @@ impl LocalRuntime {
             return Err(Error::Other(anyhow::anyhow!(ERR_COMPACTION_IN_PROGRESS)));
         }
         let a = self.resolve_session_agent(sess);
-        let pre = self
-            .dispatch_hook(
-                ctx,
-                &a,
-                hooks::EVENT_PRE_COMPACT,
-                hooks::Input {
-                    session_id: sid.clone(),
-                    source: pre_compact_source_for(reason).into(),
-                    ..Default::default()
-                },
-            )
+        let (skip, message, additional) = self
+            .execute_pre_compact_hooks(ctx, &sid, &a, pre_compact_source_for(reason))
             .await;
-        let mut prompt = additional_prompt.to_string();
-        if let Some(p) = pre {
-            if !p.allowed {
-                self.release_compaction(&sid);
-                if !p.message.is_empty() {
-                    events.emit(Event::warning(&p.message, a.name()));
-                }
-                return Ok(());
+        if skip {
+            self.release_compaction(&sid);
+            if !message.is_empty() {
+                events.emit(Event::warning(&message, a.name()));
             }
-            prompt = join_prompts(&prompt, &p.additional_context);
+            return Ok(());
         }
+        let prompt = join_prompts(additional_prompt, &additional);
         self.do_compact(ctx, sess, &a, &prompt, reason, events)
             .await;
         self.release_compaction(&sid);
@@ -163,17 +151,12 @@ impl LocalRuntime {
         events: &EventSink,
     ) {
         let sid = sess.read().unwrap().id.clone();
+        let context_limit = match a.model() {
+            Some(m) => self.context_limit(ctx, &m.id()).await,
+            None => 0,
+        };
         let before = self
-            .dispatch_hook(
-                ctx,
-                a,
-                hooks::EVENT_BEFORE_COMPACTION,
-                hooks::Input {
-                    session_id: sid.clone(),
-                    reason: reason.into(),
-                    ..Default::default()
-                },
-            )
+            .execute_before_compaction_hooks(ctx, sess, a, reason, context_limit)
             .await;
         if before.as_ref().is_some_and(|r| !r.allowed) {
             tracing::info!(session_id = %sid, reason, "Session compaction skipped by before_compaction hook");
@@ -185,7 +168,7 @@ impl LocalRuntime {
             .await
         {
             Ok(Some(r)) => {
-                self.apply_compaction_result(ctx, sess, a, r, reason, events)
+                self.apply_compaction_result(ctx, sess, a, r, reason, context_limit, events)
                     .await
             }
             Ok(None) => COMPACTION_OUTCOME_SKIPPED,
@@ -285,6 +268,7 @@ impl LocalRuntime {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn apply_compaction_result(
         &self,
         ctx: &Context,
@@ -292,6 +276,7 @@ impl LocalRuntime {
         a: &Agent,
         r: CompactionResult,
         reason: &str,
+        context_limit: i64,
         events: &EventSink,
     ) -> &'static str {
         let usage = (r.usage != ChatUsage::default()).then(|| r.usage.clone());
@@ -337,15 +322,15 @@ impl LocalRuntime {
             *u = usage;
         }
         events.emit(e);
-        self.dispatch_hook(
+        self.execute_after_compaction_hooks(
             ctx,
+            &snap.id,
             a,
-            hooks::EVENT_AFTER_COMPACTION,
-            hooks::Input {
-                session_id: snap.id.clone(),
-                reason: reason.into(),
-                ..Default::default()
-            },
+            reason,
+            context_limit,
+            snap.input_tokens,
+            snap.output_tokens,
+            &r.summary,
         )
         .await;
         COMPACTION_OUTCOME_APPLIED

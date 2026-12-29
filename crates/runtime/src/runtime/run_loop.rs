@@ -67,6 +67,9 @@ pub(crate) struct LoopState {
     prev_agent_name: String,
     prev_turn_made_tool_calls: bool,
     session_start_msgs: Vec<ChatMessage>,
+    /// Go `SessionStartLegacyMsgs`: session-start context plus its reported
+    /// sources as system messages (the non-cache-stable prompt path).
+    session_start_legacy_msgs: Vec<ChatMessage>,
     user_prompt_msgs: Vec<ChatMessage>,
     loop_detector: LoopDetector,
     exit_reason: String,
@@ -184,15 +187,6 @@ fn awaits_client(sess: &SharedSession, calls: &[ToolCall], tools: &[Tool], since
     calls
         .iter()
         .any(|c| client.contains(c.function.name.as_str()) && !answered.contains(&c.id))
-}
-
-fn context_messages(r: &Option<hooks::HookResult>) -> Vec<ChatMessage> {
-    match r {
-        Some(r) if !r.additional_context.is_empty() => {
-            vec![ChatMessage::system(&r.additional_context)]
-        }
-        _ => Vec::new(),
-    }
 }
 
 /// Go `sinkEmitter`.
@@ -371,26 +365,15 @@ impl LocalRuntime {
             }
             self.add_user_message(sess, sm, events).await;
         }
-        let r = self
-            .dispatch_hook(
-                ctx,
-                a,
-                "user_steering_messages_submit",
-                hooks::Input {
-                    session_id: Self::sid(sess),
-                    prompt: texts.join("\n"),
-                    ..Default::default()
-                },
-            )
+        let (stop, msg, context_msgs) = self
+            .execute_user_steering_messages_submit_hooks(ctx, sess, a, texts)
             .await;
-        if let Some(r) = &r {
-            if !r.allowed {
-                self.emit_hook_driven_shutdown(ctx, a, sess, &r.message, events)
-                    .await;
-                return Some((before, true));
-            }
+        if stop {
+            self.emit_hook_driven_shutdown(ctx, a, sess, &msg, events)
+                .await;
+            return Some((before, true));
         }
-        ls.user_prompt_msgs = context_messages(&r);
+        ls.user_prompt_msgs = context_msgs;
         Some((before, false))
     }
 
@@ -414,6 +397,7 @@ impl LocalRuntime {
             prompt_sources: Vec::new(),
             prev_turn_made_tool_calls: false,
             session_start_msgs: Vec::new(),
+            session_start_legacy_msgs: Vec::new(),
             user_prompt_msgs: Vec::new(),
             loop_detector: LoopDetector::new(DEFAULT_LOOP_THRESHOLD, Vec::<String>::new()),
             exit_reason: String::new(),
@@ -448,29 +432,10 @@ impl LocalRuntime {
         }
         events.emit(e);
         let detached = ctx.without_cancel();
-        self.dispatch_hook(
-            &detached,
-            &a,
-            hooks::EVENT_SESSION_END,
-            hooks::Input {
-                session_id: sid.clone(),
-                reason: reason.clone(),
-                ..Default::default()
-            },
-        )
-        .await;
+        self.execute_session_end_hooks(&detached, sess, &a).await;
         if !sub && !non_interactive {
-            self.dispatch_hook(
-                ctx,
-                &a,
-                hooks::EVENT_ON_USER_INPUT,
-                hooks::Input {
-                    session_id: sid,
-                    reason: "stream stopped".into(),
-                    ..Default::default()
-                },
-            )
-            .await;
+            self.execute_on_user_input_hooks(ctx, &a, &sid, "stream stopped")
+                .await;
         }
     }
 
@@ -529,20 +494,10 @@ impl LocalRuntime {
             return;
         }
 
-        let start = self
-            .dispatch_hook(
-                ctx,
-                &a,
-                hooks::EVENT_SESSION_START,
-                hooks::Input {
-                    session_id: sid.clone(),
-                    source: "startup".into(),
-                    ..Default::default()
-                },
-            )
-            .await;
-        ls.session_start_msgs = context_messages(&start);
-        ls.prompt_sources = observe_prompt_sources(&start, self.has_prompt_file_guard(&a));
+        let start = self.execute_session_start_hooks(ctx, sess, &a).await;
+        ls.session_start_legacy_msgs = start.legacy_messages();
+        ls.session_start_msgs = start.messages;
+        ls.prompt_sources = start.sources;
 
         // Go loop.go:451: surface the run budget from the first frame,
         // before any model call, so the configured ceilings are visible
@@ -569,27 +524,20 @@ impl LocalRuntime {
         events.emit(Event::toolset_info(tools.len(), false, a.name()));
 
         if let Some((_, m)) = &prompt {
-            let r = self
-                .dispatch_hook(
-                    ctx,
-                    &a,
-                    hooks::EVENT_USER_PROMPT_SUBMIT,
-                    hooks::Input {
-                        session_id: sid.clone(),
-                        prompt: m.message.content.clone(),
-                        ..Default::default()
-                    },
-                )
+            let (prompt, _attached) =
+                hooks::prompt_text(&m.message.content, &m.message.multi_content);
+            let (r, (stop, msg, context_msgs)) = self
+                .execute_user_prompt_submit_hooks(ctx, sess, &a, &prompt)
                 .await;
-            if let Some(r) = &r {
-                if !r.allowed {
-                    tracing::warn!(agent = a.name(), session_id = %sid, reason = %r.message, "user_prompt_submit hook signalled run termination");
-                    self.emit_hook_driven_shutdown(ctx, &a, sess, &r.message, events)
-                        .await;
-                    return;
-                }
+            if stop {
+                tracing::warn!(agent = a.name(), session_id = %sid, reason = %msg, "user_prompt_submit hook signalled run termination");
+                self.emit_hook_driven_shutdown(ctx, &a, sess, &msg, events)
+                    .await;
+                return;
             }
-            ls.user_prompt_msgs = context_messages(&r);
+            ls.user_prompt_msgs = context_msgs;
+            // Rust also keeps prompt-file sources a user_prompt_submit hook
+            // reports under the guard.
             let guard = self.has_prompt_file_guard(&a);
             ls.prompt_sources.extend(observe_prompt_sources(&r, guard));
         }
@@ -789,17 +737,8 @@ impl LocalRuntime {
         if ctx.is_cancelled() && reason == TURN_END_REASON_NORMAL {
             reason = TURN_END_REASON_CANCELED;
         }
-        self.dispatch_hook(
-            &ctx.without_cancel(),
-            &t.a,
-            hooks::EVENT_TURN_END,
-            hooks::Input {
-                session_id: Self::sid(t.sess),
-                reason: reason.into(),
-                ..Default::default()
-            },
-        )
-        .await;
+        self.execute_turn_end_hooks(&ctx.without_cancel(), t.sess, &t.a, reason)
+            .await;
         (ctrl, reason)
     }
 
@@ -839,71 +778,56 @@ impl LocalRuntime {
         // attributed to the agent below so the run budget can show how
         // long each agent spent working.
         let budget_turn_start = (self.inner.now)();
-        let turn_start = self
-            .dispatch_hook(
-                ctx,
-                a,
-                hooks::EVENT_TURN_START,
-                hooks::Input {
-                    session_id: sid.clone(),
-                    ..Default::default()
-                },
-            )
-            .await;
-        let mut extras = ls.session_start_msgs.clone();
+        let turn_start = self.execute_turn_start_hooks(ctx, sess, a).await;
+        // Go callModel: legacy extras = session start (legacy), user prompt,
+        // turn start (legacy) and the structured-output reminder.
+        let reminders = reminder_messages(ls.structured_output_reminders);
+        let mut extras = ls.session_start_legacy_msgs.clone();
         extras.extend(ls.user_prompt_msgs.iter().cloned());
-        extras.extend(context_messages(&turn_start));
-        extras.extend(reminder_messages(ls.structured_output_reminders));
+        extras.extend(turn_start.legacy_messages());
+        extras.extend(reminders.iter().cloned());
+        let mut stable_sources = hooks::instruction_sources(
+            &ls.session_start_msgs,
+            &ls.user_prompt_msgs,
+            &turn_start,
+            &ls.prompt_sources,
+        );
+        stable_sources.push(hooks::instruction_source(
+            "runtime/structured-output",
+            "structured-output reminder",
+            &reminders,
+        ));
         // Go messagesWithDynamicContext: prompt files must pass the guard
         // before anything is assembled for the model.
         let mut sources = ls.prompt_sources.clone();
-        sources.extend(observe_prompt_sources(&turn_start, self.has_prompt_file_guard(a)));
-        if let Err(msg) = self.check_prompt_files(ctx, sess, a, &sources).await {
-            if ctx.is_cancelled() {
-                return Err((TurnControl::Exit, TURN_END_REASON_CANCELED));
-            }
-            self.emit_hook_driven_shutdown(ctx, a, sess, &msg, events).await;
-            return Err((TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED));
-        }
-        let mut messages = sess.read().unwrap().get_messages_with_extras(a, &extras);
-
-        // Go executeBeforeLLMCallHooks: the conversation snapshot is only
-        // copied when a hook is wired; a hook may rewrite the outgoing
-        // messages (redact_secrets) before the runtime's own transforms.
-        let carries_messages = self
-            .inner
-            .hooks
-            .as_ref()
-            .is_some_and(|h| h.has(a, hooks::EVENT_BEFORE_LLM_CALL));
-        let before = self
-            .dispatch_hook(
-                ctx,
-                a,
-                hooks::EVENT_BEFORE_LLM_CALL,
-                hooks::Input {
-                    session_id: sid.clone(),
-                    agent_name: a.name().to_string(),
-                    model_id: t.model_id.to_string(),
-                    iteration: ls.iteration,
-                    messages: if carries_messages {
-                        messages.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    ..Default::default()
-                },
-            )
-            .await;
-        if let Some(r) = before {
-            if !r.allowed {
-                tracing::warn!(agent = a.name(), session_id = %sid, reason = %r.message, "before_llm_call hook signalled run termination");
-                self.emit_hook_driven_shutdown(ctx, a, sess, &r.message, events)
-                    .await;
+        sources.extend(turn_start.sources.iter().cloned());
+        let mut messages = match self
+            .messages_with_dynamic_context(ctx, sess, a, &sources, &stable_sources, &extras)
+            .await
+        {
+            Ok(m) => m,
+            Err(msg) => {
+                if ctx.is_cancelled() {
+                    return Err((TurnControl::Exit, TURN_END_REASON_CANCELED));
+                }
+                self.emit_hook_driven_shutdown(ctx, a, sess, &msg, events).await;
                 return Err((TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED));
             }
-            if let Some(rewritten) = r.updated_messages {
-                messages = rewritten;
-            }
+        };
+
+        // Go executeBeforeLLMCallHooks: a hook may rewrite the outgoing
+        // messages (redact_secrets) before the runtime's own transforms.
+        let (stop, msg, rewritten) = self
+            .execute_before_llm_call_hooks(ctx, sess, a, &t.model_id.to_string(), ls.iteration, &messages)
+            .await;
+        if stop {
+            tracing::warn!(agent = a.name(), session_id = %sid, reason = %msg, "before_llm_call hook signalled run termination");
+            self.emit_hook_driven_shutdown(ctx, a, sess, &msg, events)
+                .await;
+            return Err((TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED));
+        }
+        if let Some(rewritten) = rewritten {
+            messages = rewritten;
         }
 
         // Go loop.go:1092: the idle-retry admission callback belongs to this
@@ -972,16 +896,14 @@ impl LocalRuntime {
         let turn_usage = super::budget::budget_usage(res.usage.as_ref(), &[]);
         self.record_budget(sess, a, turn_usage.as_ref(), cost, turn_active, events);
 
-        self.dispatch_hook(
+        self.execute_after_llm_call_hooks(
             ctx,
+            sess,
             a,
-            hooks::EVENT_AFTER_LLM_CALL,
-            hooks::Input {
-                session_id: sid.clone(),
-                model_id: model_id.to_string(),
-                stop_response: res.content.clone(),
-                ..Default::default()
-            },
+            &model_id.to_string(),
+            &res.content,
+            res.usage.as_ref(),
+            cost,
         )
         .await;
 
@@ -1383,24 +1305,15 @@ impl LocalRuntime {
         if let Some(fu) = self.inner.follow_up_queue.dequeue(ctx) {
             let text = fu.content.clone();
             self.add_user_message(sess, fu, events).await;
-            let r = self
-                .dispatch_hook(
-                    ctx,
-                    a,
-                    hooks::EVENT_USER_FOLLOWUP_SUBMIT,
-                    hooks::Input {
-                        session_id: Self::sid(sess),
-                        prompt: text,
-                        ..Default::default()
-                    },
-                )
+            let (stop, msg, context_msgs) = self
+                .execute_user_followup_submit_hooks(ctx, sess, a, &text)
                 .await;
-            if let Some(r) = r.as_ref().filter(|r| !r.allowed) {
-                self.emit_hook_driven_shutdown(ctx, a, sess, &r.message, events)
+            if stop {
+                self.emit_hook_driven_shutdown(ctx, a, sess, &msg, events)
                     .await;
                 return (TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED);
             }
-            ls.user_prompt_msgs = context_messages(&r);
+            ls.user_prompt_msgs = context_msgs;
             self.restart_routing(sess, &mut ls.route);
             let added = added_context_tokens(&sess.read().unwrap(), before);
             self.check_compaction(ctx, sess, a, t.context_limit, added, events)

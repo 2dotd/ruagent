@@ -135,6 +135,9 @@ pub(crate) struct Inner {
     pub(crate) session_store: Arc<dyn Store>,
     pub(crate) model_store: Option<Arc<dyn ModelStore>>,
     pub(crate) session_compaction: bool,
+    /// Go `userconfig.CacheStablePromptsEnabled`: dynamic context goes into
+    /// the session's frozen instruction snapshot instead of extra messages.
+    pub(crate) cache_stable_prompts: bool,
     pub(crate) max_overflow_compactions: i32,
     pub(crate) fallback: FallbackExecutor,
     /// Resolves model references (per-tool and skill overrides).
@@ -196,6 +199,7 @@ pub struct LocalRuntimeBuilder {
     session_store: Option<Arc<dyn Store>>,
     model_store: Option<Arc<dyn ModelStore>>,
     session_compaction: bool,
+    cache_stable_prompts: bool,
     max_overflow_compactions: i32,
     retry_on_rate_limit: bool,
     stream_idle_timeout: Option<Duration>,
@@ -264,6 +268,11 @@ impl LocalRuntimeBuilder {
     }
     pub fn with_model_store(mut self, s: Arc<dyn ModelStore>) -> Self {
         self.model_store = Some(s);
+        self
+    }
+    /// Enables cache-stable prompts (Go user config `cache_stable_prompts`).
+    pub fn with_cache_stable_prompts(mut self, v: bool) -> Self {
+        self.cache_stable_prompts = v;
         self
     }
     pub fn with_session_compaction(mut self, v: bool) -> Self {
@@ -441,6 +450,7 @@ impl LocalRuntimeBuilder {
                     .unwrap_or_else(|| Arc::new(InMemorySessionStore::new())),
                 model_store: self.model_store,
                 session_compaction: self.session_compaction,
+                cache_stable_prompts: self.cache_stable_prompts,
                 max_overflow_compactions: self.max_overflow_compactions,
                 fallback,
                 model_resolver: self.model_resolver,
@@ -486,6 +496,7 @@ impl LocalRuntime {
             session_store: None,
             model_store: None,
             session_compaction: true,
+            cache_stable_prompts: false,
             max_overflow_compactions: DEFAULT_MAX_OVERFLOW_COMPACTIONS,
             retry_on_rate_limit: false,
             stream_idle_timeout: None,

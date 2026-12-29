@@ -135,7 +135,9 @@ impl LocalRuntime {
             hooks::EVENT_STOP,
             hooks::Input {
                 session_id: sid,
+                agent_name: a.name().into(),
                 stop_response: response.to_string(),
+                last_user_message: question.clone(),
                 ..Default::default()
             },
         )

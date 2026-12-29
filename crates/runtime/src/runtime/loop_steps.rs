@@ -93,17 +93,8 @@ impl LocalRuntime {
             self.inner.resume.arm();
         }
         events.emit(Event::max_iterations_reached(max));
-        self.dispatch_hook(
-            ctx,
-            a,
-            hooks::EVENT_ON_MAX_ITERATIONS,
-            hooks::Input {
-                session_id: sid.clone(),
-                reason: format!("Maximum iterations reached ({max})"),
-                ..Default::default()
-            },
-        )
-        .await;
+        self.notify_max_iterations(ctx, a, &sid, &format!("Maximum iterations reached ({max})"))
+            .await;
 
         let stop_msg = format!(
             "Execution stopped after reaching the configured max_iterations limit ({max})."
@@ -115,17 +106,8 @@ impl LocalRuntime {
         if ctx.is_cancelled() {
             return (max, IterationDecision::Stop);
         }
-        self.dispatch_hook(
-            ctx,
-            a,
-            hooks::EVENT_ON_USER_INPUT,
-            hooks::Input {
-                session_id: sid,
-                reason: "max iterations reached".into(),
-                ..Default::default()
-            },
-        )
-        .await;
+        self.execute_on_user_input_hooks(ctx, a, &sid, "max iterations reached")
+            .await;
 
         let mut rx = self.inner.resume.lock().await;
         let req = tokio::select! {
@@ -139,7 +121,10 @@ impl LocalRuntime {
                     agent = a.name(),
                     "User chose to continue after max iterations"
                 );
-                (iteration + 10, IterationDecision::Continue)
+                let new_max = iteration + 10;
+                self.execute_on_session_resume_hooks(ctx, a, &sid, max, new_max)
+                    .await;
+                (new_max, IterationDecision::Continue)
             }
             Some(_) => {
                 self.append_stop_message(sess, a, &stop_msg, events).await;
@@ -213,7 +198,7 @@ impl LocalRuntime {
         StreamErrorOutcome::Fatal
     }
 
-    /// Go `notifyError`: fires on_error hooks.
+    /// Go `notifyError`: notification(error) + on_error, always together.
     pub(crate) async fn notify_error(
         &self,
         ctx: &Context,
@@ -222,17 +207,10 @@ impl LocalRuntime {
         msg: &str,
     ) {
         let sid = sess.read().unwrap().id.clone();
-        self.dispatch_hook(
-            ctx,
-            a,
-            hooks::EVENT_ON_ERROR,
-            hooks::Input {
-                session_id: sid,
-                error_message: msg.into(),
-                ..Default::default()
-            },
-        )
-        .await;
+        self.notify(ctx, a, hooks::EVENT_NOTIFICATION, &sid, "error", msg)
+            .await;
+        self.notify(ctx, a, hooks::EVENT_ON_ERROR, &sid, "error", msg)
+            .await;
     }
 
     /// Go `notifyBudgetExceeded` (hooks.go:399): fires notification hooks
@@ -244,18 +222,8 @@ impl LocalRuntime {
         session_id: &str,
         message: &str,
     ) {
-        self.dispatch_hook(
-            ctx,
-            a,
-            hooks::EVENT_NOTIFICATION,
-            hooks::Input {
-                session_id: session_id.into(),
-                notification_level: "warning".into(),
-                notification_message: message.into(),
-                ..Default::default()
-            },
-        )
-        .await;
+        self.notify(ctx, a, hooks::EVENT_NOTIFICATION, session_id, "warning", message)
+            .await;
     }
 
     pub(crate) async fn dispatch_hook(

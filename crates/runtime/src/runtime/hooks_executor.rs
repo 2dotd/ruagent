@@ -125,6 +125,18 @@ pub(crate) fn to_hooks_input(event: &str, i: Input) -> HInput {
         messages: i.messages,
         skill: i.skill,
         parent_session_id: i.parent_session_id,
+        from_agent_models: i.from_agent_models,
+        last_user_message: i.last_user_message,
+        steering_messages: i.steering_messages,
+        usage: i.usage,
+        cost: i.cost,
+        input_tokens: i.input_tokens,
+        output_tokens: i.output_tokens,
+        context_limit: i.context_limit,
+        compaction_reason: i.compaction_reason,
+        summary: i.summary,
+        previous_max_iterations: i.previous_max_iterations,
+        new_max_iterations: i.new_max_iterations,
         ..Default::default()
     };
     if !i.tool_response.is_empty() || event == hooks::EVENT_POST_TOOL_USE {
