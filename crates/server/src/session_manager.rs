@@ -54,7 +54,8 @@ use crate::eventlog::{EventLog, SeqEvent, DEFAULT_EVENT_LOG_CAPACITY};
 use crate::idempotency::IdempotencyCache;
 use crate::seams::{
     self, DEFAULT_COALESCE_WINDOW, CommandResolver, EventMerger, IdentityEventMerger,
-    NoCommandResolver, NoTitlePlanner, RuntimeFactory, ServerRuntime, TitleAttempt, TitlePlanner,
+    NoCommandResolver, NoTitlePlanner, RuntimeFactory, ServerRuntime, TeamLoader, TitleAttempt,
+    TitlePlanner,
 };
 use crate::session_release::{RELEASE_STREAM_WAIT, await_stream_idle, release_runtime};
 use crate::source_loader::SourceLoader;
@@ -417,7 +418,12 @@ impl ActiveRuntimes {
 /// `send` for the lifetime of `ctx`. The callback is invoked from request
 /// tasks (e.g. an SSE handler), so it must be safe to call concurrently
 /// across requests.
-pub type EventSource = Arc<dyn Fn(Context, SendFn) + Send + Sync>;
+///
+/// Deviation: Go's source is a blocking func run on its own goroutine; the
+/// Rust source returns a future the pump task awaits (a blocking fn would
+/// park a Tokio worker for the session's lifetime).
+pub type EventSource =
+    Arc<dyn Fn(Context, SendFn) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 /// Go's `send func(any)` argument (the event log's append).
 pub type SendFn = Arc<dyn Fn(Event) + Send + Sync>;
@@ -471,6 +477,21 @@ pub fn with_title_planner(planner: Arc<dyn TitlePlanner>) -> SessionManagerOpt {
     })
 }
 
+/// Injects the team loader `runtimeForSession` uses (Go calls
+/// `teamloader.LoadWithConfig` directly).
+pub fn with_team_loader(loader: Arc<dyn TeamLoader>) -> SessionManagerOpt {
+    Box::new(move |sm: &mut SessionManager| {
+        sm.team_loader = Some(loader);
+    })
+}
+
+/// Go `SessionManager.newRuntime` (test seam; nil → `runtime.New`).
+pub fn with_runtime_factory(factory: Arc<dyn RuntimeFactory>) -> SessionManagerOpt {
+    Box::new(move |sm: &mut SessionManager| {
+        sm.new_runtime = Some(factory);
+    })
+}
+
 /// Go `pumpedEventLog` (session_manager.go:278): couples an event log with
 /// the pump that feeds it from a registered [`EventSource`]. `cancel` stops
 /// the pump (registered sources) or closes the log (lazy logs); the log keeps
@@ -512,8 +533,11 @@ pub struct SessionManager {
 
     /// Go `newRuntime` (test seam): replaces the runtime constructor in
     /// runtimeForSession. Consumed in slice 2.
-    #[allow(dead_code)]
-    new_runtime: Option<Arc<dyn RuntimeFactory>>,
+    pub(crate) new_runtime: Option<Arc<dyn RuntimeFactory>>,
+
+    /// Go's package-level `teamloader.LoadWithConfig` behind
+    /// `loadTeamWithConfig`; None fails the cold-path build closed.
+    pub(crate) team_loader: Option<Arc<dyn TeamLoader>>,
 
     /// Go reaches `runtime.LookupSessionCommand` / `ResolveSessionCommand`
     /// through package functions that type-assert the runtime (the commands
@@ -536,11 +560,11 @@ pub struct SessionManager {
 
     /// Go `streamCoalesceWindow`: merges streaming deltas served over HTTP;
     /// zero disables merging.
-    stream_coalesce_window: Duration,
+    pub(crate) stream_coalesce_window: Duration,
 
     /// Seam for Go's package-level `eventmerge.Coalesce` (not landed);
     /// identity passthrough until it is (see [`crate::seams`]).
-    event_merger: Arc<dyn EventMerger>,
+    pub(crate) event_merger: Arc<dyn EventMerger>,
 
     /// Seam for Go's package-level `sessiontitle.Prepare` (not landed in
     /// ruagent's server-facing surface yet): the auto-title eligibility +
@@ -615,6 +639,7 @@ pub async fn new_session_manager(
         run_config,
         session_working_dir_root: String::new(),
         new_runtime: None,
+        team_loader: None,
         command_resolver: None,
         before_run_model_switch: None,
         before_persist_active_session: None,
@@ -728,7 +753,7 @@ impl SessionManager {
 
         // Go: go func() { defer log.close("session ended"); src(pumpCtx, log.append) }()
         tokio::spawn(async move {
-            src(pump_ctx, send);
+            src(pump_ctx, send).await;
             log_for_close.close("session ended");
         });
     }
@@ -2365,7 +2390,7 @@ pub(crate) struct StreamSend {
 
 /// Go `streamChan`'s receive half — what RunSession returns to the HTTP/SSE
 /// handler.
-pub(crate) struct StreamRecv {
+pub struct StreamRecv {
     rx: mpsc::Receiver<Event>,
     permits: Arc<Semaphore>,
 }
@@ -2392,8 +2417,7 @@ impl StreamRecv {
     /// drops `tx` last). `&mut self`: mpsc's `Receiver::recv` consumes the
     /// slot — Go's `chan` needs no such mutation, which is the only
     /// surface difference (docs/port/server.md §5).
-    #[allow(dead_code)] // consumed by RunSession (slice 2e)
-    pub(crate) async fn recv(&mut self) -> Option<Event> {
+    pub async fn recv(&mut self) -> Option<Event> {
         self.permits.add_permits(1);
         self.rx.recv().await
     }
@@ -2590,6 +2614,14 @@ impl RuntimeAttachment {
 // session_models_test.go) live in `session_manager/tests.rs`; slice 1's
 // tests all live in `session_release/tests.rs`, mirroring Go's
 // session_release_test.go, which holds every release/delete test.
+
+#[path = "session_manager/run.rs"]
+mod run;
+pub(crate) use run::api_title_source;
+
+#[cfg(test)]
+#[path = "session_manager/run_tests.rs"]
+mod run_tests;
 
 #[cfg(test)]
 #[path = "session_manager/tests.rs"]

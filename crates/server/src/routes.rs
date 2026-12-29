@@ -37,17 +37,59 @@ use serde_json::json;
 use crate::api::{SessionResponse, SessionsResponse};
 use crate::listen::Listener;
 use crate::security::csrf::CrossOriginProtection;
-use crate::security::{bearer_token, echo_http_error, same_origin};
+use crate::security::{bearer_token, echo_http_error, require_json, same_origin};
 use crate::session_manager::SessionManager;
 
 /// Go `maxAPITimeout` (server.go:182): the cap on `?timeout=`.
-const MAX_API_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub(crate) const MAX_API_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Handler state: the session manager (Go `s.sm`).
 #[derive(Clone)]
-struct AppState {
-    sm: Arc<SessionManager>,
+pub(crate) struct AppState {
+    pub(crate) sm: Arc<SessionManager>,
+    /// Go `Server.heartbeatInterval` (default 15s).
+    pub(crate) heartbeat_interval: Duration,
 }
+
+/// Go `defaultMaxRequestBytes` (server.go:34): 32 MiB.
+pub const DEFAULT_MAX_REQUEST_BYTES: i64 = 32 << 20;
+
+/// Go `Option` (server.go:47).
+#[derive(Debug, Clone, Copy)]
+pub enum ServerOption {
+    /// Go `WithMaxRequestBytes`: zero or negative falls back to the default.
+    MaxRequestBytes(i64),
+}
+
+/// Go `WithMaxRequestBytes`.
+pub fn with_max_request_bytes(n: i64) -> ServerOption {
+    ServerOption::MaxRequestBytes(n)
+}
+
+/// Go echo `middleware.BodyLimit`: a declared length over the cap is a 413
+/// before the handler runs.
+async fn body_limit(
+    State(limit): State<u64>,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let declared = req
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > limit) {
+        return echo_http_error(
+            req.method(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Request Entity Too Large",
+        );
+    }
+    next.run(req).await
+}
+
+/// Go `defaultEventsHeartbeatInterval` (server.go:713).
+pub(crate) const DEFAULT_EVENTS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Go `Server` (server.go:38-61): the HTTP surface around a
 /// SessionManager.
@@ -72,18 +114,151 @@ impl Server {
     /// the bearer layer is added before `same_origin` (the security tests
     /// pin CSRF-before-bearer: attacker origin + valid bearer → 403).
     pub fn new_with_manager(sm: Arc<SessionManager>, auth_token: String) -> Self {
-        // registerRoutes (server.go:99-150), ported lines only:
-        //   GET  /api/sessions            → getSessions   (:109) ✅
-        //   GET  /api/sessions/:id        → getSession     (:110) ✅
-        //   DELETE /api/sessions/:id      → deleteSession  (:123) ✅
-        //   GET  /api/ping                → liveness       (:146) ✅ (Serve slice)
-        //   (everything else: pending its handler's slice)
+        Self::new_with_options(sm, auth_token, &[])
+    }
+
+    /// Go `NewWithManager(sm, token, opts...)`.
+    pub fn new_with_options(
+        sm: Arc<SessionManager>,
+        auth_token: String,
+        opts: &[ServerOption],
+    ) -> Self {
+        let mut max_bytes = 0;
+        for opt in opts {
+            match opt {
+                ServerOption::MaxRequestBytes(n) => max_bytes = *n,
+            }
+        }
+        if max_bytes <= 0 {
+            max_bytes = DEFAULT_MAX_REQUEST_BYTES;
+        }
+        Self::build_with(sm, auth_token, DEFAULT_EVENTS_HEARTBEAT_INTERVAL, max_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn build(
+        sm: Arc<SessionManager>,
+        auth_token: String,
+        heartbeat_interval: Duration,
+    ) -> Self {
+        Self::build_with(
+            sm,
+            auth_token,
+            heartbeat_interval,
+            DEFAULT_MAX_REQUEST_BYTES,
+        )
+    }
+
+    /// `NewWithManager` with an explicit heartbeat interval (Go tests set
+    /// `srv.heartbeatInterval` directly).
+    fn build_with(
+        sm: Arc<SessionManager>,
+        auth_token: String,
+        heartbeat_interval: Duration,
+        max_request_bytes: i64,
+    ) -> Self {
+        use axum::routing::{patch, post};
+        use handlers as h;
+        let json = || middleware::from_fn(require_json);
+        // registerRoutes (server.go:99-150). Not registered: /agents* (need
+        // config loading through the sources) and the MCP-app routes.
         let app = Router::new()
-            .route("/api/sessions", get(get_sessions))
-            .route("/api/sessions/{id}", get(get_session).delete(delete_session))
+            .route("/health", get(h::health))
+            .route("/ready", get(h::ready))
+            .route(
+                "/api/sessions",
+                get(get_sessions).merge(post(h::create_session).layer(json())),
+            )
+            .route(
+                "/api/sessions/{id}",
+                get(get_session).delete(delete_session),
+            )
+            .route("/api/sessions/{id}/status", get(h::get_session_status))
+            .route("/api/sessions/{id}/snapshot", get(h::get_session_snapshot))
+            .route(
+                "/api/sessions/{id}/resume",
+                post(h::resume_session).layer(json()),
+            )
+            .route(
+                "/api/sessions/{id}/tools/toggle",
+                post(h::toggle_session_yolo),
+            )
+            .route(
+                "/api/sessions/{id}/safety-policy",
+                patch(h::update_session_safety_policy).layer(json()),
+            )
+            .route(
+                "/api/sessions/{id}/permissions",
+                patch(h::update_session_permissions).layer(json()),
+            )
+            .route(
+                "/api/sessions/{id}/title",
+                patch(h::update_session_title).layer(json()),
+            )
+            .route(
+                "/api/sessions/{id}/tokens",
+                patch(h::update_session_tokens).layer(json()),
+            )
+            .route(
+                "/api/sessions/{id}/starred",
+                patch(h::set_session_starred).layer(json()),
+            )
+            .route(
+                "/api/sessions/{id}/fork",
+                post(h::fork_session).layer(json()),
+            )
+            .route(
+                "/api/sessions/{id}/agent/{agent}",
+                post(h::run_agent).layer(json()),
+            )
+            .route(
+                "/api/sessions/{id}/agent/{agent}/{agent_name}",
+                post(h::run_agent).layer(json()),
+            )
+            .route(
+                "/api/sessions/{id}/elicitation",
+                post(h::elicitation).layer(json()),
+            )
+            .route(
+                "/api/sessions/{id}/steer",
+                post(h::steer_session).layer(json()),
+            )
+            .route(
+                "/api/sessions/{id}/followup",
+                post(h::follow_up_session).layer(json()),
+            )
+            .route("/api/sessions/{id}/events", get(h::session_events))
+            .route(
+                "/api/sessions/{id}/messages",
+                post(h::add_message).layer(json()),
+            )
+            .route(
+                "/api/sessions/{id}/messages/{msg_id}",
+                patch(h::update_message).layer(json()),
+            )
+            .route(
+                "/api/sessions/{id}/summaries",
+                post(h::add_summary).layer(json()),
+            )
+            .route("/api/sessions/{id}/queue", get(h::get_session_queue_status))
+            .route(
+                "/api/sessions/{id}/recovery",
+                get(h::get_session_recovery_data),
+            )
+            .route(
+                "/api/sessions/batch/delete",
+                post(h::batch_delete_sessions).layer(json()),
+            )
+            .route(
+                "/api/sessions/batch/export",
+                post(h::batch_export_sessions).layer(json()),
+            )
+            .route("/api/mcp-oauth/callback", post(h::mcp_oauth_callback))
             .route("/api/ping", get(ping))
+            .route("/api/ready", get(h::sessions_ready))
             .with_state(AppState {
                 sm: Arc::clone(&sm),
+                heartbeat_interval,
             });
 
         // Go server.go:90-92: bearer middleware only when the token is
@@ -96,6 +271,14 @@ impl Server {
         } else {
             app
         };
+        // Go server.go:86: middleware.BodyLimit(maxBytes), between
+        // sameOrigin and the bearer check. The declared-length check runs
+        // in the middleware; DefaultBodyLimit caps streamed bodies at the
+        // Bytes extractor (both answer 413).
+        let limit = max_request_bytes as u64;
+        let app = app
+            .layer(middleware::from_fn_with_state(limit, body_limit))
+            .layer(axum::extract::DefaultBodyLimit::max(limit as usize));
         // Go server.go:84: e.Pre(sameOrigin()) — outermost (runs first).
         let app = app.layer(middleware::from_fn_with_state(
             Arc::new(CrossOriginProtection::new()),
@@ -320,7 +503,11 @@ async fn delete_session(
             .into_response();
     }
 
-    (StatusCode::OK, Json(json!({ "message": "session deleted" }))).into_response()
+    (
+        StatusCode::OK,
+        Json(json!({ "message": "session deleted" })),
+    )
+        .into_response()
 }
 
 // Go's error bodies render through echo's DefaultHTTPErrorHandler as
@@ -333,6 +520,12 @@ async fn ping() -> Response {
     Json(json!({ "status": "ok" })).into_response()
 }
 
+#[path = "routes_handlers.rs"]
+mod handlers;
+
+#[cfg(test)]
+#[path = "routes_api_tests.rs"]
+mod routes_api_tests;
 #[cfg(test)]
 #[path = "routes_tests.rs"]
 mod routes_tests;
