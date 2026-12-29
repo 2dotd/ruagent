@@ -8,6 +8,9 @@ license.workspace = true
 ruagent-core.workspace = true
 ruagent-support.workspace = true
 ruagent-platform.workspace = true
+# board/tui renders with the main TUI's tea/lipgloss/styles/animation ports.
+ruagent-tui = { path = "../tui" }
+crossterm = "0.28"
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true

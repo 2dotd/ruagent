@@ -3353,11 +3353,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "crossterm",
  "libc",
  "rand 0.8.8",
  "ruagent-core",
  "ruagent-platform",
  "ruagent-support",
+ "ruagent-tui",
  "serde",
  "serde_json",
  "tempfile",

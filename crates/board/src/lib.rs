@@ -18,7 +18,7 @@
 //! | `client.go` | [`client`] |
 //! | `controller.go` | [`controller`] |
 //! | `app.go` | [`app`] |
-//! | `tui/` | [`tui`] (phase 2) |
+//! | `tui/` | [`tui`] |
 //!
 //! See `docs/port/board.md` for the full ledger.
 
@@ -33,6 +33,7 @@ pub mod model;
 pub mod paths;
 pub mod store;
 pub mod tmux;
+pub mod tui;
 
 /// Sentinel errors with identity semantics (Go `errors.Is` targets).
 /// Wrapped in `anyhow::Error` by every entry point; tests match them with

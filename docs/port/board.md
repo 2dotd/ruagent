@@ -13,7 +13,7 @@ Reference implementation (read-only): `../docker-agent/pkg/board/`.
 |---|---|---|---|
 | 1 | `model.go`, `paths.go`, `store.go`, `git.go`, `lock_unix.go`/`lock_windows.go`, `tmux.go` (+ platform files) | `model`, `paths`, `store`, `git`, `lock`, `tmux` | **done — 29 tests green, clippy `-D warnings` clean** |
 | 2 | `client.go`, `controller.go`, `app.go` | `client`, `controller`, `app` (all written, wired into `lib.rs`; verification pass complete — crate 62/62 green ×5 runs, clippy `-D warnings` clean, doc green) | **done** |
-| 3 | `tui/` (tui.go, view.go, dialogs.go, dirpicker.go + 6 test files) | `tui` (in-crate widget/animation/dialog subsets) | ⏳ pending |
+| 3 | `tui/` (tui.go, view.go, dialogs.go, dirpicker.go + 6 test files) | `tui` (`mod`, `view`, `dialogs`, `dirpicker`, `viewport`, `terminal`) | **done — 47 tests green, clippy `-D warnings` clean** |
 
 Dependencies added in `crates/board/Cargo.toml` (all regular deps):
 `ruagent-core`, `ruagent-support`, `ruagent-platform`, `anyhow`, `thiserror`,
@@ -30,10 +30,10 @@ Dependencies added in `crates/board/Cargo.toml` (all regular deps):
 | `git.go` (worktree add/remove, index copy, diff, upstream base) | `git` | **done** |
 | `lock_unix.go` / `lock_windows.go` (single-instance flock) | `lock` | **done** |
 | `tmux.go` + `tmux_*.go` platform files (session launch, attach cmd) | `tmux` | **done** |
-| `client.go` (snapshot/followup/SSE events over the session socket) | `client` | ⏳ written |
-| `controller.go` (per-card watcher loop, status machine, relaunch) | `controller` | ⏳ written |
-| `app.go` (board engine API: columns/projects/cards CRUD, attach) | `app` | ⏳ written |
-| `tui/` | `tui` (batch 3) | ⏳ |
+| `client.go` (snapshot/followup/SSE events over the session socket) | `client` | **done** |
+| `controller.go` (per-card watcher loop, status machine, relaunch) | `controller` | **done** |
+| `app.go` (board engine API: columns/projects/cards CRUD, attach) | `app` | **done** |
+| `tui/` | `tui` (batch 3) | **done** |
 
 Module tree lives in `src/lib.rs`; batch-2 modules (`client`, `controller`,
 `app`) are wired in; batch 3 stays out until it compiles green, so the crate
@@ -261,18 +261,115 @@ scan for an executable `tmux`; `exec.Command` (attach) →
 `tokio::process::Command` returned to the caller; Go's `cmp.Or(Getenv…)`
 treats empty as unset, so the editor fallback filters empty values.
 
-### Batch 3 — pending
+### Batch 3 — done (47 Rust tests for Go's 46; crate total 109/109)
 
-#### tui/ (6 Go test files) ⏸
+`ruagent-board` now depends on `ruagent-tui` (tea/lipgloss/styles/animation,
+`core::input::{Text, Area}` for textinput/textarea, `dialog::base` chrome,
+`components::{scrollbar, toolcommon}`) and `crossterm` (terminal driver).
+No cross-crate edits were needed.
 
-Widget/animation/dialog subsets (textinput, textarea, viewport, scrollbar,
-animation, tuidialog, toolcommon.TruncateText) implemented in-crate; tests via
-the `ruagent-tui` tuitest Driver.
+Porting notes (deviations):
+
+- Go's model holds `*board.Card`; the Rust model owns card copies (tests
+  mutate them through `cards.get_mut`). `app` is `Option<Arc<App>>` so tests
+  build models without an engine, like Go's `&model{…}` literals; engine
+  commands still return a non-none `Cmd` (they resolve to no message).
+- Dialogs update in place (`Dialog::update(&mut self, &Msg) -> Cmd`); every
+  Go dialog returns itself. `as_any_mut` replaces Go's `m.dialog.(*projectsDialog)`.
+- `tea.ExecProcess` / `tea.Suspend` / `tea.SuspendMsg` / `tea.ResumeMsg` /
+  `tea.WithFilter` are not in `ruagent_tui::tea`; the board defines
+  `ExecProcessMsg`/`SuspendMsg`/`ResumeMsg` and its own crossterm driver
+  (`tui::terminal`) that pauses its input thread while tmux/the shell owns
+  the terminal (the shared `run_terminal` would keep stealing keystrokes),
+  raises SIGTSTP for ctrl+z, and writes OSC 52 for `SetClipboard`.
+- bubbles `viewport` → in-crate `viewport::Viewport` (non-wrapping subset:
+  offset clamp, `ScrollPercent`, default key map, wheel delta 3).
+- `lipgloss.Canvas` compositing → `place_overlay` built on
+  `internal::ansiline::splice`, clipped to the canvas.
+- `App::open_editor` is async in Rust, so the editor key runs as a command
+  and flashes on completion (Go flashes inline).
+- Key bindings: Go's `resolveKeys` mutates a package var at model
+  construction; Rust builds `KEYS` once (`LazyLock`) with the user's global
+  quit keys merged in.
+
+#### tui_test.go (Go 26 → Rust 26)
+
+| Go test | Rust test | Status |
+|---|---|---|
+| TestGroupCardsFallsBackToFirstColumn | `tui::tests::tui_test::group_cards_falls_back_to_first_column` | ✅ |
+| TestColumnWindowFollowsSelection | `column_window_follows_selection` | ✅ |
+| TestCardAtMirrorsLayout | `card_at_mirrors_layout` | ✅ |
+| TestDragAndDropMovesCard | `drag_and_drop_moves_card` | ✅ |
+| TestDraggedCardRendersFaded | `dragged_card_renders_faded` | ✅ |
+| TestDropTargetPreviewsGhostCard | `drop_target_previews_ghost_card` | ✅ |
+| TestDropTargetGhostSlidesToColumnTail | `drop_target_ghost_slides_to_column_tail` | ✅ |
+| TestDropTargetGhostOnTinyTerminal | `drop_target_ghost_on_tiny_terminal` | ✅ |
+| TestNoGhostWhenTargetAlreadyHoldsCard | `no_ghost_when_target_already_holds_card` | ✅ |
+| TestDragBackToOriginIsANoop | `drag_back_to_origin_is_a_noop` | ✅ |
+| TestDragJitterWithinCardStaysAClick | `drag_jitter_within_card_stays_a_click` | ✅ |
+| TestNonLeftReleaseDoesNotDrop | `non_left_release_does_not_drop` | ✅ |
+| TestDragCancelledByDialogAndKeys | `drag_cancelled_by_dialog_and_keys` | ✅ |
+| TestStaleDragDoesNotLeakIntoNextGesture | `stale_drag_does_not_leak_into_next_gesture` | ✅ |
+| TestWheelIgnoredWhileCardPressed | `wheel_ignored_while_card_pressed` | ✅ |
+| TestMoveCardResolvesByID | `move_card_resolves_by_id` | ✅ |
+| TestReleaseWithoutMotionIsAClick | `release_without_motion_is_a_click` | ✅ |
+| TestDigitKeysMoveCardToColumn | `digit_keys_move_card_to_column` | ✅ |
+| TestPlusButtonAt | `plus_button_at` | ✅ |
+| TestDiffDialogClampsRestoredOffset | `diff_dialog_clamps_restored_offset` | ✅ |
+| TestPlaceOverlayCompositesOverBase | `place_overlay_composites_over_base` | ✅ |
+| TestSanitize | `sanitize_strips_controls` | ✅ |
+| TestSplitTitle | `split_title_cases` | ✅ |
+| TestColorizeDiffKeepsLineCount | `colorize_diff_keeps_line_count` | ✅ |
+| TestDialogWidth | `dialog_width_cases` | ✅ |
+| TestPlural | `plural_cases` | ✅ |
+
+#### view_test.go / degenerate_size_test.go (Go 2 → Rust 2)
+
+| Go test | Rust test | Status |
+|---|---|---|
+| TestStatusColor | `tui::tests::view_test::status_color_contract` | ✅ (theme mutation under `styles::test_lock`) |
+| TestDegenerateSizesDoNotPanic | `degenerate_size_test::degenerate_sizes_do_not_panic` | ✅ (6 sizes × 8 dialogs in one loop) |
+
+#### animation_test.go (Go 3 → Rust 4)
+
+| Go test | Rust test | Status |
+|---|---|---|
+| TestBoardSpinnerSamplesOnlyWhileBusy | `animation_test::board_spinner_samples_only_while_busy` | 🔁 `BoardClock` scheduler stamps ticks at command-run time, like Go's closure |
+| TestBoardSpinnerPausesForShell (success, error) | `board_spinner_pauses_for_shell_success`, `…_error` | ✅ subtests split |
+| TestBoardSpinnerAcrossTerminalSuspend | `board_spinner_across_terminal_suspend` | ✅ |
+
+#### dialogs_test.go (Go 10 → Rust 10)
+
+| Go test | Rust test | Status |
+|---|---|---|
+| TestProjectsDialogDeleteAsksConfirmation | `dialogs_test::projects_dialog_delete_asks_confirmation` | ✅ |
+| TestProjectsDialogEditPrefillsForm | `projects_dialog_edit_prefills_form` | ✅ |
+| TestProjectsDialogMoveEmitsReorder | `projects_dialog_move_emits_reorder` | ✅ |
+| TestProjectsDialogBrowseKeepsFormInProgress | `projects_dialog_browse_keeps_form_in_progress` | ✅ |
+| TestColumnsDialogDeleteAsksConfirmation | `columns_dialog_delete_asks_confirmation` | ✅ |
+| TestColumnsDialogEditKeepsIDAndPrompt | `columns_dialog_edit_keeps_id_and_prompt` | ✅ |
+| TestColumnsDialogAddSubmitsNewColumn | `columns_dialog_add_submits_new_column` | ✅ |
+| TestColumnsDialogMoveEmitsReorder | `columns_dialog_move_emits_reorder` | ✅ |
+| TestColumnsDialogPromptOpensEditor | `columns_dialog_prompt_opens_editor` | ✅ |
+| TestPromptDialogSanitizesColumnName | `prompt_dialog_sanitizes_column_name` | ✅ |
+
+#### dirpicker_test.go (Go 4 → Rust 4)
+
+| Go test | Rust test | Status |
+|---|---|---|
+| TestDirPickerListsDirectoriesOnly | `dirpicker_test::dir_picker_lists_directories_only` | ✅ |
+| TestDirPickerNavigation | `dir_picker_navigation` | ✅ |
+| TestDirPickerFilterAndCancel | `dir_picker_filter_and_cancel` | ✅ |
+| TestPickerStartDir | `picker_start_dir_cases` | ✅ |
+
+#### main_test.go
+
+`TestMain` (temp HOME) has no case of its own; the Rust tests only read the
+user config. Extra: `tui::terminal::tests::osc52_base64_matches_std_alphabet`.
 
 ## 6. CLI wiring (for qw-e4 / coordinator)
 
 `crates/cli` is owned by qw-e4 (stub: `cmd/root/board.rs` →
-`not_implemented("board")`). Batch 2 will expose the engine API
-(`App::new` + columns/projects/cards CRUD + `attach_command`) as
-`ruagent_board`'s public surface; the exact wiring report goes to mgr-g when
-`app.rs` lands.
+`not_implemented("board")`). The CLI entry point is
+`ruagent_board::tui::run(ctx).await` (Go `tui.Run`); `cmd/root/board.rs` can
+call it instead of `not_implemented("board")`.
