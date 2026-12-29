@@ -402,14 +402,10 @@ mod tests {
     fn resolve_for_platform_replacements() {
         // Go TestResolveForPlatform_Replacements.
         let pkg = Package {
-            replacements: [
-                ("darwin", "macOS"),
-                ("linux", "linux"),
-                ("amd64", "x86_64"),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect(),
+            replacements: [("darwin", "macOS"), ("linux", "linux"), ("amd64", "x86_64")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
             ..Default::default()
         };
         let pc = resolve_for_platform(&pkg, "v2.50.0");
@@ -462,26 +458,24 @@ mod tests {
         let pkg = Package {
             format: "tar.gz".into(),
             asset: "tool_{{.OS}}_{{.Arch}}.tar.gz".into(),
-            replacements: [(
-                "amd64".to_string(),
-                "x86_64".to_string(),
-            )]
-            .into_iter()
-            .collect::<HashMap<_, _>>(),
+            replacements: [("amd64".to_string(), "x86_64".to_string())]
+                .into_iter()
+                .collect::<HashMap<_, _>>(),
             overrides: vec![Override {
                 goos: goos().to_string(),
-                replacements: [(
-                    "linux".to_string(),
-                    "unknown-linux-gnu".to_string(),
-                )]
-                .into_iter()
-                .collect(),
+                replacements: [("linux".to_string(), "unknown-linux-gnu".to_string())]
+                    .into_iter()
+                    .collect(),
                 ..Default::default()
             }],
             ..Default::default()
         };
         let _ = resolve_for_platform(&pkg, "v1.0.0");
-        assert_eq!(1, pkg.replacements.len(), "base Replacements map must remain unmodified");
+        assert_eq!(
+            1,
+            pkg.replacements.len(),
+            "base Replacements map must remain unmodified"
+        );
         assert_eq!(
             Some("x86_64"),
             pkg.replacements.get("amd64").map(String::as_str)
@@ -508,11 +502,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                &binary_path,
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .unwrap();
+            std::fs::set_permissions(&binary_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
         publish::publish_binary(&executable_name("gh"), &binary_path).unwrap();
@@ -634,7 +624,10 @@ mod tests {
             ..Default::default()
         };
 
-        let result = mock_registry(archive).install(&pkg, "v1.0.0").await.unwrap();
+        let result = mock_registry(archive)
+            .install(&pkg, "v1.0.0")
+            .await
+            .unwrap();
         assert_installed_binary(&result, binary_content, "mytool");
     }
 
@@ -662,7 +655,10 @@ mod tests {
             ..Default::default()
         };
 
-        let result = mock_registry(archive).install(&pkg, "v1.0.0").await.unwrap();
+        let result = mock_registry(archive)
+            .install(&pkg, "v1.0.0")
+            .await
+            .unwrap();
         assert_installed_binary(&result, binary_content, "ziptool");
     }
 
@@ -714,7 +710,10 @@ mod tests {
             ..Default::default()
         };
 
-        let result = mock_registry(archive).install(&pkg, "v1.0.0").await.unwrap();
+        let result = mock_registry(archive)
+            .install(&pkg, "v1.0.0")
+            .await
+            .unwrap();
         assert_installed_binary(&result, binary_content, "anytool");
     }
 
@@ -810,7 +809,10 @@ mod tests {
             no_asset: true,
             ..Default::default()
         };
-        let err = no_http_registry().install(&pkg, "v1.0.0").await.unwrap_err();
+        let err = no_http_registry()
+            .install(&pkg, "v1.0.0")
+            .await
+            .unwrap_err();
         assert!(
             err.to_string()
                 .contains("acme/noasset has no downloadable asset for version v1.0.0"),
@@ -831,7 +833,10 @@ mod tests {
             asset: String::new(), // renders to ""
             ..Default::default()
         };
-        let err = no_http_registry().install(&pkg, "v1.0.0").await.unwrap_err();
+        let err = no_http_registry()
+            .install(&pkg, "v1.0.0")
+            .await
+            .unwrap_err();
         assert!(
             err.to_string()
                 .contains("acme/noasset2 has no asset configured for version v1.0.0"),
@@ -847,7 +852,9 @@ mod tests {
             Ok(Bytes::from_static(b"world")),
         ])
         .boxed();
-        let tmp = spool_to_temp(&Limits::default_limits(), body).await.unwrap();
+        let tmp = spool_to_temp(&Limits::default_limits(), body)
+            .await
+            .unwrap();
         let mut s = String::new();
         let mut f = tmp.as_file().try_clone().unwrap();
         std::io::Read::read_to_string(&mut f, &mut s).unwrap();
@@ -860,6 +867,213 @@ mod tests {
         let body: BoxStream<std::io::Result<Bytes>> =
             stream::iter(vec![Ok(Bytes::from_static(b"too big"))]).boxed();
         let err = spool_to_temp(&limits, body).await.unwrap_err();
-        assert!(err.is(super::super::error::Sentinel::ExtractTooLarge), "{err}");
+        assert!(
+            err.is(super::super::error::Sentinel::ExtractTooLarge),
+            "{err}"
+        );
+    }
+
+    /// Go `urlRegistry`: serves bodies keyed by the trailing path segment of
+    /// the request URL (404 otherwise), so an asset and its checksum file
+    /// are served distinctly.
+    fn url_registry(responses: &[(&str, &[u8])]) -> Registry {
+        let responses: Vec<(String, Vec<u8>)> = responses
+            .iter()
+            .map(|(n, b)| (format!("/{n}"), b.to_vec()))
+            .collect();
+        fn_registry(move |url, _| {
+            let path = url.split('?').next().unwrap_or(url);
+            responses
+                .iter()
+                .find(|(suffix, _)| path.ends_with(suffix.as_str()))
+                .map_or_else(
+                    || HttpResponse::from_bytes(404, "not found"),
+                    |(_, body)| HttpResponse::from_bytes(200, body.clone()),
+                )
+        })
+    }
+
+    fn sha256_hex(b: &[u8]) -> String {
+        use sha2::Digest as _;
+        hex::encode(sha2::Sha256::digest(b))
+    }
+
+    fn rawtool_package(checksum: Checksum) -> Package {
+        Package {
+            repo_owner: "acme".into(),
+            repo_name: "rawtool".into(),
+            format: "raw".into(),
+            asset: "rawtool".into(),
+            files: vec![PackageFile {
+                name: "rawtool".into(),
+                src: String::new(),
+            }],
+            checksum: Some(checksum),
+            ..Default::default()
+        }
+    }
+
+    fn github_release_checksum() -> Checksum {
+        Checksum {
+            kind: "github_release".into(),
+            asset: "checksums.txt".into(),
+            algorithm: "sha256".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn install_e2e_checksum_verified() {
+        // Go TestInstallE2E_ChecksumVerified.
+        let mut env = testenv::lock();
+        let tmp = tempfile::tempdir().unwrap();
+        env.set("DOCKER_AGENT_TOOLS_DIR", tmp.path());
+
+        let binary = b"#!/bin/sh\necho verified";
+        let manifest = format!("{}  rawtool\n", sha256_hex(binary));
+        let registry = url_registry(&[("rawtool", binary), ("checksums.txt", manifest.as_bytes())]);
+
+        let result = registry
+            .install(&rawtool_package(github_release_checksum()), "v1.0.0")
+            .await
+            .unwrap();
+        assert_installed_binary(&result, "#!/bin/sh\necho verified", "rawtool");
+    }
+
+    #[tokio::test]
+    async fn install_e2e_checksum_mismatch() {
+        // Go TestInstallE2E_ChecksumMismatch.
+        let mut env = testenv::lock();
+        let tmp = tempfile::tempdir().unwrap();
+        env.set("DOCKER_AGENT_TOOLS_DIR", tmp.path());
+
+        let binary = b"#!/bin/sh\necho tampered";
+        // Manifest advertises a digest for different content.
+        let manifest = format!("{}  rawtool\n", sha256_hex(b"original"));
+        let registry = url_registry(&[("rawtool", binary), ("checksums.txt", manifest.as_bytes())]);
+
+        let err = registry
+            .install(&rawtool_package(github_release_checksum()), "v1.0.0")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+        assert!(
+            !bin_dir().join(executable_name("rawtool")).exists(),
+            "binary must not be installed on checksum failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn install_e2e_checksum_disabled() {
+        // Go TestInstallE2E_ChecksumDisabled: no checksum file is required.
+        let mut env = testenv::lock();
+        let tmp = tempfile::tempdir().unwrap();
+        env.set("DOCKER_AGENT_TOOLS_DIR", tmp.path());
+
+        let binary = b"#!/bin/sh\necho nocheck";
+        let checksum = Checksum {
+            kind: "github_release".into(),
+            asset: "checksums.txt".into(),
+            enabled: Some(false),
+            ..Default::default()
+        };
+        let result = url_registry(&[("rawtool", binary)])
+            .install(&rawtool_package(checksum), "v1.0.0")
+            .await
+            .unwrap();
+        assert_installed_binary(&result, "#!/bin/sh\necho nocheck", "rawtool");
+    }
+
+    #[tokio::test]
+    async fn install_e2e_checksum_file_missing_fails_closed() {
+        // Go TestInstallE2E_ChecksumFileMissing_FailsClosed.
+        let mut env = testenv::lock();
+        let tmp = tempfile::tempdir().unwrap();
+        env.set("DOCKER_AGENT_TOOLS_DIR", tmp.path());
+
+        let err = url_registry(&[("rawtool", b"#!/bin/sh\necho x")])
+            .install(&rawtool_package(github_release_checksum()), "v1.0.0")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("downloading checksum file"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn install_e2e_unsupported_checksum_type_skips() {
+        // Go TestInstallE2E_UnsupportedChecksumType_Skips.
+        let mut env = testenv::lock();
+        let tmp = tempfile::tempdir().unwrap();
+        env.set("DOCKER_AGENT_TOOLS_DIR", tmp.path());
+
+        let checksum = Checksum {
+            kind: "http".into(),
+            url: "https://example.com/sum".into(),
+            algorithm: "sha256".into(),
+            ..Default::default()
+        };
+        let result = url_registry(&[("rawtool", b"#!/bin/sh\necho skip")])
+            .install(&rawtool_package(checksum), "v1.0.0")
+            .await
+            .unwrap();
+        assert_installed_binary(&result, "#!/bin/sh\necho skip", "rawtool");
+    }
+
+    #[tokio::test]
+    async fn install_e2e_version_override_selects_asset() {
+        // Go TestInstallE2E_VersionOverride_SelectsAsset.
+        let mut env = testenv::lock();
+        let tmp = tempfile::tempdir().unwrap();
+        env.set("DOCKER_AGENT_TOOLS_DIR", tmp.path());
+
+        let binary = b"#!/bin/sh\necho overridden";
+        let manifest = format!("{}  tool\n", sha256_hex(binary));
+        let pkg = crate::toolinstall::versionoverride::tests::parse_package(
+            r#"
+type: github_release
+repo_owner: acme
+repo_name: tool
+version_constraint: "false"
+version_overrides:
+  - version_constraint: "true"
+    asset: tool
+    format: raw
+    files:
+      - name: tool
+    checksum:
+      type: github_release
+      asset: checksums.txt
+      algorithm: sha256
+"#,
+        );
+        let result = url_registry(&[("tool", binary), ("checksums.txt", manifest.as_bytes())])
+            .install(&pkg, "v1.0.0")
+            .await
+            .unwrap();
+        assert_installed_binary(&result, "#!/bin/sh\necho overridden", "tool");
+    }
+
+    #[tokio::test]
+    async fn install_e2e_version_override_no_asset_fails() {
+        // Go TestInstallE2E_VersionOverride_NoAssetFails.
+        let mut env = testenv::lock();
+        let tmp = tempfile::tempdir().unwrap();
+        env.set("DOCKER_AGENT_TOOLS_DIR", tmp.path());
+
+        let pkg = crate::toolinstall::versionoverride::tests::parse_package(
+            r#"
+type: github_release
+repo_owner: acme
+repo_name: tool
+version_constraint: "false"
+version_overrides:
+  - version_constraint: "true"
+    no_asset: true
+"#,
+        );
+        let err = url_registry(&[]).install(&pkg, "v1.0.0").await.unwrap_err();
+        assert!(err.to_string().contains("no downloadable asset"), "{err}");
     }
 }

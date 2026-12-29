@@ -54,9 +54,11 @@ Deviations (documented in code):
 - `Error` gained `Clone` (shared across singleflight waiters); cloning an `Io` error degrades to its message text (`io::Error` is not `Clone`).
 - `exec.LookPath` → minimal PATH scan (no Cygwin/patheXT handling).
 
-Tests: 120 in `toolinstall` (archive 23, registry 22, installer 18, resolver 19, paths 10, versionoverride 11, checksum 5, hosts 5, gotemplate 3, expr 2, mastersemver 2). Go `_test.go` cases mirrored 1:1; `publish` is covered by `installer::tests::ensure_symlink` and the E2E install tests (Go has no dedicated publish test either). Whole crate: `cargo test -p ruagent-platform-ext` → 193 passed; `cargo clippy -p ruagent-platform-ext --all-targets` clean except one pre-existing warning in `snapshot` (not toolinstall).
+Tests: 127 in `toolinstall` (archive 23, registry 22, installer 25, resolver 19, paths 10, versionoverride 11, checksum 5, hosts 5, gotemplate 3, expr 2, mastersemver 2). Go `_test.go` cases mirrored 1:1; `publish` is covered by `installer::tests::ensure_symlink` and the E2E install tests (Go has no dedicated publish test either). Whole crate: `cargo test -p ruagent-platform-ext` → 193 passed; `cargo clippy -p ruagent-platform-ext --all-targets` clean except one pre-existing warning in `snapshot` (not toolinstall).
 
-## worktree (in progress)
+Follow-up (this round): the 7 Go E2E cases that were still missing are ported in `toolinstall::installer::tests` with a Go-style `url_registry` (body keyed by URL suffix, 404 otherwise): `TestInstallE2E_ChecksumVerified` → `install_e2e_checksum_verified`, `_ChecksumMismatch` → `install_e2e_checksum_mismatch`, `_ChecksumDisabled` → `install_e2e_checksum_disabled`, `_ChecksumFileMissing_FailsClosed` → `install_e2e_checksum_file_missing_fails_closed`, `_UnsupportedChecksumType_Skips` → `install_e2e_unsupported_checksum_type_skips`, `_VersionOverride_SelectsAsset` → `install_e2e_version_override_selects_asset`, `_VersionOverride_NoAssetFails` → `install_e2e_version_override_no_asset_fails`. All ported. The other Go toolinstall tests are covered under shorter Rust names (e.g. `TestRegistry_LookupByName` → `registry::tests::lookup_by_name`, `TestGithubToken*` → `github_token_sources`, `TestSafeInstall_RecoversFromNilDeref` → `safe_install_recovers_from_panic_payload`, nil-deref adapted because Rust has no recoverable nil deref).
+
+## worktree (done)
 
 Port of `pkg/worktree` — throwaway git worktrees for agent isolation (`.worktreeinclude` copying, add serialization, PR checkouts). No new Cargo deps.
 

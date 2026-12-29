@@ -141,7 +141,7 @@ pub(crate) fn semver_satisfies(version: &str, constraint: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
