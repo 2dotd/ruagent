@@ -25,6 +25,7 @@ struct FakeEvent {
 
 #[test]
 fn manager_background_dialog() {
+    let _theme = crate::styles::test_lock();
     let mut mgr = DialogManager::new_inner(None);
 
     assert!(!mgr.open());
@@ -81,6 +82,7 @@ fn manager_background_dialog() {
 
 #[test]
 fn manager_has_dialog() {
+    let _theme = crate::styles::test_lock();
     let mut mgr = DialogManager::new_inner(None);
     let is_exit = |d: &dyn Dialog| d.is_exit_confirmation();
 
@@ -103,6 +105,7 @@ fn manager_has_dialog() {
 
 #[test]
 fn take_background_dialogs_preserves_order_and_other_layers() {
+    let _theme = crate::styles::test_lock();
     let mut mgr = DialogManager::new_inner(None);
     let modal = new_exit_confirmation_dialog();
     let modal_ptr = std::ptr::addr_of!(*modal) as *const () as usize;
@@ -159,6 +162,7 @@ fn take_background_dialogs_preserves_order_and_other_layers() {
 
 #[test]
 fn take_background_dialogs_retains_unmatched_attention() {
+    let _theme = crate::styles::test_lock();
     let mut mgr = DialogManager::new_inner(None);
     mgr.handle_open(OpenDialogMsg {
         model: Box::new(ElicitationDialog::new_inner("one", None, None, "")),
@@ -215,7 +219,9 @@ impl Scheduler for DialogScrollbarClock {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // serializes theme readers
 async fn manager_reveals_scrollbar_after_adjusted_pointer_and_scroll() {
+    let _theme = crate::styles::test_lock();
     let d = ReadOnlyScrollDialog::new(
         ReadOnlyScrollDialogSize {
             width_percent: 80,
@@ -321,7 +327,9 @@ async fn manager_reveals_scrollbar_after_adjusted_pointer_and_scroll() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // serializes theme readers
 async fn manager_routes_ticks_and_teardown_to_tool_confirmation() {
+    let _theme = crate::styles::test_lock();
     let clock = animation::Runtime::with_scheduler(Arc::new(DialogScrollbarClock::new(
         UNIX_EPOCH + Duration::from_secs(1),
     )));
