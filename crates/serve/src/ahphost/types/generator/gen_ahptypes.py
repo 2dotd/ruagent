@@ -51,6 +51,9 @@ HANDWRITTEN = {
     "NewStringOrMarkdownPlain", "NewStringOrMarkdownMarkdown",
     "NegotiateProtocolVersion", "SupportedProtocolVersions", "CountsAgainstWindow",
     "ProtocolVersion", "JsonRpcMessage",
+    # Custom string-or-ContentRef Marshal/UnmarshalJSON the generator can't
+    # express (reduce slice, see docs/port/serve-ahphost.md T-1).
+    "ToolInput",
 }
 
 # Wire types the ahptypes dependency's own test suite exercises but

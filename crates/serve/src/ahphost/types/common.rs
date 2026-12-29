@@ -114,3 +114,51 @@ impl StringOrMarkdown {
         }
     }
 }
+
+/// Go `ahptypes.ToolInput` (`state.generated.go`): a tool input given either
+/// inline (a bare JSON string) or by reference (a `ContentRef` object).
+/// Hand-written because Go gives it a custom Marshal/UnmarshalJSON pair the
+/// generator cannot express (see `docs/port/serve-ahphost.md` T-1).
+///
+/// Encoding mirrors Go: `inline` wins, then `content_ref`, else `null`.
+/// Decoding tries a string first, then a `ContentRef` (Go's lenient struct
+/// decode, so `null` yields a zero `ContentRef`); anything else errors.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ToolInput {
+    pub inline: Option<String>,
+    pub content_ref: Option<super::ContentRef>,
+}
+
+impl Serialize for ToolInput {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(inline) = &self.inline {
+            inline.serialize(serializer)
+        } else if let Some(content_ref) = &self.content_ref {
+            content_ref.serialize(serializer)
+        } else {
+            serializer.serialize_none()
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolInput {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if let serde_json::Value::String(inline) = value {
+            return Ok(Self {
+                inline: Some(inline),
+                content_ref: None,
+            });
+        }
+        let value = if value.is_null() {
+            serde_json::Value::Object(serde_json::Map::new())
+        } else {
+            value
+        };
+        let content_ref = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            inline: None,
+            content_ref: Some(content_ref),
+        })
+    }
+}

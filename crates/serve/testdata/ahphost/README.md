@@ -16,7 +16,7 @@ Vendored JSON fixtures for the `ahphost` port (`crates/serve/src/ahphost/`).
 | Dir | Upstream dir (v1.1.0 tarball) | Fixtures | Loaded by |
 |---|---|---|---|
 | `types-round-trips/` | `types/test-cases/round-trips/` | 113 + `KNOWN-FIDELITY-GAPS.md` | `src/ahphost/types/tests.rs` `round_trip_corpus` |
-| `reducers/` | `types/test-cases/reducers/` | 351 | none yet — `src/ahphost/reduce/` implementation pending; commit this dir together with the tests that load it |
+| `reducers/` | `types/test-cases/reducers/` | 351 | `src/ahphost/reduce/tests.rs` `fixture_driven_reducer_parity` |
 
 ## Refreshing
 

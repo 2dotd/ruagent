@@ -4245,15 +4245,6 @@ pub struct ToolDefinition {
     pub meta: BTreeMap<String, serde_json::Value>,
 }
 
-/// Port of `ahptypes.ToolInput` (`state.generated.go`).
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct ToolInput {
-    #[serde(default)]
-    pub inline: Option<String>,
-    #[serde(default)]
-    pub content_ref: Option<ContentRef>,
-}
-
 /// Port of `ahptypes.ToolResultContent` (`state.generated.go`): discriminated union on the
 /// `"type"` member; unknown discriminators are kept as raw JSON (Go `XUnknown`)
 //
