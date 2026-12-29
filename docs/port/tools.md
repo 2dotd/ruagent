@@ -5,8 +5,12 @@ and `pkg/permissions`. Also owned by ru-tools: `crates/core/src/schema.rs`,
 `crates/core/src/elicitation.rs` (moved down to break cycles) and `crates/memory`.
 
 Out of scope (layout v2): `pkg/tools/lifecycle` → `crates/tools/src/lifecycle/`
-(ru-mcp), `pkg/toolapproval`, `builtin/agent`, `builtin/modelpicker` →
+(ru-mcp), `pkg/toolapproval`, `builtin/modelpicker` →
 `crates/runtime`, `builtin/mcpcatalog` → `crates/mcp`, `builtin/rag` → rag crate.
+`builtin/agent` was re-scoped in the qw-a1 slice: the toolset package itself
+(definitions, handler, task registry) lives here in `builtin::agent`; only the
+runtime-side `Runner` impl (Go `LocalRuntime.RunAgent` + `RegisterHandlers`)
+remains in `crates/runtime` as a follow-up slice.
 Leaf utils (`safety`, `fsx`, `path`, `shellpath`, `modelerrors`, `backoff`) come
 from `crates/support` (ru-support); telemetry/genai, js, skills, toolinstall,
 upstream, useragent, attachment come from ru-platform-b. Both stay stubbed behind
@@ -70,7 +74,7 @@ Path validation stays with the stock toolset:
 
 `ruagent_tools::builtin::<pkg>::TOOL_NAME_*`, a 1:1 port of the Go `ToolName*`
 consts (`ToolNameReadFile` → `TOOL_NAME_READ_FILE`, `ToolNameLSPHover` →
-`TOOL_NAME_LSP_HOVER`). Packages: backgroundjobs, calculator, datetime, deferred,
+`TOOL_NAME_LSP_HOVER`). Packages: agent, backgroundjobs, calculator, datetime, deferred,
 environment, fetch, filesystem, git, handoff, lsp, memory, openurl, plan, random,
 scheduler, sessioncontext, shell, skills, tasks, think, todo, transfertask,
 userprompt, webhook.
@@ -143,7 +147,7 @@ scoped_permission_pattern, always_allow_label, shadowed_ask_patterns}`.
 | `tools/workingdir`, `tools/toolsetpath` | `tools::workingdir`, `tools::toolsetpath` | W2 |
 | `tools/codemode` (goja JS) | `tools::codemode` | W5 (JS engine from ru-platform-b) |
 | builtin think, todo, memory, userprompt, transfertask, handoff, calculator, datetime, random, environment, file, structuredoutput, sessioncontext | `tools::builtin::<pkg>` | W3 |
-| builtin filesystem, shell (+script_shell, askpass, processgroup), fetch, git, backgroundjobs, tasks, scheduler, webhook, openurl, openapi, api | `tools::builtin::<pkg>` | W4 |
+| builtin filesystem, shell (+script_shell, askpass, processgroup), fetch, git, backgroundjobs, tasks, scheduler, webhook, openurl, openapi, api, agent | `tools::builtin::<pkg>` | W4 |
 | builtin lsp, skills, plan, deferred | `tools::builtin::<pkg>` | W5 |
 | `path`/`shellpath`/`fsx` + `AgentsIgnoreMatcher` re-exports; local `safety`/`ignore` subsets | `tools::support` | ✅ re-exported from `ruagent_support` (DEDUPE); `safety` + local `VcsMatcher`/`TreeNode`/`directory_tree` provisional (see Deviations 9) |
 

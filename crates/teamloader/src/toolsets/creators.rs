@@ -5,18 +5,12 @@
 //! types; `ruagent-tools` carries real implementations for `shell`,
 //! `filesystem`, `think`, `todo` (ported alongside this registry) plus
 //! `calculator`, `environment`, `random`, `plan`, `user_prompt`, `memory`,
-//! `scheduler`, `tasks`, `webhook` and `fetch` (slices 2-5) — the rest of the
-//! catalog is name-constants only or blocked on unported infrastructure
-//! (see `docs/port/teamloader.md`), so this registry registers those
-//! fourteen plus `mcp_catalog`. An agent YAML declaring any other type
-//! still gets the loader's skip-with-warning, as before this port.
-//! `scheduler`, `webhook`, `fetch`, `api`, `file`, `tasks`, `model_picker`
-//! and `openapi` (later slices) — the rest of the catalog is
-//! name-constants only
-//! or blocked on unported infrastructure (see `docs/port/teamloader.md`),
-//! so this registry registers exactly those eighteen. An agent YAML declaring
-//! any other type still gets the loader's skip-with-warning, as before this
-//! port.
+//! `scheduler`, `tasks`, `webhook`, `fetch`, `api`, `file`, `model_picker`,
+//! `openapi`, and `background_agents` — the rest of the catalog is
+//! name-constants only or blocked on unported infrastructure (see
+//! `docs/port/teamloader.md`), so this registry registers those nineteen plus
+//! `mcp_catalog`. An agent YAML declaring any other type still gets the
+//! loader's skip-with-warning, as before this port.
 //!
 //! `mcp` is deliberately absent even though `ruagent-mcp` has a real
 //! creator: that creator needs app-layer `CreateOpts` (working dir, env
@@ -31,6 +25,7 @@ use async_trait::async_trait;
 use ruagent_core::context::Context;
 use ruagent_core::tools::ToolSet;
 use ruagent_core::Error;
+use ruagent_tools::builtin::agent::AgentToolSet;
 use ruagent_tools::builtin::api::{ApiExpander, ApiToolSet};
 use ruagent_tools::builtin::calculator::CalculatorToolSet;
 use ruagent_tools::builtin::environment::EnvironmentToolSet;
@@ -90,6 +85,13 @@ pub fn filesystem_creator() -> ToolsetCreator {
             }
         })
     })
+}
+
+/// Go `teamloader.Creator(agenttool.CreateToolSet)` (toolsets.go:50): the
+/// constructor reads nothing from the declaration or runtime config; the
+/// tools carry runtime-handler names the dispatcher owns.
+pub fn background_agents_creator() -> ToolsetCreator {
+    creator(|| async { AgentToolSet::create().map(|ts| ts as Arc<dyn ToolSet>) })
 }
 
 /// Go `teamloader.Creator(calculator.CreateToolSet)`: the constructor reads
@@ -419,6 +421,8 @@ pub fn mcp_catalog_creator() -> ToolsetCreator {
 pub fn default_toolset_creators() -> HashMap<String, ToolsetCreator> {
     HashMap::from([
         ("api".to_string(), api_creator()),
+        // Go `teamloader.Creator(agenttool.CreateToolSet)`.
+        ("background_agents".to_string(), background_agents_creator()),
         ("calculator".to_string(), calculator_creator()),
         ("environment".to_string(), environment_creator()),
         // Go `teamloader.Creator(fetch.CreateToolSet)`.
@@ -511,6 +515,7 @@ mod tests {
     #[tokio::test]
     async fn default_registry_resolves_registered_types() {
         let registry = new_default_toolset_registry();
+        assert!(registry.has("background_agents"));
         assert!(registry.has("calculator"));
         assert!(registry.has("environment"));
         assert!(registry.has("fetch"));

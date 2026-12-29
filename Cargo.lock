@@ -3950,6 +3950,7 @@ dependencies = [
  "ruagent-hooks",
  "ruagent-memory",
  "ruagent-platform",
+ "ruagent-platform-ext",
  "ruagent-support",
  "serde",
  "serde_json",

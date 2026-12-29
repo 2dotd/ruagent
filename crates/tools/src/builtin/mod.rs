@@ -1,6 +1,7 @@
-//! Port of `pkg/tools/builtin/**`. `agent`/`modelpicker` → crates/runtime,
-//! `mcpcatalog` → crates/mcp, `rag` → rag crate.
+//! Port of `pkg/tools/builtin/**`. `mcpcatalog` → crates/mcp, `rag` → rag
+//! crate.
 
+pub mod agent;
 pub mod api;
 pub mod backgroundjobs;
 pub mod calculator;

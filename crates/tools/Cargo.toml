@@ -9,6 +9,10 @@ ruagent-core.workspace = true
 ruagent-config.workspace = true
 ruagent-support.workspace = true
 ruagent-platform.workspace = true
+# agent toolset: worktree isolation metadata (Go pkg/tools/builtin/agent →
+# pkg/sandbox worktree types); no dependency cycle (platform-ext does not
+# depend on tools).
+ruagent-platform-ext.workspace = true
 # backgroundjobs: `builtins::BoundToolResult` bounds the job recall message
 ruagent-hooks.workspace = true
 ruagent-memory.workspace = true
