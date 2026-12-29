@@ -18,6 +18,8 @@ pub mod resume;
 pub mod run;
 pub mod sdk;
 pub mod steering;
+#[cfg(test)]
+mod test_support;
 pub mod tool_lifecycle;
 pub mod tool_name;
 pub mod toolcall;

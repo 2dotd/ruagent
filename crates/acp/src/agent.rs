@@ -1035,6 +1035,37 @@ impl Agent {
         }
     }
 
+    /// Go `beginOperation` (lifecycle.go:63-76) admission checks: stopped
+    /// agent, authentication gate, cancelled context. Deviation: agent-wide
+    /// operations are not enrolled for Stop to join (see [`Agent::stop`]).
+    pub(crate) fn begin_operation(&self, ctx: &Context) -> Result<(), RequestError> {
+        if *self.stopped.lock().unwrap() {
+            return Err(internal_error("agent stopped"));
+        }
+        self.authentication_error_locked()?;
+        if ctx.cancel.is_cancelled() {
+            return Err(crate::prompt::cancel_error());
+        }
+        Ok(())
+    }
+
+    /// Go `sessionListPaths` (list.go:129-137): the live session's
+    /// workspace snapshot, else the stored working dir.
+    fn session_list_paths(
+        &self,
+        summary: &ruagent_runtime::session::store::Summary,
+    ) -> (String, Vec<String>) {
+        let active = self.sessions.lock().unwrap().get(&summary.id).cloned();
+        match active {
+            Some(s) => {
+                let dirs = s.additional_dirs.lock().unwrap().clone();
+                let session = s.shared_session.read().unwrap();
+                workspace_snapshot(&s.working_dir, Some(&session), &dirs)
+            }
+            None => (summary.working_dir.clone(), Vec::new()),
+        }
+    }
+
     /// Go `authenticationErrorLocked` (authentication.go:40-45): the
     /// error every authenticated entry point (promptSession,
     /// registerSessionIfAbsent) refuses with while the agent is blocked,
@@ -1867,13 +1898,30 @@ impl SdkAgent for Agent {
         Ok(CloseSessionResponse { meta: None })
     }
 
-    /// Staged: the list.go RPC wiring is pending (core is ported).
+    /// Go `(*Agent).ListSessions` (list.go:51-127): validate before any
+    /// store access, then page the metadata-only summaries.
     async fn list_sessions(
         &self,
-        _: Context,
-        _: ListSessionsRequest,
+        ctx: Context,
+        params: ListSessionsRequest,
     ) -> Result<ListSessionsResponse, RequestError> {
-        Err(staged("session/list"))
+        let cwd = params.cwd.as_deref();
+        let cursor = params.cursor.as_deref();
+        self.begin_operation(&ctx)?;
+        // Go validates cwd and cursor before the store call; an empty
+        // summary set runs the same checks.
+        crate::list::list_sessions_page(&[], cwd, cursor, |_| (String::new(), Vec::new()))?;
+        let summaries = self
+            .session_store
+            .get_session_summaries()
+            .await
+            .map_err(|e| internal_error(&format!("failed to list sessions: {e}")))?;
+        if ctx.cancel.is_cancelled() {
+            return Err(crate::prompt::cancel_error());
+        }
+        crate::list::list_sessions_page(&summaries, cwd, cursor, |summary| {
+            self.session_list_paths(summary)
+        })
     }
 
     /// Go `(*Agent).Prompt` (agent.go:773-788): the auth-guarded session

@@ -40,7 +40,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | `resume.go`, `replay.go`, `agent.go` LoadSession/ResumeSession/CloseSession | `resume`, `replay`, `agent` | done (11 + load_test.go 22/22) — configuration snapshot and model-override restore staged |
 | `outcome.go` (pure prompt-outcome helper only) | `outcome` | done (15 tests) — `Prompt` wiring pending |
 | `usage.go` (usage accounting of the acp `Session`) | `usage` | done (7 tests) — `Session`/`Prompt` wiring pending |
-| `list.go` (pure `ListSessions` pagination/cursor/path-validation core only) | `list` | done (8 tests) — Agent RPC wiring pending |
+| `list.go` (`ListSessions` RPC + pagination/cursor/path-validation core) | `list`, `agent` | done (8 + 5 RPC tests in `list_rpc_tests.rs`) |
 
 ## Patterns
 
@@ -406,12 +406,12 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | list_test.go | TestListSessionsFilterIsLexical | `list::list_tests::filter_is_lexical` | ported |
 | list_test.go | TestListSessionsPagination | `list::list_tests::pagination` | ported |
 | list_test.go | TestListSessionsCursorSurvivesDeletedAnchor | `list::list_tests::cursor_survives_deleted_anchor` | ported |
-| list_test.go | TestListSessionsRejectsInvalidParams | `list::list_tests::rejects_invalid_params` | partial (pure validation/cursor half ported; store-error propagation + ctx-cancellation pending on Agent layer) |
+| list_test.go | TestListSessionsRejectsInvalidParams | `list::list_tests::rejects_invalid_params` + `list::list_rpc_tests::rejects_invalid_params_before_store_access` | ported |
 | list_test.go | TestListSessionsStoreSummariesExcludeChildren | `list::list_tests::store_summaries_exclude_children` | ported 1:1 (both stores skip parented sessions in summaries — the in-memory `parent_id` filter landed 2026-12-27, docs/port/runtime.md; the former memory `add_sub_session` workaround is gone) |
-| list_test.go | TestListSessionsWireMetadata | | pending (Agent RPC wire) |
+| list_test.go | TestListSessionsWireMetadata | `list::list_rpc_tests::wire_metadata` | ported |
 | list_test.go | TestListCursorRoundTripsZeroTimestamp | `list::list_tests::cursor_round_trips_zero_timestamp` | ported |
-| list_test.go | TestListSessionsDoesNotLoadCorruptMessageHistory | | pending (corrupt-store wiring) |
-| list_test.go | TestListSessionsCursorRejectsChangedFilterOnWire | `list::list_tests::changed_filter_rejected` | partial (pure cursor/cwd-mismatch half ported; JSON-RPC transport half pending) |
+| list_test.go | TestListSessionsDoesNotLoadCorruptMessageHistory | `list::list_rpc_tests::does_not_load_corrupt_message_history` | ported |
+| list_test.go | TestListSessionsCursorRejectsChangedFilterOnWire | `list::list_tests::changed_filter_rejected` + `list::list_rpc_tests::cursor_rejects_changed_filter_on_wire` | ported |
 | load_test.go | TestLoadReplaysHistoryWithoutExecution | | pending |
 | load_test.go | TestLoadReplaysTodoPlan | | pending |
 | load_test.go | TestLoadBoundsTodoPlanTooLargeToReplay | | pending |

@@ -3239,6 +3239,7 @@ dependencies = [
  "ruagent-runtime",
  "ruagent-teamloader",
  "ruagent-tools",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

@@ -1,15 +1,8 @@
 //! Port of the pure unit cases from docker-agent `pkg/acp/list_test.go`.
 //!
-//! Skipped — Agent RPC / corrupt-store wiring, pending on the unported
-//! Agent layer (noted in docs/port/acp.md):
-//! - `TestListSessionsWireMetadata` (JSON-RPC wire assertions).
-//! - `TestListSessionsDoesNotLoadCorruptMessageHistory` (corrupt sqlite
-//!   item payload; the SQLite summary SQL already never reads message_json).
-//! - `TestListSessionsRejectsInvalidParams` store-error propagation and
-//!   context-cancellation cases; the validation/cursor half is ported.
-//! - `TestListSessionsCursorRejectsChangedFilterOnWire` is ported at the
-//!   pure level (`changed_filter_rejected`); the transport half stays with
-//!   the wire tests above.
+//! The Agent RPC wrapper cases (wire, corrupt store, store error,
+//! cancellation) live in `list_rpc_tests.rs`.
+//!
 //! - `TestListSessionsStoreSummariesExcludeChildren` uses the in-memory
 //!   sqlite store instead of Go's on-disk temp-file one (same schema and
 //!   query); the store `Close` cleanup has no observable assertion here.

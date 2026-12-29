@@ -213,3 +213,7 @@ pub fn list_sessions_page(
 #[cfg(test)]
 #[path = "list_tests.rs"]
 mod list_tests;
+
+#[cfg(test)]
+#[path = "list_rpc_tests.rs"]
+mod list_rpc_tests;
