@@ -30,16 +30,24 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
+use super::approval::{new_approval, PauseGate};
 use super::content::Attachments;
 use super::events::Event;
 use super::input::{decode_run_input, RunInput};
 use super::sse::SseWriter;
-use super::translator::Translator;
+use super::translator::{PausedCalls, Translator};
 
+mod approval;
 mod context;
+mod elicitation;
 mod frontend_tools;
 mod state;
 mod usage;
+
+use approval::{check_resume, Approvals, ParkedRunControl};
+use elicitation::{
+    answer_elicitations, end_elicitations, on_closed, on_elicitation, ElicitationRun,
+};
 
 #[cfg(test)]
 #[allow(clippy::unnecessary_sort_by)]
@@ -157,9 +165,12 @@ pub struct Server {
     store: Arc<dyn Store>,
     working_dir: String,
     factory: Arc<dyn RunnerFactory>,
+    approvals: Arc<Approvals<LiveRun>>,
     lifecycle: Mutex<Lifecycle>,
     drained: Notify,
     drain_timeout: Duration,
+    janitor_cancel: CancellationToken,
+    janitor_started: AtomicBool,
 }
 
 impl Server {
@@ -186,9 +197,12 @@ impl Server {
             store,
             working_dir: working_dir.into(),
             factory,
+            approvals: Arc::new(Approvals::new(true)),
             lifecycle: Mutex::new(Lifecycle::default()),
             drained: Notify::new(),
             drain_timeout: RUN_DRAIN_TIMEOUT,
+            janitor_cancel: CancellationToken::new(),
+            janitor_started: AtomicBool::new(false),
         })
     }
 
@@ -205,13 +219,23 @@ impl Server {
             store,
             working_dir: String::new(),
             factory,
+            approvals: Arc::new(Approvals::new(true)),
             lifecycle: Mutex::new(Lifecycle::default()),
             drained: Notify::new(),
             drain_timeout: RUN_DRAIN_TIMEOUT,
+            janitor_cancel: CancellationToken::new(),
+            janitor_started: AtomicBool::new(false),
         }
     }
 
     pub fn router(self: &Arc<Self>, run_options: RunOptions) -> Router {
+        if tokio::runtime::Handle::try_current().is_ok()
+            && !self.janitor_started.swap(true, Ordering::AcqRel)
+        {
+            let approvals = Arc::clone(&self.approvals);
+            let cancel = self.janitor_cancel.clone();
+            tokio::spawn(async move { approvals.janitor(cancel).await });
+        }
         let limit = if run_options.max_request_bytes <= 0 {
             DEFAULT_MAX_REQUEST_BYTES
         } else {
@@ -237,6 +261,8 @@ impl Server {
         for token in tokens {
             token.cancel();
         }
+        self.janitor_cancel.cancel();
+        self.approvals.shutdown().await;
         let wait = async {
             loop {
                 if self.lifecycle.lock().unwrap().outstanding == 0 {
@@ -404,6 +430,146 @@ impl RunOwnership {
     }
 }
 
+/// The run object shared by a streaming request and the parked-run registry.
+/// Its receiver moves between requests without moving the runtime ownership.
+pub(crate) struct LiveRun {
+    ownership: Mutex<Option<RunOwnership>>,
+    events: Mutex<Option<mpsc::UnboundedReceiver<RuntimeEvent>>>,
+    context: Context,
+    session_id: String,
+    thread_id: String,
+    elicitations: Arc<super::elicitation::Elicitations>,
+    gate: Arc<PauseGate>,
+}
+
+impl LiveRun {
+    fn new(ownership: RunOwnership, context: Context) -> Arc<Self> {
+        Arc::new(Self {
+            session_id: ownership.session_id.clone(),
+            thread_id: ownership.thread_id.clone(),
+            gate: Arc::new(PauseGate::new(ownership.session_id.clone())),
+            ownership: Mutex::new(Some(ownership)),
+            events: Mutex::new(None),
+            context,
+            elicitations: Arc::new(super::elicitation::Elicitations::new()),
+        })
+    }
+
+    fn runner(&self) -> Arc<dyn AguiRunner> {
+        self.ownership
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("live run still owns its runtime")
+            .runner
+            .clone()
+    }
+
+    fn cancel(&self) {
+        if let Some(ownership) = self.ownership.lock().unwrap().as_ref() {
+            ownership.cancel.cancel();
+        }
+    }
+
+    fn disconnect(&self) -> StreamDisconnect {
+        let cancel = self
+            .ownership
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("live run still owns its runtime")
+            .cancel
+            .clone();
+        StreamDisconnect::new(cancel)
+    }
+
+    fn attach_state(&self, translator: &mut Translator) {
+        self.ownership
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("live run still owns its state")
+            .state
+            .attach(translator);
+    }
+
+    fn approvals(&self) -> Arc<Approvals<LiveRun>> {
+        Arc::clone(
+            &self
+                .ownership
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("live run still belongs to its server")
+                .server
+                .approvals,
+        )
+    }
+
+    fn set_events(&self, events: mpsc::UnboundedReceiver<RuntimeEvent>) {
+        *self.events.lock().unwrap() = Some(events);
+    }
+
+    fn take_events(&self) -> mpsc::UnboundedReceiver<RuntimeEvent> {
+        self.events
+            .lock()
+            .unwrap()
+            .take()
+            .expect("live run event stream has one owner")
+    }
+
+    fn put_events(&self, events: mpsc::UnboundedReceiver<RuntimeEvent>) {
+        *self.events.lock().unwrap() = Some(events);
+    }
+
+    async fn finish(&self) {
+        let ownership = self.ownership.lock().unwrap().take();
+        if let Some(ownership) = ownership {
+            ownership.finish().await;
+        }
+    }
+}
+
+impl ElicitationRun for LiveRun {
+    fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    fn resume_elicitation(
+        &self,
+        action: ElicitationAction,
+        content: serde_json::Map<String, serde_json::Value>,
+        elicitation_id: &str,
+    ) -> anyhow::Result<()> {
+        self.runner()
+            .resume_elicitation(
+                &self.context.without_cancel(),
+                action,
+                content,
+                Some(elicitation_id),
+            )
+            .map_err(anyhow::Error::from)
+    }
+}
+
+#[async_trait]
+impl ParkedRunControl for LiveRun {
+    async fn cancel_and_drain(
+        &self,
+        pending_calls: Arc<Mutex<PausedCalls>>,
+        elicitations: Arc<super::elicitation::Elicitations>,
+    ) {
+        self.cancel();
+        let mut events = self.take_events();
+        while let Some(event) = events.recv().await {
+            on_closed(&elicitations, &event);
+            pending_calls.lock().unwrap().record(&event);
+        }
+        end_elicitations(self, &elicitations);
+        self.finish().await;
+    }
+}
+
 /// Controls whether dropping the HTTP response cancels its run. A parked run
 /// disarms it before sending the interrupt's terminal frame, because the
 /// parked registry, not that response, owns cancellation afterward.
@@ -536,6 +702,11 @@ async fn handle_run(
         );
     }
 
+    if !input.resume.is_empty() {
+        let response = resume_run(&state, &input).await;
+        return with_cors(response, &state.options, &headers);
+    }
+
     let session_id = session_id_for(&input.thread_id);
     let cancel = match state.server.acquire(&session_id) {
         Ok(cancel) => cancel,
@@ -597,7 +768,6 @@ async fn handle_run(
 
     let mut run_context = Context::background();
     run_context.cancel = cancel.clone();
-    let events = runner.run_stream(&run_context, session.clone());
     let run_state = state::RunState::new(
         state.options.shared_state,
         input.state.clone(),
@@ -607,7 +777,7 @@ async fn handle_run(
     let disconnect = StreamDisconnect::new(cancel.clone());
     let ownership = RunOwnership {
         runner,
-        session,
+        session: session.clone(),
         cancel,
         disconnect: disconnect.clone(),
         state: run_state,
@@ -616,20 +786,137 @@ async fn handle_run(
         session_id,
         thread_id: input.thread_id.clone(),
     };
-    let (tx, rx) = mpsc::channel(16);
-    let run_id = input.run_id.clone();
-    let input_warnings = input.warnings.clone();
-    let input_warnings = {
-        let mut warnings = input_warnings;
-        if let Some(warning) =
-            state::disabled_state_warning(state.options.shared_state, &input.state)
-        {
-            warnings.list.push(warning.into());
-        }
-        warnings
+    let live_run = LiveRun::new(ownership, run_context.clone());
+    let elicitation_run = Arc::clone(&live_run);
+    let queue = Arc::clone(&live_run.elicitations);
+    let elicitation_enabled = state.options.elicitation;
+    live_run
+        .runner()
+        .on_elicitation_request(Some(Arc::new(move |event| {
+            on_elicitation(
+                elicitation_run.as_ref(),
+                &queue,
+                elicitation_enabled,
+                &event,
+            );
+        })));
+    let closed_queue = Arc::clone(&live_run.elicitations);
+    live_run
+        .runner()
+        .on_background_event(Some(Arc::new(move |event| {
+            on_closed(&closed_queue, &event);
+        })));
+    let events = live_run.runner().run_stream(&run_context, session);
+    live_run.set_events(events);
+
+    let mut input_warnings = input.warnings.clone();
+    if let Some(warning) = state::disabled_state_warning(state.options.shared_state, &input.state) {
+        input_warnings.list.push(warning.into());
+    }
+    let response = stream_response(
+        live_run,
+        input.run_id.clone(),
+        input_warnings,
+        state.options.tool_approval,
+        state.options.elicitation,
+        None,
+        Some(disconnect),
+    );
+    with_cors(response, &state.options, &headers)
+}
+
+async fn resume_run(state: &HandlerState, input: &RunInput) -> Response {
+    let Some(parked) = state.server.approvals.pending(&input.thread_id) else {
+        return error_response(
+            StatusCode::CONFLICT,
+            "resume: no interrupt is pending on this threadId",
+        );
     };
+    let now = chrono::Utc::now();
+    if state.server.approvals.expire_due(&parked, now) {
+        parked.cancel_and_drain().await;
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "resume: interrupt {} expired: its run was canceled; cancel it to continue the thread",
+                parked.interrupt_ids().first().cloned().unwrap_or_default()
+            ),
+        );
+    }
+    if let Err(error) = check_resume(&parked, &input.resume) {
+        let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_REQUEST);
+        return error_response(status, &error.message);
+    }
+    let (taken, expired) = state.server.approvals.take(&parked, chrono::Utc::now());
+    if !taken {
+        if expired {
+            parked.cancel_and_drain().await;
+            return error_response(StatusCode::BAD_REQUEST, "resume: interrupt expired");
+        }
+        return error_response(
+            StatusCode::CONFLICT,
+            "resume: no interrupt is pending on this threadId",
+        );
+    }
+
+    let answered = answer_elicitations(&parked, &input.resume);
+    if !answered.lost.is_empty() && !answered.delivered {
+        if !state.server.approvals.park(Arc::clone(&parked)) {
+            parked.cancel_and_drain().await;
+        }
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            &super::approval::not_answerable(&answered.lost[0]).message,
+        );
+    }
+    if let Some(approval) = &parked.approval {
+        parked.live_run.runner().resume(
+            &parked.live_run.context,
+            approval.resume_request(&input.resume),
+        );
+    }
+    let resumed_call = parked
+        .approval
+        .as_ref()
+        .map(|approval| approval.tool_call_id.clone())
+        .unwrap_or_default();
+    let paused_calls = parked.pending_calls.lock().unwrap().clone();
+    parked.live_run.gate.resume();
+    stream_response(
+        Arc::clone(&parked.live_run),
+        input.run_id.clone(),
+        input.warnings.clone(),
+        state.options.tool_approval,
+        state.options.elicitation,
+        Some((paused_calls, resumed_call)),
+        None,
+    )
+}
+
+fn stream_response(
+    live_run: Arc<LiveRun>,
+    run_id: String,
+    warnings: super::input::InputWarnings,
+    tool_approval: bool,
+    elicitation_enabled: bool,
+    resume: Option<(PausedCalls, String)>,
+    disconnect: Option<StreamDisconnect>,
+) -> Response {
+    let disconnect = disconnect.unwrap_or_else(|| live_run.disconnect());
+    let stream_disconnect = disconnect.clone();
+    let (tx, rx) = mpsc::channel(16);
     tokio::spawn(async move {
-        stream_run(tx, events, ownership, run_id, input_warnings).await;
+        stream_run(
+            tx,
+            live_run,
+            run_id,
+            warnings,
+            tool_approval,
+            elicitation_enabled,
+            resume,
+            stream_disconnect,
+        )
+        .await;
     });
 
     let body = Body::from_stream(stream::unfold(
@@ -647,37 +934,132 @@ async fn handle_run(
     response
         .headers_mut()
         .insert(CONNECTION, HeaderValue::from_static("keep-alive"));
-    with_cors(response, &state.options, &headers)
+    response
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_run(
     tx: mpsc::Sender<Result<Bytes, Infallible>>,
-    mut runtime_events: mpsc::UnboundedReceiver<RuntimeEvent>,
-    ownership: RunOwnership,
+    live_run: Arc<LiveRun>,
     run_id: String,
     warnings: super::input::InputWarnings,
+    tool_approval: bool,
+    elicitation_enabled: bool,
+    resume: Option<(PausedCalls, String)>,
+    disconnect: StreamDisconnect,
 ) {
-    let mut translator = Translator::new(&ownership.session_id, &ownership.thread_id, &run_id);
-    ownership.state.attach(&mut translator);
+    live_run.gate.resume();
+    let mut runtime_events = live_run.take_events();
+    let mut translator = match resume {
+        Some((paused, resumed)) => Translator::new_resume(
+            &live_run.session_id,
+            &live_run.thread_id,
+            &run_id,
+            paused,
+            &resumed,
+        ),
+        None => Translator::new(&live_run.session_id, &live_run.thread_id, &run_id),
+    };
+    live_run.attach_state(&mut translator);
     for warning in warnings.list {
         translator.add_input_warning(&warning);
     }
     translator.add_omitted_input_warnings(warnings.omitted);
     let initial = translator.begin();
     if !send_events(&tx, &translator, initial).await {
-        ownership.cancel.cancel();
+        live_run.cancel();
     }
-    while let Some(event) = runtime_events.recv().await {
-        let translated = translator.translate(event);
-        if !send_events(&tx, &translator, translated).await {
-            ownership.cancel.cancel();
+
+    let mut confirmation = None;
+    let mut asked = Vec::new();
+    loop {
+        tokio::select! {
+            event = runtime_events.recv() => {
+                let Some(event) = event else {
+                    break;
+                };
+                if matches!(event, RuntimeEvent::ElicitationRequest { .. }) {
+                    continue;
+                }
+                on_closed(&live_run.elicitations, &event);
+                if let RuntimeEvent::ToolCallConfirmation { ctx, tool_call, .. } = &event {
+                    confirmation = Some((ctx.agent_name.clone(), tool_call.clone()));
+                }
+                let translated = translator.translate(event);
+                if !send_events(&tx, &translator, translated).await {
+                    live_run.cancel();
+                }
+            }
+            _ = live_run.elicitations.wait_ready() => {}
         }
+
+        asked.extend(live_run.elicitations.take());
+        asked = live_run.elicitations.live(asked);
+        if confirmation.is_none() && asked.is_empty() {
+            continue;
+        }
+        live_run.gate.pause();
+        asked.extend(live_run.elicitations.take());
+        asked = live_run.elicitations.live(asked);
+
+        if confirmation.is_some() && !tool_approval {
+            live_run.runner().resume(
+                &live_run.context,
+                ResumeRequest::reject("tool approval is unavailable in non-interactive mode"),
+            );
+            for pending in asked.drain(..) {
+                elicitation::decline_elicitation(live_run.as_ref(), &pending.request);
+            }
+            confirmation = None;
+            live_run.gate.resume();
+            continue;
+        }
+        if !elicitation_enabled {
+            for pending in asked.drain(..) {
+                elicitation::decline_elicitation(live_run.as_ref(), &pending.request);
+            }
+        }
+
+        let approval = confirmation.take().map(|(agent, call)| {
+            let wire_id = translator.wire_id(&agent, &call.id);
+            new_approval(call, wire_id)
+        });
+        if approval.is_none() && asked.is_empty() {
+            live_run.gate.resume();
+            continue;
+        }
+        let approvals = live_run.approvals();
+        let parked = approvals.new_parked_run(
+            Arc::clone(&live_run),
+            live_run.thread_id.clone(),
+            approval,
+            std::mem::take(&mut asked),
+            Arc::clone(&live_run.elicitations),
+            translator.paused(),
+        );
+        if approvals.park(Arc::clone(&parked)) {
+            live_run.put_events(runtime_events);
+            disconnect.disarm();
+            let terminal = translator.interrupt(parked.interrupts());
+            let _ = send_events(&tx, &translator, terminal).await;
+            drop(tx);
+            return;
+        }
+        live_run.cancel();
     }
-    let terminal = translator.end(ownership.cancel.is_cancelled());
+
+    end_elicitations(live_run.as_ref(), &live_run.elicitations);
+    let canceled = live_run
+        .ownership
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|ownership| ownership.cancel.is_cancelled());
+    let terminal = translator.end(canceled);
     let _ = send_events(&tx, &translator, terminal).await;
-    ownership.disconnect.disarm();
+    disconnect.disarm();
     drop(tx);
-    ownership.finish().await;
+    live_run.finish().await;
 }
 
 async fn send_events(
