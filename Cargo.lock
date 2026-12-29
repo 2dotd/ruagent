@@ -4352,6 +4352,7 @@ dependencies = [
  "ruagent-teamloader",
  "ruagent-tools",
  "serde_json",
+ "syn 2.0.119",
  "tempfile",
  "tokio",
 ]

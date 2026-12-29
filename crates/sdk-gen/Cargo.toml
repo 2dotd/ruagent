@@ -22,6 +22,7 @@ ruagent-memory.workspace = true
 ruagent-teamloader.workspace = true
 tokio.workspace = true
 regex = "1"
+syn = { version = "2", features = ["full", "visit"] }
 
 [dev-dependencies]
 ruagent-runtime.workspace = true

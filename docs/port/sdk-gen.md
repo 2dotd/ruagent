@@ -1,4 +1,4 @@
-LOGIC: 5/9 Go source files = 56% (main.go, typescript.go, zod.go, toolsets.go, config.go specs/modules; schema.go, gosrc.go, overrides.go, toolsetconfig.go are the Go reflection builder, replaced by reading the published schemas)
+LOGIC: 8/8 applicable Go source files = 100% (main, typescript, zod, toolsets, config, overrides, toolsetconfig, schema.go's non-reflective funcs addDef/defName/enumSchema/goRef/joinNonEmpty; 72/72 applicable funcs). N/A, excluded: gosrc.go (Go package loader) and schema.go's 18 funcs that walk Go types by reflection — Rust has no Go types; the defs come from the published schema and the rule-based parts are re-derived from the Rust sources.
 
 # `crates/sdk-gen` — port of docker-agent `sdk/typescript/gen`
 
@@ -10,7 +10,9 @@ cargo run -p ruagent-sdk-gen -- --dir path/to/sdk/typescript [--toolsets toolset
 ```
 
 Writes `src/generated/*.ts` and `schemas/*.json` like `go run ./sdk/typescript/gen`.
-`--from-registry` builds ruagent's builtin toolsets (Go `collectToolsets`) for the
+`--rust-rules` re-derives the override schemas and the `Toolset` union (one
+variant per type, restricted by the Rust `Toolset::validate`, read with syn like
+Go reads `validate()` with go/ast). `--from-registry` builds ruagent's builtin toolsets (Go `collectToolsets`) for the
 tool lists and argument schemas instead of reading them from the package.
 
 ## Migrated vs left out
@@ -21,8 +23,12 @@ Migrated: every emitter (TypeScript, Zod, index, both JSON Schema documents,
 including the Recall variant of background_jobs, the fork skill, the
 mcp_catalog extras and the dynamic-toolset exclusions).
 
-Left out on purpose: the reflection builder over Go types (`schema.go`,
-`gosrc.go`, `overrides.go`, `toolsetconfig.go`). The API/event/config defs come
+Also migrated: the override schemas, the Toolset union built from the Rust
+validation rules, the event union, enum and def-name checks
+(`builder.rs`); rebuilding the published defs with them is a no-op (tested).
+
+Left out on purpose (N/A): the reflection walk over Go types (`schema.go`
+struct/field funcs, `gosrc.go`). The API/event/config defs come
 from the published `docker-agent.schema.json` until Rust wire types derive
 `schemars::JsonSchema`.
 
@@ -51,7 +57,8 @@ These are wire-schema fixes for the `crates/tools` owner, not sdk-gen logic.
 | `zod.go` | `zod.rs` |
 | `toolsets.go` naming (`pascalName`, `camelName`, `initialisms`) + `typescript.go` (`literal`, `propertyKey`, `jsDoc`) | `names.rs` |
 | `toolsets.go` (`collectToolsets`, `paramsSchema`, `stripProse`, `addDescriptionParam`) + `config.go` toolset specs | `toolsets.rs` (`collect_toolsets`, `default_specs`, `drift`) |
-| `schema.go` (reflection builder), `gosrc.go` (Go source loader), `config.go` roots/enums/names, `overrides.go`, `toolsetconfig.go` | replaced by `schema.rs` (`defs_from_document`, `toolsets_with_args`, `parse_toolsets_ts`) — see Deviations |
+| `overrides.go` (all 7 override schemas), `toolsetconfig.go` (`toolsetSchema`, `toolsetRestrictions`, `allowedTypes`, `referencedFields`, `returnedMessage`), `main.go` `eventUnion`, `schema.go` `enumSchema`/`addDef`/`defName` | `builder.rs` (`overrides`, `apply_overrides`, `toolset_restrictions` over the Rust `Toolset::validate` via syn, `toolset_union`, `event_union`, `enum_schema`, `check_def_names`, `rebuild_with_rust_rules`) |
+| `schema.go` Go-type reflection (struct walking, `jsonFields`, `nilable`, …), `gosrc.go` | N/A: replaced by `schema.rs` (`defs_from_document`, `toolsets_with_args`, `parse_toolsets_ts`) — see Deviations |
 
 ## Patterns
 
@@ -92,11 +99,11 @@ These are wire-schema fixes for the `crates/tools` owner, not sdk-gen logic.
 | schema_test.go | TestEveryAPITypeIsGenerated | `regenerates_published_package_byte_for_byte` | adapted | every published def is regenerated; Go reflects over api roots instead |
 | schema_test.go | TestEveryEventIsInTheUnion | `every_rust_event_is_in_the_union` | adapted | checked against `ruagent_runtime` `EVENT_TYPES` |
 | schema_test.go | TestSchemasMatchEncodedValues | `regenerates_published_package_byte_for_byte` | adapted | Go encodes sample Go values and validates them; Rust has no reflected Go values, so compatibility is the byte-exact schema/TS regeneration |
-| schema_test.go | TestStreamIdleTimeoutSchema | — | skipped | tests the Go `overrides.go` entry for `StreamIdleTimeout`; Rust reads the schema from the published document, no override layer |
+| schema_test.go | TestStreamIdleTimeoutSchema | `builder::tests::overrides_match_published_defs` | adapted | every override, StreamIdleTimeout included, equals the published def |
 | toolsets_test.go | TestEveryToolsetTypeIsBuiltOrDynamic | `rust_toolsets_match_the_published_sdk` | adapted | every published toolset must be built from the Rust registry/constructors (missing-toolset drift fails) |
-| toolsets_test.go | TestValidateCasesAreToolsetTypes | — | skipped | parses Go `latest.Toolset.validate()` source with go/ast; no Go source in Rust |
-| toolsets_test.go | TestToolsetUnionHasAVariantPerType | — | skipped | tests Go `toolsetconfig.go` union construction from Go types; the Rust input already carries the union |
-| toolsets_test.go | TestToolsetRestrictionsMatchValidate | — | skipped | compares Go `toolsetFields` with Go validate() source; no reflection front end |
+| toolsets_test.go | TestValidateCasesAreToolsetTypes | `builder::tests::restrictions_follow_rust_validate` | adapted | restrictions read from the Rust `Toolset::validate` |
+| toolsets_test.go | TestToolsetUnionHasAVariantPerType | `builder::tests::toolset_union_reproduces_published_variants` | adapted | rebuilt union and every variant equal the published defs |
+| toolsets_test.go | TestToolsetRestrictionsMatchValidate | `builder::tests::restrictions_follow_rust_validate` | adapted | incl. `TOOLSET_FIELDS` and method/alias-resolved fields |
 | toolsets_test.go | TestEveryBuiltinToolNameIsGenerated | `toolset_lists_cover_every_tool_arg` | adapted | tool lists ↔ argument schemas instead of building Go toolsets |
 | toolsets_test.go | TestCollectToolsetsKeepsPropertyOrder | `regenerates_published_package_byte_for_byte` | adapted | property order preserved through serde_json `preserve_order`; byte-exact `toolArgs.ts` proves it |
 | toolsets_test.go | TestMCPCatalogExtrasMatchToolset | — | skipped | checks Go mcpcatalog extras against Go `latest.Toolset` fields; no Go types in Rust |
@@ -115,4 +122,6 @@ Rust-only tests: `emit_typescript_imports_cross_module_refs_and_wraps_long_union
 
 Rust-only (added with collectToolsets): `rust_toolsets_match_the_published_sdk`, `params_schema_strips_prose_and_defaults_to_no_arguments`.
 
-Totals: 22 Go funcs: 9 ported, 8 adapted, 5 skipped with reason; 19 Rust tests.
+Rust-only (builder): `apply_overrides_keeps_comment`, `enum_schema_dedupes_and_appends_extras`, `def_names_reject_globals_and_collisions`, `event_union_rebuilds_published_union`, `toolset_union_rejects_unknown_restricted_field`, `rebuild_with_rust_rules_is_a_no_op_on_the_published_defs`.
+
+Totals: 22 Go funcs: 9 ported, 12 adapted, 1 skipped with reason; 28 Rust tests.

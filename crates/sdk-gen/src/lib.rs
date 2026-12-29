@@ -13,6 +13,7 @@
 //! published schemas reproduces the published `src/generated/*.ts`
 //! byte-for-byte (tested).
 
+pub mod builder;
 pub mod names;
 pub mod schema;
 pub mod toolsets;
