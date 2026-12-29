@@ -4,6 +4,7 @@ pub mod agents;
 pub mod chats;
 pub mod protocol;
 pub mod reduce;
+pub mod server;
 pub mod translate;
 pub mod terminals;
 pub mod types;

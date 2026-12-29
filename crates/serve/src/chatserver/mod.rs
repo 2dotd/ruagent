@@ -19,6 +19,7 @@ pub mod conversation_lock;
 pub mod conversations;
 pub mod cors;
 pub mod openapi;
+pub mod run;
 pub mod runtime_pool;
 pub mod server;
 pub mod sse;

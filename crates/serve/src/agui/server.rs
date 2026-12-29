@@ -171,6 +171,17 @@ pub struct Server {
     drain_timeout: Duration,
     janitor_cancel: CancellationToken,
     janitor_started: AtomicBool,
+    session_policy: Option<SessionPolicy>,
+}
+
+/// Go `server.safety` + `approvals.enabled`: the serve-wide safety policy
+/// new sessions start with (stored sessions are capped by it, Go
+/// `servesafety.ResumeCeiling`) and whether tool calls pause for approval.
+/// `None` (the default) leaves sessions as the store and runtime build them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionPolicy {
+    pub safety: ruagent_runtime::session::SafetyPolicy,
+    pub tool_approval: bool,
 }
 
 impl Server {
@@ -203,6 +214,7 @@ impl Server {
             drain_timeout: RUN_DRAIN_TIMEOUT,
             janitor_cancel: CancellationToken::new(),
             janitor_started: AtomicBool::new(false),
+            session_policy: None,
         })
     }
 
@@ -225,7 +237,31 @@ impl Server {
             drain_timeout: RUN_DRAIN_TIMEOUT,
             janitor_cancel: CancellationToken::new(),
             janitor_started: AtomicBool::new(false),
+            session_policy: None,
         }
+    }
+
+    /// Go `Run`'s `srv.safety` / `newApprovals(options.ToolApproval)`.
+    pub fn with_session_policy(mut self, policy: SessionPolicy) -> Self {
+        self.session_policy = Some(policy);
+        self
+    }
+
+    /// Go `server.serve`: serves until `ctx` is cancelled, then closes
+    /// (cancels active runs and gives them the drain timeout).
+    pub async fn serve(
+        self: &Arc<Self>,
+        ctx: &Context,
+        listener: tokio::net::TcpListener,
+        run_options: RunOptions,
+    ) -> std::io::Result<()> {
+        let router = self.router(run_options);
+        let cancel = ctx.cancel.clone();
+        let result = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { cancel.cancelled().await })
+            .await;
+        self.close().await;
+        result
     }
 
     pub fn router(self: &Arc<Self>, run_options: RunOptions) -> Router {
@@ -366,6 +402,18 @@ impl Server {
             Err(error) => return Err(ResolveError::Internal(error.to_string())),
         };
 
+        if let Some(policy) = self.session_policy {
+            let safety = if is_new {
+                policy.safety
+            } else {
+                ruagent_teamloader::servesafety::resume_ceiling(
+                    session.safety_policy,
+                    policy.safety,
+                )
+            };
+            session.set_safety_policy(safety);
+            session.tool_approval = policy.tool_approval;
+        }
         let prompt = prompt_of(fresh);
         session.add_message(prompt.clone());
         if is_new {
@@ -1319,5 +1367,34 @@ mod tests {
         assert!(lower
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'));
+    }
+
+    /// Go `Run` (server.go:700/734): new sessions take the serve safety
+    /// policy and the tool-approval flag; stored sessions are capped by it.
+    #[tokio::test]
+    async fn session_policy_applies_to_new_and_stored_sessions() {
+        use ruagent_runtime::session::SafetyPolicy;
+        let store = Arc::new(InMemorySessionStore::new());
+        let team = Team::new(vec![Agent::new("root", "test")]);
+        let server = Arc::new(
+            Server::with_runner_factory(team, "root", store.clone(), Arc::new(ScriptedFactory))
+                .with_session_policy(SessionPolicy {
+                    safety: SafetyPolicy::Strict,
+                    tool_approval: true,
+                }),
+        );
+        let response = post(
+            server.router(RunOptions::default()),
+            &user_input("thread-p", "run-1", &["u1:Hi"]),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.into_body().collect().await.unwrap();
+        let stored = store
+            .get_session(&session_id_for("thread-p"))
+            .await
+            .unwrap();
+        assert_eq!(stored.safety_policy, SafetyPolicy::Strict);
+        assert!(stored.tool_approval);
     }
 }
