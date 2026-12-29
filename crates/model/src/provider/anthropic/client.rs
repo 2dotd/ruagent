@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 
 use super::adapter::StreamAdapter;
 use super::attribution::{ServedHandle, ServedStream};
+use super::compaction::BETA_NATIVE_COMPACTION;
 use super::conversation_updates::{
     apply_conversation_updates, cache_preserving_updates_enabled, validate_cache_preserving_updates,
 };
@@ -100,10 +101,6 @@ pub fn clamp_max_tokens(limit: i64, used: i64, configured: i64) -> i64 {
 
 fn cache_diagnostics_enabled(c: &ModelConfig) -> bool {
     providerutil::get_provider_opt_bool(&c.provider_opts, "cache_diagnostics").unwrap_or(false)
-}
-
-fn native_compaction_enabled(c: &ModelConfig) -> bool {
-    providerutil::get_provider_opt_bool(&c.provider_opts, "native_compaction").unwrap_or(false)
 }
 
 /// Go `configureCacheDiagnostics`: points at the last Anthropic reply.
@@ -393,7 +390,7 @@ impl Client {
         };
         max_tokens = self.adjust_max_tokens_for_thinking(max_tokens)?;
         max_tokens = self.floor_max_tokens_for_no_thinking(max_tokens);
-        let beta = self.uses_beta();
+        let beta = self.uses_beta() || self.has_native_compaction(messages);
         if beta {
             max_tokens = self.adjust_max_tokens_for_thinking(max_tokens)?;
         }
@@ -495,8 +492,8 @@ impl Client {
         if cache_diagnostics_enabled(c) {
             configure_cache_diagnostics(&mut body, &mut betas, messages);
         }
-        if native_compaction_enabled(c) && messages.iter().any(|m| m.compaction.is_some()) {
-            tracing::warn!("Anthropic: native compaction replay is not supported yet; sending the summary text");
+        if self.has_native_compaction(messages) {
+            betas.push(BETA_NATIVE_COMPACTION.into());
         }
         let mut request_context = None;
         if self.records_conversation_updates(messages) {
@@ -521,7 +518,7 @@ impl Client {
         u
     }
 
-    fn post(
+    pub(crate) fn post(
         &self,
         path: &str,
         body: &Value,
@@ -552,7 +549,7 @@ impl Client {
     }
 
     /// Sends a request; a non-2xx reply becomes `(ApiError, Retry-After)`.
-    async fn send(
+    pub(crate) async fn send(
         &self,
         ctx: &Context,
         req: reqwest::Request,

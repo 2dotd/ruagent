@@ -9,6 +9,7 @@ pub mod attribution;
 #[cfg(any(test, feature = "anthropictest"))]
 pub mod anthropictest;
 pub mod client;
+pub mod compaction;
 pub mod conversation_updates;
 pub mod convert;
 pub mod fallbacks;

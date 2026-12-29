@@ -324,9 +324,25 @@ impl Client {
         // The standard path only keeps tool results that directly follow an
         // assistant tool_use, which the API requires; the Beta path keeps all.
         let mut pending_tool_use = false;
+        let mut compaction_first = false;
         let mut i = 0;
         while i < messages.len() {
             let msg = &messages[i];
+            // Go: only the Beta converter replays signed compaction blocks.
+            if beta {
+                if let Some(compact) = self.compaction_message(msg)? {
+                    if !out.is_empty() {
+                        return Err(Error::Provider(
+                            "anthropic: signed compaction must precede conversation messages"
+                                .into(),
+                        ));
+                    }
+                    out.push(compact);
+                    compaction_first = true;
+                    i += 1;
+                    continue;
+                }
+            }
             match msg.role {
                 MessageRole::System => {}
                 MessageRole::User => {
@@ -368,6 +384,16 @@ impl Client {
             i += 1;
         }
         apply_message_cache_control(&mut out, message_cache_breakpoints(tools));
+        if compaction_first {
+            // Go sends the block as a `param.Override`, which has no cache
+            // control to set: the breakpoint is spent without a mark.
+            if let Some(block) = out[0]
+                .pointer_mut("/content/0")
+                .and_then(Value::as_object_mut)
+            {
+                block.remove("cache_control");
+            }
+        }
         Ok(out)
     }
 }

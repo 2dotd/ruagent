@@ -177,7 +177,7 @@ pub(crate) fn system_texts(body: &Value) -> Vec<String> {
 }
 
 /// Go `toolNames`.
-fn tool_names(body: &Value) -> Vec<String> {
+pub(crate) fn tool_names(body: &Value) -> Vec<String> {
     arr(body, "tools")
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
