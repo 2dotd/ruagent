@@ -2,6 +2,19 @@
 
 LOGIC: 939/1506 Go funcs = 62% (2026-12-30 kr-1; heuristic: a Go func counts as migrated when its snake_case name appears in crates/runtime or tools/builtin/agent; renamed ports such as `prepareMessagesForModel` → `prepare_for_model` are not counted, so this is a floor. By file: 77/121 Go source files ≥ 50% migrated.)
 
+## Handoff (2026-12-30, kr-1 → next runtime session)
+
+Done this session (all on main, each with 1–3 key-path tests): Agent toolset lifecycle + pkg/agent tests; session race/usage history, todo-list store; modelcatalog + contract; toolexec ResolveModelOverride, permissions/loop tests, todo result ordering; per-batch todo lists / think scratchpad / recall (`runtime::conversation_state`); before_llm_call transform chain (`runtime::transforms`); tool-mode structured output; `run_skill` forks; response cache; hook routing + force_handoff (`runtime::routing`); prompt_file_guard; before_llm_call message rewrites (redact_secrets fix); skill_content_guard + subagent_stop; `ModelResolver` seam (per-tool and skill `model:`; ACP's `ModelSwitcher` implements it).
+
+Workflow: work in `crates/runtime` + this file; `CARGO_PROFILE_DEV_DEBUG=0`; iterate with `cargo check -p ruagent-runtime --tests`, gate with `cargo test -p ruagent-runtime --lib` + `cargo clippy -p ruagent-runtime --all-targets -- -D warnings`; `rustfmt --edition 2024 <changed files>` only (the crate is edition 2021: no let-chains); fetch + rebase + push to main per chunk. Other lanes add "(for acp/app)" code here too — resolve rebase conflicts by keeping both sides.
+
+Next 5 items:
+1. `toolset_events.go`: `subscribeToolsChanged` (ChangeSubscriber → tools-changed event) and the RAG event forwarding (`rag` EventSubscriber types).
+2. `elicitation.go`: the MCP elicitation bridge (a direct handler landed with 623a2fa; the event/resume path and background-agent routing remain).
+3. `durable.go` + `session/run.go` + the toolexec `Journal` (durable runs, resume journal; Go journal_test.go has 6 cases).
+4. `context_breakdown.go` and `side_query.go` (user-facing /context and side questions).
+5. `sessioncontext_handlers.go`, `mcp_apps.go`, then the background runtime family (`background_runtime.go`, `background_worktree.go`, `background_compaction.go`, `native_compaction.go`) and `harness.go`.
+
 Remaining important logic (not yet migrated): `elicitation.go` (MCP elicitation bridge), `durable.go` + `session/run.go` + `toolexec` journal (durable runs / resume journal), `model_switcher.go` + `model_picker.go` remainder (SetAgentModel by ref, alloys, thinking levels, change_model/revert_model tools), `harness.go` / `harness_provider.go` (coding-harness agents), `live_sessions.go`, `background_runtime.go` / `background_worktree.go` / `background_compaction.go` / `native_compaction.go`, `side_query.go`, `context_breakdown.go`, `mcp_apps.go`, `toolset_events.go`, `sessioncontext_handlers.go`, `modelcatalog` discovery (`dmr_models.go`, `gateway_models.go`, `discovery_cache.go`), `Runtime::read_skill_content` (frozen sync trait vs async skills read).
 
 Owner: `ru-runtime-loop` (loop, fallback, LocalRuntime, toolexec, delegation, sessiontitle, toolapproval, modelpicker). Crate: `crates/runtime`.
