@@ -5,6 +5,7 @@ pub mod artifacts;
 pub mod budget;
 pub mod commands;
 pub mod compactor;
+pub(crate) mod conversation_state;
 pub mod cooldown_manager;
 pub mod evaluator_usage;
 pub mod event;
@@ -32,6 +33,8 @@ pub mod toolexec;
 mod compaction_trigger_tests;
 #[cfg(test)]
 mod contract;
+#[cfg(test)]
+mod conversation_state_tests;
 #[cfg(test)]
 mod overflow_compaction_tests;
 

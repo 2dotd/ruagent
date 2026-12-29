@@ -30,7 +30,7 @@ use ruagent_core::chat::{
 };
 use ruagent_core::tools::todo::{ConversationLists, List, ListUpdate};
 use ruagent_core::tools::{
-    Capability, DocumentContent, Tool, ToolCall, ToolCallResult, ToolRuntime,
+    Capability, DocumentContent, ScratchpadAppender, Tool, ToolCall, ToolCallResult, ToolRuntime,
 };
 use ruagent_core::{Context, Error, Result};
 use ruagent_hooks::builtins::bound_tool_result;
@@ -198,7 +198,16 @@ pub struct Dispatcher {
     pub todo_lists: Option<Arc<dyn ConversationLists>>,
     /// Go `todoOrder`: keeps todo results in the order their lists changed.
     pub todo_order: TodoOrder,
+    /// Go `AppendThought`: the conversation's think scratchpads; `None`
+    /// makes the think tool report them unavailable.
+    pub append_thought: Option<Arc<dyn ScratchpadAppender>>,
+    /// Go `Recall`: delivers a tool-produced recall (scheduler, background
+    /// jobs) back into the conversation; `None` = unsupported.
+    pub recall: Option<RecallFn>,
 }
+
+/// Go `Dispatcher.Recall`.
+pub type RecallFn = Arc<dyn Fn(&Context, &str) -> Result<()> + Send + Sync>;
 
 /// Go `Dispatcher.todoOrder`: while a call holds it, the batch's other calls
 /// stay off the todo lists until that call's result is recorded.
@@ -1967,9 +1976,12 @@ impl ToolRuntime for CallRuntime<'_> {
             output,
         });
     }
-    async fn recall(&self, _ctx: &Context, _message: &str) -> Result<()> {
-        // Go: d.Recall when wired; the runtime has no recall store yet.
-        Err(Error::RecallNotSupported)
+    /// Go `callRuntime.Recall`.
+    async fn recall(&self, ctx: &Context, message: &str) -> Result<()> {
+        match &self.c.d.recall {
+            Some(recall) => recall(ctx, message),
+            None => Err(Error::RecallNotSupported),
+        }
     }
     /// Go `callRuntime.ConfirmAndRun`: gates an action the running tool has
     /// to perform on the user's machine behind the same approval pipeline as
@@ -1989,8 +2001,7 @@ impl ToolRuntime for CallRuntime<'_> {
     fn supports(&self, capability: Capability) -> bool {
         match capability {
             Capability::Output => true,
-            // Go: d.Recall when wired; it is not yet.
-            Capability::Recall => false,
+            Capability::Recall => self.c.d.recall.is_some(),
             Capability::TodoLists => self.c.d.todo_lists.is_some(),
         }
     }
@@ -2000,6 +2011,14 @@ impl ToolRuntime for CallRuntime<'_> {
             .todo_lists
             .as_ref()
             .map(|_| self as &dyn ConversationLists)
+    }
+    /// Go `callRuntime.AppendThought`.
+    fn scratchpad(&self) -> Option<&dyn ScratchpadAppender> {
+        self.c.d.append_thought.as_deref()
+    }
+    /// Go treats every runtime but `NopRuntime` as conversation-scoped.
+    fn scratchpad_scoped(&self) -> bool {
+        true
     }
 }
 

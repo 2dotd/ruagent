@@ -143,6 +143,8 @@ impl Gate {
             prepare_confirmation: None,
             todo_lists: None,
             todo_order: Default::default(),
+            append_thought: None,
+            recall: None,
         };
         let cause = StdMutex::new(None);
         let mut c = Call::new(&d, &self.sess, tc, tool.clone(), true, true, &cause);

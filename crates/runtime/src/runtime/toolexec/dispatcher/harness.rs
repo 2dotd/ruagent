@@ -659,6 +659,8 @@ pub fn new_dispatcher(
         prepare_confirmation: None,
         todo_lists: None,
         todo_order: Default::default(),
+        append_thought: None,
+        recall: None,
     }
 }
 

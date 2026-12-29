@@ -24,6 +24,7 @@ use tokio::sync::mpsc;
 use super::agent_delegation::{
     HandoffHandler, TransferTaskHandler, TOOL_NAME_HANDOFF, TOOL_NAME_TRANSFER_TASK,
 };
+use super::conversation_state::{ConversationTodoLists, ThoughtAppender};
 use super::evaluator_usage::{EvaluatorAccounting, EvaluatorAccountingKey};
 use super::event::{Event, EventSink, MessageUsage};
 use super::fallback::IdleStreamRetryAllowance;
@@ -1022,6 +1023,10 @@ impl LocalRuntime {
                 events: events.clone(),
             }),
         );
+        // Go tool_dispatch.go:84-93: conversation state and recall ride on
+        // the per-batch dispatcher.
+        let store = self.inner.session_store.clone();
+        let recall_rt = self.clone();
         let d = Dispatcher {
             agent: caller.clone(),
             emitter: Arc::new(SinkEmitter {
@@ -1035,8 +1040,18 @@ impl LocalRuntime {
             resume: self.inner.resume.clone(),
             // Go `PrepareConfirmation: r.armResume`.
             prepare_confirmation: Some(Arc::new(|rx| while rx.try_recv().is_ok() {})),
-            todo_lists: None,
+            todo_lists: ConversationTodoLists::bind(store.clone(), sess, caller),
             todo_order: Default::default(),
+            append_thought: Some(Arc::new(ThoughtAppender::bind(store, sess, caller).await)),
+            recall: Some(Arc::new(move |ctx: &Context, message: &str| {
+                recall_rt.recall(
+                    ctx,
+                    QueuedMessage {
+                        content: message.to_string(),
+                        ..Default::default()
+                    },
+                )
+            })),
         };
         let (stop_run, stop_msg) = d.process(&ctx, sess, calls, tools).await;
 

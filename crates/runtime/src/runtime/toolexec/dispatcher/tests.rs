@@ -34,6 +34,8 @@ fn dispatcher(em: Arc<Rec>) -> Dispatcher {
         prepare_confirmation: None,
         todo_lists: None,
         todo_order: Default::default(),
+        append_thought: None,
+        recall: None,
     }
 }
 

@@ -52,6 +52,8 @@ async fn dispatcher_client_executed_call_is_handed_to_the_client() {
         prepare_confirmation: None,
         todo_lists: None,
         todo_order: Default::default(),
+        append_thought: None,
+        recall: None,
     };
     let sess = Session::new()
         .with_safety_policy(SafetyPolicy::Autonomous)
