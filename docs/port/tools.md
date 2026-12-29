@@ -1,3 +1,5 @@
+LOGIC: 128/134 Go source files = 95.5% (scope `pkg/tools` minus `mcp/*`, `builtin/rag`, `builtin/mcpcatalog`, which live in ruagent-mcp/ruagent-rag; left out: 5 js/wasm-only files `datetime/local_js.go`, `filesystem/{postedit,rmdir}_js.go`, `internal/processgroup/group_js.go`, `todo/conversation_lists_small.go`; partial: `internal/processgroup/group_windows.go` job objects → `taskkill` tree kill, untestable on this host)
+
 # crates/tools — port plan & ledger
 
 Owner: `ru-tools`. Ports docker-agent `pkg/tools` (non-MCP), `pkg/tools/builtin/**`
