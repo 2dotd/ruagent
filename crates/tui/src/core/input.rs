@@ -12,6 +12,15 @@ use crate::tea::{
     KEY_ENTER, KEY_HOME, KEY_LEFT, KEY_RIGHT, KEY_UP,
 };
 
+/// How `Text` echoes its value (`textinput.EchoMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EchoMode {
+    #[default]
+    Normal,
+    Password,
+    None,
+}
+
 /// Single-line text input (`input.Text`).
 #[derive(Clone, Default)]
 pub struct Text {
@@ -21,6 +30,7 @@ pub struct Text {
     pub char_limit: usize,
     pub prompt: String,
     pub width: usize,
+    pub echo_mode: EchoMode,
     focused: bool,
     virtual_cursor: bool,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -167,6 +177,14 @@ impl Text {
         self.value = chars.into_iter().collect();
     }
 
+    fn echo_transform(&self, value: &str) -> String {
+        match self.echo_mode {
+            EchoMode::Normal => value.to_string(),
+            EchoMode::Password => "*".repeat(UnicodeWidthStr::width(value)),
+            EchoMode::None => String::new(),
+        }
+    }
+
     pub fn view(&self) -> String {
         if self.styles_configured {
             return self.view_styled();
@@ -175,15 +193,16 @@ impl Text {
             return format!("{}{}", self.prompt, self.placeholder);
         }
         if !self.focused || !self.virtual_cursor {
-            return format!("{}{}", self.prompt, self.value);
+            return format!("{}{}", self.prompt, self.echo_transform(&self.value));
         }
         let chars: Vec<char> = self.value.chars().collect();
-        let before: String = chars[..self.cursor].iter().collect();
-        let (cur, after) = if self.cursor < chars.len() {
-            let mut s = String::new();
-            s.push(chars[self.cursor]);
-            let rest: String = chars[self.cursor + 1..].iter().collect();
-            (s, rest)
+        let cursor = self.cursor.min(chars.len());
+        let before: String = self.echo_transform(&chars[..cursor].iter().collect::<String>());
+        let (cur, after) = if cursor < chars.len() {
+            (
+                self.echo_transform(&chars[cursor].to_string()),
+                self.echo_transform(&chars[cursor + 1..].iter().collect::<String>()),
+            )
         } else {
             (" ".to_string(), String::new())
         };
@@ -201,12 +220,22 @@ impl Text {
         } else {
             state.base.render(&self.prompt)
         };
-        let chars: Vec<char> = self.value.chars().collect();
-        let cursor = self.cursor.min(chars.len());
+        let raw_chars: Vec<char> = self.value.chars().collect();
+        let chars: Vec<String> = raw_chars
+            .iter()
+            .map(|ch| match self.echo_mode {
+                EchoMode::Normal => ch.to_string(),
+                EchoMode::Password => {
+                    "*".repeat(UnicodeWidthChar::width(*ch).unwrap_or(0))
+                }
+                EchoMode::None => String::new(),
+            })
+            .collect();
+        let cursor = self.cursor.min(raw_chars.len());
         let show_cursor = self.focused && self.virtual_cursor;
         let limit = self.width;
 
-        if chars.is_empty() {
+        if raw_chars.is_empty() {
             if !self.focused {
                 return format!("{prompt}{}", state.placeholder.render(&self.placeholder));
             }
@@ -238,14 +267,10 @@ impl Text {
 
         let widths: Vec<usize> = chars
             .iter()
-            .map(|c| UnicodeWidthChar::width(*c).unwrap_or(0))
+            .map(|s| UnicodeWidthStr::width(s.as_str()))
             .collect();
         let cursor_width = if show_cursor {
-            chars
-                .get(cursor)
-                .and_then(|c| UnicodeWidthChar::width(*c))
-                .unwrap_or(1)
-                .max(1)
+            widths.get(cursor).copied().unwrap_or(1).max(1)
         } else {
             0
         };
@@ -267,7 +292,7 @@ impl Text {
             if widths[i] > remaining {
                 break;
             }
-            before.push(*ch);
+            before.push_str(ch);
             remaining -= widths[i];
         }
 
@@ -278,7 +303,7 @@ impl Text {
                     break;
                 }
                 remaining -= widths[i];
-                rendered.push_str(&state.base.render(&ch.to_string()));
+                rendered.push_str(&state.base.render(ch));
             }
             if start > 0 && before.is_empty() {
                 rendered = String::new();
@@ -290,17 +315,20 @@ impl Text {
             return format!("{prompt}{}", state.base.render(&before));
         }
         remaining = remaining.saturating_sub(cursor_width);
-        let cursor_char = chars.get(cursor).copied().unwrap_or(' ');
+        let cursor_char = chars
+            .get(cursor)
+            .cloned()
+            .unwrap_or_else(|| " ".to_string());
         let cur = self
             .cursor_style(state.base.clone())
-            .render(&cursor_char.to_string());
+            .render(&cursor_char);
         let mut after = String::new();
         for (i, ch) in chars.iter().enumerate().skip(cursor + 1) {
             if widths[i] > remaining {
                 break;
             }
             remaining -= widths[i];
-            after.push(*ch);
+            after.push_str(ch);
         }
         let before_rendered = if before.is_empty() {
             String::new()

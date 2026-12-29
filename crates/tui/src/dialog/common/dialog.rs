@@ -2,6 +2,7 @@
 
 use std::any::Any;
 
+use crate::components::scrollview;
 use crate::core::layout::Model;
 use crate::tea::Msg;
 
@@ -28,9 +29,38 @@ pub trait Broadcastable: Send {
 }
 
 /// `Dialog` is a `layout.Model` with a centered screen position.
+///
+/// The remaining methods mirror the optional interfaces Go detects with
+/// type assertions (`activeScrollview`, `ClearScrollbarPointer`,
+/// `FixedPosition`, `TitleZoneHeight`, `UsesNativeTextSelection`,
+/// `Close`, and `animation.Stopper`).
 pub trait Dialog: Model {
     fn position(&mut self) -> (i32, i32);
     fn as_any_mut(&mut self) -> &mut dyn Any;
+
+    fn active_scrollview(&mut self) -> Option<&mut scrollview::Model> {
+        None
+    }
+
+    fn clear_scrollbar_pointer(&mut self) {}
+
+    fn fixed_position(&self) -> bool {
+        false
+    }
+
+    fn uses_native_text_selection(&self) -> bool {
+        false
+    }
+
+    fn title_zone_height(&mut self) -> Option<i32> {
+        None
+    }
+
+    fn close(&mut self) {}
+
+    fn receives_animation_ticks(&self) -> bool {
+        false
+    }
 }
 
 /// `CenterPosition` returns `(row, col)` centering a dialog on the screen.

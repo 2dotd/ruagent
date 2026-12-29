@@ -629,6 +629,10 @@ impl Dialog for ToolConfirmationDialog {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
+
+    fn receives_animation_ticks(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

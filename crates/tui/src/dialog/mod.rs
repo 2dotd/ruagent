@@ -2,6 +2,7 @@
 
 pub mod common;
 mod effort_picker;
+mod elicitation;
 mod exit_confirmation;
 mod interrupt_confirmation;
 pub mod internal;
@@ -15,6 +16,7 @@ mod tour_offer;
 pub mod base;
 
 pub use effort_picker::new_effort_picker_dialog;
+pub use elicitation::{new_elicitation_dialog, ElicitationDialog};
 pub use exit_confirmation::{new_exit_confirmation_dialog, ExitConfirmedMsg};
 pub use interrupt_confirmation::{
     new_interrupt_confirmation_dialog, InterruptConfirmedMsg,

@@ -163,6 +163,16 @@ pub fn raw(content: impl Into<String>) -> Cmd {
     })
 }
 
+/// `tea.SetClipboardMsg`: writes `content` to the terminal's system
+/// clipboard (OSC 52). Produced by [`set_clipboard`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetClipboardMsg(pub String);
+
+/// `tea.SetClipboard`.
+pub fn set_clipboard(content: impl Into<String>) -> Cmd {
+    Cmd::msg(SetClipboardMsg(content.into()))
+}
+
 /// `tea.FocusMsg` / `tea.BlurMsg`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FocusMsg;
