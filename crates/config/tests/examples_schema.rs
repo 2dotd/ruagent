@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ruagent_config::latest;
+use ruagent_config::{hcl, latest};
 
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -13,10 +13,21 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
             if p.file_name().is_some_and(|n| n != "node_modules") {
                 collect(&p, out);
             }
-        } else if p.extension().is_some_and(|e| e == "yaml" || e == "yml") {
+        } else if p
+            .extension()
+            .is_some_and(|e| e == "yaml" || e == "yml" || e == "hcl")
+        {
             out.push(p);
         }
     }
+}
+
+/// Go `Load(hcl.NewSource(NewFileSource(file)))`'s read step: `.hcl`
+/// examples are converted to YAML before parsing.
+fn read_example(f: &Path) -> Vec<u8> {
+    let data = std::fs::read(f).unwrap();
+    hcl::read_source(&f.display().to_string(), data)
+        .unwrap_or_else(|e| panic!("{}: {e}", f.display()))
 }
 
 fn testdata() -> PathBuf {
@@ -32,7 +43,7 @@ fn every_example_parses_against_latest() {
 
     let mut failures = Vec::new();
     for f in &files {
-        let data = std::fs::read(f).unwrap();
+        let data = read_example(f);
         match latest::parse(&data) {
             Ok(cfg) => {
                 if cfg.agents.is_empty() {
@@ -63,7 +74,10 @@ fn every_example_parses_against_latest() {
                         continue;
                     }
                     if m.provider.is_empty() || m.model.is_empty() {
-                        failures.push(format!("{}: model {name} has no provider/model", f.display()));
+                        failures.push(format!(
+                            "{}: model {name} has no provider/model",
+                            f.display()
+                        ));
                     }
                 }
             }
@@ -100,7 +114,7 @@ fn examples_round_trip_through_yaml() {
     collect(&testdata().join("examples"), &mut files);
     let mut failures = Vec::new();
     for f in &files {
-        let cfg = latest::parse(&std::fs::read(f).unwrap()).unwrap();
+        let cfg = latest::parse(&read_example(f)).unwrap();
         let out = serde_yaml::to_string(&cfg).unwrap();
         match latest::parse(out.as_bytes()) {
             Ok(back) if back == cfg => {}
@@ -109,6 +123,40 @@ fn examples_round_trip_through_yaml() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// TestHCLExamplesMatchYAML — every `.hcl` example must produce the same
+/// config as its `.yaml` sibling. Adapted: Go compares `Load` results; the
+/// schema crate compares `latest::parse` results (the HCL → YAML step is the
+/// only difference between the two inputs).
+#[test]
+fn hcl_examples_match_yaml() {
+    let mut files = Vec::new();
+    collect(&testdata().join("examples"), &mut files);
+    files.sort();
+    let mut compared = 0;
+    for f in files
+        .iter()
+        .filter(|f| f.extension().is_some_and(|e| e == "hcl"))
+    {
+        let yaml_file = f.with_extension("yaml");
+        if !yaml_file.exists() {
+            continue;
+        }
+        let from_hcl = latest::parse(&read_example(f)).unwrap();
+        let from_yaml = latest::parse(&std::fs::read(&yaml_file).unwrap()).unwrap();
+        pretty_assertions::assert_eq!(
+            from_yaml,
+            from_hcl,
+            "HCL config {} differs from YAML sibling",
+            f.display()
+        );
+        compared += 1;
+    }
+    assert!(
+        compared >= 2,
+        "expected gopher/pirate HCL examples, compared {compared}"
+    );
 }
 
 /// Callers that bypass `latest::parse` and use serde_yaml directly must still
@@ -127,10 +175,14 @@ fn merge_keys_resolved_via_plain_serde_yaml() {
 /// Go `Load(ctx, NewBytesSource(name, data), WithVersions(legacy.Register))`:
 /// versioned strict parse → ordered migrations → latest-config validation.
 fn load_with_versions(data: &str) -> ruagent_config::Result<latest::Config> {
-    let (parsers, upgraders) = ruagent_config::versions::versions(Some(ruagent_config::legacy::register));
+    let (parsers, upgraders) =
+        ruagent_config::versions::versions(Some(ruagent_config::legacy::register));
     let version = ruagent_config::strict::parse_document(data.as_bytes())
         .ok()
-        .and_then(|d| d.get("version").and_then(|v| v.as_str().map(str::to_string)))
+        .and_then(|d| {
+            d.get("version")
+                .and_then(|v| v.as_str().map(str::to_string))
+        })
         .unwrap_or_else(|| latest::VERSION.to_string());
     let mut parsed = parsers[&version](data.as_bytes())?;
     for upgrade in &upgraders {
@@ -159,7 +211,12 @@ fn load_openapi_max_output_bytes() {
         ("latest omitted", "", None, None),
         ("legacy omitted", "version: \"15\"\n", None, None),
         ("disabled", "        max_output_bytes: 0\n", Some(0), None),
-        ("positive", "        max_output_bytes: 1024\n", Some(1024), None),
+        (
+            "positive",
+            "        max_output_bytes: 1024\n",
+            Some(1024),
+            None,
+        ),
         (
             "negative",
             "        max_output_bytes: -1\n",
@@ -174,7 +231,10 @@ fn load_openapi_max_output_bytes() {
         data.push_str(extra);
         match load_with_versions(&data) {
             Ok(cfg) => {
-                assert!(want_err.is_none(), "{name}: unexpected error would have been expected");
+                assert!(
+                    want_err.is_none(),
+                    "{name}: unexpected error would have been expected"
+                );
                 assert_eq!(cfg.agents.len(), 1, "{name}");
                 assert_eq!(cfg.agents[0].toolsets.len(), 1, "{name}");
                 assert_eq!(cfg.agents[0].toolsets[0].max_output_bytes, *want, "{name}");
@@ -194,9 +254,15 @@ fn load_openapi_max_output_bytes() {
 // (context_window must be a positive integer).
 #[test]
 fn context_window_non_positive_rejected_via_parse() {
-    let base = "models:\n  m:\n    provider: openai\n    model: gpt-4o\n    context_window: {value}\n\
+    let base =
+        "models:\n  m:\n    provider: openai\n    model: gpt-4o\n    context_window: {value}\n\
 agents:\n  root:\n    model: m\n    instruction: hi\n";
-    for (value, valid) in [("32768", true), ("0", false), ("-1", false), ("\"big\"", false)] {
+    for (value, valid) in [
+        ("32768", true),
+        ("0", false),
+        ("-1", false),
+        ("\"big\"", false),
+    ] {
         let src = base.replace("{value}", value);
         let result = latest::parse(src.as_bytes());
         assert_eq!(result.is_ok(), valid, "context_window {value}: {result:?}");

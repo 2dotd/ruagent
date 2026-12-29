@@ -66,9 +66,8 @@ fn errors_of(validator: &jsonschema::Validator, doc: &Value) -> Vec<String> {
 }
 
 /// TestJsonSchemaWorksForExamples — every copied docker-agent example must
-/// validate against the schema. Go converts `.hcl` examples to YAML first;
-/// ruagent has no HCL converter and testdata carries only YAML (see
-/// docs/port/config.md), so only `.yaml`/`.yml` files are collected.
+/// validate against the schema. `.hcl` examples are converted to YAML first,
+/// as in Go.
 #[test]
 fn json_schema_works_for_examples() {
     let validator = validator();
@@ -80,7 +79,12 @@ fn json_schema_works_for_examples() {
 
     let mut failures = Vec::new();
     for file in &files {
-        let buf = std::fs::read(file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+        let mut buf =
+            std::fs::read(file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+        if file.extension().is_some_and(|ext| ext == "hcl") {
+            buf = ruagent_config::hcl::to_yaml(&buf, &file.display().to_string())
+                .unwrap_or_else(|e| panic!("convert {}: {e}", file.display()));
+        }
         // The crate's own document parser resolves YAML merge keys (`<<`) the
         // way goccy does while decoding; the schema describes the merged
         // document.
@@ -115,7 +119,7 @@ fn collect_examples() -> Vec<PathBuf> {
                 }
             } else if path
                 .extension()
-                .is_some_and(|ext| ext == "yaml" || ext == "yml")
+                .is_some_and(|ext| ext == "yaml" || ext == "yml" || ext == "hcl")
             {
                 out.push(path);
             }
@@ -128,6 +132,28 @@ fn collect_examples() -> Vec<PathBuf> {
     );
     files.sort();
     files
+}
+
+/// TestHCLBlockRulesCoverSchemaMaps — every top-level schema property shaped
+/// like a keyed map (has `additionalProperties`) needs a label-keyed HCL
+/// block rule.
+#[test]
+fn hcl_block_rules_cover_schema_maps() {
+    let root = load_schema();
+    let covered = ruagent_config::hcl::label_keyed_map_out_keys();
+    let props = root["properties"].as_object().expect("root properties");
+    let mut checked = 0;
+    for (name, prop) in props {
+        if prop.get("additionalProperties").is_none() {
+            continue;
+        }
+        checked += 1;
+        assert!(
+            covered.contains(name.as_str()),
+            "top-level schema map {name:?} has no matching label-keyed rule in ruagent_config::hcl"
+        );
+    }
+    assert!(checked > 0, "schema has no top-level keyed maps");
 }
 
 /// TestJsonSchemaRejectsZeroAgents — pins the runtime's "at least one agent"
