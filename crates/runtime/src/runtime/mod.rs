@@ -1,6 +1,7 @@
 //! Port of docker-agent `pkg/runtime`.
 
 pub mod agent_delegation;
+pub mod artifacts;
 pub mod budget;
 pub mod cooldown_manager;
 pub mod evaluator_usage;

@@ -40,7 +40,8 @@ const MAX_WORKING_DIR_ANCESTRY: usize = 32;
 /// (wrap the store in an `Arc` and box the call); tests supply map-backed
 /// stubs. Deviation: no `context.Context` (Rust stores take none) and the
 /// result is an owned `Session` (Go's `*Session`).
-pub type Lookup = Box<dyn Fn(&str) -> BoxFuture<'_, Result<Session>>>;
+/// `Send + Sync` so futures holding it across awaits stay spawnable.
+pub type Lookup = Box<dyn Fn(&str) -> BoxFuture<'_, Result<Session>> + Send + Sync>;
 
 /// Whether an error is Go's `ErrWorkingDirUnavailable` (wrapped messages
 /// keep the sentinel as a prefix, like the crate's flattened classifiers).

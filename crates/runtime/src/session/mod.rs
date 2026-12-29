@@ -12,6 +12,7 @@
 //!   capability and are not yet added to the invariant system messages.
 
 pub mod branch;
+pub mod generated_media_manifest;
 pub mod safety;
 pub mod store;
 pub mod title;
@@ -19,6 +20,9 @@ pub mod working_dir;
 
 pub use branch::{
     branch_session, fork_session, generate_branch_title, generate_fork_title, next_fork_title,
+};
+pub use generated_media_manifest::{
+    GeneratedFile, GeneratedMediaBlobStore, GeneratedMediaManifest, ARTIFACT_ROOT_WORKSPACE,
 };
 pub use safety::{PermissionsConfig, SafetyPolicy};
 pub use title::{
@@ -1425,6 +1429,8 @@ fn middle_out_cut(content: &str, keep: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod generated_media_manifest_test;
 
 /// Go `min(math.MaxFloat64, cost)`: caps +Inf but, unlike `f64::min`, keeps
 /// NaN so callers can still reject an invalid history.

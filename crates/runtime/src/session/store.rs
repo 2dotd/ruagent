@@ -21,6 +21,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::title::{
     merge_title_state, normalize_title_source, TitleChange, TitleSource, TitleState,
 };
+use super::generated_media_manifest::{
+    GeneratedFile, GeneratedMediaBlobStore, GeneratedMediaManifest,
+};
 use super::{Error as SessionError, Evaluation, Item, Message, Session, Termination};
 
 /// Go `session.Summary`.
@@ -163,6 +166,15 @@ pub trait Store: Send + Sync {
     async fn close(&self) -> Result<()> {
         Ok(())
     }
+    /// Go `store.(session.GeneratedMediaManifest)`: the store's
+    /// generated-media manifest, if it implements one.
+    fn generated_media_manifest(&self) -> Option<&dyn GeneratedMediaManifest> {
+        None
+    }
+    /// Go `store.(session.GeneratedMediaBlobStore)`.
+    fn generated_media_blob_store(&self) -> Option<&dyn GeneratedMediaBlobStore> {
+        None
+    }
 }
 
 fn summarize(s: &Session) -> Summary {
@@ -183,6 +195,9 @@ fn summarize(s: &Session) -> Summary {
 pub struct InMemorySessionStore {
     sessions: Mutex<HashMap<String, Session>>,
     next_msg_id: Mutex<i64>,
+    /// Keyed by `generated_file_key`.
+    pub(super) generated_files: Mutex<HashMap<String, GeneratedFile>>,
+    pub(super) generated_blobs: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 impl InMemorySessionStore {
@@ -199,6 +214,12 @@ impl InMemorySessionStore {
 
 #[async_trait]
 impl Store for InMemorySessionStore {
+    fn generated_media_manifest(&self) -> Option<&dyn GeneratedMediaManifest> {
+        Some(self)
+    }
+    fn generated_media_blob_store(&self) -> Option<&dyn GeneratedMediaBlobStore> {
+        Some(self)
+    }
     async fn add_session(&self, s: &Session) -> Result<()> {
         if s.id.is_empty() {
             return Err(CoreError::Other(anyhow::anyhow!(
@@ -255,9 +276,9 @@ impl Store for InMemorySessionStore {
         }
         // Go InMemorySessionStore.DeleteSession (store.go:251-320): map
         // parent_id links and embedded sub-session links over every stored
-        // session, then BFS-delete the target's subtree. The scratchpad,
-        // todo-list and generated-media pruning that follows is N/A — those
-        // stores are not ported.
+        // session, then BFS-delete the target's subtree, pruning each deleted
+        // session's generated-media records. The scratchpad and todo-list
+        // pruning that follows is N/A — those stores are not ported.
         let mut children: HashMap<String, Vec<String>> = HashMap::new();
         let mut stack: Vec<&Session> = g.values().collect();
         let mut visited: HashSet<String> = HashSet::new();
@@ -289,6 +310,7 @@ impl Store for InMemorySessionStore {
                 pending.extend(kids.iter().cloned());
             }
             g.remove(&cur);
+            self.delete_generated_media(&cur);
         }
         Ok(())
     }
@@ -500,6 +522,23 @@ CREATE TABLE IF NOT EXISTS session_items (
     FOREIGN KEY (subsession_id) REFERENCES sessions(id) ON DELETE SET NULL
 );
 CREATE INDEX IF NOT EXISTS idx_session_items_session ON session_items(session_id, position);
+-- Go migrations 028-030. No FK to sessions(id): materialization may record a
+-- file before the (lazily persisted) session row exists; DeleteSession
+-- prunes rows explicitly instead.
+CREATE TABLE IF NOT EXISTS generated_media_manifest (
+    session_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    root_kind TEXT NOT NULL DEFAULT 'workspace',
+    PRIMARY KEY (session_id, rel_path)
+);
+CREATE TABLE IF NOT EXISTS generated_media_blobs (
+    session_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (session_id, rel_path)
+);
 "#;
 
 /// Go `SQLiteSessionStore`.
@@ -507,7 +546,7 @@ pub struct SqliteSessionStore {
     conn: Mutex<Option<Connection>>,
 }
 
-fn sql_err(e: rusqlite::Error) -> CoreError {
+pub(super) fn sql_err(e: rusqlite::Error) -> CoreError {
     CoreError::Other(anyhow::Error::new(e))
 }
 
@@ -539,7 +578,7 @@ impl SqliteSessionStore {
         })
     }
 
-    fn run<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    pub(super) fn run<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut g = self.conn.lock().unwrap();
         let conn = g
             .as_mut()
@@ -1046,6 +1085,12 @@ fn load_items(conn: &Connection, id: &str) -> Result<Vec<Item>> {
 
 #[async_trait]
 impl Store for SqliteSessionStore {
+    fn generated_media_manifest(&self) -> Option<&dyn GeneratedMediaManifest> {
+        Some(self)
+    }
+    fn generated_media_blob_store(&self) -> Option<&dyn GeneratedMediaBlobStore> {
+        Some(self)
+    }
     async fn add_session(&self, s: &Session) -> Result<()> {
         self.run(|c| {
             let existing: Option<String> = c
@@ -1148,10 +1193,27 @@ impl Store for SqliteSessionStore {
             // deletes the recursive parent_id subtree. Go leans on the
             // sessions.parent_id FK (ON DELETE CASCADE) for descendant rows;
             // this schema has no such FK, so the CTE deletes them explicitly.
-            // session_items rows cascade through their own FK. Generated-media,
-            // scratchpad and todo pruning is N/A — those tables are not
-            // ported.
-            let n = c
+            // session_items rows cascade through their own FK. The
+            // generated-media tables carry no FK (records may precede the
+            // session row), so they are pruned explicitly first; scratchpad
+            // and todo pruning is N/A — those tables are not ported.
+            let tx = c.transaction().map_err(sql_err)?;
+            for table in ["generated_media_blobs", "generated_media_manifest"] {
+                tx.execute(
+                    &format!(
+                        "WITH RECURSIVE subtree(id) AS (
+                             SELECT id FROM sessions WHERE id = ?1
+                           UNION
+                             SELECT sessions.id FROM sessions
+                             JOIN subtree ON sessions.parent_id = subtree.id
+                         )
+                         DELETE FROM {table} WHERE session_id IN (SELECT id FROM subtree)"
+                    ),
+                    params![id],
+                )
+                .map_err(sql_err)?;
+            }
+            let n = tx
                 .execute(
                     "WITH RECURSIVE subtree(id) AS (
                          SELECT id FROM sessions WHERE id = ?1
@@ -1166,7 +1228,7 @@ impl Store for SqliteSessionStore {
             if n == 0 {
                 return Err(err_not_found(id));
             }
-            Ok(())
+            tx.commit().map_err(sql_err)
         })
     }
     async fn update_session(&self, s: &Session) -> Result<()> {
