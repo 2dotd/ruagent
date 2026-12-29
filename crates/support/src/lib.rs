@@ -6,6 +6,7 @@ pub mod backoff;
 pub mod concurrent;
 pub mod configsize;
 pub mod effort;
+pub mod elicitationform;
 pub mod fsx;
 pub mod fuzzy;
 pub mod gitbranch;
