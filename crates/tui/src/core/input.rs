@@ -71,6 +71,14 @@ impl Text {
         self.cursor = self.value.chars().count();
     }
 
+    pub fn position(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn set_cursor(&mut self, pos: usize) {
+        self.cursor = pos.min(self.value.chars().count());
+    }
+
     pub fn focus(&mut self) -> Cmd {
         self.focused = true;
         self.virtual_cursor = true;
@@ -135,12 +143,18 @@ impl Text {
             return Cmd::none();
         };
         let code = k.0.code;
-        if code == KEY_BACKSPACE {
+        if code == KEY_BACKSPACE || (code == 'h' as u32 && k.0.modifiers.contains(KeyMod::CTRL)) {
             if self.cursor > 0 {
                 let mut chars: Vec<char> = self.value.chars().collect();
                 chars.remove(self.cursor - 1);
                 self.value = chars.into_iter().collect();
                 self.cursor -= 1;
+            }
+        } else if code == 'u' as u32 && k.0.modifiers.contains(KeyMod::CTRL) {
+            if self.cursor > 0 {
+                let chars: Vec<char> = self.value.chars().collect();
+                self.value = chars[self.cursor..].iter().collect();
+                self.cursor = 0;
             }
         } else if code == KEY_DELETE {
             let mut chars: Vec<char> = self.value.chars().collect();
@@ -225,9 +239,7 @@ impl Text {
             .iter()
             .map(|ch| match self.echo_mode {
                 EchoMode::Normal => ch.to_string(),
-                EchoMode::Password => {
-                    "*".repeat(UnicodeWidthChar::width(*ch).unwrap_or(0))
-                }
+                EchoMode::Password => "*".repeat(UnicodeWidthChar::width(*ch).unwrap_or(0)),
                 EchoMode::None => String::new(),
             })
             .collect();
@@ -319,9 +331,7 @@ impl Text {
             .get(cursor)
             .cloned()
             .unwrap_or_else(|| " ".to_string());
-        let cur = self
-            .cursor_style(state.base.clone())
-            .render(&cursor_char);
+        let cur = self.cursor_style(state.base.clone()).render(&cursor_char);
         let mut after = String::new();
         for (i, ch) in chars.iter().enumerate().skip(cursor + 1) {
             if widths[i] > remaining {

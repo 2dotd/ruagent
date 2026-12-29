@@ -8,6 +8,7 @@ use ruagent_runtime::runtime::Event;
 use crate::animation::{self, TickMsg};
 use crate::core::layout::{Model, Sizeable};
 use crate::dialog::common::dialog::{CloseAllDialogsMsg, CloseDialogMsg, Dialog, OpenDialogMsg};
+use crate::dialog::side_query::{SideQueryTickMsg, SideQueryUpdateMsg};
 use crate::lipgloss;
 use crate::messages::{self, ThemeChangedMsg, WheelCoalescedMsg};
 use crate::tea::{
@@ -435,6 +436,14 @@ impl Model for DialogManager {
         if msg.is::<MouseWheelMsg>() || msg.is::<WheelCoalescedMsg>() {
             let adjusted = self.adjust_mouse_msg(msg);
             return self.forward_to_top(adjusted);
+        }
+        if let Some(upd) = msg.downcast_ref::<SideQueryUpdateMsg>() {
+            let upd = upd.clone();
+            return self.broadcast_to_all(|| Box::new(upd.clone()));
+        }
+        if let Some(tick) = msg.downcast_ref::<SideQueryTickMsg>() {
+            let tick = *tick;
+            return self.broadcast_to_all(|| Box::new(tick));
         }
         if let Some(broadcast) = msg.downcast_ref::<BroadcastMsg>() {
             let mut cmds = Vec::with_capacity(self.stack.len());

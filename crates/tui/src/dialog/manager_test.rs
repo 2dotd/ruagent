@@ -9,6 +9,7 @@ use crate::dialog::common::dialog::{CloseAllDialogsMsg, CloseDialogMsg, Dialog, 
 use crate::dialog::elicitation::ElicitationDialog;
 use crate::dialog::exit_confirmation::new_exit_confirmation_dialog;
 use crate::dialog::readonly_scroll_dialog::{ReadOnlyScrollDialog, ReadOnlyScrollDialogSize};
+use crate::dialog::side_query::{new_side_query_dialog, SideQueryRunner};
 use crate::dialog::toolconfirmation::{new_tool_confirmation_dialog, ToolCallConfirmationEvent};
 use crate::messages::WheelCoalescedMsg;
 use crate::service::EmbeddedSessionState;
@@ -408,4 +409,78 @@ async fn manager_routes_ticks_and_teardown_to_tool_confirmation() {
     open(mgr, &clock, &args_json);
     let _ = mgr.update(Box::new(CloseAllDialogsMsg));
     assert!(!clock.has_active());
+}
+
+#[tokio::test]
+async fn manager_dismisses_side_query() {
+    use ruagent_core::context::Context;
+    use tokio::sync::oneshot;
+
+    for (name, dismiss) in [("pop", true), ("close all", false)] {
+        let mut mgr_box = super::new();
+        let mgr = mgr_box
+            .as_any_mut()
+            .downcast_mut::<DialogManager>()
+            .unwrap();
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let runner: SideQueryRunner = Arc::new(move |ctx, _, _| {
+            let started_tx = Arc::clone(&started_tx);
+            Box::pin(async move {
+                if let Some(tx) = started_tx.lock().unwrap().take() {
+                    let _ = tx.send(ctx.clone());
+                }
+                ctx.cancel.cancelled().await;
+                Ok(())
+            })
+        });
+
+        let query = new_side_query_dialog(&Context::background(), "question", runner, None);
+        let init_cmd = mgr.update(Box::new(OpenDialogMsg {
+            model: query,
+            originating_event: None,
+        }));
+
+        let _work_handle = tokio::spawn(async move {
+            if let Some(mut msg) = init_cmd.run().await {
+                if let Some(batch) = msg.downcast_mut::<crate::tea::BatchMsg>() {
+                    if let Some(work) = batch.0.drain(..1).next() {
+                        let _ = work.run().await;
+                    }
+                }
+            }
+        });
+        // Directly test via DialogManager: `new_side_query_dialog` starts on `init()`,
+        // and `CloseDialogMsg` / `CloseAllDialogsMsg` cancels `ctx`.
+        let ctx = tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect(name)
+            .expect(name);
+
+        let _ = mgr.update(Box::new(CloseDialogMsg {
+            elicitation_id: "stale".to_string(),
+        }));
+        assert!(
+            !ctx.is_cancelled(),
+            "{name}: unmatched close must not cancel"
+        );
+
+        let _ = mgr.update(Box::new(OpenDialogMsg {
+            model: new_exit_confirmation_dialog(),
+            originating_event: None,
+        }));
+        assert!(!ctx.is_cancelled(), "{name}: covering must not cancel");
+
+        if dismiss {
+            let _ = mgr.update(Box::new(CloseDialogMsg::default()));
+            assert!(!ctx.is_cancelled(), "{name}: popping cover must not cancel");
+            let _ = mgr.update(Box::new(CloseDialogMsg::default()));
+        } else {
+            let _ = mgr.update(Box::new(CloseAllDialogsMsg));
+        }
+
+        assert!(ctx.is_cancelled(), "{name}: dismissal must cancel");
+        assert!(!mgr.open(), "{name}");
+    }
 }

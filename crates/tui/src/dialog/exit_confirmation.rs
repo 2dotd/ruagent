@@ -34,7 +34,7 @@ pub(crate) fn new_confirmation_key_map<S: AsRef<str>>(yes_keys: &[S]) -> Confirm
 
 pub(crate) struct ExitConfirmationDialog {
     base: BaseDialog,
-    key_map: ConfirmationKeyMap,
+    pub(crate) key_map: ConfirmationKeyMap,
 }
 
 /// `NewExitConfirmationDialog` creates a new exit confirmation dialog.

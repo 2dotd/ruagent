@@ -85,4 +85,11 @@ fn test_tour_offer_dialog_view() {
     assert!(with_notice.view().contains("usage data"));
 }
 
-// TestIsCommandPalette is deferred until command_palette.rs lands.
+// TestIsCommandPalette:
+#[test]
+fn test_is_command_palette() {
+    let mut cp = crate::dialog::new_command_palette_dialog(Vec::new());
+    let mut other = new_tour_offer_dialog(false);
+    assert!(crate::dialog::is_command_palette(cp.as_mut()));
+    assert!(!crate::dialog::is_command_palette(other.as_mut()));
+}
