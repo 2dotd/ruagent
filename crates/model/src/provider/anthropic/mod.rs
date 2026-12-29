@@ -19,6 +19,7 @@ pub mod rerank;
 pub(crate) mod strict_tools;
 pub mod thinking;
 pub mod vertex;
+pub mod workload_auth;
 pub mod wrap;
 
 #[cfg(test)]

@@ -204,15 +204,15 @@ async fn auth_config_rows() {
     )
     .await)
     .contains("workload_identity_federation block is required"));
-    // Federation is pending: a typed error, never a silent API-key fallback.
-    assert!(err(Client::new(
+    // Federation needs no API key (the exchange is in `workload_auth::tests`).
+    assert!(Client::new(
         &Context::background(),
         with_auth("workload_identity_federation", true),
-        env(&[("ANTHROPIC_API_KEY", "k")]),
+        env(&[]),
         vec![]
     )
-    .await)
-    .contains("not supported yet"));
+    .await
+    .is_ok());
     assert!(err(Client::new(
         &Context::background(),
         with_auth("workload_identity_federation", true),

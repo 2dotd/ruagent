@@ -1,18 +1,17 @@
 //! Port of `anthropic/request_logging_test.go` (binary rows): the debug log
 //! of a request keeps attachment payloads out; the model still gets them.
+//! The log body is checked directly: a thread-local tracing subscriber races
+//! with callsite interest caching when other tests hit the same callsite.
 
 use base64::Engine as _;
-use futures::StreamExt;
 use ruagent_core::chat::{
     Document, DocumentSource, Message, MessagePart, MessagePartType, MessageRole,
 };
-use ruagent_core::provider::Provider;
 use ruagent_core::Context;
 
-use super::anthropictest::{text_reply, Server};
+use super::client::request_log;
 use super::Client;
 use crate::config::{CapabilitiesConfig, ModelConfig, ModelConfigExt};
-use crate::provider::openai::request_logging_tests::{log_text, reset_log, DebugCapture};
 
 fn part(kind: MessagePartType, text: &str, document: Option<Document>) -> MessagePart {
     MessagePart {
@@ -37,21 +36,18 @@ fn binary(name: &str, mime: &str, data: &[u8]) -> MessagePart {
     part(MessagePartType::Document, "", Some(doc))
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn test_request_debug_log_redacts_attachments() {
-    let _guard = tracing::subscriber::set_default(DebugCapture);
-    reset_log();
+#[test]
+fn test_request_debug_log_redacts_attachments() {
     let image = b"placeholder-secret-image";
     let pdf = b"placeholder-secret-pdf";
-    let srv = Server::new([text_reply("msg_1", "ok", 10)]).await;
     let mut cfg = ModelConfig::new("anthropic", "claude-sonnet-4-6");
     cfg.capabilities = Some(CapabilitiesConfig {
         image: true,
         pdf: true,
         ..Default::default()
     });
-    let client = Client::scripted(cfg, vec![], srv.url());
-    let msg = Message {
+    let client = Client::bare(cfg, Default::default());
+    let messages = [Message {
         role: MessageRole::User,
         multi_content: vec![
             part(MessagePartType::Text, "describe these", None),
@@ -59,15 +55,11 @@ async fn test_request_debug_log_redacts_attachments() {
             binary("a", "application/pdf", pdf),
         ],
         ..Default::default()
-    };
-    let mut stream = client
-        .create_chat_completion_stream(&Context::background(), &[msg], &[])
-        .await
-        .unwrap();
-    while stream.next().await.is_some() {}
-
-    let sent = &srv.requests()[0].raw;
-    let log = log_text();
+    }];
+    let req = client.build_request(&messages, &[]).unwrap();
+    assert!(!req.beta, "Go logs the standard path");
+    let sent = serde_json::to_string(&req.body).unwrap();
+    let log = request_log(&Context::background(), &req, &messages);
     for secret in [&image[..], &pdf[..]] {
         let encoded = base64::engine::general_purpose::STANDARD.encode(secret);
         assert!(sent.contains(&encoded), "the model gets the attachment");

@@ -24,10 +24,12 @@ use super::fallbacks::{
     fallback_targets, parse_fallbacks, replayed_fallback_targets, validate_fallback_host,
     without_rejected_sampling, BETA_SERVER_SIDE_FALLBACK,
 };
+use super::federation::RequestOption;
 use super::thinking::{
     apply_speed, fast_mode_enabled, rejects_sampling, set_output_config, validate_speed,
     validate_thinking_options, BETA_INTERLEAVED_THINKING,
 };
+use super::workload_auth::{FederationAuth, TokenCache};
 use super::wrap::{is_context_length_error, wrap_anthropic_error, ApiError};
 use super::PROVIDER_STATE_NAME;
 use crate::config::{environment, ModelConfig, TaskBudget};
@@ -177,6 +179,7 @@ impl Client {
                 endpoint: conn.base_url,
             });
         }
+        let mut federation = None;
         if let Some(auth) = &cfg.auth {
             if auth.r#type != "workload_identity_federation" {
                 return Err(Error::Provider(format!(
@@ -191,27 +194,27 @@ impl Client {
                 federation_rule_id = %auth.federation.as_ref().map(|f| f.federation_rule_id.as_str()).unwrap_or_default(),
                 "Anthropic client using workload identity federation"
             );
-            // Go client.go:222: build the options so config errors surface
-            // first; the token exchange (anthropic-sdk-go) is not ported.
-            super::federation::request_options(auth.federation.as_ref(), env.clone()).map_err(
-                |e| Error::Provider(format!("anthropic workload identity federation: {e}")),
-            )?;
-            return Err(Error::Provider(
-                "anthropic: workload identity federation is not supported yet".into(),
-            ));
+            let opts = super::federation::request_options(auth.federation.as_ref(), env.clone())
+                .map_err(|e| {
+                    Error::Provider(format!("anthropic workload identity federation: {e}"))
+                })?;
+            federation = opts.into_iter().next();
         }
-        let token_key = if cfg.token_key.is_empty() {
-            "ANTHROPIC_API_KEY".to_owned()
-        } else {
-            cfg.token_key.clone()
-        };
-        let api_key = env.get(&token_key).await.unwrap_or_default();
-        if api_key.is_empty() {
-            return Err(Error::Provider(format!(
-                "{token_key} environment variable is required"
-            )));
+        let mut api_key = String::new();
+        if federation.is_none() {
+            let token_key = if cfg.token_key.is_empty() {
+                "ANTHROPIC_API_KEY".to_owned()
+            } else {
+                cfg.token_key.clone()
+            };
+            api_key = env.get(&token_key).await.unwrap_or_default();
+            if api_key.is_empty() {
+                return Err(Error::Provider(format!(
+                    "{token_key} environment variable is required"
+                )));
+            }
+            tracing::debug!(token_key = %token_key, "Anthropic API key found");
         }
-        tracing::debug!(token_key = %token_key, "Anthropic API key found");
 
         // The SDK honours ANTHROPIC_BASE_URL; recording it lets endpoint checks see it.
         let base_url = if cfg.base_url.is_empty() {
@@ -224,7 +227,14 @@ impl Client {
         } else {
             base_url.clone()
         };
-        let http = global.wrap_transport(HttpClient::new());
+        let mut http = global.wrap_transport(HttpClient::new());
+        // Go `option.WithFederationTokenProvider`: bearer tokens from the
+        // OAuth exchange replace the API key.
+        if let Some(RequestOption::FederationTokenProvider { provider, options }) = federation {
+            let cache = Arc::new(TokenCache::new(provider, options));
+            let auth = FederationAuth::new(cache, &endpoint).map_err(Error::Provider)?;
+            http = http.with_middleware(Arc::new(auth));
+        }
         // Go anthropic/client.go:95-99 — direct path only (the gateway is
         // rejected above), opencode wrapped after the transport wrapper,
         // same ordering as openai's client.go:159.
@@ -532,8 +542,11 @@ impl Client {
             .header(http::header::CONTENT_TYPE, "application/json")
             .header(http::header::ACCEPT, "application/json")
             .header("anthropic-version", ANTHROPIC_VERSION)
-            .header("x-api-key", &self.api_key)
             .body(serde_json::to_vec(body)?);
+        // The SDK sends no x-api-key without one; federation auth keys off that.
+        if !self.api_key.is_empty() {
+            rb = rb.header("x-api-key", &self.api_key);
+        }
         if !betas.is_empty() {
             rb = rb.header("anthropic-beta", betas.join(","));
         }
@@ -683,17 +696,25 @@ impl Client {
         tracing::debug!(model = %self.cfg.model_config.model, max_tokens = req.max_tokens, beta = req.beta, "Anthropic chat completion stream request");
         // Go logs the standard-path request; attachment payloads never reach the log.
         if !req.beta && tracing::enabled!(tracing::Level::DEBUG) {
-            match serde_json::to_vec(&req.body) {
-                Ok(json) => {
-                    let redacted =
-                        ruagent_platform::attachment::redact_request(ctx, &json, messages);
-                    let request = String::from_utf8_lossy(&redacted).into_owned();
-                    tracing::debug!(request = %request, "Request");
-                }
-                Err(error) => tracing::error!(%error, "Failed to marshal Anthropic request"),
-            }
+            let request = request_log(ctx, &req, messages);
+            tracing::debug!(request = %request, "Request");
         }
         self.stream_request(ctx, &req).await
+    }
+}
+
+/// Go's `Request` debug log body: the wire request with attachment
+/// payloads redacted (`attachment.RedactRequest`).
+pub(crate) fn request_log(ctx: &Context, req: &BuiltRequest, messages: &[Message]) -> String {
+    match serde_json::to_vec(&req.body) {
+        Ok(json) => String::from_utf8_lossy(&ruagent_platform::attachment::redact_request(
+            ctx, &json, messages,
+        ))
+        .into_owned(),
+        Err(error) => {
+            tracing::error!(%error, "Failed to marshal Anthropic request");
+            String::new()
+        }
     }
 }
 
