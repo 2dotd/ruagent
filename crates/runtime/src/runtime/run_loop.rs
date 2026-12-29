@@ -43,7 +43,9 @@ use super::loop_steps::*;
 use super::message_queue::QueuedMessage;
 use super::session_compaction::added_context_tokens;
 use super::streaming::{canonical_tool_name, StreamResult};
-use super::toolexec::{Dispatcher, Emitter, LoopDetector, RuntimeToolHandler};
+use super::toolexec::{
+    Dispatcher, Emitter, LoopDetector, RuntimeToolHandler, resolve_model_override,
+};
 use crate::agent::Agent;
 use crate::session::{self, SharedSession};
 
@@ -73,6 +75,9 @@ pub(crate) struct LoopState {
     /// Prompt-file instruction sources from session_start / user_prompt
     /// hooks, checked by the prompt_file_guard before each model call.
     prompt_sources: Vec<ruagent_hooks::InstructionContext>,
+    /// Go `ToolModelOverride`: the model the last batch's tools asked for,
+    /// used for the next model call only.
+    tool_model_override: String,
     /// Go `loopState.Route`: the hook-routed invocation, if routed.
     route: Option<RouteState>,
     /// Go `StructuredOutputReminders`: transient reminders injected since
@@ -405,6 +410,7 @@ impl LocalRuntime {
             prev_agent_name: String::new(),
             structured_output_reminders: 0,
             route: None,
+            tool_model_override: String::new(),
             prompt_sources: Vec::new(),
             prev_turn_made_tool_calls: false,
             session_start_msgs: Vec::new(),
@@ -641,6 +647,7 @@ impl LocalRuntime {
             if a.name() != ls.prev_agent_name {
                 ls.prev_turn_made_tool_calls = false;
                 ls.structured_output_reminders = 0;
+                ls.tool_model_override.clear();
                 ls.prev_agent_name = a.name().into();
             }
             Self::emit_agent_warnings(&a, events);
@@ -687,7 +694,7 @@ impl LocalRuntime {
                 return;
             }
 
-            let Some(model) = a.model() else {
+            let Some(mut model) = a.model() else {
                 self.emit_error(
                     sess,
                     ERROR_CODE_MODEL_ERROR,
@@ -697,6 +704,20 @@ impl LocalRuntime {
                 .await;
                 return;
             };
+            // Go loop.go:655: per-tool model routing uses the model the
+            // previous batch's tools asked for, for this turn only.
+            let tool_override = std::mem::take(&mut ls.tool_model_override);
+            if !tool_override.is_empty() {
+                match self.resolve_model_ref(ctx, &tool_override).await {
+                    Ok(m) => {
+                        tracing::info!(agent = a.name(), r#override = %m.id(), primary = %model.id(), "Using per-tool model override for this turn");
+                        model = m;
+                    }
+                    Err(e) => {
+                        tracing::warn!(model_override = %tool_override, error = %e, "Failed to resolve per-tool model override; using agent default");
+                    }
+                }
+            }
             let model_id = model.id();
             let mut info = Event::agent_info(
                 a.name(),
@@ -1269,6 +1290,7 @@ impl LocalRuntime {
             return Some((TurnControl::Exit, TURN_END_REASON_CLIENT_TOOL_CALLS));
         }
         ls.prev_turn_made_tool_calls = !answer.calls.is_empty();
+        ls.tool_model_override = resolve_model_override(&answer.calls, &t.tools);
         if let Some((before_steer, stop)) = self.drain_steered(ctx, sess, a, ls, events).await {
             if stop {
                 return Some((TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED));

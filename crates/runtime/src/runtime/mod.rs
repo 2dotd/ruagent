@@ -21,6 +21,7 @@ pub mod local;
 pub mod loop_steps;
 pub mod mcp;
 pub mod message_queue;
+pub mod model_resolver;
 pub mod modelcatalog;
 pub mod model_switcher;
 pub mod payload;

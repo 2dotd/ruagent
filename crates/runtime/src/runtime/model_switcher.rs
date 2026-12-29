@@ -345,3 +345,19 @@ impl ModelSwitcher {
 #[cfg(test)]
 #[path = "model_switcher_tests.rs"]
 mod model_switcher_tests;
+
+/// Go `resolveModelRef`: a single provider for a named or inline reference
+/// (alloys cannot stand in for one model), so a switcher can back the
+/// runtime's per-tool and skill model overrides.
+#[async_trait::async_trait]
+impl super::model_resolver::ModelResolver for ModelSwitcher {
+    async fn resolve(&self, ctx: &Context, model_ref: &str) -> Result<Arc<dyn Provider>> {
+        let cfg = self.named_or_inline(model_ref)?;
+        if is_alloy_model_config(&cfg) {
+            return Err(Error::Other(anyhow::anyhow!(
+                "model reference {model_ref:?} is an alloy (multi-model) config and cannot be used as a single model override"
+            )));
+        }
+        self.create_provider(ctx, &cfg).await
+    }
+}

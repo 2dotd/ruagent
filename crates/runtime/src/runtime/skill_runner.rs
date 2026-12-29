@@ -5,9 +5,9 @@
 //!
 //! Deviations:
 //! - Go's OTel `invoke_workflow` span is a `tracing` debug log.
-//! - A skill's `model:` override needs model-ref resolution (provider
-//!   registry, not ported); like Go's failure path, it is logged and the
-//!   current model is used.
+//! - A skill's `model:` override resolves through the embedder's
+//!   `ModelResolver`; without one it is logged and the current model used,
+//!   like Go's failure path.
 //! - Go keeps a per-session `extraToolsetRuns` registry; here each extra
 //!   toolset is wrapped in its own `StartableToolSet` for the fork, started
 //!   lazily when the child lists its tools and stopped when the fork ends.
@@ -99,8 +99,15 @@ impl LocalRuntime {
         if let Err(e) = confirm_fork_startup(ctx, sess, &prepared, rt).await {
             return Ok(ToolCallResult::error(e.to_string()));
         }
+        // Go: the skill's model override holds for the fork only.
+        let mut restore = None;
         if !prepared.model.is_empty() {
-            tracing::warn!(agent = %ca, skill = %prepared.skill_name, model = %prepared.model, "Failed to apply skill model override; using current model (model references are not resolvable in this runtime)");
+            match self.with_agent_model(ctx, &ca, &prepared.model).await {
+                Ok(r) => restore = Some(r),
+                Err(e) => {
+                    tracing::warn!(agent = %ca, skill = %prepared.skill_name, model = %prepared.model, error = %e, "Failed to apply skill model override; using current model");
+                }
+            }
         }
 
         // Each assistive toolset gets a lifecycle owner for this fork.
@@ -131,6 +138,9 @@ impl LocalRuntime {
             ..Default::default()
         };
         let result = self.run_forwarding(ctx, sess, caller, events, cfg).await;
+        if let Some(restore) = restore {
+            restore();
+        }
         let stop_ctx = ctx.without_cancel();
         for o in &owners {
             if let Err(e) = o.stop_if_started(&stop_ctx).await {

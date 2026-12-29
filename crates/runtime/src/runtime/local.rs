@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::budget::BudgetSet;
+use super::model_resolver::ModelResolver;
 use super::transforms::{MessagePreparer, MessageTransform, RegisteredTransform};
 use super::cooldown_manager::Clock;
 use super::event::{AgentDetails, Event, EventSink, Usage};
@@ -136,6 +137,8 @@ pub(crate) struct Inner {
     pub(crate) session_compaction: bool,
     pub(crate) max_overflow_compactions: i32,
     pub(crate) fallback: FallbackExecutor,
+    /// Resolves model references (per-tool and skill overrides).
+    pub(crate) model_resolver: Option<Arc<dyn ModelResolver>>,
     pub(crate) steer_queue: Arc<dyn MessageQueue>,
     pub(crate) follow_up_queue: Arc<dyn MessageQueue>,
     pub(crate) hooks: Option<Arc<dyn HookDispatcher>>,
@@ -214,6 +217,7 @@ pub struct LocalRuntimeBuilder {
     transforms: Vec<RegisteredTransform>,
     models_dev_store: Option<Arc<ruagent_platform::modelsdev::Store>>,
     direct_elicitation: Option<ruagent_tools::elicitation::ElicitationHandler>,
+    model_resolver: Option<Arc<dyn ModelResolver>>,
 }
 
 impl LocalRuntimeBuilder {
@@ -236,6 +240,12 @@ impl LocalRuntimeBuilder {
             return self;
         }
         self.transforms.push(RegisteredTransform { name, transform });
+        self
+    }
+    /// Resolves model references for per-tool `model:` and skill `model:`
+    /// overrides (Go `modelSwitcherCfg` + provider factory).
+    pub fn with_model_resolver(mut self, r: Arc<dyn ModelResolver>) -> Self {
+        self.model_resolver = Some(r);
         self
     }
     /// The models.dev store attachment capabilities resolve against (Go
@@ -433,6 +443,7 @@ impl LocalRuntimeBuilder {
                 session_compaction: self.session_compaction,
                 max_overflow_compactions: self.max_overflow_compactions,
                 fallback,
+                model_resolver: self.model_resolver,
                 steer_queue: self.steer_queue.unwrap_or_else(|| {
                     Arc::new(InMemoryMessageQueue::new(DEFAULT_STEER_QUEUE_CAPACITY))
                 }),
@@ -496,6 +507,7 @@ impl LocalRuntime {
             transforms: Vec::new(),
             models_dev_store: None,
             direct_elicitation: None,
+            model_resolver: None,
         }
     }
 
