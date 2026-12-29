@@ -5,8 +5,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::debug::{DebugSink, FrameSink};
+use super::driver::DEFAULT_WAIT_TIMEOUT;
 use super::*;
-use crate::tea::{tick, ProgressBar};
+use crate::tea::{
+    msg, tick, Cmd, KeyMod, KeyPressMsg, Model, MouseClickMsg, MouseMotionMsg, Msg, ProgramHandle,
+    ProgressBar, View, KEY_ENTER,
+};
 
 #[derive(Default)]
 struct Echo {
@@ -137,6 +142,8 @@ struct ShutdownModel {
     echo: Echo,
     calls: Arc<AtomicUsize>,
     handle_seen: Arc<AtomicBool>,
+    program_done: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    program_was_done: Arc<AtomicBool>,
 }
 
 impl Model for ShutdownModel {
@@ -154,6 +161,10 @@ impl Model for ShutdownModel {
     }
     fn shutdown(&mut self) {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(done) = self.program_done.lock().unwrap().as_ref() {
+            self.program_was_done
+                .store(done.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
     }
 }
 
@@ -162,22 +173,31 @@ fn cleanup_shuts_down_model_after_program_stops() {
     let _g = crate::clipboard::test_lock();
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = Arc::new(AtomicBool::new(false));
+    let program_done: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::default();
+    let was_done = Arc::new(AtomicBool::new(false));
     {
         let d = Driver::with_options(
             ShutdownModel {
                 echo: Echo::default(),
                 calls: calls.clone(),
                 handle_seen: seen.clone(),
+                program_done: program_done.clone(),
+                program_was_done: was_done.clone(),
             },
             80,
             24,
             DriverOptions::default(),
         );
+        *program_done.lock().unwrap() = Some(d.run_done.clone());
         d.type_text("hi").assert(&*contains("echo: hi"));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
-    // `shutdown` runs on the program thread after `run` returned.
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Dropping the driver stops the program, then runs `shutdown`.
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "shutdown called once");
+    assert!(
+        was_done.load(Ordering::SeqCst),
+        "shutdown ran before the program had stopped"
+    );
     assert!(seen.load(Ordering::SeqCst), "set_program wires the handle");
 }
 
@@ -197,7 +217,11 @@ fn mouse_helpers() {
 fn clipboard_assertions() {
     let _g = crate::clipboard::test_lock();
     let d = Driver::with_options(Echo::default(), 80, 24, DriverOptions::default());
-    d.clipboard.lock().unwrap().push("hello clipboard".into());
+    d.clipboard
+        .values
+        .lock()
+        .unwrap()
+        .push("hello clipboard".into());
     d.wait_for_clipboard("clipboard")
         .assert_clipboard(&*contains("hello"));
     crate::clipboard::write("via hook").unwrap();
