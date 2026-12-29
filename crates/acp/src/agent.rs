@@ -827,13 +827,15 @@ impl Agent {
         ctx: &Context,
         cwd: String,
     ) -> Result<NewSessionResponse, NewSessionError> {
-        self.new_session_with_servers(ctx, cwd, &[]).await
+        self.new_session_with_servers(ctx, cwd, Vec::new(), &[])
+            .await
     }
 
     async fn new_session_with_servers(
         &self,
         ctx: &Context,
         cwd: String,
+        additional_dirs: Vec<String>,
         servers: &[crate::mcp::ClientMCPServer],
     ) -> Result<NewSessionResponse, NewSessionError> {
         tracing::debug!(cwd = %cwd, "ACP NewSession called");
@@ -843,13 +845,25 @@ impl Agent {
             ));
         }
 
-        // Go: resolveWorkingDir(params.Cwd) + validateWorkingDir — staged:
-        // the normalizer is ported but NewSession still passes cwd through
-        // (the request-level validation lands with the full RPC surface).
-        //
-        // Go: sess := session.New(session.WithWorkingDir(workingDir)).
+        // Go: sess := session.New(session.WithWorkingDir(workingDir)); the
+        // RPC handler already resolved and validated the directories.
         let shared = RuntimeSession::new().with_working_dir(&cwd).shared();
         let session_id = shared.read().unwrap().id.clone();
+        // Go beginSessionConstruction (agent.go:548): a close or deletion
+        // of this id cancels the construction.
+        let (op_ctx, _op) = self.start_operation(ctx, &session_id);
+        let ctx = &op_ctx;
+        self.begin_session_construction(ctx, &session_id)
+            .map_err(|e| match e.code {
+                -32000 => NewSessionError::AuthRequired(e),
+                _ => NewSessionError::Runtime(
+                    e.data
+                        .as_ref()
+                        .and_then(|d| d.get("error"))
+                        .and_then(|v| v.as_str())
+                        .map_or_else(|| e.to_string(), str::to_string),
+                ),
+            })?;
 
         // Go: beginSessionConstruction — the lifecycle/operation tracking
         // lands with the full lifecycle port; the seam keeps the shape.
@@ -959,7 +973,7 @@ impl Agent {
                 team: Some(team),
                 client_mcp,
                 working_dir: cwd,
-                additional_dirs: Mutex::new(Vec::new()),
+                additional_dirs: Mutex::new(additional_dirs),
                 closed: AtomicBool::new(false),
                 turns: Arc::new(tokio::sync::Semaphore::new(1)),
                 turn_cancel: Mutex::new(None),
@@ -1848,8 +1862,15 @@ impl SdkAgent for Agent {
             crate::trace_context::start_acp_request(&ctx, "session/new", params.meta.as_ref());
         let servers =
             crate::mcp::validate_client_mcp_servers(params.mcp_servers.as_deref().unwrap_or(&[]))?;
+        // Go agent.go:532-546: normalize and validate the workspace before
+        // any construction.
+        let working_dir =
+            resolve_working_dir(&params.cwd).map_err(|e| invalid_params_string(&e.to_string()))?;
+        validate_working_dir(&working_dir).map_err(|e| invalid_params_string(&e))?;
+        let additional_dirs = resolve_additional_directories(&params.additional_directories)
+            .map_err(|e| invalid_params_string(&e))?;
         match self
-            .new_session_with_servers(&ctx, params.cwd, &servers)
+            .new_session_with_servers(&ctx, working_dir, additional_dirs, &servers)
             .await
         {
             Ok(resp) => Ok(resp),

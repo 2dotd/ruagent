@@ -385,3 +385,43 @@ async fn disabled_configuration_rejects_options() {
         .unwrap_err();
     assert_eq!(err.code, -32602, "{err}");
 }
+
+/// Go `NewSession` (agent.go:532-546): the workspace is validated before
+/// any construction — relative, missing and non-directory cwds and
+/// relative additional directories are -32602; a valid request records
+/// the normalized additional directories.
+#[tokio::test]
+async fn new_session_validates_workspace() {
+    let (agent, _capture) = configuration_agent(Arc::new(InMemorySessionStore::new()), None).await;
+    let wd = tempfile::tempdir().unwrap();
+    let file = wd.path().join("file.txt");
+    std::fs::write(&file, "x").unwrap();
+    let extra = tempfile::tempdir().unwrap();
+    let request = |cwd: String, dirs: Vec<String>| NewSessionRequest {
+        cwd,
+        additional_directories: dirs,
+        mcp_servers: Some(Vec::new()),
+        ..Default::default()
+    };
+    for (cwd, dirs) in [
+        (path_str(&wd) + "/missing", Vec::new()),
+        (file.to_str().unwrap().to_string(), Vec::new()),
+        (path_str(&wd), vec!["relative".to_string()]),
+        (path_str(&wd), vec![path_str(&wd) + "/missing"]),
+    ] {
+        let err = SdkAgent::new_session(&*agent, Context::background(), request(cwd.clone(), dirs))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602, "{cwd}: {err}");
+    }
+    assert!(agent.sessions.lock().unwrap().is_empty());
+    let created = SdkAgent::new_session(
+        &*agent,
+        Context::background(),
+        request(path_str(&wd), vec![path_str(&extra), path_str(&extra)]),
+    )
+    .await
+    .expect("valid session");
+    let s = agent.get_session(&created.session_id).unwrap();
+    assert_eq!(*s.additional_dirs.lock().unwrap(), vec![path_str(&extra)]);
+}

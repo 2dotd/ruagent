@@ -138,6 +138,9 @@ async fn acp_session_persistence() {
         },
     );
 
+    // Go: `acpAgent.team = team.New()` (initialized agent).
+    *agent.team.lock().unwrap() = Some(Arc::new(Team::new(Vec::new())));
+
     // Create a new session via ACP with a real temp directory.
     // Go (agent_test.go:194-201): NewSession{Cwd: workingDir}.
     let working_dir = tempfile::tempdir().unwrap();
