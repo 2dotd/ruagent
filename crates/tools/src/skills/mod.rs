@@ -14,7 +14,7 @@
 //! | [`cache`] | `pkg/skills/cache.go` |
 //! | [`remote`] | `pkg/skills/remote.go` |
 //! | [`github`] | `pkg/skills/github.go` (parsing slice; download/archive/load pending) + `github_archive.go` |
-//! | `mcp` (pending) | `pkg/skills/mcp.go` |
+//! | [`mcp`] | `pkg/skills/mcp.go` |
 //! | [`http`] | Go's `skillsHTTPClient` package var (cache.go) + the no-redirect copy in github.go |
 //!
 //! Deviations from Go (see `docs/port/skills.md` for the full ledger):
@@ -28,6 +28,7 @@
 
 pub mod cache;
 pub mod expand;
+pub mod mcp;
 pub mod frontmatter;
 pub mod github;
 pub mod http;

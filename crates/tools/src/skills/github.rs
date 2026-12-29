@@ -286,7 +286,7 @@ fn path_clean(value: &str) -> String {
 
 /// Go `url.PathUnescape` on one path segment: decode `%XX` octets, leave
 /// `+` untouched; `None` on an invalid escape.
-fn path_unescape(segment: &str) -> Option<String> {
+pub(crate) fn path_unescape(segment: &str) -> Option<String> {
     unescape(segment, false)
 }
 

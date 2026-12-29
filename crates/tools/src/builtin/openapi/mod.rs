@@ -605,7 +605,7 @@ fn encode_query(params: &[(String, String)]) -> String {
 /// Go `url.PathEscape` (`encodePathSegment`): unreserved characters plus
 /// `$&+=:@` pass through; everything else — including `/ ; , ?` — is
 /// percent-escaped with uppercase hex.
-fn go_path_escape(s: &str) -> String {
+pub(crate) fn go_path_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if matches!(
