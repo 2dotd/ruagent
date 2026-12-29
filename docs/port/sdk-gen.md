@@ -1,4 +1,4 @@
-LOGIC: 52/98 Go funcs = 53% (every emitter, encoding and collectToolsets; the 46 left are the Go reflection builder in schema.go/gosrc.go/overrides.go/toolsetconfig.go, replaced by reading the published schemas)
+LOGIC: 5/9 Go source files = 56% (main.go, typescript.go, zod.go, toolsets.go, config.go specs/modules; schema.go, gosrc.go, overrides.go, toolsetconfig.go are the Go reflection builder, replaced by reading the published schemas)
 
 # `crates/sdk-gen` — port of docker-agent `sdk/typescript/gen`
 

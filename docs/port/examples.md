@@ -1,4 +1,4 @@
-LOGIC: 38/39 Go funcs = 97% (only the renderer's bubbletea wiring `newRepoRenderer` is left: no public TUI constructor with tool renderers)
+LOGIC: 12/12 Go source files = 100% (all 11 programs; renderer/main.go adapted: its bubbletea wiring is replaced by printing from the event stream until the TUI exposes custom tool renderers)
 
 # `crates/examples` — port of docker-agent `examples/` (Go programs)
 

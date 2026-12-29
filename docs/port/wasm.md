@@ -1,4 +1,4 @@
-LOGIC: 27/88 Go funcs = 31% (event projection, reply/options parsing, documents caps, configToMap/parseConfig/listAgents, the full browser config audit and profile tables; the 61 left are the in-browser session loop, browser registries and providers, blocked on wasm32 builds of the runtime crates)
+LOGIC: 4/16 Go source files fully = 25% (events.go, rag_off.go, cloud_off.go, small_tags.go; 7 more partially: handle.go, main.go, bridge.go, runtime.go, toolsets.go, rag.go, small_off.go/small.go profile tables. Left: session.go, providers.go, cloud.go, vertex.go and the session halves, blocked on wasm32 builds of the runtime crates)
 
 # `crates/wasm` — port of docker-agent `cmd/wasm`
 
