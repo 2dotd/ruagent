@@ -25,6 +25,7 @@ pub mod lipgloss;
 pub mod markdowntransform;
 pub mod messages;
 pub mod page;
+pub mod recorder;
 pub mod service;
 pub mod streamcontent;
 pub mod styles;
