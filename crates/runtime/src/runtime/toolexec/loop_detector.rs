@@ -161,6 +161,33 @@ mod tests {
         );
     }
 
+    // Go TestLoopDetectorSuccessfulCallExemptions, 1:1.
+    #[test]
+    fn test_loop_detector_successful_call_exemptions() {
+        let mut d = LoopDetector::new(2, ["poll"]);
+        let draw = ToolCall::function("draw", "random_int", r#"{"min":1,"max":6}"#);
+        let poll = ToolCall::function("poll", "poll", "");
+        let other = ToolCall::function("other", "other", "");
+        let ok = |c: &ToolCall| vec![c.id.clone()];
+
+        assert!(!d.record(std::slice::from_ref(&draw), &[]));
+        assert!(!d.record(std::slice::from_ref(&draw), &ok(&draw)));
+        assert!(!d.record(&[draw.clone(), poll.clone()], &ok(&draw)));
+        assert_eq!(
+            d.consecutive(),
+            1,
+            "successful draws and polling do not reset the failed-call count"
+        );
+        assert!(d.record(std::slice::from_ref(&draw), &[]));
+
+        d.reset();
+        assert!(!d.record(&[draw.clone(), other.clone()], &ok(&draw)));
+        assert!(
+            d.record(&[draw.clone(), other], &ok(&draw)),
+            "mixed batches still count"
+        );
+    }
+
     #[test]
     fn invalid_json_matches_exactly_and_state_round_trips() {
         let mut d = LoopDetector::new(2, Vec::<String>::new());
