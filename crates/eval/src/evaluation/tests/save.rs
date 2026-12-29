@@ -737,3 +737,40 @@ fn eval_session_rejects_unknown_criteria_and_round_trips() {
     let back: EvalSession = serde_json::from_value(v).unwrap();
     assert_eq!(back, s);
 }
+
+/// Go `pkg/session` `TestEvalCriteriaUnmarshalJSON` (session_test.go:537);
+/// the type lives here until the runtime session carries it.
+#[test]
+fn eval_criteria_unmarshal_json() {
+    let rows: [(&str, &str, Option<EvalCriteria>); 4] = [
+        (
+            "valid fields",
+            r#"{"relevance":["is correct"],"size":"M","setup":"echo hello","working_dir":"mydir"}"#,
+            Some(EvalCriteria {
+                relevance: Some(vec!["is correct".into()]),
+                size: "M".into(),
+                setup: "echo hello".into(),
+                working_dir: "mydir".into(),
+                ..Default::default()
+            }),
+        ),
+        (
+            "valid with assertions",
+            r#"{"relevance":[],"assertions":[{"name":"has greeting","type":"contains","value":"hello"}]}"#,
+            Some(EvalCriteria {
+                relevance: Some(vec![]),
+                assertions: vec![Assertion::new("has greeting", "contains", "hello")],
+                ..Default::default()
+            }),
+        ),
+        ("empty object", "{}", Some(EvalCriteria::default())),
+        ("unknown field rejected", r#"{"relevance":[],"unknown_field":"value"}"#, None),
+    ];
+    for (name, input, want) in rows {
+        let got = serde_json::from_str::<EvalCriteria>(input);
+        match want {
+            Some(want) => assert_eq!(got.unwrap(), want, "{name}"),
+            None => assert!(got.is_err(), "{name}"),
+        }
+    }
+}
