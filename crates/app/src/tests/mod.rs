@@ -3,6 +3,7 @@
 
 mod app;
 mod attachments;
+mod capabilities;
 mod event_generation;
 mod event_lifecycle;
 mod fanout;

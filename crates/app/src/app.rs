@@ -1246,6 +1246,83 @@ impl App {
         });
     }
 
+    /// Go `ResolveCurrentAgentThinkingLevels`: prefers the runtime's
+    /// resolver (errors such as discovery-pending pass through), then its
+    /// plain provider, else `ErrUnsupported`.
+    pub fn resolve_current_agent_thinking_levels(&self, ctx: &Context) -> Result<Vec<Level>> {
+        if let Some(res) = self.runtime.resolve_current_agent_thinking_levels(ctx) {
+            return res;
+        }
+        if let Some(levels) = self.runtime.current_agent_thinking_levels(ctx) {
+            return Ok(levels);
+        }
+        Err(ruagent_runtime::runtime::unsupported())
+    }
+
+    /// Go `CurrentAgentThinkingLevels`: the levels the current agent's
+    /// model supports; empty (Go nil) when the runtime cannot resolve them.
+    /// Backs the /effort argument completer.
+    pub fn current_agent_thinking_levels(&self, ctx: &Context) -> Vec<Level> {
+        self.runtime
+            .current_agent_thinking_levels(ctx)
+            .unwrap_or_default()
+    }
+
+    /// Go `LiveSessions`: the current root session plus every live
+    /// sub-agent session; empty (Go nil) without live-session tracking.
+    pub fn live_sessions(&self, ctx: &Context) -> Vec<ruagent_runtime::runtime::LiveSession> {
+        self.runtime
+            .live_sessions(ctx, &self.session())
+            .unwrap_or_default()
+    }
+
+    /// Go `CompactLiveSession`: queues a manual compaction of one live
+    /// session and bridges its events onto the bus. DEVIATION (ledger): Go's
+    /// synchronous `EventSinkFunc` becomes a channel sink drained by a
+    /// forwarder thread; the unsupported error is not wrapped with Go's
+    /// "targeted session compaction:" prefix so `is_unsupported` still
+    /// matches it.
+    pub fn compact_live_session(
+        self: &Arc<Self>,
+        ctx: &Context,
+        session_id: &str,
+        additional_prompt: &str,
+    ) -> Result<()> {
+        let ctx = self.ensure_event_context(ctx);
+        let (sink, mut rx) = EventSink::channel();
+        let this = Arc::clone(self);
+        let fwd_ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("app-live-compact".into())
+            .spawn(move || {
+                while let Some(event) = rx.blocking_recv() {
+                    this.send_event(&fwd_ctx, event);
+                }
+            })
+            .expect("spawn app live-compaction forwarder");
+        self.runtime
+            .compact_live_session(&ctx, session_id, additional_prompt, sink)
+            .unwrap_or_else(|| Err(ruagent_runtime::runtime::unsupported()))
+    }
+
+    /// Go `CanResolveGeneratedFiles`.
+    pub fn can_resolve_generated_files(&self) -> bool {
+        self.runtime.can_resolve_generated_files()
+    }
+
+    /// Go `ResolveGeneratedFile`: `ErrUnsupported` when the runtime does not
+    /// own local generated media. Callers treat any error as "unavailable".
+    pub fn resolve_generated_file(
+        &self,
+        ctx: &Context,
+        file_ref: &ruagent_runtime::runtime::artifacts::GeneratedFileRef,
+    ) -> Result<ruagent_runtime::runtime::artifacts::ResolvedGeneratedFile> {
+        if !self.runtime.can_resolve_generated_files() {
+            return Err(ruagent_runtime::runtime::unsupported());
+        }
+        Self::block_on(self.runtime.resolve_generated_file(ctx, file_ref))
+    }
+
     /// Go `CycleAgentThinkingLevel` (app.go:1758): advances the current
     /// agent's thinking-effort level and returns the newly selected level.
     /// The change applies to the running session only (not persisted as a

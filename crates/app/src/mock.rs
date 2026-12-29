@@ -16,13 +16,24 @@ use async_trait::async_trait;
 use ruagent_core::context::Context;
 use ruagent_core::tools::Tool;
 use ruagent_core::Result;
+use ruagent_runtime::runtime::artifacts::{GeneratedFileRef, ResolvedGeneratedFile};
+use ruagent_runtime::runtime::LiveSession;
 use ruagent_runtime::runtime::{
     ContextSinkHandler, CurrentAgentInfo, ElicitationAction, Event, EventSink, QueuedMessage,
     ResumeRequest, Runtime, ERR_UNSUPPORTED,
 };
 use ruagent_runtime::session::{store::InMemorySessionStore, store::Store, Message, SharedSession};
+use ruagent_support::effort::Level;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+/// Go `liveSessionsMockRuntime` state.
+struct LiveMock {
+    rows: Vec<LiveSession>,
+    compact_err: Option<String>,
+    last_current: Mutex<Option<SharedSession>>,
+    compacted_id: Mutex<String>,
+}
 
 /// Go handler shape: `func(runtime.Event)` (Start's sink registrations).
 type EventHandler = Arc<dyn Fn(Event) + Send + Sync>;
@@ -116,6 +127,12 @@ pub(crate) struct MockRuntime {
     mirrors_elicitation: bool,
     /// Go `remoteRuntimeMarker.IsRemoteRuntime` for remote-shaped mocks.
     remote: bool,
+    /// Go `thinkingLevelsMockRuntime`: levels + resolver error text.
+    thinking: Option<(Vec<Level>, Option<String>)>,
+    /// Go `liveSessionsMockRuntime`.
+    live: Option<LiveMock>,
+    /// Go `resolvingRuntime`: the resolved file + recorded refs.
+    resolver: Option<(ResolvedGeneratedFile, Mutex<Vec<GeneratedFileRef>>)>,
     /// Go `cancelingElicitationRuntime.cancelAll`: counts `CancelElicitations`
     /// calls. DEVIATION (ledger): Go splits this into a separate mock (the
     /// probe fails for the base `mockRuntime`); the Rust trait default is a
@@ -147,10 +164,60 @@ impl MockRuntime {
             toggle_paused: AtomicBool::new(false),
             mirrors_elicitation: false,
             remote: false,
+            thinking: None,
+            live: None,
+            resolver: None,
             cancel_elicits: AtomicUsize::new(0),
             resumed_tool_calls: Mutex::new(Vec::new()),
             teardown: None,
         }
+    }
+
+    /// Go `thinkingLevelsMockRuntime{levels, err}`.
+    pub fn thinking_levels(levels: Vec<Level>, err: Option<&str>) -> Self {
+        Self {
+            thinking: Some((levels, err.map(str::to_string))),
+            ..Self::new()
+        }
+    }
+
+    /// Go `liveSessionsMockRuntime{rows, compactErr}`.
+    pub fn with_live_sessions(rows: Vec<LiveSession>, compact_err: Option<&str>) -> Self {
+        Self {
+            live: Some(LiveMock {
+                rows,
+                compact_err: compact_err.map(str::to_string),
+                last_current: Mutex::new(None),
+                compacted_id: Mutex::new(String::new()),
+            }),
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn live_last_current(&self) -> Option<SharedSession> {
+        self.live.as_ref()?.last_current.lock().unwrap().clone()
+    }
+
+    pub(crate) fn live_compacted_id(&self) -> String {
+        self.live
+            .as_ref()
+            .map(|l| l.compacted_id.lock().unwrap().clone())
+            .unwrap_or_default()
+    }
+
+    /// Go `resolvingRuntime{resolved}`.
+    pub fn resolving(resolved: ResolvedGeneratedFile) -> Self {
+        Self {
+            resolver: Some((resolved, Mutex::new(Vec::new()))),
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn resolved_refs(&self) -> Vec<GeneratedFileRef> {
+        self.resolver
+            .as_ref()
+            .map(|(_, refs)| refs.lock().unwrap().clone())
+            .unwrap_or_default()
     }
 
     /// Marks the mock as a remote runtime (Go `remote.Runtime`'s
@@ -580,6 +647,55 @@ impl Runtime for MockRuntime {
     }
     fn is_remote_runtime(&self) -> bool {
         self.remote
+    }
+    fn current_agent_thinking_levels(&self, _ctx: &Context) -> Option<Vec<Level>> {
+        self.thinking.as_ref().map(|(levels, _)| levels.clone())
+    }
+    fn resolve_current_agent_thinking_levels(&self, _ctx: &Context) -> Option<Result<Vec<Level>>> {
+        let (levels, err) = self.thinking.as_ref()?;
+        Some(match err {
+            Some(e) => Err(ruagent_core::Error::Other(anyhow::anyhow!(e.clone()))),
+            None => Ok(levels.clone()),
+        })
+    }
+    fn live_sessions(&self, _ctx: &Context, current: &SharedSession) -> Option<Vec<LiveSession>> {
+        let live = self.live.as_ref()?;
+        *live.last_current.lock().unwrap() = Some(Arc::clone(current));
+        Some(live.rows.clone())
+    }
+    fn compact_live_session(
+        &self,
+        _ctx: &Context,
+        session_id: &str,
+        _additional_prompt: &str,
+        events: EventSink,
+    ) -> Option<Result<()>> {
+        let live = self.live.as_ref()?;
+        if let Some(e) = &live.compact_err {
+            return Some(Err(ruagent_core::Error::Other(anyhow::anyhow!(e.clone()))));
+        }
+        *live.compacted_id.lock().unwrap() = session_id.to_string();
+        events.emit(Event::session_compaction(
+            session_id,
+            "completed",
+            "applied",
+            "worker",
+        ));
+        Some(Ok(()))
+    }
+    fn can_resolve_generated_files(&self) -> bool {
+        self.resolver.is_some()
+    }
+    async fn resolve_generated_file(
+        &self,
+        _ctx: &Context,
+        file_ref: &GeneratedFileRef,
+    ) -> Result<ResolvedGeneratedFile> {
+        let Some((resolved, refs)) = &self.resolver else {
+            return Err(ruagent_runtime::runtime::unsupported());
+        };
+        refs.lock().unwrap().push(file_ref.clone());
+        Ok(resolved.clone())
     }
     // Go `cancelingElicitationRuntime.CancelElicitations`: counts the calls
     // (the base mockRuntime lacks the method; see the field's DEVIATION).
