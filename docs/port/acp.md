@@ -1,4 +1,4 @@
-LOGIC: 198/211 Go funcs = 94% (unported: elicitation.go 2 + elicitation_transport.go 6 — blocked on runtime elicitation bridge; modelAuthenticationError, rememberModelSelection, selectableConfiguredModel — blocked on runtime model switcher; capturedFileChange, consumeJSONStringBudget — left out, see Migration status)
+LOGIC: 209/211 Go funcs = 99% (unported: capturedFileChange, consumeJSONStringBudget — left out on purpose, see Migration status; modelAuthenticationError — replaced by the invalid-params error)
 
 ﻿# `crates/acp` (`ruagent-acp`)
 
@@ -47,7 +47,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | `outcome.go` (pure prompt-outcome helper only) | `outcome` | done (15 tests) — `Prompt` wiring pending |
 | `usage.go` (usage accounting of the acp `Session`) | `usage` | done (7 tests) — `Session`/`Prompt` wiring pending |
 | `terminal.go`, `terminal_tool.go`, `terminal_unix.go`/`terminal_windows.go` (`terminalManager` ownership/poisoning/cleanup, client-terminal `shell` over `terminal/*`, `terminalEnvironment`; registry branches; session cleanup + turn/reconnect failure probes) | `terminal`, `registry` | done (5 tests in `terminal_tests.rs`) — intentionally not tested: cancellation/late-create races, concurrent close (code ported) |
-| `configuration.go` (`session/set_config_option`, `session/set_mode`, `config_option_update`/`current_mode_update`, configuration in new/load/resume responses, refresh around turns) | `configuration` | partial (mode selector; 7 tests in `configuration_tests.rs`) — `model`/`thought_level` selectors blocked: `LocalRuntime` has no model switcher (`supports_model_switching` false, no `SetAgentThinkingLevel`/`AgentThinkingConfiguration`/`HasActiveWork`); Rust SQLite store does not persist `safety_policy` |
+| `configuration.go` (`session/set_config_option`, `session/set_mode`, `config_option_update`/`current_mode_update`, safety mode + `model` + `thought_level` selectors over the session's runtime `ModelSwitcher`, model-override persistence and cold-load restore) | `configuration`, `agent` | done (7 + 2 tests) — `modelAuthenticationError` not ported (switch failures are -32602); `HasActiveWork` gating n/a; Rust SQLite store does not persist `safety_policy` |
 | `delete.go` (`UnstableDeleteSession` RPC: single in-flight deletion, descendant guard, close+drain, stored-subtree delete; Stop joins it; session cleanup now calls `Runtime::close` and drains detached) | `delete` | done (13 of 15 Go tests in `delete_tests.rs`) |
 | `list.go` (`ListSessions` RPC + pagination/cursor/path-validation core) | `list`, `agent` | done (8 + 5 RPC tests in `list_rpc_tests.rs`) |
 
@@ -120,8 +120,8 @@ client filesystem and client terminal toolsets, client MCP servers,
 configuration (safety mode), W3C trace-context propagation.
 
 Intentionally left out or blocked:
-- `model` / `thought_level` configuration selectors, model-override restore
-  on load, `modelAuthenticationError`: blocked — no runtime model switcher.
+- `modelAuthenticationError`: not ported (needs per-model credential
+  requirement checks); switch failures surface as invalid params.
 - Edit-completion diff (`fileChange` metadata): `ToolCallResult.meta` is a
   serialized value in Rust, so attaching file contents would persist them
   (Go keeps it presentation-only); left out on purpose.

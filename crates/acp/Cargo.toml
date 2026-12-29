@@ -28,6 +28,7 @@ tracing.workspace = true
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+futures.workspace = true
 # Go content_test.go `testPNGBase64` needs a real PNG encoder; same pin as
 # ruagent-platform's promptattach (already in the workspace lock).
 image = { version = "0.24", default-features = false, features = ["png"] }

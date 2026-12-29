@@ -3698,6 +3698,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
+ "futures",
  "image",
  "pretty_assertions",
  "rmcp",

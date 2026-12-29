@@ -514,6 +514,27 @@ impl Drop for ReplayGuard {
     }
 }
 
+/// Go `modelcatalog.Config` handed to `runtime.New` (agent.go:459-466):
+/// the per-session model switcher behind the configuration selectors.
+fn model_switcher(
+    rc: &RuntimeConfig,
+    load_result: &LoadResult,
+    team: &Arc<Team>,
+) -> Arc<ruagent_runtime::runtime::model_switcher::ModelSwitcher> {
+    ruagent_runtime::runtime::model_switcher::ModelSwitcher::new(
+        Arc::clone(team),
+        ruagent_runtime::runtime::model_switcher::ModelSwitcherConfig {
+            models: load_result.models.clone(),
+            providers: load_result.providers.clone(),
+            provider_registry: Arc::clone(&load_result.provider_registry),
+            agent_default_models: load_result.agent_default_models.clone(),
+            env_provider: rc.env_provider(),
+            encrypted_config: load_result.encrypted_config.clone(),
+            models_gateway: rc.models_gateway.clone(),
+        },
+    )
+}
+
 /// Go `rt.OnBackgroundEvent(acpSess.retainUsage)` (agent.go:486): usage
 /// from background work still counts toward the session. Weak: the runtime
 /// holding the handler is owned by the session.
@@ -918,7 +939,9 @@ impl Agent {
 
         let team = load_result
             .team
+            .clone()
             .ok_or_else(|| NewSessionError::Runtime("agent file produced no team".to_string()))?;
+        let switcher = model_switcher(&self.runtime_config(ctx), &load_result, &team);
         let client_mcp = Arc::new(crate::mcp::ClientMCPTools::default());
         attach_client_mcp(&team, &client_mcp);
 
@@ -1010,7 +1033,7 @@ impl Agent {
                 usage: Mutex::new(crate::usage::UsageTracker::new(session_id.clone())),
                 title_order: Mutex::new(ruagent_runtime::session::TitleOrder::default()),
                 command_lock: tokio::sync::Mutex::new(()),
-                config: crate::configuration::SessionConfigState::enabled(),
+                config: crate::configuration::SessionConfigState::with_switcher(switcher),
                 // Go agent.go:438-440: only a terminal-capable client.
                 terminals: self.client_terminal().then(|| {
                     crate::terminal::TerminalManager::new(
@@ -1630,7 +1653,9 @@ impl Agent {
         };
         let team = load_result
             .team
+            .clone()
             .ok_or_else(|| internal_error("agent file produced no team"))?;
+        let switcher = model_switcher(&self.runtime_config(ctx), &load_result, &team);
         let client_mcp = Arc::new(crate::mcp::ClientMCPTools::default());
         attach_client_mcp(&team, &client_mcp);
         let default_agent = team
@@ -1681,7 +1706,7 @@ impl Agent {
             usage: Mutex::new(crate::usage::UsageTracker::new(session_id.to_string())),
             title_order: Mutex::new(ruagent_runtime::session::TitleOrder::default()),
             command_lock: tokio::sync::Mutex::new(()),
-            config: crate::configuration::SessionConfigState::enabled(),
+            config: crate::configuration::SessionConfigState::with_switcher(switcher),
             terminals: self.client_terminal().then(|| {
                 crate::terminal::TerminalManager::new(self.conn.lock().unwrap().clone(), session_id)
             }),
@@ -1853,8 +1878,24 @@ impl Agent {
         let mut acp_sess = self
             .new_runtime_for_load(ctx, &sid, &stored.working_dir, &servers)
             .await?;
-        // Go's model-override restore (agent.go:700-715): staged (model
-        // switching unported).
+        // Go agent.go:695-710: restore the persisted model overrides; a
+        // stale reference fails the cold load (the candidate is discarded).
+        if let Some(switcher) = acp_sess.config.switcher().cloned() {
+            for (name, model_ref) in stored.agent_model_overrides.clone() {
+                match switcher.set_agent_model(ctx, &name, &model_ref).await {
+                    Ok(snapshot) => acp_sess
+                        .config
+                        .remember_restored(&name, &model_ref, snapshot),
+                    Err(err) => {
+                        acp_sess.mark_closed();
+                        let _ = acp_sess.cleanup(ctx).await;
+                        return Err(internal_error(&format!(
+                            "restoring model override for {name}: {err}"
+                        )));
+                    }
+                }
+            }
+        }
 
         // Go agent.go:716-719: id/sess/workingDir/additionalDirs.
         acp_sess.working_dir = stored.working_dir.clone();

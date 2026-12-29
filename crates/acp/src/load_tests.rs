@@ -1888,3 +1888,6 @@ mod delete_tests;
 
 #[path = "configuration_tests.rs"]
 mod configuration_tests;
+
+#[path = "model_configuration_tests.rs"]
+mod model_configuration_tests;
