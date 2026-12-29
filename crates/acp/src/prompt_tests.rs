@@ -1594,3 +1594,6 @@ async fn steer_while_idle_with_prompt_required() {
     assert_eq!(calls, 0);
     assert!(user_messages(&sess).is_empty());
 }
+
+#[path = "commands_dispatch_tests.rs"]
+mod commands_dispatch_tests;

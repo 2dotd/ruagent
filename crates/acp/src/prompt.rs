@@ -437,9 +437,28 @@ impl Agent {
         prompt: Vec<ContentBlock>,
     ) -> Result<PromptResponse, RequestError> {
         let ctx = turn.context().clone();
-        // Go's promptInput (agent.go:817-827): dispatchCommand is staged
-        // (commands.go chunk), so the message path goes straight through
-        // buildUserMessage.
+        // Go's promptInput (agent.go:817-827): commands first, then
+        // buildUserMessage; runTurn's cancel check wins over both outcomes.
+        let prompt = match self.dispatch_command(&ctx, &sess, prompt).await {
+            Ok(crate::commands::Dispatch::Prompt(prompt)) => prompt,
+            outcome => {
+                let settle_ctx = ctx.without_cancel();
+                if ctx.is_cancelled() {
+                    sess.settle_steering(&settle_ctx, turn.generation(), false);
+                    return Ok(prompt_response(StopReason::cancelled()));
+                }
+                if let Err(err) = outcome {
+                    sess.settle_steering(&settle_ctx, turn.generation(), false);
+                    return Err(err);
+                }
+                if let Some((next, prompt)) =
+                    sess.settle_steering(&settle_ctx, turn.generation(), true)
+                {
+                    self.spawn_steered_turn(Arc::clone(&sess), next, prompt);
+                }
+                return Ok(prompt_response(StopReason::end_turn()));
+            }
+        };
         let user_msg = build_user_message(&ctx, &sess.id, &prompt, self).await;
         self.run_turn_message(sess, turn, user_msg).await
     }
@@ -836,7 +855,7 @@ impl Agent {
     }
 
     /// Go `emitUsage` (commands.go:175-184).
-    async fn emit_usage(
+    pub(crate) async fn emit_usage(
         &self,
         ctx: &Context,
         sid: &str,

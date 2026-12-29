@@ -3,9 +3,13 @@
 //! `availableCommands`, `slashCommand`/`parseSlashCommand`.
 //!
 //! The dispatch layer (`dispatchCommand`, `isCommand`, `showUsage`,
-//! `compactSession`) and the session wiring (`refreshCommands`) stay
-//! pending on the Agent/Session/runtime layer. (`emitUsage` and
-//! `emitAvailableCommands` landed as `Agent` methods in prompt.rs.)
+//! `compactSession`, commands.go:97-238) is ported as [`Agent`] methods;
+//! `emitUsage`/`emitAvailableCommands`/`refreshCommands` live in prompt.rs.
+//!
+//! Dispatch deviation: Go's `Summarize` takes a synchronous `EventSink`
+//! callback; the Rust sink is a channel, so the compaction events are
+//! consumed concurrently with `summarize` (same per-event handling and
+//! cancel-on-first-error).
 //!
 //! Deviations:
 //! - Go's `executableCommand` regexp `!([a-zA-Z0-9_]+\(|`)` is a
@@ -25,7 +29,14 @@
 use std::collections::BTreeMap;
 
 use ruagent_config::types::Command;
+use ruagent_core::Context;
+use ruagent_runtime::runtime::event::Event;
+use ruagent_runtime::runtime::EventSink;
 
+use crate::agent::{Agent, Session};
+use crate::outcome::runtime_prompt_error;
+use crate::sdk::errors::RequestError;
+use crate::sdk::helpers::{text_block, update_agent_message_text};
 use crate::sdk::types_gen::{
     AvailableCommand, AvailableCommandInput, ContentBlock, UnstructuredCommandInput,
 };
@@ -165,11 +176,7 @@ pub fn parse_slash_command(prompt: &[ContentBlock]) -> Option<SlashCommand> {
 
 /// Go `isCommand` (commands.go:98): the prompt names a builtin or a
 /// configured command of the current agent.
-pub(crate) fn is_command(
-    ctx: &ruagent_core::Context,
-    s: &crate::agent::Session,
-    prompt: &[ContentBlock],
-) -> bool {
+pub(crate) fn is_command(ctx: &Context, s: &Session, prompt: &[ContentBlock]) -> bool {
     let Some(parsed) = parse_slash_command(prompt) else {
         return false;
     };
@@ -182,6 +189,220 @@ pub(crate) fn is_command(
             .0
             .contains_key(&parsed.name)
     })
+}
+
+/// The outcome of Go `dispatchCommand` (commands.go:111): the prompt to
+/// run (possibly rewritten), or a command handled without a model turn.
+pub(crate) enum Dispatch {
+    Prompt(Vec<ContentBlock>),
+    Handled,
+}
+
+fn invalid_params(msg: String) -> RequestError {
+    RequestError::invalid_params(Some(serde_json::json!(msg)))
+}
+
+impl Agent {
+    /// Go `(*Agent).dispatchCommand` (commands.go:111-157).
+    pub(crate) async fn dispatch_command(
+        &self,
+        ctx: &Context,
+        s: &Session,
+        prompt: Vec<ContentBlock>,
+    ) -> Result<Dispatch, RequestError> {
+        let Some(parsed) = parse_slash_command(&prompt) else {
+            return Ok(Dispatch::Prompt(prompt));
+        };
+        let SlashCommand {
+            name,
+            args,
+            attachments,
+        } = parsed;
+        match name.as_str() {
+            "new" => {
+                return Err(invalid_params(
+                    "/new is not supported; use session/new to start a new conversation".into(),
+                ))
+            }
+            "usage" | "compact" => {
+                if !attachments.is_empty() || (name == "usage" && !args.trim().is_empty()) {
+                    return Err(invalid_params(format!(
+                        "/{name} does not accept attachments or these arguments"
+                    )));
+                }
+                self.refresh_commands(ctx, s).await;
+                if name == "usage" {
+                    self.show_usage(ctx, s).await?;
+                } else {
+                    self.compact_session(ctx, s, args.trim()).await?;
+                }
+                return Ok(Dispatch::Handled);
+            }
+            _ => {}
+        }
+        let Some(rt) = s.runtime.as_ref() else {
+            return Ok(Dispatch::Prompt(prompt));
+        };
+        let Some(cmd) = rt.current_agent_info(ctx).commands.0.get(&name).cloned() else {
+            return Ok(Dispatch::Prompt(prompt));
+        };
+        if !supported_command(&cmd) {
+            return Err(invalid_params(
+                "this command requires URL opening or dynamic expansion, which ACP does not support"
+                    .into(),
+            ));
+        }
+        let mut resolved = cmd.instruction.clone();
+        if !args.is_empty() {
+            if !resolved.is_empty() {
+                resolved.push(' ');
+            }
+            resolved.push_str(&args);
+        }
+        if !cmd.agent.is_empty() {
+            rt.set_current_agent(ctx, &cmd.agent)
+                .map_err(|e| invalid_params(format!("cannot switch agent: {e}")))?;
+            self.refresh_commands(ctx, s).await;
+            self.refresh_configuration(ctx, s).await;
+        }
+        if resolved.is_empty() && attachments.is_empty() {
+            return Ok(Dispatch::Handled);
+        }
+        let mut result = Vec::with_capacity(1 + attachments.len());
+        if !resolved.is_empty() {
+            result.push(text_block(resolved));
+        }
+        result.extend(attachments);
+        Ok(Dispatch::Prompt(result))
+    }
+
+    /// Go `(*Agent).showUsage` (commands.go:159-173).
+    async fn show_usage(&self, ctx: &Context, s: &Session) -> Result<(), RequestError> {
+        let agent_name = s
+            .runtime
+            .as_ref()
+            .map(|rt| rt.current_agent_name(ctx))
+            .unwrap_or_default();
+        let usage = {
+            let sess = s.shared_session.read().unwrap();
+            s.usage.lock().unwrap().current_usage(&sess, &agent_name)
+        };
+        self.emit_usage(ctx, &s.id, &usage).await?;
+        let capacity = if usage.context_limit > 0 {
+            format!("last reported limit {}", usage.context_limit)
+        } else {
+            "context limit unknown".to_string()
+        };
+        self.send_update(
+            ctx,
+            &s.id,
+            update_agent_message_text(format!(
+                "Current context: {} tokens ({capacity}). Session cost: ${:.6} USD.",
+                usage.context_length, usage.cost
+            )),
+        )
+        .await
+    }
+
+    /// Go `(*Agent).compactSession` (commands.go:186-238).
+    async fn compact_session(
+        &self,
+        ctx: &Context,
+        s: &Session,
+        instruction: &str,
+    ) -> Result<(), RequestError> {
+        let Some(rt) = s.runtime.clone() else {
+            return Ok(());
+        };
+        let compact_ctx = ctx.child();
+        let root_id = s.shared_session.read().unwrap().id.clone();
+        let (sink, mut events) = EventSink::channel();
+        let summarize = {
+            let ctx = compact_ctx.clone();
+            let shared = s.shared_session.clone();
+            let instruction = instruction.to_string();
+            async move {
+                rt.summarize(&ctx, &shared, &instruction, &sink).await;
+                drop(sink);
+            }
+        };
+        let consume = async {
+            let mut result: Result<(), RequestError> = Ok(());
+            let mut outcome = "skipped".to_string();
+            while let Some(event) = events.recv().await {
+                let usage = match &event {
+                    Event::TokenUsage { .. } => {
+                        let sess = s.shared_session.read().unwrap();
+                        s.usage.lock().unwrap().record_usage(&event, Some(&sess))
+                    }
+                    _ => None,
+                };
+                if result.is_err() || compact_ctx.is_cancelled() {
+                    continue;
+                }
+                // Untagged events are root-scoped by convention.
+                let scoped = match &event {
+                    Event::Error { session_id, .. }
+                    | Event::Warning { session_id, .. }
+                    | Event::TokenUsage { session_id, .. }
+                    | Event::SessionCompaction { session_id, .. } => session_id.as_str(),
+                    _ => "",
+                };
+                if !scoped.is_empty() && scoped != root_id {
+                    continue;
+                }
+                let step = match &event {
+                    Event::Error { error, .. } => {
+                        Err(runtime_prompt_error(&root_id, "compaction_failed", error))
+                    }
+                    Event::SessionCompaction {
+                        status, outcome: o, ..
+                    } => {
+                        if status == "completed" {
+                            outcome = o.clone();
+                        }
+                        Ok(())
+                    }
+                    Event::TokenUsage { .. } => match &usage {
+                        Some(usage) => self.emit_usage(&compact_ctx, &s.id, usage).await,
+                        None => Ok(()),
+                    },
+                    Event::Warning { message, .. } => {
+                        self.send_update(
+                            &compact_ctx,
+                            &s.id,
+                            update_agent_message_text(format!("Warning: {message}")),
+                        )
+                        .await
+                    }
+                    _ => Ok(()),
+                };
+                if step.is_err() {
+                    result = step;
+                    compact_ctx.cancel.cancel();
+                }
+            }
+            (result, outcome)
+        };
+        let ((), (result, outcome)) = tokio::join!(summarize, consume);
+        result?;
+        if ctx.is_cancelled() {
+            return Err(crate::prompt::cancel_error());
+        }
+        let message = match outcome.as_str() {
+            "applied" | "" => "Session history compacted.",
+            "failed" => {
+                return Err(runtime_prompt_error(
+                    &root_id,
+                    "compaction_failed",
+                    "Session compaction failed",
+                ))
+            }
+            _ => "Compaction skipped.",
+        };
+        self.send_update(ctx, &s.id, update_agent_message_text(message))
+            .await
+    }
 }
 
 #[cfg(test)]

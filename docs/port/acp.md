@@ -30,7 +30,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | `toolcall.go` (pure wire content builders: start/complete/update payloads, title+detail, tool kind, locations, argument parsing, todo plan-update trio) | `toolcall` | done (19 tests) — `*fileChange` diff branch of `buildToolCallComplete` pending with filesystem.go |
 | `steering.go`, `extensions.go` (`Agent.Steer` RPC via `_session/steering`, `runSteeredTurn`, `Session.steer`/`settleSteering`, `turnSteering`) | `steering`, `prompt` | done (21 pure tests + steering_test.go 5/5 in `prompt_tests.rs`) |
 | `tool_lifecycle.go` (pure state/helpers of the `toolCallTracker`) | `tool_lifecycle` | done (15 state tests) — wire builders landed in `toolcall`; a test-only wire harness (`tool_lifecycle_wire_tests.rs`) ports 9 wire-side lifecycle Go tests 1:1 (incl. the `ToolCallConfirmation` permission flow); `TestToolLifecycleRuntimeRejectAndPolicyDeny` ignored pending the `Agent.Prompt`/`runtime.New`/session-permission layers; `Prompt`/`promptOutcome` stop reasons pending |
-| `commands.go` (pure `supportedCommand`, `commandInput`, `availableCommands`, `parseSlashCommand` only) | `commands` | done (10 tests: 2 Go tests 1:1 + 8 edge) — `dispatchCommand` pending (the `emitAvailableCommands`/`refreshCommands` emission landed in `prompt.rs`) |
+| `commands.go` (`supportedCommand`, `availableCommands`, `parseSlashCommand`, `dispatchCommand` wired into `Prompt`: `/new` rejection, `/usage`, `/compact` over `Runtime::summarize`, configured commands with agent switching) | `commands` | done (10 pure + 5 dispatch tests); remaining commands_test.go cases intentionally not ported (25% test policy) |
 | `content.go` (resource-link helpers + `buildUserMessage`/`readResourceLink` over a `ResourceLinkClient` seam) | `content` | done (7 tests) — `Agent` method wiring (promptInput/runTurn) + content_test.go ledger rows pending |
 | `mcp.go` (validation helpers + `clientMCPTools`/`clientMCPGeneration`/`prepareClientMCP`, wired into NewSession/Load/Resume/close) | `mcp` | done (9 tests; LoadSession client-MCP test in `load_tests.rs`) — mcp_test.go lifecycle tests pending; Go's experimental events/tasks switches and scoped elicitation handler not applied |
 | `filesystem.go` (pure path functions only) | `filesystem` | done (10 tests) — `FilesystemToolset` agent/session layer + tool wiring pending |
@@ -260,13 +260,13 @@ helpers + 5 golden + 13 extensions + 9 agent + 2 client), all passing under
 | capability_matrix_test.go | TestACPCapabilityMatrix | | pending |
 | capability_matrix_test.go | TestACPCapabilityWireDefaultsAndUnsupportedRequests | | pending |
 | commands_test.go | TestCommandDiscoveryIsMetadataOnly | | pending |
-| commands_test.go | TestPromptDispatchesLiteralCommandPreservingContent | | pending |
+| commands_test.go | TestPromptDispatchesLiteralCommandPreservingContent | `prompt::prompt_tests::commands_dispatch_tests::prompt_dispatches_literal_command_preserving_content` | ported (resource-read peer assertion dropped) |
 | commands_test.go | TestCommandsNeverInterpretResourceContents | | pending |
-| commands_test.go | TestCommandsRejectUnsupportedWithoutSideEffects | | pending |
+| commands_test.go | TestCommandsRejectUnsupportedWithoutSideEffects | `prompt::prompt_tests::commands_dispatch_tests::commands_reject_unsupported_without_side_effects` | ported |
 | commands_test.go | TestBuiltinsRejectAttachmentsBeforeReading | | pending |
-| commands_test.go | TestAgentSwitchCommandUsesOriginalDefinition | | pending |
-| commands_test.go | TestUsageCommandDoesNotChangeHistory | | pending |
-| commands_test.go | TestCompactCommandOutcomes | | pending |
+| commands_test.go | TestAgentSwitchCommandUsesOriginalDefinition | `prompt::prompt_tests::commands_dispatch_tests::agent_switch_command_uses_original_definition` | ported |
+| commands_test.go | TestUsageCommandDoesNotChangeHistory | `prompt::prompt_tests::commands_dispatch_tests::usage_command_does_not_change_history` | adapted (unknown-limit branch only; usage-gauge seeding not reproduced) |
+| commands_test.go | TestCompactCommandOutcomes | `prompt::prompt_tests::commands_dispatch_tests::compact_command_outcomes` | ported (session-id ctx assertion dropped) |
 | commands_test.go | TestCompactCommandDrainsAfterCancelOrSendFailure | | pending |
 | commands_test.go | TestCommandsAdvertisedOnSessionSetupWithoutTools | | pending |
 | commands_test.go | TestCommandUnicodeWhitespace | | pending |
