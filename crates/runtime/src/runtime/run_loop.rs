@@ -25,6 +25,9 @@ use super::agent_delegation::{
     HandoffHandler, TransferTaskHandler, TOOL_NAME_HANDOFF, TOOL_NAME_TRANSFER_TASK,
 };
 use super::conversation_state::{ConversationTodoLists, ThoughtAppender};
+use super::structured_output::{
+    append_structured_output_tool, reminder_messages, structured_output_enabled,
+};
 use super::evaluator_usage::{EvaluatorAccounting, EvaluatorAccountingKey};
 use super::event::{Event, EventSink, MessageUsage};
 use super::fallback::IdleStreamRetryAllowance;
@@ -61,6 +64,9 @@ pub(crate) struct LoopState {
     exit_reason: String,
     finish_reason: Option<FinishReason>,
     idle_retry: Option<IdleStreamRetryAllowance>,
+    /// Go `StructuredOutputReminders`: transient reminders injected since
+    /// the last accepted structured output; reset on agent switch.
+    structured_output_reminders: i32,
 }
 
 struct Turn<'a> {
@@ -81,6 +87,10 @@ struct ModelAnswer {
     finish_reason: Option<FinishReason>,
     stopped: bool,
     messages: usize,
+    /// Go `answer.Model`: the model that served the answer.
+    model: ModelId,
+    /// Go `answer.Validated`: a structured-output call finalized the turn.
+    validated: bool,
 }
 
 /// Go `emptyTurnWarning`.
@@ -265,7 +275,10 @@ impl LocalRuntime {
             let s = sess.read().unwrap();
             (s.excluded_tools.clone(), s.client_tools.clone())
         };
-        Ok(append_client_tools(filter_excluded_tools(r?, &excluded), client))
+        // Go getTools: the structured-output tool rides on the same error
+        // path, so a reserved-name collision or bad schema fails the turn.
+        let tools = append_structured_output_tool(filter_excluded_tools(r?, &excluded), sess, a)?;
+        Ok(append_client_tools(tools, client))
     }
 
     /// Go `emitHookDrivenShutdown`.
@@ -377,6 +390,7 @@ impl LocalRuntime {
             max_iterations: sess.read().unwrap().max_iterations,
             overflow_compactions: 0,
             prev_agent_name: String::new(),
+            structured_output_reminders: 0,
             prev_turn_made_tool_calls: false,
             session_start_msgs: Vec::new(),
             user_prompt_msgs: Vec::new(),
@@ -562,6 +576,7 @@ impl LocalRuntime {
             a = self.resolve_session_agent(sess);
             if a.name() != ls.prev_agent_name {
                 ls.prev_turn_made_tool_calls = false;
+                ls.structured_output_reminders = 0;
                 ls.prev_agent_name = a.name().into();
             }
             Self::emit_agent_warnings(&a, events);
@@ -709,12 +724,12 @@ impl LocalRuntime {
         t: &Turn<'_>,
         ls: &mut LoopState,
     ) -> (TurnControl, &'static str) {
-        let answer = match self.call_model(ctx, t, ls).await {
+        let mut answer = match self.call_model(ctx, t, ls).await {
             Ok(a) => a,
             Err(r) => return r,
         };
         let before_tools = answer.messages;
-        if let Some(r) = self.run_tools(ctx, t, ls, &answer, before_tools).await {
+        if let Some(r) = self.run_tools(ctx, t, ls, &mut answer, before_tools).await {
             return r;
         }
         if answer.stopped {
@@ -753,6 +768,7 @@ impl LocalRuntime {
         let mut extras = ls.session_start_msgs.clone();
         extras.extend(ls.user_prompt_msgs.iter().cloned());
         extras.extend(context_messages(&turn_start));
+        extras.extend(reminder_messages(ls.structured_output_reminders));
         let messages = sess.read().unwrap().get_messages_with_extras(a, &extras);
 
         let before = self
@@ -904,6 +920,8 @@ impl LocalRuntime {
             content: res.content,
             finish_reason: res.finish_reason.clone(),
             stopped: res.stopped,
+            model: model_id.clone(),
+            validated: false,
         })
     }
 
@@ -1071,14 +1089,33 @@ impl LocalRuntime {
         ctx: &Context,
         t: &Turn<'_>,
         ls: &mut LoopState,
-        answer: &ModelAnswer,
+        answer: &mut ModelAnswer,
         before: usize,
     ) -> Option<(TurnControl, &'static str)> {
         let (sess, a, events) = (t.sess, &t.a, t.events);
-        let (stop_run, stop_msg) = if answer.calls.is_empty() {
+        // Go runTools: structured-output calls are intercepted before
+        // dispatch; an exclusive valid call finalizes the turn with the
+        // validated JSON as the answer.
+        let so = self
+            .handle_structured_output_calls(
+                ctx,
+                sess,
+                a,
+                &answer.calls,
+                &t.tools,
+                &answer.model.to_string(),
+                events,
+            )
+            .await;
+        if let Some(output) = so.finalized {
+            answer.content = output;
+            answer.stopped = true;
+            answer.validated = true;
+        }
+        let (stop_run, stop_msg) = if so.dispatch.is_empty() {
             (false, String::new())
         } else {
-            self.process_tool_calls(ctx, sess, a, &answer.calls, &t.tools, events)
+            self.process_tool_calls(ctx, sess, a, &so.dispatch, &t.tools, events)
                 .await
         };
 
@@ -1152,6 +1189,28 @@ impl LocalRuntime {
         before: usize,
     ) -> (TurnControl, &'static str) {
         let (sess, a, events) = (t.sess, &t.a, t.events);
+        // Go afterAnswer: tool-mode structured output never accepts a
+        // plain-text stop; remind (bounded) or fail with a coded error.
+        if structured_output_enabled(sess, a) {
+            if !answer.validated {
+                let go_on = self
+                    .structured_output_stop(
+                        ctx,
+                        sess,
+                        a,
+                        &answer.model.model,
+                        &mut ls.structured_output_reminders,
+                        events,
+                    )
+                    .await;
+                return if go_on {
+                    (TurnControl::Continue, TURN_END_REASON_CONTINUE)
+                } else {
+                    (TurnControl::Exit, TURN_END_REASON_ERROR)
+                };
+            }
+            ls.structured_output_reminders = 0;
+        }
         tracing::debug!(agent = a.name(), "Conversation stopped");
         self.dispatch_hook(
             ctx,

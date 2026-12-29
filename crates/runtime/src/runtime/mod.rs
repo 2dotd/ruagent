@@ -27,6 +27,7 @@ pub mod resume;
 pub mod run_loop;
 pub mod session_compaction;
 pub mod streaming;
+pub mod structured_output;
 pub mod toolexec;
 pub mod transforms;
 
