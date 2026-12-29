@@ -881,6 +881,18 @@ impl Runtime for LocalRuntime {
     ) -> Option<Arc<ruagent_tools::builtin::skills::SkillsToolSet>> {
         super::skill_runner::agent_skills_toolset(&self.current_agent())
     }
+    /// Go `SessionAgentCommands`: the session's pinned agent, else the
+    /// current agent (`resolve_session_agent` falls back to it).
+    fn session_agent_commands(
+        &self,
+        _ctx: &Context,
+        sess: Option<&SharedSession>,
+    ) -> ruagent_config::types::Commands {
+        match sess {
+            Some(sess) => self.resolve_session_agent(sess).commands().clone(),
+            None => self.current_agent().commands().clone(),
+        }
+    }
     /// Go `RunSkillFork` (see `skill_fork_entry`).
     async fn run_skill_fork_for_session(
         &self,

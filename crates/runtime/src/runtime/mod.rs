@@ -331,6 +331,12 @@ pub trait Runtime: Send + Sync {
     async fn refresh_models_catalog(&self, _ctx: &Context) -> Result<()> {
         Err(unsupported())
     }
+    /// Go `sessionCommandLookup.SessionAgentCommands` (commands.go:216):
+    /// the commands of the agent `sess`'s next request starts on. Default
+    /// (Go's probe miss, e.g. the remote runtime): the current agent's.
+    fn session_agent_commands(&self, ctx: &Context, _sess: Option<&SharedSession>) -> Commands {
+        self.current_agent_info(ctx).commands
+    }
     /// Go `RunSkillFork`: runs a `context: fork` skill as an isolated
     /// sub-session (slash-command entry, no tool call). Named differently
     /// from `LocalRuntime`'s internal `run_skill_fork` (the tool-call path).
