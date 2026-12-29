@@ -39,7 +39,7 @@ use ruagent_tools::builtin::openapi::{HeaderExpander, OpenApiToolSet};
 use ruagent_tools::builtin::plan;
 use ruagent_tools::builtin::random::RandomToolSet;
 use ruagent_tools::builtin::scheduler::SchedulerToolSet;
-use ruagent_tools::builtin::shell::ShellToolSet;
+use ruagent_tools::builtin::shell::{ScriptToolSet, ShellToolSet};
 use ruagent_tools::builtin::tasks::TasksToolSet;
 use ruagent_tools::builtin::think::ThinkToolSet;
 use ruagent_tools::builtin::todo::TodoToolSet;
@@ -64,6 +64,23 @@ pub fn shell_creator() -> ToolsetCreator {
         let env = run_config.env_provider();
         Box::pin(async move {
             match ShellToolSet::create(&ctx, &toolset, &working_dir, env.as_ref()).await {
+                Ok(ts) => Ok(ts as Arc<dyn ToolSet>),
+                Err(e) => Err(Error::Other(anyhow::anyhow!(e))),
+            }
+        })
+    })
+}
+
+/// Go `shell.ScriptCreator` (builtin/shell/creator.go:21): fixed shell
+/// commands exposed as tools.
+pub fn script_creator() -> ToolsetCreator {
+    Arc::new(|ctx, toolset, _parent_dir, run_config, _agent_name| {
+        let ctx = ctx.clone();
+        let toolset = toolset.clone();
+        let working_dir = run_config.working_dir.clone();
+        let env = run_config.env_provider();
+        Box::pin(async move {
+            match ScriptToolSet::create(&ctx, &toolset, &working_dir, env.as_ref()).await {
                 Ok(ts) => Ok(ts as Arc<dyn ToolSet>),
                 Err(e) => Err(Error::Other(anyhow::anyhow!(e))),
             }
@@ -482,6 +499,7 @@ pub fn default_toolset_creators() -> HashMap<String, ToolsetCreator> {
         ("openapi".to_string(), openapi_creator()),
         ("plan".to_string(), plan_creator()),
         ("random".to_string(), random_creator()),
+        ("script".to_string(), script_creator()),
         ("shell".to_string(), shell_creator()),
         ("scheduler".to_string(), scheduler_creator()),
         // Go `teamloader.Creator(tasks.Creator)`.
@@ -572,6 +590,7 @@ mod tests {
         assert!(registry.has("plan"));
         assert!(registry.has("random"));
         assert!(registry.has("scheduler"));
+        assert!(registry.has("script"));
         assert!(registry.has("shell"));
         assert!(registry.has("think"));
         assert!(registry.has("todo"));
