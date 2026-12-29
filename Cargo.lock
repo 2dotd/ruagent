@@ -4293,6 +4293,7 @@ dependencies = [
  "ruagent-hooks",
  "ruagent-model",
  "ruagent-platform",
+ "ruagent-platform-ext",
  "ruagent-support",
  "ruagent-tools",
  "rusqlite",

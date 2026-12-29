@@ -11,6 +11,7 @@ ruagent-config.workspace = true
 ruagent-hooks.workspace = true
 ruagent-tools.workspace = true
 ruagent-platform.workspace = true
+ruagent-platform-ext.workspace = true
 # The model switcher builds providers through the model registry.
 ruagent-model.workspace = true
 anyhow.workspace = true

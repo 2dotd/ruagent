@@ -6,6 +6,7 @@ pub mod budget;
 pub mod cache;
 pub mod commands;
 pub mod compactor;
+pub mod context_breakdown;
 pub(crate) mod conversation_state;
 pub mod cooldown_manager;
 pub mod evaluator_usage;
@@ -336,6 +337,15 @@ pub trait Runtime: Send + Sync {
     /// (Go's probe miss, e.g. the remote runtime): the current agent's.
     fn session_agent_commands(&self, ctx: &Context, _sess: Option<&SharedSession>) -> Commands {
         self.current_agent_info(ctx).commands
+    }
+    /// Go `contextBreakdownProvider.ContextBreakdown`: the estimated
+    /// context-window composition for `sess`. Default: unsupported.
+    async fn context_breakdown(
+        &self,
+        _ctx: &Context,
+        _sess: &SharedSession,
+    ) -> Result<context_breakdown::ContextBreakdown> {
+        Err(unsupported())
     }
     /// Go `RunSkillFork`: runs a `context: fork` skill as an isolated
     /// sub-session (slash-command entry, no tool call). Named differently

@@ -893,6 +893,14 @@ impl Runtime for LocalRuntime {
             None => self.current_agent().commands().clone(),
         }
     }
+    /// Go `ContextBreakdown` (see `context_breakdown`).
+    async fn context_breakdown(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+    ) -> Result<super::context_breakdown::ContextBreakdown> {
+        self.compute_context_breakdown(ctx, sess).await
+    }
     /// Go `RunSkillFork` (see `skill_fork_entry`).
     async fn run_skill_fork_for_session(
         &self,
