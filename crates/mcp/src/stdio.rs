@@ -1,7 +1,7 @@
 //! Port of `pkg/tools/mcp/stdio.go` over rmcp's `TokioChildProcess`.
 
 use std::any::Any;
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use rmcp::model::{
@@ -14,6 +14,7 @@ use ruagent_tools::capabilities::OAuthSuccessHandler;
 use ruagent_tools::elicitation::ElicitationHandler;
 use ruagent_tools::lifecycle;
 
+use crate::cancellable_parent::cancellable_parent_from_context;
 use crate::client::{McpClient, NotificationHandler};
 use crate::session_client::SessionClient;
 
@@ -25,7 +26,17 @@ pub struct StdioMcpClient {
     /// `KEY=VALUE` entries; the child gets exactly these (Go `cmd.Env`).
     env: Vec<String>,
     pub(crate) cwd: String,
+    /// Go `sessionOwned` (stdio.go:24): the setup handshake follows the
+    /// caller's cancellation while the process outlives it.
+    session_owned: bool,
+    /// Go `processCancel` (stdio.go:26): kills the session-owned child.
+    /// A field, not a method, so tests can wrap it (Go's swap in
+    /// session_stdio_test.go:242).
+    pub(crate) process_cancel: Mutex<Option<ProcessCancel>>,
 }
+
+/// Go `context.CancelFunc` for the child's lifetime.
+pub(crate) type ProcessCancel = Arc<dyn Fn() + Send + Sync>;
 
 impl StdioMcpClient {
     pub fn new(command: &str, args: Vec<String>, env: Vec<String>, cwd: &str) -> Self {
@@ -36,6 +47,30 @@ impl StdioMcpClient {
             args: RwLock::new(args),
             env,
             cwd: cwd.to_string(),
+            session_owned: false,
+            process_cancel: Mutex::new(None),
+        }
+    }
+
+    /// Go `newStdioCmdClient` + `client.sessionOwned = true`
+    /// (mcp.go:286-287).
+    pub fn new_session_owned(
+        command: &str,
+        args: Vec<String>,
+        env: Vec<String>,
+        cwd: &str,
+    ) -> Self {
+        Self {
+            session_owned: true,
+            ..Self::new(command, args, env, cwd)
+        }
+    }
+
+    /// Go `cancelProcess` (stdio.go:179-186).
+    pub(crate) fn cancel_process(&self) {
+        let cancel = self.process_cancel.lock().unwrap().clone();
+        if let Some(cancel) = cancel {
+            cancel();
         }
     }
 
@@ -72,10 +107,47 @@ impl McpClient for StdioMcpClient {
     async fn initialize(&self, ctx: &Context) -> lifecycle::Result<InitializeResult> {
         // Deviation: Go checks that Docker Desktop runs before spawning `docker`
         // (desktop package not ported); the spawn error is reported instead.
+        // Go stdio.go:119-132: an owned session connects under the caller's
+        // (cancellable parent) context, and its process lifetime is detached
+        // from it — cancelled only through `processCancel`. Dropping the
+        // rmcp transport kills the child, so the lifetime token here is the
+        // service's own cancellation.
+        let connect_ctx = if self.session_owned {
+            let connect_ctx = cancellable_parent_from_context(ctx).unwrap_or_else(|| ctx.clone());
+            if connect_ctx.is_cancelled() {
+                return Err(lifecycle::Error::canceled());
+            }
+            connect_ctx
+        } else {
+            ctx.clone()
+        };
         let transport = TokioChildProcess::new(self.command()).map_err(lifecycle::Error::from)?;
+        if !self.session_owned {
+            return tokio::select! {
+                r = self.session.connect(transport) => r,
+                _ = connect_ctx.cancelled() => Err(lifecycle::Error::canceled()),
+            };
+        }
+        let lifetime = tokio_util::sync::CancellationToken::new();
+        {
+            let session = self.session.clone();
+            let lifetime = lifetime.clone();
+            *self.process_cancel.lock().unwrap() = Some(Arc::new(move || {
+                lifetime.cancel();
+                session.force_close_session();
+            }));
+        }
         tokio::select! {
-            r = self.session.connect(transport) => r,
-            _ = ctx.cancelled() => Err(lifecycle::Error::canceled()),
+            r = self.session.connect_with_ct(transport, lifetime.child_token()) => {
+                // Go stdio.go:149-153: setup cancelled as the handshake won.
+                if r.is_ok() && (connect_ctx.is_cancelled() || lifetime.is_cancelled()) {
+                    self.session.force_close_session();
+                    return Err(lifecycle::Error::canceled());
+                }
+                r
+            }
+            _ = connect_ctx.cancelled() => Err(lifecycle::Error::canceled()),
+            _ = lifetime.cancelled() => Err(lifecycle::Error::canceled()),
         }
     }
 
@@ -131,7 +203,16 @@ impl McpClient for StdioMcpClient {
         self.session.close().await
     }
 
+    /// Go `Toolset.shutdown`'s stdio `forceClose` (mcp.go:589-590).
+    fn force_close(&self) {
+        self.cancel_process();
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
+
+#[cfg(test)]
+#[path = "session_stdio_tests.rs"]
+mod session_stdio_tests;

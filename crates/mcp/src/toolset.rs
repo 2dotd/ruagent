@@ -70,7 +70,7 @@ pub struct Toolset {
     tools_changed: ChangeSubscribers,
     me: Weak<Toolset>,
     /// Go `sessionOwned`: the connection is explicitly replaced, never
-    /// auto-reconnected (mcp.go:215). Set only by the session-remote
+    /// auto-reconnected (mcp.go:215). Set only by the session-owned (stdio, remote)
     /// constructor; drives the shutdown hook, refresh skip, retry skip and
     /// stop error passthrough.
     session_owned: bool,
@@ -91,6 +91,30 @@ impl Toolset {
         let policy = policy.unwrap_or_default();
         let client = Arc::new(StdioMcpClient::new(command, args, env, cwd));
         Self::with_client(name, command, &desc, client, policy)
+    }
+
+    /// Go `NewSessionToolsetCommand` (mcp.go:283-297): an explicitly owned
+    /// stdio connection with cancellable setup — never restarted, replaced
+    /// by its owner instead.
+    pub fn new_session_command(
+        name: &str,
+        command: &str,
+        args: Vec<String>,
+        env: Vec<String>,
+        cwd: &str,
+    ) -> Arc<Self> {
+        let desc = build_stdio_description(command, &args);
+        let client = Arc::new(StdioMcpClient::new_session_owned(command, args, env, cwd));
+        Self::with_owned_client(
+            name,
+            command,
+            &desc,
+            client,
+            Policy {
+                restart: Restart::Never,
+                ..Default::default()
+            },
+        )
     }
 
     /// Go `NewRemoteToolset` / `NewRemoteToolsetWithAllowPrivateIPs`.
