@@ -1366,6 +1366,17 @@ impl App {
             .expect("user message sink lock poisoned") = sink;
     }
 
+    /// Go `ContextBreakdown`: the estimated context-window composition of
+    /// the current session; `ErrUnsupported` when the runtime cannot compute
+    /// it (remote runtimes).
+    pub fn context_breakdown(
+        &self,
+        ctx: &Context,
+    ) -> Result<ruagent_runtime::runtime::context_breakdown::ContextBreakdown> {
+        let sess = self.session();
+        Self::block_on(self.runtime.context_breakdown(ctx, &sess))
+    }
+
     /// Go `RefreshModelsCatalog`: refetches the models.dev catalog backing
     /// model discovery; `ErrUnsupported` on runtimes without one.
     pub fn refresh_models_catalog(&self, ctx: &Context) -> Result<()> {

@@ -1,4 +1,4 @@
-LOGIC: 165/168 Go funcs (pkg/app/**, pkg/replay; non-test) = 98%. Not migrated: CurrentModelConfigs, ContextBreakdown, PrepareSideQuery (stub only), (runtime-side capabilities not ported). RunSkillFork migrated (runtime `run_skill_fork_for_session` + App drain/synthesize-stop/error reporting; tests port `TestApp_SlashSkill_ForkContext_DispatchesToRunSkillFork` and `TestApp_RunSkillFork_SynthesizesStreamStoppedWhenMissing`).
+LOGIC: 166/168 Go funcs (pkg/app/**, pkg/replay; non-test) = 98%. Not migrated: CurrentModelConfigs, PrepareSideQuery (stub only), (runtime-side capabilities not ported). ContextBreakdown migrated (runtime `context_breakdown` port, with catalogue-only context limits). RunSkillFork migrated (runtime `run_skill_fork_for_session` + App drain/synthesize-stop/error reporting; tests port `TestApp_SlashSkill_ForkContext_DispatchesToRunSkillFork` and `TestApp_RunSkillFork_SynthesizesStreamStoppedWhenMissing`).
 
 # Port ledger: `pkg/app` → `crates/app`
 
