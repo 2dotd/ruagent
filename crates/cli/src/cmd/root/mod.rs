@@ -10,6 +10,7 @@ pub mod completion;
 pub mod debug;
 pub mod debug_auth;
 pub mod debug_oauth;
+pub mod debug_team;
 pub mod doctor;
 pub mod eval;
 #[cfg(test)]

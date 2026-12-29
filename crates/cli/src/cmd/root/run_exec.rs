@@ -278,6 +278,10 @@ impl RunCmd {
                         // port registers the builtins with real implementations
                         // (docs/port/teamloader.md).
                         .with_toolset_registry(new_default_toolset_registry())
+                        // Go loaderdefaults: WithDeferredTools(deferred.New).
+                        .with_deferred_tools(
+                            ruagent_teamloader::loader::default_deferred_factory(),
+                        )
                         .with_model_overrides(model_overrides.clone())
                         .with_prompt_files(prompt_files.clone());
                     // The worktree (if any) rewrote run_config.working_dir;

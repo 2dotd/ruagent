@@ -1,5 +1,6 @@
 //! Port of `cmd/root/debug.go`, `debug_tool.go`, `debug_auth.go`,
-//! `debug_oauth.go` (flag surface). Go registers the runtime config flags as
+//! `debug_oauth.go` (flag surface; the handlers live in `debug_team`,
+//! `debug_oauth` and `debug_auth`). Go registers the runtime config flags as
 //! persistent flags on `debug`; clap flattens them into each subcommand so
 //! they are accepted after the subcommand name, as in cobra.
 
@@ -156,44 +157,81 @@ pub fn parse_tool_parameters(
     }
 }
 
-fn pre_run(rt: &RuntimeConfigFlags) -> Result<()> {
+fn pre_run(rt: &RuntimeConfigFlags) -> Result<RuntimeConfig> {
     let mut rc = RuntimeConfig::from(rt);
-    gateway_pre_run(&mut rc, &userconfig::load)
+    gateway_pre_run(&mut rc, &userconfig::load)?;
+    Ok(rc)
 }
 
 impl DebugCmd {
     pub fn run(self, ctx: &mut Ctx<'_, '_>) -> Result<()> {
-        let ni = |c: &str| {
-            Err(CliError::not_implemented(
-                c,
-                "team loading requires ruagent-configload/runtime",
-            ))
-        };
+        let context = ctx.context.clone();
         match self.command {
-            DebugSubcommand::Config { runtime, .. } => {
-                pre_run(&runtime)?;
-                ni("debug config")
+            DebugSubcommand::Config {
+                agent_file,
+                flavors,
+                runtime,
+            } => {
+                let rc = pre_run(&runtime)?;
+                super::debug_team::run_config(&context, ctx.out(), &rc, &agent_file, &flavors)
             }
-            DebugSubcommand::Toolsets { runtime, .. } => {
-                pre_run(&runtime)?;
-                ni("debug toolsets")
+            DebugSubcommand::Toolsets {
+                agent_file,
+                json,
+                runtime,
+            } => {
+                let rc = pre_run(&runtime)?;
+                super::debug_team::run_toolsets(&context, ctx.out(), &rc, &agent_file, json)
             }
             DebugSubcommand::Tool {
-                runtime,
+                agent_file,
+                tool_name,
                 parameters,
-                ..
+                agent,
+                json,
+                no_hook,
+                runtime,
             } => {
-                pre_run(&runtime)?;
-                parse_tool_parameters(parameters.as_deref())?;
-                ni("debug tool")
+                let rc = pre_run(&runtime)?;
+                let io = &mut *ctx.io;
+                super::debug_team::run_tool(
+                    &context,
+                    &mut *io.stdout,
+                    &mut *io.stderr,
+                    &rc,
+                    super::debug_team::ToolArgs {
+                        agent_file: &agent_file,
+                        tool_name: &tool_name,
+                        parameters: parameters.as_deref(),
+                        agent: &agent,
+                        json,
+                        no_hook,
+                    },
+                )
             }
-            DebugSubcommand::Skills { runtime, .. } => {
-                pre_run(&runtime)?;
-                ni("debug skills")
+            DebugSubcommand::Skills {
+                agent_file,
+                json,
+                runtime,
+            } => {
+                let rc = pre_run(&runtime)?;
+                super::debug_team::run_skills(&context, ctx.out(), &rc, &agent_file, json)
             }
-            DebugSubcommand::Title { runtime, .. } => {
-                pre_run(&runtime)?;
-                ni("debug title")
+            DebugSubcommand::Title {
+                agent_file,
+                question,
+                model,
+                runtime,
+            } => {
+                let rc = pre_run(&runtime)?;
+                super::debug_team::run_title(
+                    &context,
+                    ctx.out(),
+                    &rc,
+                    &agent_file,
+                    &question,
+                    model,
+                )
             }
             DebugSubcommand::Auth { .. } => Err(CliError::not_implemented(
                 "debug auth",
@@ -209,9 +247,7 @@ impl DebugCmd {
                     mcp_name,
                     runtime,
                 } => {
-                    let mut rc = RuntimeConfig::from(&runtime);
-                    gateway_pre_run(&mut rc, &userconfig::load)?;
-                    let context = ctx.context.clone();
+                    let rc = pre_run(&runtime)?;
                     super::debug_oauth::run_login(&context, ctx.out(), &rc, &agent_file, &mcp_name)
                 }
             },

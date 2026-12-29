@@ -25,6 +25,8 @@ ruagent-tools.workspace = true
 ruagent-mcp.workspace = true
 # debug auth (cmd/root/debug_auth.rs): unverified JWT segments.
 base64 = "0.22"
+# debug tool (cmd/root/debug_team.rs): per-call hook session IDs.
+uuid = { version = "1", features = ["v4"] }
 ruagent-support.workspace = true
 ruagent-config.workspace = true
 ruagent-configload.workspace = true

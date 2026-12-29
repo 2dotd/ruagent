@@ -166,7 +166,7 @@ pub fn run_login(
 
 /// Adapts the CLI's sync env chain (`--env-from-file` + OS env) to the
 /// platform provider `sources::resolve` takes.
-struct EnvBridge(std::sync::Arc<dyn crate::compat::environment::Provider>);
+pub(super) struct EnvBridge(pub(super) std::sync::Arc<dyn crate::compat::environment::Provider>);
 
 #[async_trait::async_trait]
 impl ruagent_platform::environment::Provider for EnvBridge {
