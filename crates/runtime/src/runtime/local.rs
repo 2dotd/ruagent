@@ -9,32 +9,35 @@
 //! switcher or provider registry yet (packages not ported). The models.dev
 //! store is reached through the small [`ModelStore`] trait.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use ruagent_core::chat::Usage as ChatUsage;
+use ruagent_config::latest::BudgetConfig;
+use ruagent_core::chat::{Message as ChatMessage, MessageRole, Usage as ChatUsage};
 use ruagent_core::provider::ModelId;
 use ruagent_core::tools::Tool;
 use ruagent_core::{Context, Error, Result};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
+use super::budget::BudgetSet;
 use super::cooldown_manager::Clock;
 use super::event::{AgentDetails, Event, EventSink, Usage};
 use super::fallback::FallbackExecutor;
 use super::hooks::HookDispatcher;
 use super::message_queue::{
-    InMemoryMessageQueue, MessageQueue, QueueStatus, QueuedMessage, RecallHandler,
-    DEFAULT_FOLLOW_UP_QUEUE_CAPACITY, DEFAULT_STEER_QUEUE_CAPACITY,
+    DEFAULT_FOLLOW_UP_QUEUE_CAPACITY, DEFAULT_STEER_QUEUE_CAPACITY, InMemoryMessageQueue,
+    MessageQueue, QueueStatus, QueuedMessage, RecallHandler,
 };
 use super::resume::{ElicitationAction, ResumeRequest};
 use super::toolexec::{Approval, NamedChecker, ResumeChannel};
 use super::{
-    CurrentAgentInfo, PermissionsInfo, Runtime, ERR_FOLLOW_UP_QUEUE_FULL, ERR_STEER_QUEUE_FULL,
+    CurrentAgentInfo, ERR_FOLLOW_UP_QUEUE_FULL, ERR_STEER_QUEUE_FULL, PermissionsInfo, Runtime,
 };
 use crate::agent::Agent;
 use crate::session::store::{InMemorySessionStore, Store};
@@ -149,6 +152,20 @@ pub(crate) struct Inner {
     /// default forwards to the platform context helpers.
     pub(crate) telemetry: Arc<dyn Telemetry>,
     pub(crate) now: Clock,
+    /// Go `budgetCfg` / `budgetsCfg` / `agentBudgets` (runtime.go).
+    pub(crate) budget_cfg: Option<BudgetConfig>,
+    pub(crate) budgets_cfg: BTreeMap<String, BudgetConfig>,
+    pub(crate) agent_budgets: BTreeMap<String, Vec<String>>,
+    /// Go `budget` + `budgetStarted` under `budgetMu` (budget.go:350):
+    /// `started` stays false until `ensure_budget` installs the run's set;
+    /// shared children (compaction, delegation) start with the root's set.
+    pub(crate) budget: Mutex<BudgetSlot>,
+}
+
+/// Go `LocalRuntime`'s budget slot pair (`budgetStarted`, `budget`).
+pub(crate) struct BudgetSlot {
+    pub started: bool,
+    pub set: Option<Arc<BudgetSet>>,
 }
 
 /// Go `LocalRuntime`. Cheap to clone; clones share state.
@@ -175,6 +192,10 @@ pub struct LocalRuntimeBuilder {
     permissions: Vec<NamedChecker>,
     permissions_info: Option<PermissionsInfo>,
     telemetry: Option<Arc<dyn Telemetry>>,
+    budget_cfg: Option<BudgetConfig>,
+    budgets_cfg: BTreeMap<String, BudgetConfig>,
+    agent_budgets: BTreeMap<String, Vec<String>>,
+    shared_budget: Option<BudgetSet>,
 }
 
 impl LocalRuntimeBuilder {
@@ -246,6 +267,40 @@ impl LocalRuntimeBuilder {
         self.telemetry = Some(t);
         self
     }
+    /// Go `WithBudget` (runtime.go:649): the run-wide cost, token and
+    /// wall-clock ceilings. A zero config leaves runs unbudgeted.
+    pub fn with_budget(mut self, cfg: BudgetConfig) -> Self {
+        if !BudgetConfig::is_zero(Some(&cfg)) {
+            self.budget_cfg = Some(cfg);
+        }
+        self
+    }
+    /// Go `WithNamedBudgets` (runtime.go:660): no-ops when either map is
+    /// empty; a named budget referenced by several agents is one shared
+    /// pot, not a copy per agent.
+    pub fn with_named_budgets(
+        mut self,
+        defs: BTreeMap<String, BudgetConfig>,
+        agent_budgets: BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        if defs.is_empty() || agent_budgets.is_empty() {
+            return self;
+        }
+        self.budgets_cfg = defs;
+        self.agent_budgets = agent_budgets;
+        self
+    }
+    /// Go `withSharedBudget` (budget.go:343): spend against a budget an
+    /// outer runtime already installed (compaction children, delegated
+    /// runs) instead of installing a fresh one. No caller yet: Go's
+    /// `runCompactionAgent` / `deriveBackground` child runtimes are not
+    /// ported; Rust compaction calls the model directly (deviation —
+    /// docs/port/runtime.md).
+    #[allow(dead_code)]
+    pub(crate) fn with_shared_budget(mut self, budget: BudgetSet) -> Self {
+        self.shared_budget = Some(budget);
+        self
+    }
 
     /// Go `NewLocalRuntime`: the current agent must exist and have a model.
     pub fn build(self) -> Result<LocalRuntime> {
@@ -265,6 +320,7 @@ impl LocalRuntimeBuilder {
         let mut fallback = FallbackExecutor::new(now.clone());
         fallback.retry_on_rate_limit = self.retry_on_rate_limit;
         fallback.stream_idle_timeout = self.stream_idle_timeout;
+        let shared_budget = self.shared_budget.map(Arc::new);
         Ok(LocalRuntime {
             inner: Arc::new(Inner {
                 team: self.team,
@@ -294,6 +350,13 @@ impl LocalRuntimeBuilder {
                 recall_handler: RwLock::new(None),
                 telemetry: self.telemetry.unwrap_or_else(|| Arc::new(DefaultTelemetry)),
                 now,
+                budget_cfg: self.budget_cfg,
+                budgets_cfg: self.budgets_cfg,
+                agent_budgets: self.agent_budgets,
+                budget: Mutex::new(BudgetSlot {
+                    started: shared_budget.is_some(),
+                    set: shared_budget,
+                }),
             }),
         })
     }
@@ -319,6 +382,10 @@ impl LocalRuntime {
             permissions: Vec::new(),
             permissions_info: None,
             telemetry: None,
+            budget_cfg: None,
+            budgets_cfg: BTreeMap::new(),
+            agent_budgets: BTreeMap::new(),
+            shared_budget: None,
         }
     }
 
@@ -419,27 +486,41 @@ impl LocalRuntime {
         }
     }
 
-    /// Go `currentBudget().exceededFor` (evaluator_usage.go:47): budgets are
-    /// not ported (deviation — docs/port/runtime.md), so nothing ever
-    /// breaches. Wire the real check when the budget package lands.
-    pub(crate) fn budget_exceeded_for(&self, _agent: &str) -> Option<String> {
-        None
-    }
-
-    /// Go `recordBudgetSpend` (evaluator_usage.go:135): no-op until budgets
-    /// are ported. Kept as an explicit seam so the accounting call site
-    /// mirrors Go line-for-line.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_budget_spend(
+    /// Go `addAgentMessage` (tool_dispatch.go:233), draft-less form:
+    /// synthetic assistant messages get a uuid and their text is announced
+    /// on the wire before `message_added`.
+    pub(crate) async fn add_agent_message(
         &self,
-        _sess: &SharedSession,
-        _agent: &Agent,
-        _usage: Option<&ChatUsage>,
-        _cost: Option<f64>,
-        _elapsed: std::time::Duration,
-        _events: &EventSink,
-        _unknown_cost: bool,
+        sess: &SharedSession,
+        a: &Agent,
+        mut msg: ChatMessage,
+        events: &EventSink,
     ) {
+        let synthetic = msg.role == MessageRole::Assistant && msg.message_id.is_empty();
+        if synthetic {
+            msg.message_id = Uuid::new_v4().to_string();
+        }
+        let session_msg = session::Message {
+            id: 0,
+            agent_name: a.name().into(),
+            message: msg.clone(),
+            implicit: false,
+        };
+        let sid = {
+            let mut s = sess.write().unwrap();
+            s.add_message(session_msg.clone());
+            s.id.clone()
+        };
+        self.store_message(sess, &session_msg).await;
+        if synthetic && !msg.content.is_empty() {
+            events.emit(Event::agent_choice(
+                a.name(),
+                &sid,
+                &msg.content,
+                &msg.message_id,
+            ));
+        }
+        events.emit(Event::message_added(&sid, &session_msg, a.name()));
     }
 
     pub(crate) async fn store_session_metadata(&self, sess: &SharedSession) {

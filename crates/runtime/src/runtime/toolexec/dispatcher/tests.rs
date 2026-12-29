@@ -5,7 +5,7 @@ use std::sync::Mutex as StdMutex;
 
 use super::*;
 use crate::session::Session;
-use crate::testutil::{tool_with_handler, FnHandler};
+use crate::testutil::{FnHandler, tool_with_handler};
 
 #[derive(Default)]
 struct Rec {
@@ -276,12 +276,13 @@ async fn emit_output_reaches_events() {
         &[t],
     )
     .await;
-    assert!(em
-        .events
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|e| matches!(e, Event::ToolCallOutput { output, .. } if output == "partial")));
+    assert!(
+        em.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, Event::ToolCallOutput { output, .. } if output == "partial"))
+    );
 }
 
 // hooks_input_test.go, translate_error_test.go

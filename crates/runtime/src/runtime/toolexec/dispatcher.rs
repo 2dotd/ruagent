@@ -23,9 +23,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use async_trait::async_trait;
 use futures::future::join_all;
 use ruagent_core::chat::{
-    decode_base64_bounded, detect_mime_type_by_content, Base64BoundedError, Document,
-    DocumentSource, ImageUrlDetail, Message as ChatMessage, MessageImageUrl, MessagePart,
-    MessagePartType, MessageRole, MAX_INLINE_BINARY_SIZE,
+    Base64BoundedError, Document, DocumentSource, ImageUrlDetail, MAX_INLINE_BINARY_SIZE,
+    Message as ChatMessage, MessageImageUrl, MessagePart, MessagePartType, MessageRole,
+    decode_base64_bounded, detect_mime_type_by_content,
 };
 use ruagent_core::tools::{
     Capability, DocumentContent, Tool, ToolCall, ToolCallResult, ToolRuntime,
@@ -34,12 +34,12 @@ use ruagent_core::{Context, Error, Result};
 use ruagent_hooks::builtins::bound_tool_result;
 use ruagent_support::safety::{self, Label};
 use ruagent_tools::permissions::{
-    command_allow_covers_call, Checker as RulesChecker, Decision as RulesDecision,
+    Checker as RulesChecker, Decision as RulesDecision, command_allow_covers_call,
 };
 use serde_json::{Map, Value};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex, mpsc};
 
-use super::confirm::{stop_run_from, Gate, StopRunError};
+use super::confirm::{Gate, StopRunError, stop_run_from};
 use super::permissions::*;
 use crate::agent::Agent;
 use crate::runtime::event::{AgentContext, Event};
@@ -536,8 +536,12 @@ impl<'a> Call<'a> {
 
     fn cancellation_message(&self) -> &'static str {
         match *self.cause.lock().unwrap() {
-            Some(BatchCause::CanceledByUser) => "The tool call was canceled because another tool call in the same batch was canceled by the user.",
-            Some(BatchCause::StoppedByHook) => "The tool call was skipped because a post_tool_use hook signalled run termination.",
+            Some(BatchCause::CanceledByUser) => {
+                "The tool call was canceled because another tool call in the same batch was canceled by the user."
+            }
+            Some(BatchCause::StoppedByHook) => {
+                "The tool call was skipped because a post_tool_use hook signalled run termination."
+            }
             None => "The tool call was canceled by the user.",
         }
     }

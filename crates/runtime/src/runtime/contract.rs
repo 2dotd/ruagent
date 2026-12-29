@@ -22,8 +22,8 @@ use ruagent_core::{Context, Result};
 use ruagent_support::effort::Level;
 
 use super::{
-    ContextSinkHandler, CurrentAgentInfo, ElicitationAction, Event, EventSink, LocalRuntime,
-    ModelDefinition, ModelStore, QueuedMessage, ResumeRequest, Runtime, ERR_UNSUPPORTED,
+    ContextSinkHandler, CurrentAgentInfo, ERR_UNSUPPORTED, ElicitationAction, Event, EventSink,
+    LocalRuntime, ModelDefinition, ModelStore, QueuedMessage, ResumeRequest, Runtime,
 };
 use crate::agent::Agent;
 use crate::runtime::mcp::PromptInfo;
@@ -94,9 +94,10 @@ fn contract_current_agent_info_carries_the_current_name() {
 #[test]
 fn contract_set_current_agent_rejects_unknown_agents() {
     let rt = contract_runtime();
-    assert!(rt
-        .set_current_agent(&Context::background(), "nonexistent-agent")
-        .is_err());
+    assert!(
+        rt.set_current_agent(&Context::background(), "nonexistent-agent")
+            .is_err()
+    );
 }
 
 // Go subtest "CurrentAgentTools returns slice or ErrUnsupported". Go uses
@@ -126,10 +127,11 @@ fn contract_current_agent_toolset_statuses_does_not_panic() {
 #[tokio::test]
 async fn contract_restart_toolset_on_unknown_name_returns_error() {
     let rt = contract_runtime();
-    assert!(rt
-        .restart_toolset(&Context::background(), "nonexistent-toolset")
-        .await
-        .is_err());
+    assert!(
+        rt.restart_toolset(&Context::background(), "nonexistent-toolset")
+            .await
+            .is_err()
+    );
 }
 
 // Go subtest "CurrentMCPPrompts returns a non-nil map". Rust maps are

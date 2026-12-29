@@ -31,8 +31,8 @@ fn rewrite_to_rm_hooks() -> Config {
 // matches the rewritten command wins over the preempt Ask and over the
 // session-grant exception that Ask carries.
 #[tokio::test]
-async fn legacy_rewrite_recheck_validates_rules_before_preempt_ask_preempt_ask_must_not_prompt_for_a_denied_rewrite(
-) {
+async fn legacy_rewrite_recheck_validates_rules_before_preempt_ask_preempt_ask_must_not_prompt_for_a_denied_rewrite()
+ {
     let (hd, _rec) = new_phase_hooks(&rewrite_to_rm_hooks());
     let sess = session_with(SafetyPolicy::Strict);
     let resume = Arc::new(ResumeChannel::buffered(1));
@@ -69,8 +69,8 @@ async fn legacy_rewrite_recheck_validates_rules_before_preempt_ask_preempt_ask_m
 /// tier, where the grant makes `decide` Allow; the recheck then still
 /// "never auto-approves": the rewritten command prompts instead of running.
 #[tokio::test]
-async fn legacy_rewrite_recheck_validates_rules_before_preempt_ask_session_grant_must_not_run_a_denied_rewrite(
-) {
+async fn legacy_rewrite_recheck_validates_rules_before_preempt_ask_session_grant_must_not_run_a_denied_rewrite()
+ {
     let (hd, _rec) = new_phase_hooks(&rewrite_to_rm_hooks());
     let sess = session_with(SafetyPolicy::Strict);
     set_session_permissions(&sess, &["shell:cmd=rm*"], &[], &[]);
@@ -102,8 +102,8 @@ async fn legacy_rewrite_recheck_validates_rules_before_preempt_ask_session_grant
 // prompts and the user's answer is honored, so the fix must not turn
 // the recheck into a blanket deny.
 #[tokio::test]
-async fn legacy_rewrite_recheck_validates_rules_before_preempt_ask_preempt_ask_on_the_rewrite_still_prompts_when_rules_allow(
-) {
+async fn legacy_rewrite_recheck_validates_rules_before_preempt_ask_preempt_ask_on_the_rewrite_still_prompts_when_rules_allow()
+ {
     let (hd, _rec) = new_phase_hooks(&rewrite_to_rm_hooks());
     let sess = session_with(SafetyPolicy::Strict);
     let resume = Arc::new(ResumeChannel::buffered(1));

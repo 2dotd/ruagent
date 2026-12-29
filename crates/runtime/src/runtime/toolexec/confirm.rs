@@ -36,7 +36,7 @@ use ruagent_core::{Context, Error, Result};
 use ruagent_support::safety;
 
 use super::dispatcher::{Approval, Call, Dispatcher, Emitter, ResumeChannel};
-use super::permissions::{parse_tool_input, NamedChecker};
+use super::permissions::{NamedChecker, parse_tool_input};
 use crate::agent::Agent;
 use crate::runtime::event::Event;
 use crate::runtime::hooks::HookDispatcher;

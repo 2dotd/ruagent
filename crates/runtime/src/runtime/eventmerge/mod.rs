@@ -17,7 +17,7 @@ use super::event::Event;
 
 mod coalesce;
 
-pub use coalesce::{coalesce, DEFAULT_WINDOW};
+pub use coalesce::{DEFAULT_WINDOW, coalesce};
 
 #[cfg(test)]
 mod coalesce_tests;

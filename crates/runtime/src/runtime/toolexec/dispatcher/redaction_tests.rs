@@ -12,15 +12,15 @@
 use std::sync::Arc;
 
 use ruagent_config::latest::{HookDefinitions, HookMatcherConfigs};
+use ruagent_core::Context;
 use ruagent_core::chat::{MessagePartType, MessageRole};
 use ruagent_core::tools::{DocumentContent, Tool, ToolCall, ToolCallResult, ToolSet};
-use ruagent_core::Context;
 use ruagent_hooks::builtins;
-use ruagent_hooks::portcullis::{fake_github_pat, MARKER};
+use ruagent_hooks::portcullis::{MARKER, fake_github_pat};
 use ruagent_hooks::types::{HookSpecificOutput, Output as HOutput};
-use ruagent_hooks::{builtin_fn, builtin_hook, Config, Hook, MatcherConfig, HOOK_TYPE_BUILTIN};
+use ruagent_hooks::{Config, HOOK_TYPE_BUILTIN, Hook, MatcherConfig, builtin_fn, builtin_hook};
 use ruagent_tools::builtin::filesystem::types::{
-    decode_edit_file_meta, new_edit_file_meta, Edit, EditFileArgs,
+    Edit, EditFileArgs, decode_edit_file_meta, new_edit_file_meta,
 };
 use ruagent_tools::builtin::filesystem::{FilesystemToolSet, Opts};
 use serde_json::Value;

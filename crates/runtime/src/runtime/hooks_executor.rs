@@ -109,6 +109,11 @@ pub(crate) fn to_hooks_input(event: &str, i: Input) -> HInput {
         h.notification_level = "error".into();
         h.notification_message = i.error_message;
     }
+    if !i.notification_message.is_empty() {
+        // Go `notify(..., level, message)` (notification, on_max_iterations).
+        h.notification_level = i.notification_level;
+        h.notification_message = i.notification_message;
+    }
     h
 }
 
@@ -249,14 +254,15 @@ mod tests {
     async fn agents_without_hooks_have_no_opinion() {
         let team = Team::new(vec![Agent::new("root", "")]);
         let h = HooksExecutors::new(&team, ".", None, None);
-        assert!(h
-            .dispatch(
+        assert!(
+            h.dispatch(
                 &Context::background(),
                 &team.agents()[0],
                 hooks::EVENT_STOP,
                 Input::default()
             )
             .await
-            .is_none());
+            .is_none()
+        );
     }
 }

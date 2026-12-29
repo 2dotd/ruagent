@@ -154,9 +154,10 @@ async fn pre_tool_use_deny_blocks_nested_action() {
 
     assert_denied(&res);
     assert!(captured.lock().unwrap().is_none());
-    assert!(hd
-        .dispatched()
-        .contains(&hooks::EVENT_PRE_TOOL_USE_PRE_YOLO.to_string()));
+    assert!(
+        hd.dispatched()
+            .contains(&hooks::EVENT_PRE_TOOL_USE_PRE_YOLO.to_string())
+    );
     assert!(
         em.responses().is_empty(),
         "an unprompted policy denial has no synthetic call lifecycle"
@@ -215,9 +216,10 @@ async fn transforms_output_before_returning() {
     let responses = em.responses();
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0].output, "[REDACTED]");
-    assert!(hd
-        .dispatched()
-        .contains(&hooks::EVENT_TOOL_RESPONSE_TRANSFORM.to_string()));
+    assert!(
+        hd.dispatched()
+            .contains(&hooks::EVENT_TOOL_RESPONSE_TRANSFORM.to_string())
+    );
 }
 
 // Go `TestGate_InvalidArgumentsFailClosed` feeds an argument that cannot be
@@ -391,10 +393,12 @@ async fn approve_tool_grants_session_permission() {
     assert_eq!(res.unwrap(), "done");
     let perms = sess.read().unwrap().permissions.clone();
     assert!(perms.is_some());
-    assert!(perms
-        .unwrap()
-        .allow
-        .contains(&safety::SHELL_TOOL_NAME.to_string()));
+    assert!(
+        perms
+            .unwrap()
+            .allow
+            .contains(&safety::SHELL_TOOL_NAME.to_string())
+    );
 }
 
 /// Go's `TestGate_RechecksPolicyAfterWaitingForTheLock`: a grant made while
@@ -475,9 +479,10 @@ async fn execution_error_is_transformed() {
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0].output, "redacted error");
     assert!(responses[0].is_error);
-    assert!(hd
-        .dispatched()
-        .contains(&hooks::EVENT_POST_TOOL_USE.to_string()));
+    assert!(
+        hd.dispatched()
+            .contains(&hooks::EVENT_POST_TOOL_USE.to_string())
+    );
 }
 
 #[tokio::test]

@@ -11,27 +11,28 @@
 //! receiver closes once every sink clone is dropped, after StreamStopped.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use ruagent_core::chat::{FinishReason, Message as ChatMessage, MessageRole};
 use ruagent_core::provider::{ModelId, Provider};
 use ruagent_core::tools::{Tool, ToolCall};
-use ruagent_core::Context;
+use ruagent_core::{Context, Error};
 use tokio::sync::mpsc;
 
 use super::agent_delegation::{
-    HandoffHandler, TransferTaskHandler, TOOL_NAME_HANDOFF, TOOL_NAME_TRANSFER_TASK,
+    HandoffHandler, TOOL_NAME_HANDOFF, TOOL_NAME_TRANSFER_TASK, TransferTaskHandler,
 };
+use super::evaluator_usage::{EvaluatorAccounting, EvaluatorAccountingKey};
 use super::event::{Event, EventSink, MessageUsage};
 use super::fallback::IdleStreamRetryAllowance;
 use super::hooks;
-use super::local::{compute_message_cost, Inner, LocalRuntime, ModelDefinition};
+use super::local::{Inner, LocalRuntime, ModelDefinition, compute_message_cost};
 use super::loop_steps::*;
 use super::message_queue::QueuedMessage;
 use super::session_compaction::added_context_tokens;
-use super::streaming::{canonical_tool_name, StreamResult};
+use super::streaming::{StreamResult, canonical_tool_name};
 use super::toolexec::{Dispatcher, Emitter, LoopDetector, RuntimeToolHandler};
 use crate::agent::Agent;
 use crate::session::{self, SharedSession};
@@ -90,11 +91,17 @@ pub fn empty_turn_warning(
 ) -> String {
     let r = reason.as_str();
     if !res.reasoning_content.trim().is_empty() {
-        format!("Model {model} produced only reasoning and no reply (stop reason: {r}). Thinking-mode models can emit reasoning tokens without a final answer; the reasoning is not used as the response. Send a follow-up to continue if the task is unfinished.")
+        format!(
+            "Model {model} produced only reasoning and no reply (stop reason: {r}). Thinking-mode models can emit reasoning tokens without a final answer; the reasoning is not used as the response. Send a follow-up to continue if the task is unfinished."
+        )
     } else if reason == FinishReason::Stop && prev_tools {
-        format!("Model {model} stopped without a final reply after using tools (stop reason: {r}). Send a follow-up to continue if the task is unfinished.")
+        format!(
+            "Model {model} stopped without a final reply after using tools (stop reason: {r}). Send a follow-up to continue if the task is unfinished."
+        )
     } else {
-        format!("Model {model} returned an empty response (stop reason: {r}). Send a follow-up to continue if the task is unfinished.")
+        format!(
+            "Model {model} returned an empty response (stop reason: {r}). Send a follow-up to continue if the task is unfinished."
+        )
     }
 }
 
@@ -197,6 +204,11 @@ impl LocalRuntime {
             self.inner
                 .active_root_streams
                 .fetch_add(1, Ordering::SeqCst);
+            // Go loop.go:185: install a fresh budget for this run.
+            // Sub-sessions deliberately skip this: they share the root's
+            // tracker so a fan-out spends against one wallet rather than
+            // one allowance per child.
+            self.ensure_budget();
         }
         tokio::spawn(async move {
             let _root = root_stream.then(|| RootStreamGuard {
@@ -456,6 +468,13 @@ impl LocalRuntime {
             .await;
         ls.session_start_msgs = context_messages(&start);
 
+        // Go loop.go:451: surface the run budget from the first frame,
+        // before any model call, so the configured ceilings are visible
+        // immediately rather than only after the first priced turn.
+        if let Some(b) = self.current_budget() {
+            events.emit(Event::budget_usage(&sid, a.name(), &b.snapshot()));
+        }
+
         self.emit_team_info(a.name(), events);
         Self::emit_agent_warnings(&a, events);
         let tools = match self.get_tools(ctx, sess, &a, events).await {
@@ -551,6 +570,15 @@ impl LocalRuntime {
             }
             ls.max_iterations = new_max;
 
+            // Go loop.go:638: check the run budget. Placed next to the
+            // iteration cap because both are "should this run keep going"
+            // questions answered at the turn boundary, before a model call
+            // is paid for.
+            if self.enforce_budget(ctx, sess, &a, events).await == IterationDecision::Stop {
+                ls.exit_reason = TURN_END_REASON_BUDGET_EXCEEDED.into();
+                return;
+            }
+
             if ctx.is_cancelled() {
                 tracing::debug!(agent = a.name(), session_id = %sid, "Runtime stream context cancelled, stopping loop");
                 return;
@@ -596,6 +624,13 @@ impl LocalRuntime {
                 let added = added_context_tokens(&sess.read().unwrap(), before);
                 self.check_compaction(ctx, sess, &a, context_limit, added, events)
                     .await;
+            }
+
+            // Go loop.go:713: proactive compaction may have exhausted the
+            // budget since the first check.
+            if self.enforce_budget(ctx, sess, &a, events).await == IterationDecision::Stop {
+                ls.exit_reason = TURN_END_REASON_BUDGET_EXCEEDED.into();
+                return;
             }
             ls.iteration += 1;
 
@@ -676,6 +711,10 @@ impl LocalRuntime {
     ) -> Result<ModelAnswer, (TurnControl, &'static str)> {
         let (sess, a, events) = (t.sess, &t.a, t.events);
         let sid = Self::sid(sess);
+        // Go loop.go:1018: turnStart bounds this turn's active time,
+        // attributed to the agent below so the run budget can show how
+        // long each agent spent working.
+        let budget_turn_start = (self.inner.now)();
         let turn_start = self
             .dispatch_hook(
                 ctx,
@@ -712,6 +751,16 @@ impl LocalRuntime {
             return Err((TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED));
         }
 
+        // Go loop.go:1092: the idle-retry admission callback belongs to this
+        // loop invocation so a denial can stop this exact session before
+        // generic model-error handling runs.
+        let mut admit_idle_retry = || async {
+            if self.enforce_budget(ctx, sess, a, events).await == IterationDecision::Stop {
+                Err(Error::BudgetExhausted)
+            } else {
+                Ok(())
+            }
+        };
         let res = self
             .inner
             .fallback
@@ -724,11 +773,17 @@ impl LocalRuntime {
                 sess,
                 events,
                 ls.idle_retry.as_mut(),
+                Some(&mut admit_idle_retry),
             )
             .await;
         let (res, used) = match res {
             Ok(r) => r,
             Err(e) => {
+                // Go loop.go:1107: a budget admission denial ends the turn
+                // here; the stop message is already on the wire.
+                if matches!(e, Error::BudgetExhausted) {
+                    return Err((TurnControl::Exit, TURN_END_REASON_BUDGET_EXCEEDED));
+                }
                 let outcome = self
                     .handle_stream_error(ctx, sess, a, &e, &mut ls.overflow_compactions, events)
                     .await;
@@ -748,6 +803,19 @@ impl LocalRuntime {
         }
         ls.overflow_compactions = 0;
         let cost = compute_message_cost(res.usage.as_ref(), m.as_ref());
+
+        // Go loop.go:1172: fold this turn into the run budget from the same
+        // computed value, so what the ceiling counts can never disagree with
+        // what the session bills or what after_llm_call reports. Sub-sessions
+        // reach the root run's tracker here, which is how delegated spend
+        // lands on the parent's budget. Deviation: `StreamResult` carries no
+        // usage attempts yet (streaming.rs), so the terminal usage is charged
+        // as-is.
+        let turn_active = ((self.inner.now)() - budget_turn_start)
+            .to_std()
+            .unwrap_or(std::time::Duration::ZERO);
+        let turn_usage = super::budget::budget_usage(res.usage.as_ref(), &[]);
+        self.record_budget(sess, a, turn_usage.as_ref(), cost, turn_active, events);
 
         self.dispatch_hook(
             ctx,
@@ -874,7 +942,11 @@ impl LocalRuntime {
                 .as_ref()
                 .is_some_and(|u| u.input_tokens > 0 || u.output_tokens > 0)
         {
-            tracing::warn!(agent = a.name(), model = model_id, "Model is missing from the pricing catalogue; recording $0 cost despite token usage");
+            tracing::warn!(
+                agent = a.name(),
+                model = model_id,
+                "Model is missing from the pricing catalogue; recording $0 cost despite token usage"
+            );
         }
         self.add_message(
             sess,
@@ -902,6 +974,14 @@ impl LocalRuntime {
         tools: &[Tool],
         events: &EventSink,
     ) -> (bool, String) {
+        // Go tool_dispatch.go:48-50: the budget installs with the first
+        // batch and the per-batch evaluator accounting rides on ctx so the
+        // guard can admit spend or charge it.
+        self.ensure_budget();
+        let accounting =
+            EvaluatorAccounting::new(self.clone(), sess.clone(), caller.clone(), events.clone());
+        let ctx = EvaluatorAccountingKey::attach(ctx, accounting.clone());
+
         let mut handlers: HashMap<String, Arc<dyn RuntimeToolHandler>> = HashMap::new();
         handlers.insert(
             TOOL_NAME_TRANSFER_TASK.into(),
@@ -933,7 +1013,16 @@ impl LocalRuntime {
             // Go `PrepareConfirmation: r.armResume`.
             prepare_confirmation: Some(Arc::new(|rx| while rx.try_recv().is_ok() {})),
         };
-        d.process(ctx, sess, calls, tools).await
+        let (stop_run, stop_msg) = d.process(&ctx, sess, calls, tools).await;
+
+        // Go tool_dispatch.go:99-103: a batch that charged spend ends the
+        // run when the budget tripped during it.
+        if accounting.used() {
+            if let Some(message) = self.budget_exceeded_for(caller.name()) {
+                return (true, message);
+            }
+        }
+        (stop_run, stop_msg)
     }
 
     /// Go `runTools`. `Some` ends the turn.
@@ -952,6 +1041,12 @@ impl LocalRuntime {
             self.process_tool_calls(ctx, sess, a, &answer.calls, &t.tools, events)
                 .await
         };
+
+        // Go loop.go:1270: the budget is only enforced when a tool batch
+        // signalled stop; otherwise a breach waits for the turn boundary.
+        if stop_run && self.enforce_budget(ctx, sess, a, events).await == IterationDecision::Stop {
+            return Some((TurnControl::Exit, TURN_END_REASON_BUDGET_EXCEEDED));
+        }
 
         // Calls whose tool permits repetition never count as a loop.
         let exempt: Vec<String> = answer
@@ -976,7 +1071,9 @@ impl LocalRuntime {
                 consecutive = n,
                 "Repetitive tool call loop detected"
             );
-            let msg = format!("Agent terminated: detected {n} consecutive identical calls to {tool}. This indicates a degenerate loop where the model is not making progress.");
+            let msg = format!(
+                "Agent terminated: detected {n} consecutive identical calls to {tool}. This indicates a degenerate loop where the model is not making progress."
+            );
             self.emit_error(sess, ERROR_CODE_LOOP_DETECTED, &msg, events)
                 .await;
             self.notify_error(ctx, a, sess, &msg).await;

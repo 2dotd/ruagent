@@ -15,12 +15,11 @@ use std::time::{Duration, Instant};
 
 use ruagent_core::tools::ToolCallResult;
 use ruagent_runtime::plans::Plan;
-use ruagent_runtime::runtime::event::{AgentDetails, Event, Usage};
+use ruagent_runtime::runtime::event::{AgentDetails, BudgetStatus, Event, Usage};
 use ruagent_runtime::session::{Session, TitleOrder, TitleSource};
 use ruagent_support::effort;
 use ruagent_support::gitbranch;
 use ruagent_support::path as pathx;
-use serde::Deserialize;
 
 use crate::animation::{timed_step, Runtime, Subscription, TickMsg, TRANSFER_RAIL_STEP_DURATION};
 use crate::components::spinner::{Mode as SpinnerMode, Spinner};
@@ -85,19 +84,6 @@ pub enum ClickResult {
     Agent,
     UsageContext,
     Usage,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct BudgetStatus {
-    pub name: String,
-    pub cost: f64,
-    pub max_cost: f64,
-    pub tokens: i64,
-    pub max_tokens: i64,
-    pub elapsed_seconds: f64,
-    pub max_time_seconds: f64,
-    pub unpriced: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1210,10 +1196,7 @@ impl Sidebar {
                 Cmd::none()
             }
             Event::BudgetUsage { budgets, .. } => {
-                self.budget_usage = budgets
-                    .iter()
-                    .filter_map(|v| serde_json::from_value::<BudgetStatus>(v.clone()).ok())
-                    .collect();
+                self.budget_usage = budgets.clone();
                 Cmd::none()
             }
             Event::SessionCompaction {

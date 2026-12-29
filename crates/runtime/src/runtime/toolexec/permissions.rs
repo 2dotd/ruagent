@@ -158,7 +158,7 @@ pub fn decide(
             CheckDecision::Deny => return d(PermissionOutcome::Deny),
             CheckDecision::Allow => return d(PermissionOutcome::Allow),
             CheckDecision::ForceAsk if pc.tier == Tier::Session || !auto_deciding => {
-                return d(PermissionOutcome::Ask)
+                return d(PermissionOutcome::Ask);
             }
             _ => {}
         }
@@ -216,7 +216,9 @@ pub fn deny_source_for_decision(d: &PermissionDecision) -> String {
 /// Go `denyErrorMessage`.
 pub fn deny_error_message(d: &PermissionDecision, tool_name: &str) -> String {
     if d.reason == PermissionReason::Mode {
-        return format!("Tool '{tool_name}' is denied by the restricted safety mode: the call is not classified safe, and the mode's fallback denies instead of asking for confirmation.");
+        return format!(
+            "Tool '{tool_name}' is denied by the restricted safety mode: the call is not classified safe, and the mode's fallback denies instead of asking for confirmation."
+        );
     }
     format!("Tool '{tool_name}' is denied by {}.", d.source)
 }

@@ -14,11 +14,11 @@ use ruagent_core::tools::{ToolCall, ToolCallResult, ToolRuntime};
 use ruagent_core::{Context, Error, Result};
 use serde::Deserialize;
 
+use super::Runtime;
 use super::event::{AgentContext, Event, EventSink};
 use super::hooks;
 use super::local::LocalRuntime;
 use super::toolexec::RuntimeToolHandler;
-use super::Runtime;
 use crate::agent::Agent;
 use crate::session::{Session, SharedSession};
 
@@ -43,7 +43,9 @@ pub fn validate_agent_in_list(
     }
     let names: Vec<_> = agents.iter().map(|a| a.name()).collect();
     Some(ToolCallResult::error(if names.is_empty() {
-        format!("Agent {current} cannot {action} {target}: target agent not in {list_desc}. No agents are configured in this list.")
+        format!(
+            "Agent {current} cannot {action} {target}: target agent not in {list_desc}. No agents are configured in this list."
+        )
     } else {
         format!(
             "Agent {current} cannot {action} {target}: target agent not in {list_desc}. Available agent IDs are: {}",
@@ -53,7 +55,11 @@ pub fn validate_agent_in_list(
 }
 
 /// Go `validateDelegation`: the child lineage, or an actionable error.
-pub fn validate_delegation(parent: &Session, caller: &str, target: &str) -> std::result::Result<Vec<String>, String> {
+pub fn validate_delegation(
+    parent: &Session,
+    caller: &str,
+    target: &str,
+) -> std::result::Result<Vec<String>, String> {
     let mut lineage = parent.delegation_lineage.clone();
     lineage.push(caller.into());
     if lineage.iter().any(|a| a == target) {
@@ -76,10 +82,14 @@ pub fn validate_delegation(parent: &Session, caller: &str, target: &str) -> std:
 
 /// Go `buildTaskSystemMessage`.
 pub fn build_task_system_message(task: &str, expected_output: &str, attached: &[String]) -> String {
-    let mut b = String::from("You are a member of a team of agents. Your goal is to complete the following task:");
+    let mut b = String::from(
+        "You are a member of a team of agents. Your goal is to complete the following task:",
+    );
     b.push_str(&format!("\n\n<task>\n{task}\n</task>"));
     if !expected_output.is_empty() {
-        b.push_str(&format!("\n\n<expected_output>\n{expected_output}\n</expected_output>"));
+        b.push_str(&format!(
+            "\n\n<expected_output>\n{expected_output}\n</expected_output>"
+        ));
     }
     if !attached.is_empty() {
         b.push_str("\n\nThe user attached these files in the original conversation. They are available for you to read at these absolute paths; prefer them over any bare filenames mentioned in <task>:\n<attached_files>");
@@ -182,12 +192,24 @@ pub struct TransferTaskHandler {
 
 #[async_trait]
 impl RuntimeToolHandler for TransferTaskHandler {
-    async fn call(&self, ctx: &Context, sess: &SharedSession, tc: &ToolCall, _rt: &dyn ToolRuntime) -> Result<ToolCallResult> {
+    async fn call(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        tc: &ToolCall,
+        _rt: &dyn ToolRuntime,
+    ) -> Result<ToolCallResult> {
         let p: TransferArgs = tc
             .parse_arguments()
             .map_err(|e| Error::Other(anyhow::anyhow!("invalid arguments: {e}")))?;
         let a = &self.caller;
-        if let Some(r) = validate_agent_in_list(a.name(), &p.agent, "transfer task to", "sub-agents list", &a.sub_agents()) {
+        if let Some(r) = validate_agent_in_list(
+            a.name(),
+            &p.agent,
+            "transfer task to",
+            "sub-agents list",
+            &a.sub_agents(),
+        ) {
             return Ok(r);
         }
         let lineage = match validate_delegation(&sess.read().unwrap(), a.name(), &p.agent) {
@@ -226,15 +248,29 @@ pub struct HandoffHandler {
 
 #[async_trait]
 impl RuntimeToolHandler for HandoffHandler {
-    async fn call(&self, ctx: &Context, sess: &SharedSession, tc: &ToolCall, _rt: &dyn ToolRuntime) -> Result<ToolCallResult> {
+    async fn call(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        tc: &ToolCall,
+        _rt: &dyn ToolRuntime,
+    ) -> Result<ToolCallResult> {
         let p: HandoffArgs = tc
             .parse_arguments()
             .map_err(|e| Error::Other(anyhow::anyhow!("invalid arguments: {e}")))?;
         let ca = self.caller.name();
         if !sess.read().unwrap().agent_name.is_empty() {
-            return Ok(ToolCallResult::error("handoffs are disabled for this pinned session"));
+            return Ok(ToolCallResult::error(
+                "handoffs are disabled for this pinned session",
+            ));
         }
-        if let Some(r) = validate_agent_in_list(ca, &p.agent, "hand off to", "handoffs list", &self.caller.handoffs()) {
+        if let Some(r) = validate_agent_in_list(
+            ca,
+            &p.agent,
+            "hand off to",
+            "handoffs list",
+            &self.caller.handoffs(),
+        ) {
             return Ok(r);
         }
         let next = self.rt.team().agent(&p.agent)?;
@@ -263,8 +299,17 @@ impl LocalRuntime {
     pub(crate) async fn switch_agent(&self, from: &str, to: &Agent, events: &EventSink) {
         self.set_current(to.name());
         events.emit(Event::agent_switching(true, from, to.name()));
-        let model = self.effective_model_id(to).map(|m| m.to_string()).unwrap_or_default();
-        events.emit(Event::agent_info(to.name(), &model, to.description(), to.welcome_message(), 0));
+        let model = self
+            .effective_model_id(to)
+            .map(|m| m.to_string())
+            .unwrap_or_default();
+        events.emit(Event::agent_info(
+            to.name(),
+            &model,
+            to.description(),
+            to.welcome_message(),
+            0,
+        ));
     }
 
     /// Go `runForwarding`: runs a child session, forwarding its events, and
@@ -281,8 +326,17 @@ impl LocalRuntime {
         let s = new_sub_session(&parent.read().unwrap(), &cfg, &child).shared();
 
         events.emit(Event::agent_switching(true, caller.name(), child.name()));
-        let model = self.effective_model_id(&child).map(|m| m.to_string()).unwrap_or_default();
-        events.emit(Event::agent_info(child.name(), &model, child.description(), child.welcome_message(), 0));
+        let model = self
+            .effective_model_id(&child)
+            .map(|m| m.to_string())
+            .unwrap_or_default();
+        events.emit(Event::agent_info(
+            child.name(),
+            &model,
+            child.description(),
+            child.welcome_message(),
+            0,
+        ));
 
         let mut rx = self.run_stream_with(ctx, s.clone(), Some(true));
         let mut sub_err = None;
@@ -295,8 +349,17 @@ impl LocalRuntime {
 
         events.emit(Event::agent_switching(false, child.name(), caller.name()));
         let back = self.resolve_session_agent(parent);
-        let model = self.effective_model_id(&back).map(|m| m.to_string()).unwrap_or_default();
-        events.emit(Event::agent_info(back.name(), &model, back.description(), back.welcome_message(), 0));
+        let model = self
+            .effective_model_id(&back)
+            .map(|m| m.to_string())
+            .unwrap_or_default();
+        events.emit(Event::agent_info(
+            back.name(),
+            &model,
+            back.description(),
+            back.welcome_message(),
+            0,
+        ));
 
         let sub = s.read().unwrap().clone();
         let (pid, persist) = {
@@ -320,7 +383,9 @@ impl LocalRuntime {
         if let Some(e) = sub_err {
             return Err(Error::Other(anyhow::anyhow!(e)));
         }
-        Ok(ToolCallResult::success(sub.get_last_assistant_message_content()))
+        Ok(ToolCallResult::success(
+            sub.get_last_assistant_message_content(),
+        ))
     }
 }
 
@@ -331,10 +396,17 @@ mod tests {
     #[test]
     fn validate_agent_in_list_messages() {
         let subs = vec![Agent::new("a", ""), Agent::new("b", "")];
-        assert!(validate_agent_in_list("root", "a", "transfer task to", "sub-agents list", &subs).is_none());
-        let r = validate_agent_in_list("root", "z", "transfer task to", "sub-agents list", &subs).unwrap();
+        assert!(
+            validate_agent_in_list("root", "a", "transfer task to", "sub-agents list", &subs)
+                .is_none()
+        );
+        let r = validate_agent_in_list("root", "z", "transfer task to", "sub-agents list", &subs)
+            .unwrap();
         assert!(r.is_error);
-        assert_eq!(r.output, "Agent root cannot transfer task to z: target agent not in sub-agents list. Available agent IDs are: a, b");
+        assert_eq!(
+            r.output,
+            "Agent root cannot transfer task to z: target agent not in sub-agents list. Available agent IDs are: a, b"
+        );
         let r = validate_agent_in_list("root", "z", "hand off to", "handoffs list", &[]).unwrap();
         assert!(r.output.ends_with("No agents are configured in this list."));
     }
@@ -346,10 +418,16 @@ mod tests {
         assert_eq!(validate_delegation(&p, "root", "a").unwrap(), vec!["root"]);
         p.delegation_lineage = vec!["root".into(), "a".into()];
         let e = validate_delegation(&p, "b", "a").unwrap_err();
-        assert!(e.starts_with("delegation cycle detected: root -> a -> b -> a."), "{e}");
+        assert!(
+            e.starts_with("delegation cycle detected: root -> a -> b -> a."),
+            "{e}"
+        );
         p.delegation_lineage = (0..10).map(|i| format!("x{i}")).collect();
         let e = validate_delegation(&p, "y", "z").unwrap_err();
-        assert!(e.contains("depth limit exceeded: agent y is at delegation depth 10"), "{e}");
+        assert!(
+            e.contains("depth limit exceeded: agent y is at delegation depth 10"),
+            "{e}"
+        );
     }
 
     #[test]

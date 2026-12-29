@@ -7,9 +7,9 @@
 //! store behind the dispatcher, so no handler can observe the appender).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -1144,8 +1144,8 @@ async fn command_rules_see_the_executed_command_shell_always_allow_grant_covers_
 }
 
 #[tokio::test]
-async fn command_rules_see_the_executed_command_background_job_always_allow_grant_covers_alias_calls(
-) {
+async fn command_rules_see_the_executed_command_background_job_always_allow_grant_covers_alias_calls()
+ {
     always_allow_grant_covers_alias_calls(safety::BACKGROUND_JOB_TOOL_NAME).await;
 }
 
@@ -1912,7 +1912,9 @@ async fn pre_tool_use_default_lane_skipped_under_yolo() {
         "--yolo must auto-run when no preempt-yolo hook is registered"
     );
     assert!(
-        !hd.dispatched().iter().any(|e| e == hooks::EVENT_PRE_TOOL_USE),
+        !hd.dispatched()
+            .iter()
+            .any(|e| e == hooks::EVENT_PRE_TOOL_USE),
         "default pre_tool_use lane must not fire under --yolo; only preempt_yolo:true entries do: {:?}",
         hd.dispatched()
     );

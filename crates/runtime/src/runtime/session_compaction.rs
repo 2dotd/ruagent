@@ -14,7 +14,7 @@ use ruagent_core::{Context, Error, Result};
 
 use super::event::{Event, EventSink};
 use super::hooks;
-use super::local::{compute_message_cost, LocalRuntime};
+use super::local::{LocalRuntime, compute_message_cost};
 use super::streaming::handle_stream;
 use crate::agent::Agent;
 use crate::compaction;
@@ -143,7 +143,11 @@ impl LocalRuntime {
     }
 
     fn acquire_compaction(&self, id: &str) -> bool {
-        self.inner.active_compactions.lock().unwrap().insert(id.into())
+        self.inner
+            .active_compactions
+            .lock()
+            .unwrap()
+            .insert(id.into())
     }
 
     fn release_compaction(&self, id: &str) {
@@ -211,7 +215,8 @@ impl LocalRuntime {
             }
             prompt = join_prompts(&prompt, &p.additional_context);
         }
-        self.do_compact(ctx, sess, &a, &prompt, reason, events).await;
+        self.do_compact(ctx, sess, &a, &prompt, reason, events)
+            .await;
         self.release_compaction(&sid);
 
         let limit = match self.effective_model_id(&a) {
@@ -255,8 +260,14 @@ impl LocalRuntime {
             return;
         }
         events.emit(Event::session_compaction(&sid, "started", "", a.name()));
-        let outcome = match self.generate_compaction(ctx, sess, a, additional_prompt, before, events).await {
-            Ok(Some(r)) => self.apply_compaction_result(ctx, sess, a, r, reason, events).await,
+        let outcome = match self
+            .generate_compaction(ctx, sess, a, additional_prompt, before, events)
+            .await
+        {
+            Ok(Some(r)) => {
+                self.apply_compaction_result(ctx, sess, a, r, reason, events)
+                    .await
+            }
             Ok(None) => COMPACTION_OUTCOME_SKIPPED,
             Err(e) => {
                 tracing::error!(error = %e, "Failed to generate session summary");
@@ -264,7 +275,12 @@ impl LocalRuntime {
                 COMPACTION_OUTCOME_FAILED
             }
         };
-        events.emit(Event::session_compaction(&sid, "completed", outcome, a.name()));
+        events.emit(Event::session_compaction(
+            &sid,
+            "completed",
+            outcome,
+            a.name(),
+        ));
     }
 
     async fn generate_compaction(
@@ -309,7 +325,9 @@ impl LocalRuntime {
             extract_messages(&s, limit, additional_prompt, &self.now_rfc3339())
         };
         if messages.len() <= 2 {
-            tracing::warn!("Compaction skipped: no conversation messages fit the summarization budget");
+            tracing::warn!(
+                "Compaction skipped: no conversation messages fit the summarization budget"
+            );
             return Ok(None);
         }
 
@@ -317,7 +335,9 @@ impl LocalRuntime {
         // its deltas never reach the conversation's consumers.
         let scratch = Session::new().with_title("Generating summary").shared();
         let (sink, _rx) = EventSink::channel();
-        let stream = model.create_chat_completion_stream(ctx, &messages, &[]).await?;
+        let stream = model
+            .create_chat_completion_stream(ctx, &messages, &[])
+            .await?;
         let (res, err) = handle_stream(
             ctx,
             stream,

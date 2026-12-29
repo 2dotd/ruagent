@@ -25,6 +25,11 @@ pub enum Error {
     /// Go `ErrConfirmationUnsupported`.
     #[error("cannot ask for approval here, so the action was skipped")]
     ConfirmationUnsupported,
+    /// Go `budgetAdmissionError` (fallback.go:72): an idle retry was denied
+    /// because the run budget was exhausted; the run stops without generic
+    /// error handling.
+    #[error("delegated idle retry stopped by budget")]
+    BudgetExhausted,
     /// Go `fmt.Errorf("%w after %s", ErrCallTimeout, elapsed)`; payload is the elapsed duration text.
     #[error("tool call timed out after {0}")]
     CallTimeout(String),

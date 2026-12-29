@@ -20,17 +20,17 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use ruagent_core::chat::Usage as ChatUsage;
 use ruagent_core::Context;
+use ruagent_core::chat::Usage as ChatUsage;
 use ruagent_hooks::evaluator_handler::{
-    new_evaluator_factory, DefaultAgent, EvaluatorLookup, EvaluatorOptions,
+    DefaultAgent, EvaluatorLookup, EvaluatorOptions, new_evaluator_factory,
 };
-use ruagent_hooks::{Registry, HOOK_TYPE_EVALUATOR};
+use ruagent_hooks::{HOOK_TYPE_EVALUATOR, Registry};
 use ruagent_platform::evaluator::{
-    with_usage_observer, Evaluator, EvaluatorResult, TerminalError, UsageObserver, UsageRecord,
+    Evaluator, EvaluatorResult, TerminalError, UsageObserver, UsageRecord, with_usage_observer,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -60,9 +60,7 @@ pub(crate) struct EvaluatorAccounting {
 }
 
 impl EvaluatorAccounting {
-    /// Seam: the dispatch lanes construct accounting per tool batch; this
-    /// module's tests use it today.
-    #[allow(dead_code)]
+    /// Seam: the dispatch lanes construct accounting per tool batch.
     pub(crate) fn new(
         r: LocalRuntime,
         sess: SharedSession,
@@ -90,9 +88,7 @@ impl EvaluatorAccounting {
         self.used.store(true, Ordering::SeqCst);
     }
 
-    /// Go `accounting.used` (tool_dispatch.go:88). Seam for the
-    /// tool_dispatch lane; unused in the lib target until it lands.
-    #[allow(dead_code)]
+    /// Go `accounting.used` (tool_dispatch.go:88).
     pub(crate) fn used(&self) -> bool {
         self.used.load(Ordering::SeqCst)
     }
@@ -211,9 +207,6 @@ pub(crate) struct EvaluatorAccountingKey;
 
 impl EvaluatorAccountingKey {
     /// Go `context.WithValue(ctx, evaluatorAccountingKey{}, accounting)`.
-    /// Seam for the tool_dispatch / routing lanes; used by this module's
-    /// tests today.
-    #[allow(dead_code)]
     pub(crate) fn attach(ctx: &Context, accounting: Arc<EvaluatorAccounting>) -> Context {
         ctx.with_value(accounting)
     }
@@ -258,10 +251,14 @@ impl Evaluator for AccountedEvaluator {
             return Err(TerminalError(anyhow::anyhow!(breach)).into());
         }
 
-        let started = Instant::now();
+        // Go `started := accounting.r.now()`: the injected clock, not a
+        // monotonic instant — tests drive elapsed through it.
+        let clock = accounting.r.inner.now.clone();
+        let started = (accounting.r.inner.now)();
         let observe_state = Arc::new(Mutex::new(ObserveState::default()));
         let observe: UsageObserver = {
             let observe_state = observe_state.clone();
+            let clock = clock.clone();
             Arc::new(move |record: UsageRecord| {
                 let mut g = observe_state.lock().unwrap();
                 g.observed = true;
@@ -269,7 +266,8 @@ impl Evaluator for AccountedEvaluator {
                 // `observe` under `observerMu`. The drain below replays the
                 // cumulative ordering; `record` itself is async, so the
                 // report is queued instead of recorded inline.
-                g.records.push((record, started.elapsed()));
+                let active = ((clock)() - started).to_std().unwrap_or(Duration::ZERO);
+                g.records.push((record, active));
             })
         };
 
@@ -298,7 +296,8 @@ impl Evaluator for AccountedEvaluator {
                     {
                         record.usage = Some(result.usage);
                     }
-                    g.records.push((record, started.elapsed()));
+                    let active = ((clock)() - started).to_std().unwrap_or(Duration::ZERO);
+                    g.records.push((record, active));
                 }
             }
             (std::mem::take(&mut g.records), g.accounted_active)
@@ -375,15 +374,15 @@ mod tests {
 
     use async_trait::async_trait;
     use ruagent_config::latest::{
-        EvaluatorPolicy, HookDefinition, HookDefinitions, HookMatcherConfig, HookMatcherConfigs,
-        HooksConfig,
+        BudgetConfig, EvaluatorPolicy, HookDefinition, HookDefinitions, HookMatcherConfig,
+        HookMatcherConfigs, HooksConfig,
     };
     use ruagent_core::Context;
     use ruagent_hooks::Registry;
     use ruagent_platform::evaluator::{
-        is_terminal, observe_usage, Evaluator, EvaluatorResult, Usage as EvalUsage, UsageRecord,
+        Evaluator, EvaluatorResult, Usage as EvalUsage, UsageRecord, is_terminal, observe_usage,
     };
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     use super::super::event::{Event, EventSink};
     use super::super::hooks::{self, Decision, HookDispatcher};
@@ -391,8 +390,8 @@ mod tests {
     use super::super::local::{LocalRuntime, Telemetry};
     use super::*;
     use crate::agent::Agent;
-    use crate::session::store::{SqliteSessionStore, Store};
     use crate::session::Session;
+    use crate::session::store::{SqliteSessionStore, Store};
     use crate::team::Team;
     use crate::testutil::FakeProvider;
 
@@ -447,7 +446,7 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingTelemetry {
-        token_usages: Mutex<Vec<(i64, i64)>>,
+        token_usages: Mutex<Vec<(i64, i64, f64)>>,
     }
 
     impl Telemetry for RecordingTelemetry {
@@ -457,9 +456,12 @@ mod tests {
             _model: &str,
             input: i64,
             output: i64,
-            _cost: f64,
+            cost: f64,
         ) {
-            self.token_usages.lock().unwrap().push((input, output));
+            self.token_usages
+                .lock()
+                .unwrap()
+                .push((input, output, cost));
         }
     }
 
@@ -579,9 +581,11 @@ mod tests {
         let sess = sess.shared();
         let snap = sess.read().unwrap().clone();
         store.add_session(&snap).await.unwrap();
-        let rt = LocalRuntime::builder(Team::new(vec![Agent::builder("root", "")
-            .with_model(FakeProvider::new("test/model"))
-            .build()]))
+        let rt = LocalRuntime::builder(Team::new(vec![
+            Agent::builder("root", "")
+                .with_model(FakeProvider::new("test/model"))
+                .build(),
+        ]))
         .with_session_store(store.clone())
         .build()
         .unwrap();
@@ -1201,7 +1205,7 @@ mod tests {
 
         use crate::runtime::toolexec::permissions::{ConfigChecker, NamedChecker, Tier};
         use crate::session::SafetyPolicy;
-        use crate::testutil::{tool_with_handler, FnHandler};
+        use crate::testutil::{FnHandler, tool_with_handler};
 
         struct Row {
             name: &'static str,
@@ -1504,7 +1508,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         use crate::session::SafetyPolicy;
-        use crate::testutil::{tool_with_handler, FnHandler};
+        use crate::testutil::{FnHandler, tool_with_handler};
 
         async fn typesafe_client(
             base_url: String,
@@ -1705,37 +1709,798 @@ mod tests {
         }
     }
 
-    /// Go `TestEvaluatorBudgetAdmissionAndBlocking`: budgets not ported —
-    /// the `budget_exceeded_for` seam never breaches.
-    #[test]
-    #[ignore = "budgets not ported"]
-    fn deferred_evaluator_budget_admission_and_blocking() {}
+    /// Go `TestEvaluatorBudgetAdmissionAndBlocking`: the guard's spend
+    /// trips the run budget, the batch stops without bypassing the guard,
+    /// and the exhausted budget admits no further paid evaluation.
+    #[tokio::test]
+    async fn test_evaluator_budget_admission_and_blocking() {
+        use std::sync::atomic::AtomicBool;
 
-    /// Go `TestEvaluatorBudgetStopsRun`: needs budgets plus the run loop's
-    /// BudgetExceededEvent fan-out.
-    #[test]
-    #[ignore = "budgets not ported"]
-    fn deferred_evaluator_budget_stops_run() {}
+        use crate::session::SafetyPolicy;
+        use crate::testutil::{FnHandler, tool_with_handler};
+        use ruagent_core::tools::{FunctionCall, ToolCall, ToolCallResult};
 
-    /// Go `TestEvaluatorInvalidAccountingFailsClosed`: the invalid-report
-    /// path is covered by `test_evaluator_rejects_overflowing_cost_total`;
-    /// the full table needs budget snapshots (processToolCalls landed).
-    #[test]
-    #[ignore = "budget snapshots not ported"]
-    fn deferred_evaluator_invalid_accounting_fails_closed() {}
+        struct ObservingClient {
+            requests: Arc<AtomicI64>,
+        }
 
-    /// Go `TestEvaluatorAccountsEveryRequest`: needs budget snapshots and
-    /// clock-driven elapsed assertions (processToolCalls landed).
-    #[test]
-    #[ignore = "budgets not ported"]
-    fn deferred_evaluator_accounts_every_request() {}
+        #[async_trait]
+        impl Evaluator for ObservingClient {
+            async fn evaluate(
+                &self,
+                ctx: &Context,
+                _state: Value,
+            ) -> anyhow::Result<EvaluatorResult> {
+                self.requests.fetch_add(1, Ordering::SeqCst);
+                observe_usage(
+                    ctx,
+                    &UsageRecord {
+                        model: "jev".into(),
+                        usage: Some(EvalUsage {
+                            input_tokens: 12,
+                            output_tokens: 3,
+                        }),
+                        cost: Some(0.25),
+                    },
+                );
+                Ok(bool_result(Some(1.0)))
+            }
+        }
 
-    /// Go `TestEvaluatorHTTPUsageOverflowBlocksTool`: wiremock and the HTTP
-    /// typesafe provider are now available to the runtime tests (see
-    /// `test_evaluator_hook_approval_integration`), but the breach needs
-    /// `WithBudget` — budgets are not ported, so the usage accounting never
-    /// trips the token cap.
-    #[test]
-    #[ignore = "budgets not ported (wiremock + processToolCalls landed)"]
-    fn deferred_evaluator_http_usage_overflow_blocks_tool() {}
+        for tokens in [false, true] {
+            let requests = Arc::new(AtomicI64::new(0));
+            let client: Arc<dyn Evaluator> = Arc::new(ObservingClient {
+                requests: requests.clone(),
+            });
+            let executed = Arc::new(AtomicBool::new(false));
+            let handler = FnHandler::new({
+                let executed = executed.clone();
+                move |_| {
+                    executed.store(true, Ordering::SeqCst);
+                    Ok(ToolCallResult {
+                        output: "ok".into(),
+                        ..Default::default()
+                    })
+                }
+            });
+            let tool = tool_with_handler("the_tool", false, handler);
+            let root = Agent::builder("root", "test")
+                .with_model(FakeProvider::new("test/model"))
+                .with_hooks(tool_guard_hooks(
+                    EvaluatorPolicy {
+                        decisions: BTreeMap::from([("true".to_string(), "allow".to_string())]),
+                        min_probability: 0.9,
+                        fallback: "deny".into(),
+                    },
+                    "",
+                ))
+                .with_tools(vec![tool.clone()])
+                .build();
+            let team = Team::new(vec![root.clone()])
+                .with_evaluators(Some(HashMap::from([("safety".to_string(), client)])));
+            let registry = Arc::new(Registry::new());
+            register_evaluator_hook(&registry, &team);
+            let executors: Arc<dyn HookDispatcher> =
+                Arc::new(HooksExecutors::new(&team, "", None, Some(registry)));
+            let budget = if tokens {
+                BudgetConfig {
+                    max_tokens: 10,
+                    ..Default::default()
+                }
+            } else {
+                BudgetConfig {
+                    max_cost: 0.1,
+                    ..Default::default()
+                }
+            };
+            let rt = LocalRuntime::builder(team)
+                .with_hooks(executors)
+                .with_session_compaction(false)
+                .with_budget(budget)
+                .build()
+                .unwrap();
+            let sess = Session::new()
+                .with_safety_policy(SafetyPolicy::Autonomous)
+                .with_non_interactive(true)
+                .shared();
+            let calls = vec![ToolCall {
+                id: "call".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "the_tool".into(),
+                    arguments: "{}".into(),
+                },
+                ..Default::default()
+            }];
+            let (sink, _rx) = EventSink::channel();
+            let (stopped, _) = rt
+                .process_tool_calls(
+                    &Context::background(),
+                    &sess,
+                    &root,
+                    &calls,
+                    std::slice::from_ref(&tool),
+                    &sink,
+                )
+                .await;
+            assert!(stopped, "tokens={tokens}");
+            assert!(
+                !executed.load(Ordering::SeqCst),
+                "tokens={tokens}: exhausting the budget must not bypass the guard"
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+            let (sink, _rx) = EventSink::channel();
+            let (stopped, _) = rt
+                .process_tool_calls(
+                    &Context::background(),
+                    &sess,
+                    &root,
+                    &calls,
+                    std::slice::from_ref(&tool),
+                    &sink,
+                )
+                .await;
+            assert!(stopped, "tokens={tokens}");
+            assert_eq!(
+                requests.load(Ordering::SeqCst),
+                1,
+                "tokens={tokens}: no further paid evaluation after exhaustion"
+            );
+            assert_eq!(evaluation_items(&sess).len(), 1);
+            let total = sess.read().unwrap().total_cost();
+            assert!((total - 0.25).abs() < 1e-12, "tokens={tokens}: {total}");
+        }
+    }
+
+    /// Go `TestEvaluatorBudgetStopsRun`: the run loop fans out exactly one
+    /// `budget_exceeded` marker (no error event), the tool never runs and
+    /// the second model stream is never consumed.
+    #[tokio::test]
+    async fn test_evaluator_budget_stops_run() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::runtime::Runtime;
+        use crate::runtime::local::{ModelCost, ModelDefinition, ModelStore};
+        use crate::session::SafetyPolicy;
+        use crate::testutil::{FakeProvider, FnHandler, Script, StreamBuilder, tool_with_handler};
+        use ruagent_core::Result;
+        use ruagent_core::provider::ModelId;
+        use ruagent_core::tools::ToolCallResult;
+
+        struct ObservingClient;
+
+        #[async_trait]
+        impl Evaluator for ObservingClient {
+            async fn evaluate(
+                &self,
+                ctx: &Context,
+                _state: Value,
+            ) -> anyhow::Result<EvaluatorResult> {
+                observe_usage(
+                    ctx,
+                    &UsageRecord {
+                        model: "jev".into(),
+                        usage: Some(EvalUsage {
+                            input_tokens: 10,
+                            output_tokens: 0,
+                        }),
+                        cost: Some(0.25),
+                    },
+                );
+                Ok(bool_result(Some(1.0)))
+            }
+        }
+
+        /// Go `mockModelStoreWithCostAndLimit{limit: 100_000, cost: Cost{}}`:
+        /// a known-zero price keeps the model turn out of the cost breach.
+        struct ZeroCostStore;
+
+        #[async_trait]
+        impl ModelStore for ZeroCostStore {
+            async fn get_model(&self, _: &Context, id: &ModelId) -> Result<ModelDefinition> {
+                Ok(ModelDefinition {
+                    name: id.model.clone(),
+                    context_limit: 100_000,
+                    cost: Some(ModelCost {
+                        input: 0.0,
+                        output: 0.0,
+                        ..Default::default()
+                    }),
+                })
+            }
+        }
+
+        let executed = Arc::new(AtomicBool::new(false));
+        let handler = FnHandler::new({
+            let executed = executed.clone();
+            move |_| {
+                executed.store(true, Ordering::SeqCst);
+                Ok(ToolCallResult {
+                    output: "ok".into(),
+                    ..Default::default()
+                })
+            }
+        });
+        let tool = tool_with_handler("the_tool", false, handler);
+        let prov = FakeProvider::with_scripts(
+            "test/model",
+            vec![
+                Script::Stream(
+                    StreamBuilder::new()
+                        .add_tool_call_name("call", "the_tool")
+                        .add_tool_call_arguments("call", "{}")
+                        .add_tool_call_stop_with_usage(100, 50),
+                ),
+                Script::Stream(
+                    StreamBuilder::new()
+                        .add_content("must not run")
+                        .add_stop_with_usage(100, 50),
+                ),
+            ],
+        );
+        let root = Agent::builder("root", "test")
+            .with_hooks(tool_guard_hooks(
+                EvaluatorPolicy {
+                    decisions: BTreeMap::from([("true".to_string(), "allow".to_string())]),
+                    min_probability: 0.9,
+                    fallback: "deny".into(),
+                },
+                "",
+            ))
+            .with_model(prov.clone())
+            .with_tools(vec![tool.clone()])
+            .build();
+        let team = Team::new(vec![root.clone()]).with_evaluators(Some(HashMap::from([(
+            "safety".to_string(),
+            Arc::new(ObservingClient) as Arc<dyn Evaluator>,
+        )])));
+        let registry = Arc::new(Registry::new());
+        register_evaluator_hook(&registry, &team);
+        let executors: Arc<dyn HookDispatcher> =
+            Arc::new(HooksExecutors::new(&team, "", None, Some(registry)));
+        let rt = LocalRuntime::builder(team)
+            .with_hooks(executors)
+            .with_session_compaction(false)
+            .with_budget(BudgetConfig {
+                max_cost: 0.1,
+                ..Default::default()
+            })
+            .with_model_store(Arc::new(ZeroCostStore))
+            .build()
+            .unwrap();
+        let sess = Session::new()
+            .with_user_message("run")
+            .with_title("test")
+            .with_safety_policy(SafetyPolicy::Autonomous)
+            .with_non_interactive(true)
+            .shared();
+
+        let mut stops = 0;
+        let mut rx = rt.run_stream(&Context::background(), sess.clone());
+        while let Some(ev) = rx.recv().await {
+            match &ev {
+                Event::BudgetExceeded { .. } => stops += 1,
+                Event::Error { error, .. } => panic!("unexpected runtime error: {error}"),
+                _ => {}
+            }
+        }
+        assert_eq!(stops, 1);
+        assert!(!executed.load(Ordering::SeqCst));
+        assert_eq!(prov.call_count(), 1, "the second stream must not run");
+        let total = sess.read().unwrap().total_cost();
+        assert!((total - 0.25).abs() < 1e-12, "{total}");
+    }
+
+    /// Go `TestEvaluatorInvalidAccountingFailsClosed`: every invalid
+    /// report fails closed — the tool never runs, the record keeps no
+    /// cost, the budget flags the run unpriced and charges nothing, and a
+    /// `hook_blocked` marker reaches the sink.
+    #[tokio::test]
+    async fn test_evaluator_invalid_accounting_fails_closed() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::runtime::budget::RUN_BUDGET_NAME;
+        use crate::session::SafetyPolicy;
+        use crate::testutil::{FnHandler, tool_with_handler};
+        use ruagent_core::tools::{FunctionCall, ToolCall, ToolCallResult};
+
+        struct Row {
+            name: &'static str,
+            usage: (i64, i64),
+            cost: Option<f64>,
+            invalid_usage: bool,
+        }
+        let nan = f64::NAN;
+        let rows = [
+            Row {
+                name: "negative cost",
+                usage: (3, 2),
+                cost: Some(-1.0),
+                invalid_usage: false,
+            },
+            Row {
+                name: "NaN cost",
+                usage: (3, 2),
+                cost: Some(nan),
+                invalid_usage: false,
+            },
+            Row {
+                name: "infinite cost",
+                usage: (3, 2),
+                cost: Some(f64::INFINITY),
+                invalid_usage: false,
+            },
+            Row {
+                name: "negative infinite cost",
+                usage: (3, 2),
+                cost: Some(f64::NEG_INFINITY),
+                invalid_usage: false,
+            },
+            Row {
+                name: "negative input",
+                usage: (-1, 2),
+                cost: Some(0.1),
+                invalid_usage: true,
+            },
+            Row {
+                name: "negative output",
+                usage: (3, -1),
+                cost: Some(0.1),
+                invalid_usage: true,
+            },
+            Row {
+                name: "token overflow",
+                usage: (i64::MAX, 1),
+                cost: Some(0.1),
+                invalid_usage: true,
+            },
+        ];
+
+        struct ObservingClient {
+            usage: (i64, i64),
+            cost: Option<f64>,
+            observe: bool,
+        }
+
+        #[async_trait]
+        impl Evaluator for ObservingClient {
+            async fn evaluate(
+                &self,
+                ctx: &Context,
+                _state: Value,
+            ) -> anyhow::Result<EvaluatorResult> {
+                if self.observe {
+                    observe_usage(
+                        ctx,
+                        &UsageRecord {
+                            model: "custom".into(),
+                            usage: Some(EvalUsage {
+                                input_tokens: self.usage.0,
+                                output_tokens: self.usage.1,
+                            }),
+                            cost: self.cost,
+                        },
+                    );
+                }
+                Ok(EvaluatorResult {
+                    model: "custom".into(),
+                    usage: EvalUsage {
+                        input_tokens: self.usage.0,
+                        output_tokens: self.usage.1,
+                    },
+                    cost: self.cost,
+                    ..bool_result(Some(1.0))
+                })
+            }
+        }
+
+        for row in rows {
+            for observe in [false, true] {
+                let client: Arc<dyn Evaluator> = Arc::new(ObservingClient {
+                    usage: row.usage,
+                    cost: row.cost,
+                    observe,
+                });
+                let executed = Arc::new(AtomicBool::new(false));
+                let handler = FnHandler::new({
+                    let executed = executed.clone();
+                    move |_| {
+                        executed.store(true, Ordering::SeqCst);
+                        Ok(ToolCallResult {
+                            output: "ok".into(),
+                            ..Default::default()
+                        })
+                    }
+                });
+                let tool = tool_with_handler("the_tool", false, handler);
+                let root = Agent::builder("root", "test")
+                    .with_model(FakeProvider::new("test/model"))
+                    .with_hooks(tool_guard_hooks(
+                        EvaluatorPolicy {
+                            decisions: BTreeMap::from([("true".to_string(), "allow".to_string())]),
+                            min_probability: 0.9,
+                            fallback: "deny".into(),
+                        },
+                        "",
+                    ))
+                    .with_tools(vec![tool.clone()])
+                    .build();
+                let team = Team::new(vec![root.clone()])
+                    .with_evaluators(Some(HashMap::from([("safety".to_string(), client)])));
+                let registry = Arc::new(Registry::new());
+                register_evaluator_hook(&registry, &team);
+                let executors: Arc<dyn HookDispatcher> =
+                    Arc::new(HooksExecutors::new(&team, "", None, Some(registry)));
+                let telemetry = Arc::new(RecordingTelemetry::default());
+                let store: Arc<dyn Store> = Arc::new(SqliteSessionStore::in_memory().unwrap());
+                let rt = LocalRuntime::builder(team)
+                    .with_hooks(executors)
+                    .with_telemetry(telemetry.clone())
+                    .with_session_compaction(false)
+                    .with_budget(BudgetConfig {
+                        max_cost: 10.0,
+                        max_tokens: 100,
+                        ..Default::default()
+                    })
+                    .with_session_store(store.clone())
+                    .build()
+                    .unwrap();
+                let sess = Session::new()
+                    .with_safety_policy(SafetyPolicy::Autonomous)
+                    .with_non_interactive(true)
+                    .shared();
+                {
+                    let snap = sess.read().unwrap().clone();
+                    store.add_session(&snap).await.unwrap();
+                }
+                let calls = vec![ToolCall {
+                    id: "call".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "the_tool".into(),
+                        arguments: "{}".into(),
+                    },
+                    ..Default::default()
+                }];
+                let (sink, mut rx) = EventSink::channel();
+                let _ = rt
+                    .process_tool_calls(
+                        &Context::background(),
+                        &sess,
+                        &root,
+                        &calls,
+                        std::slice::from_ref(&tool),
+                        &sink,
+                    )
+                    .await;
+
+                let label = format!("{} observe={observe}", row.name);
+                assert!(!executed.load(Ordering::SeqCst), "{label}");
+                let records = evaluation_items(&sess);
+                assert_eq!(records.len(), 1, "{label}");
+                assert!(records[0].cost.is_none(), "{label}");
+                assert_eq!(sess.read().unwrap().total_cost(), 0.0, "{label}");
+                let snaps = rt.current_budget().expect("budget").snapshot();
+                let run = snaps
+                    .iter()
+                    .find(|s| s.name == RUN_BUDGET_NAME)
+                    .expect("run budget");
+                assert!(run.snapshot.unpriced, "{label}");
+                assert_eq!(run.snapshot.cost, 0.0, "{label}");
+                if row.invalid_usage {
+                    assert!(records[0].usage.is_none(), "{label}");
+                    assert_eq!(run.snapshot.tokens, 0, "{label}");
+                    assert!(telemetry.token_usages.lock().unwrap().is_empty(), "{label}");
+                } else {
+                    assert!(records[0].usage.is_some(), "{label}");
+                    assert_eq!(run.snapshot.tokens, 5, "{label}");
+                    let tu = telemetry.token_usages.lock().unwrap().clone();
+                    assert_eq!(tu.len(), 1, "{label}");
+                    assert_eq!(tu[0].2, 0.0, "{label}");
+                }
+                // Accounting events and the session must stay JSON/SSE-safe.
+                serde_json::to_value(&*sess.read().unwrap()).unwrap();
+                let mut events = Vec::new();
+                while let Ok(ev) = rx.try_recv() {
+                    events.push(ev);
+                }
+                let mut blocked = false;
+                for ev in &events {
+                    serde_json::to_value(ev).unwrap();
+                    if let Event::HookBlocked { message, .. } = ev {
+                        blocked = true;
+                        assert!(message.contains("invalid accounting"), "{label}: {message}");
+                    }
+                }
+                assert!(blocked, "{label}");
+                let sid = sess.read().unwrap().id.clone();
+                let loaded = store.get_session(&sid).await.unwrap();
+                let loaded_total = loaded.total_cost();
+                assert_eq!(evaluation_items(&loaded.shared()), records, "{label}");
+                assert!(loaded_total.abs() < 1e-12, "{label}");
+            }
+        }
+    }
+
+    /// Go `TestEvaluatorAccountsEveryRequest`: each observed request is
+    /// recorded exactly once (never the fallback result again), the
+    /// injected clock drives the elapsed accounting, and the batch stops
+    /// exactly when the spend passes the ceiling.
+    #[tokio::test]
+    async fn test_evaluator_accounts_every_request() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::runtime::budget::RUN_BUDGET_NAME;
+        use crate::session::SafetyPolicy;
+        use crate::testutil::{FnHandler, tool_with_handler};
+        use chrono::{TimeZone, Utc};
+        use ruagent_core::tools::{FunctionCall, ToolCall, ToolCallResult};
+
+        struct ElapsedClient {
+            elapsed: Arc<AtomicI64>,
+        }
+
+        #[async_trait]
+        impl Evaluator for ElapsedClient {
+            async fn evaluate(
+                &self,
+                ctx: &Context,
+                _state: Value,
+            ) -> anyhow::Result<EvaluatorResult> {
+                for active in [2_000_000_000_i64, 3_000_000_000] {
+                    self.elapsed.store(active, Ordering::SeqCst);
+                    observe_usage(
+                        ctx,
+                        &UsageRecord {
+                            model: "custom".into(),
+                            usage: Some(EvalUsage {
+                                input_tokens: 3,
+                                output_tokens: 2,
+                            }),
+                            cost: Some(0.06),
+                        },
+                    );
+                }
+                Ok(EvaluatorResult {
+                    model: "custom".into(),
+                    usage: EvalUsage {
+                        input_tokens: 6,
+                        output_tokens: 4,
+                    },
+                    cost: Some(0.12),
+                    ..bool_result(Some(1.0))
+                })
+            }
+        }
+
+        for limit in [0.1, 1.0] {
+            let elapsed = Arc::new(AtomicI64::new(0));
+            let client: Arc<dyn Evaluator> = Arc::new(ElapsedClient {
+                elapsed: elapsed.clone(),
+            });
+            let executed = Arc::new(AtomicBool::new(false));
+            let handler = FnHandler::new({
+                let executed = executed.clone();
+                move |_| {
+                    executed.store(true, Ordering::SeqCst);
+                    Ok(ToolCallResult {
+                        output: "ok".into(),
+                        ..Default::default()
+                    })
+                }
+            });
+            let tool = tool_with_handler("the_tool", false, handler);
+            let root = Agent::builder("root", "test")
+                .with_model(FakeProvider::new("test/model"))
+                .with_hooks(tool_guard_hooks(
+                    EvaluatorPolicy {
+                        decisions: BTreeMap::from([("true".to_string(), "allow".to_string())]),
+                        min_probability: 0.9,
+                        fallback: "deny".into(),
+                    },
+                    "",
+                ))
+                .with_tools(vec![tool.clone()])
+                .build();
+            let team = Team::new(vec![root.clone()])
+                .with_evaluators(Some(HashMap::from([("safety".to_string(), client)])));
+            let registry = Arc::new(Registry::new());
+            register_evaluator_hook(&registry, &team);
+            let executors: Arc<dyn HookDispatcher> =
+                Arc::new(HooksExecutors::new(&team, "", None, Some(registry)));
+            let store: Arc<dyn Store> = Arc::new(SqliteSessionStore::in_memory().unwrap());
+            let sess = Session::new()
+                .with_safety_policy(SafetyPolicy::Autonomous)
+                .with_non_interactive(true)
+                .shared();
+            {
+                let snap = sess.read().unwrap().clone();
+                store.add_session(&snap).await.unwrap();
+            }
+            let epoch = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+            let clock_elapsed = elapsed.clone();
+            let rt = LocalRuntime::builder(team)
+                .with_hooks(executors)
+                .with_session_compaction(false)
+                .with_budget(BudgetConfig {
+                    max_cost: limit,
+                    ..Default::default()
+                })
+                .with_clock(Arc::new(move || {
+                    epoch + chrono::Duration::nanoseconds(clock_elapsed.load(Ordering::SeqCst))
+                }))
+                .with_session_store(store.clone())
+                .build()
+                .unwrap();
+            let calls = vec![ToolCall {
+                id: "call".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "the_tool".into(),
+                    arguments: "{}".into(),
+                },
+                ..Default::default()
+            }];
+            let (sink, _rx) = EventSink::channel();
+            let (stopped, _) = rt
+                .process_tool_calls(
+                    &Context::background(),
+                    &sess,
+                    &root,
+                    &calls,
+                    std::slice::from_ref(&tool),
+                    &sink,
+                )
+                .await;
+            assert_eq!(stopped, limit < 0.12, "limit={limit}");
+            assert_eq!(
+                executed.load(Ordering::SeqCst),
+                limit > 0.12,
+                "limit={limit}"
+            );
+            let records = evaluation_items(&sess);
+            assert_eq!(
+                records.len(),
+                2,
+                "limit={limit}: record each request, never the fallback result again"
+            );
+            assert_ne!(records[0].id, records[1].id);
+            let total = sess.read().unwrap().total_cost();
+            assert!((total - 0.12).abs() < 1e-12, "limit={limit}: {total}");
+            let snaps = rt.current_budget().expect("budget").snapshot();
+            let run = snaps
+                .iter()
+                .find(|s| s.name == RUN_BUDGET_NAME)
+                .expect("run budget");
+            assert!((run.snapshot.cost - 0.12).abs() < 1e-12, "limit={limit}");
+            assert_eq!(run.snapshot.tokens, 10, "limit={limit}");
+            assert_eq!(
+                run.snapshot.elapsed,
+                Duration::from_secs(3),
+                "limit={limit}: 2s then 1s of incremental active time"
+            );
+            let sid = sess.read().unwrap().id.clone();
+            let loaded = store.get_session(&sid).await.unwrap();
+            let loaded_total = loaded.total_cost();
+            assert_eq!(evaluation_items(&loaded.shared()), records, "limit={limit}");
+            assert!((loaded_total - 0.12).abs() < 1e-12, "limit={limit}");
+        }
+    }
+
+    /// Go `TestEvaluatorHTTPUsageOverflowBlocksTool`: the typesafe
+    /// provider rejects the overflowing usage as a terminal error, the
+    /// deferred observer still records one usage-less evaluation and the
+    /// tool never runs.
+    #[tokio::test]
+    async fn test_evaluator_http_usage_overflow_blocks_tool() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::runtime::budget::RUN_BUDGET_NAME;
+        use crate::session::SafetyPolicy;
+        use crate::testutil::{FnHandler, tool_with_handler};
+        use ruagent_core::tools::{FunctionCall, ToolCall, ToolCallResult};
+        use ruagent_model::evaluator::provider;
+        use ruagent_platform::environment::{MapEnvProvider, Provider as EnvProvider};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_string(
+                        r#"{"model":"jev","answers":{"evaluation":{"type":"noul","noul":1}},"usage":{"input_tokens":9223372036854775807,"output_tokens":1}}"#,
+                    ),
+            )
+            .mount(&srv)
+            .await;
+        let env =
+            Arc::new(MapEnvProvider::new([("TYPESAFE_API_KEY", "token")])) as Arc<dyn EnvProvider>;
+        let client = provider::new(
+            &Context::background(),
+            &evaluator_config(srv.uri().to_string(), "TYPESAFE_API_KEY"),
+            Some(env),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        let executed = Arc::new(AtomicBool::new(false));
+        let handler = FnHandler::new({
+            let executed = executed.clone();
+            move |_| {
+                executed.store(true, Ordering::SeqCst);
+                Ok(ToolCallResult {
+                    output: "ok".into(),
+                    ..Default::default()
+                })
+            }
+        });
+        let tool = tool_with_handler("the_tool", false, handler);
+        let root = Agent::builder("root", "test")
+            .with_model(FakeProvider::new("test/model"))
+            .with_hooks(tool_guard_hooks(
+                EvaluatorPolicy {
+                    decisions: BTreeMap::from([("true".to_string(), "allow".to_string())]),
+                    min_probability: 0.9,
+                    fallback: "deny".into(),
+                },
+                "",
+            ))
+            .with_tools(vec![tool.clone()])
+            .build();
+        let team = Team::new(vec![root.clone()])
+            .with_evaluators(Some(HashMap::from([("safety".to_string(), client)])));
+        let registry = Arc::new(Registry::new());
+        register_evaluator_hook(&registry, &team);
+        let executors: Arc<dyn HookDispatcher> =
+            Arc::new(HooksExecutors::new(&team, "", None, Some(registry)));
+        let rt = LocalRuntime::builder(team)
+            .with_hooks(executors)
+            .with_session_compaction(false)
+            .with_budget(BudgetConfig {
+                max_tokens: 10,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let sess = Session::new()
+            .with_safety_policy(SafetyPolicy::Autonomous)
+            .with_non_interactive(true)
+            .shared();
+        let calls = vec![ToolCall {
+            id: "call".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "the_tool".into(),
+                arguments: "{}".into(),
+            },
+            ..Default::default()
+        }];
+        let (sink, _rx) = EventSink::channel();
+        let _ = rt
+            .process_tool_calls(
+                &Context::background(),
+                &sess,
+                &root,
+                &calls,
+                std::slice::from_ref(&tool),
+                &sink,
+            )
+            .await;
+
+        assert!(!executed.load(Ordering::SeqCst));
+        let records = evaluation_items(&sess);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].usage.is_none());
+        let snaps = rt.current_budget().expect("budget").snapshot();
+        let run = snaps
+            .iter()
+            .find(|s| s.name == RUN_BUDGET_NAME)
+            .expect("run budget");
+        assert_eq!(run.snapshot.tokens, 0);
+    }
 }

@@ -14,18 +14,18 @@ use ruagent_core::tools::{FunctionCall, Tool, ToolCall, ToolCallResult};
 use ruagent_core::{Context, Error, Result};
 
 use crate::agent::Agent;
-use crate::modelerrors::{to_error, ContextOverflowError};
+use crate::modelerrors::{ContextOverflowError, to_error};
 use crate::runtime::event::EventSink;
 use crate::runtime::hooks::{HookDispatcher, HookResult, Input};
 use crate::runtime::local::{
-    ModelCost, ModelDefinition, ModelStore, DEFAULT_MAX_OVERFLOW_COMPACTIONS,
+    DEFAULT_MAX_OVERFLOW_COMPACTIONS, ModelCost, ModelDefinition, ModelStore,
 };
-use crate::runtime::message_queue::{is_recall, with_recall, InMemoryMessageQueue, MessageQueue};
+use crate::runtime::message_queue::{InMemoryMessageQueue, MessageQueue, is_recall, with_recall};
 use crate::runtime::session_compaction::added_context_tokens;
 use crate::runtime::{Event, LocalRuntime, QueuedMessage, ResumeRequest, Runtime};
 use crate::session::{SafetyPolicy, Session, SharedSession};
 use crate::team::Team;
-use crate::testutil::{tool_with_handler, FakeProvider, FnHandler, Script, StreamBuilder};
+use crate::testutil::{FakeProvider, FnHandler, Script, StreamBuilder, tool_with_handler};
 
 struct Store(i64);
 #[async_trait]
@@ -220,9 +220,11 @@ async fn tool_round_trip_records_result_and_cost() {
     assert!((cost - 14e-6).abs() < 1e-12, "{cost}");
     let second = &p.calls.lock().unwrap()[1];
     assert_eq!(second.last().unwrap().tool_call_id, "c1");
-    assert!(p.tools_seen.lock().unwrap()[0]
-        .iter()
-        .any(|t| t.name == "echo"));
+    assert!(
+        p.tools_seen.lock().unwrap()[0]
+            .iter()
+            .any(|t| t.name == "echo")
+    );
 }
 
 #[tokio::test]
@@ -553,9 +555,10 @@ async fn max_iterations_non_interactive_auto_stops() {
         .with_non_interactive(true)
         .shared();
     let evs = run(&rt, &sess).await;
-    assert!(evs
-        .iter()
-        .any(|e| matches!(e, Event::MaxIterationsReached { max_iterations: 2 })));
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, Event::MaxIterationsReached { max_iterations: 2 }))
+    );
     assert_eq!(p.call_count(), 2);
     assert_eq!(
         sess.read().unwrap().get_last_assistant_message_content(),
@@ -614,11 +617,12 @@ async fn max_iterations_interactive_approve_extends_reject_stops() {
         }
     }
     assert_eq!(p.call_count(), 1);
-    assert!(sess
-        .read()
-        .unwrap()
-        .get_last_assistant_message_content()
-        .starts_with("Execution stopped after reaching"));
+    assert!(
+        sess.read()
+            .unwrap()
+            .get_last_assistant_message_content()
+            .starts_with("Execution stopped after reaching")
+    );
 }
 
 #[tokio::test]
@@ -647,10 +651,11 @@ async fn empty_response_warns_and_refusal_warns() {
     );
     let rt = runtime(Agent::builder("root", "").with_model(p).build());
     let evs = run(&rt, &Session::new().with_user_message("q").shared()).await;
-    assert!(evs
-        .iter()
-        .any(|e| matches!(e, Event::Warning { message, .. }
-        if message == "Model p/m refused to respond (stop reason: refusal).")));
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, Event::Warning { message, .. }
+        if message == "Model p/m refused to respond (stop reason: refusal)."))
+    );
 }
 
 #[test]
@@ -731,9 +736,9 @@ fn queues_report_full() {
 fn recall_uses_steer_while_root_stream_active() {
     let p = FakeProvider::with_scripts("p/m", vec![]);
     let q = Arc::new(InMemoryMessageQueue::new(1));
-    let rt = LocalRuntime::builder(Team::new(vec![Agent::builder("root", "")
-        .with_model(p)
-        .build()]))
+    let rt = LocalRuntime::builder(Team::new(vec![
+        Agent::builder("root", "").with_model(p).build(),
+    ]))
     .with_session_compaction(false)
     .with_steer_queue(q.clone())
     .build()
@@ -842,15 +847,19 @@ async fn proactive_compaction_at_threshold() {
             ("completed".into(), "applied".into())
         ]
     );
-    assert!(evs
-        .iter()
-        .any(|e| matches!(e, Event::SessionSummary { summary, .. } if summary == "summary of it")));
+    assert!(
+        evs.iter().any(
+            |e| matches!(e, Event::SessionSummary { summary, .. } if summary == "summary of it")
+        )
+    );
     assert_eq!(sess.read().unwrap().last_summary(), "summary of it");
     // The answering call sees the summary, not the full history.
     let calls = p.calls.lock().unwrap();
-    assert!(calls[1]
-        .iter()
-        .any(|m| m.content == "Session Summary: summary of it"));
+    assert!(
+        calls[1]
+            .iter()
+            .any(|m| m.content == "Session Summary: summary of it")
+    );
 }
 
 #[tokio::test]
@@ -900,9 +909,10 @@ async fn overflow_triggers_compaction_and_retry_once() {
         .build()
         .unwrap();
     let evs = run(&rt, &Session::new().with_user_message("x").shared()).await;
-    assert!(evs
-        .iter()
-        .any(|e| matches!(e, Event::Error { code, .. } if code == "context_exceeded")));
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, Event::Error { code, .. } if code == "context_exceeded"))
+    );
 }
 
 // --- compaction_trigger_test.go: controller-level proactive trigger ---
@@ -1322,14 +1332,17 @@ async fn transfer_task_runs_sub_agent() {
     let evs = run(&rt, &sess).await;
 
     assert_eq!(tool_outputs(&sess)[0], ("child result".to_string(), false));
-    assert!(evs
-        .iter()
-        .any(|e| matches!(e, Event::SubSessionCompleted { .. })));
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, Event::SubSessionCompleted { .. }))
+    );
     assert!(evs.iter().any(|e| matches!(e, Event::AgentSwitching { switching: true, to_agent, .. } if to_agent == "librarian")));
     let child_sys = &child_p.calls.lock().unwrap()[0];
-    assert!(child_sys
-        .iter()
-        .any(|m| m.content.contains("<task>\nfind X\n</task>")));
+    assert!(
+        child_sys
+            .iter()
+            .any(|m| m.content.contains("<task>\nfind X\n</task>"))
+    );
     assert_eq!(child_sys.last().unwrap().content, "Please proceed.");
     assert_eq!(
         sess.read().unwrap().get_last_assistant_message_content(),
@@ -1405,9 +1418,11 @@ async fn handoff_switches_agent_for_next_turn() {
         sess.read().unwrap().get_last_assistant_message_content(),
         "b speaking"
     );
-    assert!(tool_outputs(&sess)[0]
-        .0
-        .starts_with("The agent a handed off the conversation to you."));
+    assert!(
+        tool_outputs(&sess)[0]
+            .0
+            .starts_with("The agent a handed off the conversation to you.")
+    );
 }
 
 fn runtime_team(agents: Vec<Arc<Agent>>) -> LocalRuntime {
@@ -1451,10 +1466,12 @@ async fn lifecycle_hooks_fire_in_order() {
     let (t, _) = echo_tool("echo", true);
     let p = FakeProvider::with_scripts("p/m", vec![call("c", "echo", "{}"), text("ok")]);
     let h = Arc::new(Hooks::default());
-    let rt = LocalRuntime::builder(Team::new(vec![Agent::builder("root", "")
-        .with_model(p)
-        .with_tools([t])
-        .build()]))
+    let rt = LocalRuntime::builder(Team::new(vec![
+        Agent::builder("root", "")
+            .with_model(p)
+            .with_tools([t])
+            .build(),
+    ]))
     .with_hooks(h.clone())
     .build()
     .unwrap();
@@ -1487,10 +1504,12 @@ async fn blocking_hooks_stop_the_run() {
             block: vec![event],
             ..Default::default()
         });
-        let rt = LocalRuntime::builder(Team::new(vec![Agent::builder("root", "")
-            .with_model(p.clone())
-            .with_tools([t])
-            .build()]))
+        let rt = LocalRuntime::builder(Team::new(vec![
+            Agent::builder("root", "")
+                .with_model(p.clone())
+                .with_tools([t])
+                .build(),
+        ]))
         .with_hooks(h)
         .build()
         .unwrap();
@@ -1510,10 +1529,12 @@ async fn pre_tool_use_hook_can_allow_deny_or_ask() {
     // Allow skips the prompt for a non-read-only tool.
     let (t, h) = echo_tool("write", false);
     let p = FakeProvider::with_scripts("p/m", vec![call("c", "write", "{}"), text("ok")]);
-    let rt = LocalRuntime::builder(Team::new(vec![Agent::builder("root", "")
-        .with_model(p)
-        .with_tools([t])
-        .build()]))
+    let rt = LocalRuntime::builder(Team::new(vec![
+        Agent::builder("root", "")
+            .with_model(p)
+            .with_tools([t])
+            .build(),
+    ]))
     .with_hooks(Arc::new(Hooks {
         pre_tool: Some(Decision::Allow),
         ..Default::default()
@@ -1527,10 +1548,12 @@ async fn pre_tool_use_hook_can_allow_deny_or_ask() {
     // Blocking pre_tool_use denies with a hook_blocked event.
     let (t, h) = echo_tool("write", false);
     let p = FakeProvider::with_scripts("p/m", vec![call("c", "write", "{}"), text("ok")]);
-    let rt = LocalRuntime::builder(Team::new(vec![Agent::builder("root", "")
-        .with_model(p)
-        .with_tools([t])
-        .build()]))
+    let rt = LocalRuntime::builder(Team::new(vec![
+        Agent::builder("root", "")
+            .with_model(p)
+            .with_tools([t])
+            .build(),
+    ]))
     .with_hooks(Arc::new(Hooks {
         block: vec!["pre_tool_use"],
         ..Default::default()
@@ -1567,10 +1590,12 @@ async fn embedder_approval_answers_prompt() {
     let (t, h) = echo_tool("write", false);
     let p = FakeProvider::with_scripts("p/m", vec![call("c", "write", "{}"), text("ok")]);
     let ap = Arc::new(AutoAnswer(AtomicUsize::new(0)));
-    let rt = LocalRuntime::builder(Team::new(vec![Agent::builder("root", "")
-        .with_model(p)
-        .with_tools([t])
-        .build()]))
+    let rt = LocalRuntime::builder(Team::new(vec![
+        Agent::builder("root", "")
+            .with_model(p)
+            .with_tools([t])
+            .build(),
+    ]))
     .with_tool_approval(ap.clone())
     .build()
     .unwrap();
@@ -1658,8 +1683,8 @@ async fn set_current_agent_validates() {
 #[tokio::test]
 async fn record_assistant_message_seals_provider_state() {
     use ruagent_core::chat::{
-        replayable_provider_state, visible_content_hash, Message, MessageDelta, MessageRole,
-        MessageStreamChoice, MessageStreamResponse, ProviderState, Usage,
+        Message, MessageDelta, MessageRole, MessageStreamChoice, MessageStreamResponse,
+        ProviderState, Usage, replayable_provider_state, visible_content_hash,
     };
     let state = ProviderState {
         provider: "anthropic".into(),

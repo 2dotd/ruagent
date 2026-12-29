@@ -23,16 +23,16 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ruagent_config::latest::HookMatcherConfigs;
-use ruagent_core::tools::{ConfirmedExec, ConfirmedRun, Tool, ToolCall, ToolCallResult};
 use ruagent_core::Context;
+use ruagent_core::tools::{ConfirmedExec, ConfirmedRun, Tool, ToolCall, ToolCallResult};
 use ruagent_hooks::types::{HookSpecificOutput, Output as HOutput};
 use ruagent_hooks::{
-    builtin_fn, builtin_hook, Decision as HDecision, EventType, Executor, Hook, Input as HInput,
-    MatcherConfig, Registry, DECISION_BLOCK_VALUE,
+    DECISION_BLOCK_VALUE, Decision as HDecision, EventType, Executor, Hook, Input as HInput,
+    MatcherConfig, Registry, builtin_fn, builtin_hook,
 };
 use ruagent_support::safety;
 use ruagent_tools::permissions::Checker as RulesChecker;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::*;
 use crate::agent::Agent;

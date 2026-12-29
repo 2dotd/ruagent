@@ -2,6 +2,12 @@ use super::*;
 use ruagent_runtime::runtime::event::Event;
 
 fn feed_budget(s: &mut TestSidebar, budgets: Vec<serde_json::Value>) {
+    // Wire tolerance: partial JSON (the Go omitempty shape) deserializes
+    // with defaults, exactly as a runtime-emitted event would.
+    let budgets = budgets
+        .iter()
+        .map(|v| serde_json::from_value::<BudgetStatus>(v.clone()).unwrap())
+        .collect();
     s.update(Box::new(Event::BudgetUsage {
         ctx: AgentContext::new("root"),
         session_id: "s1".to_string(),

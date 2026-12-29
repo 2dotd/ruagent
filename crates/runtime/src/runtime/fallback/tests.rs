@@ -7,14 +7,18 @@ use ruagent_core::provider::Provider;
 use ruagent_core::{Context, Error};
 
 use super::*;
-use crate::modelerrors::{to_error, StatusError};
+use crate::modelerrors::{StatusError, to_error};
 use crate::runtime::{Event, LocalRuntime, Runtime};
 use crate::session::Session;
 use crate::team::Team;
 use crate::testutil::{FakeProvider, Script, StreamBuilder};
 
 fn ok(content: &str) -> Script {
-    Script::Stream(StreamBuilder::new().add_content(content).add_stop_with_usage(10, 5))
+    Script::Stream(
+        StreamBuilder::new()
+            .add_content(content)
+            .add_stop_with_usage(10, 5),
+    )
 }
 fn fail(msg: &'static str) -> Script {
     Script::fail_with(move || Error::Provider(msg.into()))
@@ -68,7 +72,11 @@ fn build_model_chain_shapes() {
 
 #[test]
 fn effective_retries_and_cooldown() {
-    let a = |r| crate::agent::Agent::builder("a", "").with_fallback_retries(r).build();
+    let a = |r| {
+        crate::agent::Agent::builder("a", "")
+            .with_fallback_retries(r)
+            .build()
+    };
     assert_eq!(get_effective_retries(&a(0)), DEFAULT_RETRIES as usize);
     assert_eq!(get_effective_retries(&a(-1)), 0);
     assert_eq!(get_effective_retries(&a(5)), 5);
@@ -82,21 +90,28 @@ fn effective_retries_and_cooldown() {
 
 #[test]
 fn idle_retry_eligibility() {
-    let idle = Error::Other(anyhow::Error::new(crate::runtime::streaming::StreamIdleError));
+    let idle = Error::Other(anyhow::Error::new(
+        crate::runtime::streaming::StreamIdleError,
+    ));
     let allow = IdleStreamRetryAllowance::enabled("p");
     assert!(allow.eligible(&idle, &StreamResult::default()));
     let started = StreamResult {
         response_started: true,
         ..Default::default()
     };
-    assert!(!allow.eligible(&idle, &started), "a started response is not retried");
+    assert!(
+        !allow.eligible(&idle, &started),
+        "a started response is not retried"
+    );
     assert!(!allow.eligible(&Error::Provider("x".into()), &StreamResult::default()));
 }
 
 #[tokio::test(start_paused = true)]
 async fn fallback_order() {
-    let primary = FakeProvider::with_scripts("primary/failing", vec![fail("500 internal server error")]);
-    let fb1 = FakeProvider::with_scripts("fallback1/failing", vec![fail("503 service unavailable")]);
+    let primary =
+        FakeProvider::with_scripts("primary/failing", vec![fail("500 internal server error")]);
+    let fb1 =
+        FakeProvider::with_scripts("fallback1/failing", vec![fail("503 service unavailable")]);
     let fb2 = FakeProvider::with_scripts("fallback2/success", vec![ok("Success from fallback2")]);
     let a = crate::agent::Agent::builder("root", "test")
         .with_model(primary)
@@ -105,7 +120,11 @@ async fn fallback_order() {
         .with_fallback_retries(-1)
         .build();
     let evs = run(&rt_for(a)).await;
-    assert!(got_content(&evs, "Success from fallback2"), "{:?}", errors(&evs));
+    assert!(
+        got_content(&evs, "Success from fallback2"),
+        "{:?}",
+        errors(&evs)
+    );
     assert!(evs.iter().any(|e| matches!(e, Event::ModelFallback { fallback_model, .. } if fallback_model == "fallback2/success")));
 }
 
@@ -124,10 +143,15 @@ async fn non_retryable_skips_straight_to_fallback() {
 
 #[tokio::test(start_paused = true)]
 async fn fallback_retries_with_backoff() {
-    let primary = FakeProvider::with_scripts("primary/failing", vec![fail("500 internal server error")]);
+    let primary =
+        FakeProvider::with_scripts("primary/failing", vec![fail("500 internal server error")]);
     let fb = FakeProvider::with_scripts(
         "fallback/counting",
-        vec![fail("503 service unavailable"), fail("503 service unavailable"), ok("Success after retries")],
+        vec![
+            fail("503 service unavailable"),
+            fail("503 service unavailable"),
+            ok("Success after retries"),
+        ],
     );
     let a = crate::agent::Agent::builder("root", "test")
         .with_model(primary.clone())
@@ -166,8 +190,17 @@ async fn rate_limit_with_fallbacks_skips_and_sets_cooldown() {
     let rt = rt_for(a.clone());
     let evs = run(&rt).await;
     assert!(got_content(&evs, "from fallback"));
-    assert_eq!(primary.call_count(), 1, "429 is not retried when fallbacks exist");
-    let state = rt.inner.fallback.cooldowns.get("root").expect("sticky cooldown");
+    assert_eq!(
+        primary.call_count(),
+        1,
+        "429 is not retried when fallbacks exist"
+    );
+    let state = rt
+        .inner
+        .fallback
+        .cooldowns
+        .get("root")
+        .expect("sticky cooldown");
     assert_eq!(state.fallback_index, 0);
     assert_eq!(rt.inner.fallback.chain_start_index(&a, 1), 1);
 
@@ -193,7 +226,10 @@ async fn rate_limit_without_fallbacks_fails_immediately_by_default() {
 
 #[tokio::test(start_paused = true)]
 async fn rate_limit_opt_in_retries_same_model() {
-    let primary = FakeProvider::with_scripts("p/primary", vec![status(429), status(429), ok("third time")]);
+    let primary = FakeProvider::with_scripts(
+        "p/primary",
+        vec![status(429), status(429), ok("third time")],
+    );
     let a = crate::agent::Agent::builder("root", "")
         .with_model(primary.clone())
         .with_fallback_retries(3)
@@ -213,16 +249,24 @@ async fn retry_after_is_honoured() {
     let p = FakeProvider::with_scripts(
         "p/primary",
         vec![
-            Script::fail_with(|| to_error(StatusError::new(503, "busy").with_retry_after(Duration::from_secs(7)))),
+            Script::fail_with(|| {
+                to_error(StatusError::new(503, "busy").with_retry_after(Duration::from_secs(7)))
+            }),
             ok("done"),
         ],
     );
-    let a = crate::agent::Agent::builder("root", "").with_model(p.clone()).build();
+    let a = crate::agent::Agent::builder("root", "")
+        .with_model(p.clone())
+        .build();
     let rt = rt_for(a);
     let start = tokio::time::Instant::now();
     let evs = run(&rt).await;
     assert!(got_content(&evs, "done"));
-    assert!(start.elapsed() >= Duration::from_secs(7), "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() >= Duration::from_secs(7),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -288,7 +332,17 @@ async fn idle_retry_is_one_extra_immediate_request() {
     let (sink, mut rx) = EventSink::channel();
     let mut allow = IdleStreamRetryAllowance::enabled("parent");
     let (res, _) = fe
-        .execute(&Context::background(), &a, p.clone(), &[], &[], &sess, &sink, Some(&mut allow))
+        .execute(
+            &Context::background(),
+            &a,
+            p.clone(),
+            &[],
+            &[],
+            &sess,
+            &sink,
+            Some(&mut allow),
+            None::<fn() -> std::future::Ready<ruagent_core::Result<()>>>,
+        )
         .await
         .unwrap();
     assert_eq!(res.content, "after idle");
@@ -304,13 +358,254 @@ async fn idle_retry_is_one_extra_immediate_request() {
     // Without allowance the idle error is classified like any other.
     let p2 = FakeProvider::with_scripts(
         "p/primary",
-        vec![Script::Stream(StreamBuilder::new().add_stall(Duration::from_secs(60)))],
+        vec![Script::Stream(
+            StreamBuilder::new().add_stall(Duration::from_secs(60)),
+        )],
     );
     let (sink, _rx) = EventSink::channel();
     let err = fe
-        .execute(&Context::background(), &a, p2.clone(), &[], &[], &sess, &sink, None)
+        .execute(
+            &Context::background(),
+            &a,
+            p2.clone(),
+            &[],
+            &[],
+            &sess,
+            &sink,
+            None,
+            None::<fn() -> std::future::Ready<ruagent_core::Result<()>>>,
+        )
         .await
         .err()
         .unwrap();
     assert!(err.to_string().contains("model failed"), "{err}");
+}
+
+/// Go `TestFallbackExecutor_DeniedIdleRetryPreservesAllowanceAndEmitsNothing`:
+/// a denial aborts the whole call with its own error — no generic model
+/// handling, no allowance consumption, nothing on the sink.
+#[tokio::test(start_paused = true)]
+async fn denied_idle_retry_preserves_allowance_and_emits_nothing() {
+    let p = FakeProvider::with_scripts(
+        "p/primary",
+        vec![Script::Stream(
+            StreamBuilder::new().add_stall(Duration::from_secs(60)),
+        )],
+    );
+    let a = crate::agent::Agent::builder("root", "")
+        .with_model(p.clone())
+        .with_fallback_retries(-1)
+        .build();
+    let mut fe = FallbackExecutor::new(Arc::new(chrono::Utc::now));
+    fe.stream_idle_timeout = Some(Duration::from_secs(5));
+    let sess = Session::new().shared();
+    let (sink, mut rx) = EventSink::channel();
+    let mut allow = IdleStreamRetryAllowance::enabled("parent");
+    let err = fe
+        .execute(
+            &Context::background(),
+            &a,
+            p.clone(),
+            &[],
+            &[],
+            &sess,
+            &sink,
+            Some(&mut allow),
+            Some(|| std::future::ready(Err(Error::Other(anyhow::anyhow!("not admitted"))))),
+        )
+        .await
+        .err()
+        .unwrap();
+    // Go asserts ErrorIs on the sentinel; the Rust Error has no identity
+    // chain, so the distinguishing message stands in.
+    assert!(err.to_string().contains("not admitted"), "{err}");
+    assert_eq!(p.call_count(), 1, "the denial must not retry");
+    assert!(allow.remaining, "denial preserves the allowance");
+    drop(sink);
+    let mut evs = Vec::new();
+    while let Some(e) = rx.recv().await {
+        evs.push(e);
+    }
+    assert!(evs.is_empty(), "denial emits nothing: {evs:?}");
+}
+
+/// Go `TestFallbackExecutor_CancellationBeforeIdleRetryAdmission`: a stream
+/// that cancels the run before surfacing the idle error never reaches
+/// admission. Go's `cancelOnRecvIdleStream` cancels inside `Recv`; the Rust
+/// provider below cancels its token in the stream's first poll, the same
+/// ordering (`ctx.child()` cancels with the parent token).
+#[tokio::test(start_paused = true)]
+async fn cancellation_before_idle_retry_admission() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::runtime::streaming::StreamIdleError;
+    use async_trait::async_trait;
+    use ruagent_core::provider::{MessageStream, ModelId};
+
+    struct CancelOnIdle(tokio_util::sync::CancellationToken, Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl Provider for CancelOnIdle {
+        fn id(&self) -> ModelId {
+            ModelId::parse("test/model").unwrap_or_default()
+        }
+        async fn create_chat_completion_stream(
+            &self,
+            _ctx: &Context,
+            _messages: &[Message],
+            _tools: &[Tool],
+        ) -> Result<MessageStream> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            let token = self.0.clone();
+            Ok(Box::pin(futures::stream::once(async move {
+                token.cancel();
+                Err(Error::Other(
+                    anyhow::Error::new(StreamIdleError).context("stream went idle"),
+                ))
+            })))
+        }
+    }
+
+    let ctx = Context::background();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let p: Arc<dyn Provider> = Arc::new(CancelOnIdle(ctx.cancel.clone(), calls.clone()));
+    let a = crate::agent::Agent::builder("root", "")
+        .with_model(p.clone())
+        .build();
+    let mut fe = FallbackExecutor::new(Arc::new(chrono::Utc::now));
+    fe.stream_idle_timeout = Some(Duration::from_secs(5));
+    let sess = Session::new().shared();
+    let (sink, _rx) = EventSink::channel();
+    let mut allow = IdleStreamRetryAllowance::enabled("parent");
+    let checks = Arc::new(AtomicUsize::new(0));
+    let err = fe
+        .execute(
+            &ctx,
+            &a,
+            p.clone(),
+            &[],
+            &[],
+            &sess,
+            &sink,
+            Some(&mut allow),
+            Some({
+                let checks = checks.clone();
+                move || {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Ok(()))
+                }
+            }),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, Error::Cancelled), "{err}");
+    assert_eq!(checks.load(Ordering::SeqCst), 0, "admission never runs");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Go `TestFallbackExecutor_CancellationAfterIdleRetryAdmission`: admission
+/// runs exactly once, and the cancellation observed after it stops the run
+/// before the allowance is consumed.
+#[tokio::test(start_paused = true)]
+async fn cancellation_after_idle_retry_admission() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let p = FakeProvider::with_scripts(
+        "p/primary",
+        vec![Script::Stream(
+            StreamBuilder::new().add_stall(Duration::from_secs(60)),
+        )],
+    );
+    let a = crate::agent::Agent::builder("root", "")
+        .with_model(p.clone())
+        .build();
+    let mut fe = FallbackExecutor::new(Arc::new(chrono::Utc::now));
+    fe.stream_idle_timeout = Some(Duration::from_secs(5));
+    let ctx = Context::background();
+    let token = ctx.cancel.clone();
+    let sess = Session::new().shared();
+    let (sink, mut rx) = EventSink::channel();
+    let mut allow = IdleStreamRetryAllowance::enabled("parent");
+    let checks = Arc::new(AtomicUsize::new(0));
+    let err = fe
+        .execute(
+            &ctx,
+            &a,
+            p.clone(),
+            &[],
+            &[],
+            &sess,
+            &sink,
+            Some(&mut allow),
+            Some({
+                let checks = checks.clone();
+                move || {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    token.cancel();
+                    std::future::ready(Ok(()))
+                }
+            }),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, Error::Cancelled), "{err}");
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+    assert_eq!(p.call_count(), 1);
+    assert!(allow.remaining, "the run stopped before consumption");
+    drop(sink);
+    let mut evs = Vec::new();
+    while let Some(e) = rx.recv().await {
+        evs.push(e);
+    }
+    assert!(evs.is_empty(), "{evs:?}");
+}
+
+/// Go `TestFallbackExecutor_IdleRetryStopsForBudget`: the production budget
+/// admission closure denies with `Error::BudgetExhausted` (Go
+/// `budgetAdmissionError`), which aborts the idle retry exactly like any
+/// other denial.
+#[tokio::test(start_paused = true)]
+async fn idle_retry_stops_for_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let p = FakeProvider::with_scripts(
+        "p/primary",
+        vec![Script::Stream(
+            StreamBuilder::new().add_stall(Duration::from_secs(60)),
+        )],
+    );
+    let a = crate::agent::Agent::builder("root", "")
+        .with_model(p.clone())
+        .build();
+    let mut fe = FallbackExecutor::new(Arc::new(chrono::Utc::now));
+    fe.stream_idle_timeout = Some(Duration::from_secs(5));
+    let sess = Session::new().shared();
+    let (sink, _rx) = EventSink::channel();
+    let mut allow = IdleStreamRetryAllowance::enabled("parent");
+    let checks = Arc::new(AtomicUsize::new(0));
+    let err = fe
+        .execute(
+            &Context::background(),
+            &a,
+            p.clone(),
+            &[],
+            &[],
+            &sess,
+            &sink,
+            Some(&mut allow),
+            Some({
+                let checks = checks.clone();
+                move || {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Err(Error::BudgetExhausted))
+                }
+            }),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, Error::BudgetExhausted), "{err}");
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
 }

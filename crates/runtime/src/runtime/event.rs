@@ -9,11 +9,14 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use ruagent_core::chat::{FinishReason, MessagePart, Usage as ChatUsage};
+use ruagent_core::chat::{
+    FinishReason, Message as ChatMessage, MessagePart, MessageRole, Usage as ChatUsage,
+};
 use ruagent_core::tools::{Tool, ToolCall, ToolCallResult};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use super::budget::{BudgetBreach, NamedBudgetSnapshot};
 use crate::session;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +87,71 @@ pub struct AgentDetails {
     pub model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub thinking: String,
+}
+
+/// Go `BudgetStopMessage` (event.go:999): the wire form of the stop message
+/// embedded in a `BudgetExceededEvent`. It mirrors the JSON shape of
+/// `session.Message` restricted to the safe fields, so no caller can put
+/// reasoning, tool calls, model, usage, or cost on the wire.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetStopMessage {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_name: String,
+    pub message: BudgetStopChatMessage,
+}
+
+/// Go `BudgetStopChatMessage` (event.go:1006).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetStopChatMessage {
+    pub role: MessageRole,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_at: String,
+}
+
+/// Go `BudgetStatus` (event.go:896): one budget's reading — its ceilings,
+/// what has been spent against them, and which agents did the spending.
+/// `Deserialize` tolerates absent fields (the TUI feeds it partial JSON);
+/// serialization follows the Go `omitempty` tags.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct BudgetStatus {
+    /// Go `Name`: "run" for the top-level `budget:`, else the `budgets:` key.
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub cost: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub max_cost: f64,
+    #[serde(default)]
+    pub tokens: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub max_tokens: i64,
+    /// Go `ElapsedSeconds` / `MaxTimeSeconds`: seconds rather than a
+    /// duration string so consumers can compute a ratio without parsing.
+    #[serde(default)]
+    pub elapsed_seconds: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub max_time_seconds: f64,
+    /// Go `Unpriced`: at least one response could not be priced, so Cost
+    /// understates what was really spent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unpriced: bool,
+    /// Go `PerAgent`: biggest spender first. Empty until a turn completes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_agent: Vec<AgentBudgetUsage>,
+}
+
+/// Go `AgentBudgetUsage` (event.go:917).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AgentBudgetUsage {
+    #[serde(default)]
+    pub agent_name: String,
+    #[serde(default)]
+    pub cost: f64,
+    #[serde(default)]
+    pub tokens: i64,
+    #[serde(default)]
+    pub active_seconds: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -342,17 +410,17 @@ pub enum Event {
         max: String,
         config_path: String,
         message: String,
-        /// Go `*BudgetStopMessage` (opaque until pkg/budget is ported).
+        /// Go `*BudgetStopMessage`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        stop_message: Option<serde_json::Value>,
+        stop_message: Option<BudgetStopMessage>,
     },
     BudgetUsage {
         #[serde(flatten)]
         ctx: AgentContext,
         session_id: String,
-        /// Go `[]BudgetStatus` (opaque until pkg/budget is ported).
+        /// Go `[]BudgetStatus`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        budgets: Vec<serde_json::Value>,
+        budgets: Vec<BudgetStatus>,
     },
     ElicitationClosed {
         #[serde(flatten)]
@@ -695,6 +763,73 @@ impl Event {
             session_id: session_id.into(),
         }
     }
+    /// Go `BudgetUsage` (event.go:929): one reading per active budget,
+    /// run-wide first then named budgets alphabetically.
+    pub fn budget_usage(session_id: &str, agent: &str, snaps: &[NamedBudgetSnapshot]) -> Self {
+        let budgets = snaps
+            .iter()
+            .map(|ns| {
+                let s = &ns.snapshot;
+                BudgetStatus {
+                    name: ns.name.clone(),
+                    cost: s.cost,
+                    max_cost: s.max_cost,
+                    tokens: s.tokens,
+                    max_tokens: s.max_tokens,
+                    elapsed_seconds: s.elapsed.as_secs_f64(),
+                    max_time_seconds: s.max_time.as_secs_f64(),
+                    unpriced: s.unpriced,
+                    per_agent: s
+                        .per_agent
+                        .iter()
+                        .map(|a| AgentBudgetUsage {
+                            agent_name: a.agent_name.clone(),
+                            cost: a.cost,
+                            tokens: a.tokens,
+                            active_seconds: a.active.as_secs_f64(),
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        Event::BudgetUsage {
+            ctx: AgentContext::new(agent),
+            session_id: session_id.into(),
+            budgets,
+        }
+    }
+
+    /// Go `BudgetExceeded` (event.go:1018): only the safe fields of
+    /// `stop_message` (role, content, creation time) are copied onto the
+    /// wire, so a caller cannot leak the other chat.Message fields. A nil
+    /// stop message omits `stop_message` entirely.
+    pub fn budget_exceeded(
+        session_id: &str,
+        agent: &str,
+        breach: &BudgetBreach,
+        stop_message: Option<&ChatMessage>,
+    ) -> Self {
+        let stop = stop_message.map(|m| BudgetStopMessage {
+            agent_name: agent.into(),
+            message: BudgetStopChatMessage {
+                role: m.role,
+                content: m.content.clone(),
+                created_at: m.created_at.clone(),
+            },
+        });
+        Event::BudgetExceeded {
+            ctx: AgentContext::new(agent),
+            session_id: session_id.into(),
+            budget: breach.budget.clone(),
+            limit: breach.limit.as_str().into(),
+            used: breach.used.clone(),
+            max: breach.max.clone(),
+            config_path: breach.config_path(),
+            message: breach.message(),
+            stop_message: stop,
+        }
+    }
+
     pub fn agent_choice(agent: &str, session_id: &str, content: &str, message_id: &str) -> Self {
         Event::AgentChoice {
             ctx: AgentContext::new(agent),

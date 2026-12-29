@@ -33,6 +33,7 @@ pub const EVENT_ON_AGENT_SWITCH: &str = "on_agent_switch";
 pub const EVENT_ON_SESSION_RESUME: &str = "on_session_resume";
 pub const EVENT_ON_TOOL_APPROVAL_DECISION: &str = "on_tool_approval_decision";
 pub const EVENT_BEFORE_COMPACTION: &str = "before_compaction";
+pub const EVENT_NOTIFICATION: &str = "notification";
 pub const EVENT_AFTER_COMPACTION: &str = "after_compaction";
 pub const EVENT_TOOL_INPUT_TRANSFORM: &str = "tool_input_transform";
 pub const EVENT_TOOL_RESPONSE_TRANSFORM: &str = "tool_response_transform";
@@ -81,6 +82,10 @@ pub struct Input {
     /// Go `hooks.Input.ToolInputHidden`: events carry no hook text when the
     /// call's input is hidden (nested todo transforms).
     pub tool_input_hidden: bool,
+    /// Go `hooks.Input.NotificationLevel` / `NotificationMessage`
+    /// (`notification` events; `on_error` fills these from `error_message`).
+    pub notification_level: String,
+    pub notification_message: String,
 }
 
 /// The subset of Go `hooks.Result` the runtime reads.

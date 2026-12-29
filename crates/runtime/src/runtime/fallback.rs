@@ -17,7 +17,7 @@ use ruagent_core::{Context, Error, Result};
 
 use super::cooldown_manager::{Clock, CooldownManager};
 use super::event::{Event, EventSink};
-use super::streaming::{handle_stream, is_stream_idle_error, StreamResult};
+use super::streaming::{StreamResult, handle_stream, is_stream_idle_error};
 use crate::agent::Agent;
 use crate::modelerrors::{self, ContextOverflowError, DEFAULT_COOLDOWN, DEFAULT_RETRIES};
 use crate::session::SharedSession;
@@ -198,8 +198,12 @@ impl FallbackExecutor {
     }
 
     /// Go `execute`. Returns the stream result and the model that answered.
+    /// `admit_idle_retry` mirrors Go `idleRetryAdmission` (fallback.go:70):
+    /// consulted before an idle retry is granted; a denial (e.g. budget
+    /// exhausted) aborts the whole call with that error, bypassing generic
+    /// model-error handling.
     #[allow(clippy::too_many_arguments)]
-    pub async fn execute(
+    pub async fn execute<F, Fut>(
         &self,
         ctx: &Context,
         a: &Agent,
@@ -209,7 +213,12 @@ impl FallbackExecutor {
         sess: &SharedSession,
         events: &EventSink,
         mut idle_retry: Option<&mut IdleStreamRetryAllowance>,
-    ) -> Result<(StreamResult, Arc<dyn Provider>)> {
+        mut admit_idle_retry: Option<F>,
+    ) -> Result<(StreamResult, Arc<dyn Provider>)>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         let fallbacks = a.fallback_models();
         let retries = get_effective_retries(a);
         let chain = build_model_chain(primary.clone(), fallbacks);
@@ -274,6 +283,15 @@ impl FallbackExecutor {
                         .await;
                         if let (Err(e), Some(idle)) = (&r, idle_retry.as_deref_mut()) {
                             if idle.eligible(e, &res) && !ctx.is_cancelled() {
+                                // Go fallback.go:419: admission runs before
+                                // the allowance is consumed; a denial stops
+                                // the run without generic error handling.
+                                if let Some(admit) = admit_idle_retry.as_mut() {
+                                    admit().await?;
+                                    if ctx.is_cancelled() {
+                                        return Err(Error::Cancelled);
+                                    }
+                                }
                                 idle.remaining = false;
                                 tracing::warn!(agent = a.name(), model = %m.provider.id(), parent_session_id = %idle.parent_session_id, "Delegated model stream idle before response; retrying immediately");
                                 events.emit(Event::warning(

@@ -33,6 +33,7 @@ pub const TURN_END_REASON_CONTINUE: &str = "continue";
 pub const TURN_END_REASON_STEERED: &str = "steered";
 pub const TURN_END_REASON_HOOK_BLOCKED: &str = "hook_blocked";
 pub const TURN_END_REASON_LOOP_DETECTED: &str = "loop_detected";
+pub const TURN_END_REASON_BUDGET_EXCEEDED: &str = "budget_exceeded";
 
 /// Go `iterationDecision`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +79,12 @@ impl LocalRuntime {
         if max <= 0 || iteration < max {
             return (max, IterationDecision::Continue);
         }
-        tracing::debug!(agent = a.name(), iteration, max, "Maximum iterations reached");
+        tracing::debug!(
+            agent = a.name(),
+            iteration,
+            max,
+            "Maximum iterations reached"
+        );
         let (non_interactive, sid) = {
             let s = sess.read().unwrap();
             (s.non_interactive, s.id.clone())
@@ -129,7 +135,10 @@ impl LocalRuntime {
         drop(rx);
         match req {
             Some(r) if r.kind == ResumeType::Approve => {
-                tracing::debug!(agent = a.name(), "User chose to continue after max iterations");
+                tracing::debug!(
+                    agent = a.name(),
+                    "User chose to continue after max iterations"
+                );
                 (iteration + 10, IterationDecision::Continue)
             }
             Some(_) => {
@@ -140,7 +149,13 @@ impl LocalRuntime {
         }
     }
 
-    async fn append_stop_message(&self, sess: &SharedSession, a: &Agent, msg: &str, events: &EventSink) {
+    async fn append_stop_message(
+        &self,
+        sess: &SharedSession,
+        a: &Agent,
+        msg: &str,
+        events: &EventSink,
+    ) {
         let m = ChatMessage {
             role: MessageRole::Assistant,
             content: msg.into(),
@@ -172,7 +187,11 @@ impl LocalRuntime {
             && *overflow_compactions < self.inner.max_overflow_compactions
         {
             *overflow_compactions += 1;
-            tracing::warn!(agent = a.name(), attempt = *overflow_compactions, "Context window overflow detected, attempting auto-compaction");
+            tracing::warn!(
+                agent = a.name(),
+                attempt = *overflow_compactions,
+                "Context window overflow detected, attempting auto-compaction"
+            );
             events.emit(Event::warning(
                 "The conversation has exceeded the model's context window. Automatically compacting the conversation history...",
                 a.name(),
@@ -195,7 +214,13 @@ impl LocalRuntime {
     }
 
     /// Go `notifyError`: fires on_error hooks.
-    pub(crate) async fn notify_error(&self, ctx: &Context, a: &Agent, sess: &SharedSession, msg: &str) {
+    pub(crate) async fn notify_error(
+        &self,
+        ctx: &Context,
+        a: &Agent,
+        sess: &SharedSession,
+        msg: &str,
+    ) {
         let sid = sess.read().unwrap().id.clone();
         self.dispatch_hook(
             ctx,
@@ -204,6 +229,29 @@ impl LocalRuntime {
             hooks::Input {
                 session_id: sid,
                 error_message: msg.into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    /// Go `notifyBudgetExceeded` (hooks.go:399): fires notification hooks
+    /// at warning level with the breach message.
+    pub(crate) async fn notify_budget_exceeded(
+        &self,
+        ctx: &Context,
+        a: &Agent,
+        session_id: &str,
+        message: &str,
+    ) {
+        self.dispatch_hook(
+            ctx,
+            a,
+            hooks::EVENT_NOTIFICATION,
+            hooks::Input {
+                session_id: session_id.into(),
+                notification_level: "warning".into(),
+                notification_message: message.into(),
                 ..Default::default()
             },
         )
@@ -228,7 +276,7 @@ impl LocalRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modelerrors::{to_error, ContextOverflowError, StatusError};
+    use crate::modelerrors::{ContextOverflowError, StatusError, to_error};
 
     #[test]
     fn classify_error_codes() {

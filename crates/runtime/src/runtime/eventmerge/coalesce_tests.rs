@@ -14,11 +14,11 @@
 use std::time::Duration;
 
 use ruagent_core::Context;
-use tokio::sync::mpsc::{self, error::TryRecvError, Receiver};
+use tokio::sync::mpsc::{self, Receiver, error::TryRecvError};
 
 use super::coalesce::MAX_PENDING_BYTES;
 use super::testutil::{content, no_tool, tool_output};
-use super::{coalesce, DEFAULT_WINDOW};
+use super::{DEFAULT_WINDOW, coalesce};
 use crate::runtime::event::Event;
 use ruagent_core::tools::ToolCall;
 

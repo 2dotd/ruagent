@@ -2,8 +2,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use ruagent_core::chat::MessagePart;
 use ruagent_core::Context;
+use ruagent_core::chat::MessagePart;
 
 /// Go `QueuedMessage`.
 #[derive(Debug, Clone, Default, PartialEq)]

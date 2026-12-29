@@ -11,6 +11,6 @@ pub use dispatcher::{
 };
 pub use loop_detector::{LoopDetector, LoopState};
 pub use permissions::{
-    decide, NamedChecker, PermissionChecker, PermissionDecision, PermissionOutcome,
-    PermissionReason, Tier,
+    NamedChecker, PermissionChecker, PermissionDecision, PermissionOutcome, PermissionReason, Tier,
+    decide,
 };

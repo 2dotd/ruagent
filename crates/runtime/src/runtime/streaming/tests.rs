@@ -484,9 +484,11 @@ async fn typed_errors_keep_chain_through_wrap() {
         crate::modelerrors::classify_model_error(&wrapped).0,
         "503 still classified retryable after wrapping"
     );
-    assert!(wrapped
-        .to_string()
-        .starts_with("error receiving from stream: "));
+    assert!(
+        wrapped
+            .to_string()
+            .starts_with("error receiving from stream: ")
+    );
 }
 
 #[tokio::test]
@@ -627,12 +629,19 @@ fn thinking_signature(b: StreamBuilder, sig: &str) -> StreamBuilder {
 #[tokio::test]
 async fn provider_state_propagates() {
     let (r, e, _, _) = run(
-        stop_with_provider_state(StreamBuilder::new().add_content("Hello"), FinishReason::Stop),
+        stop_with_provider_state(
+            StreamBuilder::new().add_content("Hello"),
+            FinishReason::Stop,
+        ),
         IDLE,
     )
     .await;
     e.unwrap();
-    assert_eq!(r.provider_state.unwrap().message_id, "msg_1", "on terminal chunk");
+    assert_eq!(
+        r.provider_state.unwrap().message_id,
+        "msg_1",
+        "on terminal chunk"
+    );
 
     let b = StreamBuilder::new()
         .add_tool_call_name("toolu_1", "read_file")
@@ -647,7 +656,10 @@ async fn provider_state_propagates() {
     e.unwrap();
     assert_eq!(r.finish_reason, Some(FinishReason::Length));
     assert!(r.stopped);
-    assert!(r.provider_state.is_some(), "a length turn that retracts no calls keeps the raw response");
+    assert!(
+        r.provider_state.is_some(),
+        "a length turn that retracts no calls keeps the raw response"
+    );
     assert_eq!(r.thinking_signature, "sig-signed");
 
     let b = thinking_signature(StreamBuilder::new(), "sig-signed")
@@ -657,8 +669,14 @@ async fn provider_state_propagates() {
     e.unwrap();
     assert_eq!(r.finish_reason, Some(FinishReason::Length));
     assert!(r.calls.is_empty());
-    assert!(r.provider_state.is_none(), "the retracted tool_use blocks live in the raw response");
-    assert!(r.thinking_signature.is_empty(), "the kept signature no longer describes the thinking");
+    assert!(
+        r.provider_state.is_none(),
+        "the retracted tool_use blocks live in the raw response"
+    );
+    assert!(
+        r.thinking_signature.is_empty(),
+        "the kept signature no longer describes the thinking"
+    );
 
     let b = StreamBuilder::new().add_tool_call_name("toolu_1", "rm_rf");
     let (r, e, _, _) = run(stop_with_provider_state(b, FinishReason::Refusal), IDLE).await;
@@ -667,11 +685,15 @@ async fn provider_state_propagates() {
     assert!(r.calls.is_empty());
     assert!(r.provider_state.is_none(), "dropped on refusal");
 
-    let b = StreamBuilder::new().add_content(r#"<tool_call>{"name":"read_file","arguments":{}}</tool_call>"#);
+    let b = StreamBuilder::new()
+        .add_content(r#"<tool_call>{"name":"read_file","arguments":{}}</tool_call>"#);
     let (r, e, _, _) = run(stop_with_provider_state(b, FinishReason::Stop), IDLE).await;
     e.unwrap();
     assert_eq!(r.calls.len(), 1);
-    assert!(r.provider_state.is_none(), "dropped on XML tool call fallback");
+    assert!(
+        r.provider_state.is_none(),
+        "dropped on XML tool call fallback"
+    );
 }
 
 // Edge case: a refusal with no tool calls still voids the state.
