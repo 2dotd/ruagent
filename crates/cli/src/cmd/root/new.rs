@@ -98,9 +98,14 @@ async fn run_new(cmd: NewCmd, ctx: &mut Ctx<'_, '_>, rc: RuntimeConfig) -> Resul
     let agt = team
         .default_agent()
         .map_err(|e| CliError::Runtime(format!("{e:#}")))?;
-    let rt = runtime_opts(&team, Arc::new(InMemorySessionStore::new()), agt.name())
-        .build()
-        .map_err(|e| CliError::Runtime(format!("creating runtime: {e}")))?;
+    let rt = runtime_opts(
+        &team,
+        Arc::new(InMemorySessionStore::new()),
+        agt.name(),
+        &working_dir,
+    )
+    .build()
+    .map_err(|e| CliError::Runtime(format!("creating runtime: {e}")))?;
     let rt = Arc::new(rt);
 
     // Go builds the session directly (not from the agent's YAML): the title,

@@ -33,6 +33,7 @@ fn exec_no_args() -> crate::error::Result<()> {
         io: &mut io,
         root: RootFlags::default(),
         changed: Changed(None),
+        context: ruagent_core::Context::background(),
     };
     parse(&[]).exec_local(&mut ctx, &RuntimeConfig::default())
 }
@@ -58,7 +59,10 @@ fn invalid_user_config_fails_clearly() {
     let err = exec_no_args().unwrap_err().to_string();
     assert!(err.contains("loading user config"), "{err}");
     assert!(err.contains("settings.safety"), "{err}");
-    assert!(err.contains("strict, balanced, restricted, autonomous"), "{err}");
+    assert!(
+        err.contains("strict, balanced, restricted, autonomous"),
+        "{err}"
+    );
 }
 
 // Same for an invalid alias safety value: the error names the alias.
@@ -91,7 +95,10 @@ fn alias_options_rows() {
             ),
             (
                 "plain".to_string(),
-                Alias { path: "./plain.yaml".into(), ..Default::default() },
+                Alias {
+                    path: "./plain.yaml".into(),
+                    ..Default::default()
+                },
             ),
             (
                 "turbo".to_string(),

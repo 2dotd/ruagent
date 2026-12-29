@@ -267,6 +267,7 @@ pub struct Ctx<'a, 'io> {
     pub io: &'a mut Io<'io>,
     pub root: RootFlags,
     pub changed: Changed<'a>,
+    pub context: ruagent_core::Context,
 }
 
 impl Ctx<'_, '_> {
@@ -388,6 +389,19 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
+    execute_with_context(ruagent_core::Context::background(), args, io)
+}
+
+/// Go `root.Execute` with the process context created by `main`.
+pub fn execute_with_context<I, S>(
+    context: ruagent_core::Context,
+    args: I,
+    io: &mut Io<'_>,
+) -> Result<()>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let args: Vec<String> = args.into_iter().map(Into::into).collect();
 
     // Go root.Execute: remove the previous update's backup before startup
@@ -428,6 +442,7 @@ where
             io,
             root: flags,
             changed: Changed(Some(&run_matches)),
+            context,
         };
         return run.run(&mut ctx);
     };
@@ -454,6 +469,7 @@ where
         io,
         root: flags,
         changed: Changed(sub),
+        context,
     };
     dispatch(command, &mut ctx, sub)
 }

@@ -1382,6 +1382,7 @@ mod tests {
             io: &mut io,
             root: RootFlags::default(),
             changed: Changed(Some(&m)),
+            context: ruagent_core::Context::background(),
         };
         let result = ServeCmd { command }.run(&mut ctx);
         assert!(result.is_ok(), "Go require.NoError: {result:?}");
@@ -1505,6 +1506,7 @@ mod tests {
             io: &mut io,
             root: RootFlags::default(),
             changed: Changed(Some(&m)),
+            context: ruagent_core::Context::background(),
         };
         let result = ServeCmd { command }.run(&mut ctx);
         let _ = watcher.join();

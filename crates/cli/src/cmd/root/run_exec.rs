@@ -78,7 +78,7 @@ impl RunCmd {
         if !ctx.changed.get("sandbox") && !f.cloud {
             sandbox = tokio_rt
                 .block_on(resolve_sandbox_default(
-                    &Context::background(),
+                    &ctx.context,
                     first_arg(&args),
                     f.sandbox,
                     &rc.flavors,
@@ -120,7 +120,7 @@ impl RunCmd {
             let run_config = loader_runtime_config(rc)?;
             let io = &mut *ctx.io;
             return tokio_rt.block_on(run_in_sandbox(
-                &Context::background(),
+                &ctx.context,
                 &flag_set,
                 &mut *io.stdout,
                 &mut *io.stderr,
@@ -206,7 +206,7 @@ impl RunCmd {
         fake: Option<&ruagent_fake::Proxy>,
     ) -> Result<()> {
         let f = &self.flags;
-        let gctx = Context::background();
+        let gctx = ctx.context.clone();
 
         let source = resolve(agent_file, None, &ResolveOptions::default())
             .map_err(|e| CliError::Runtime(e.to_string()))?;
@@ -515,7 +515,7 @@ pub(super) async fn create_local_runtime_and_session(
         ),
     );
 
-    let rt = runtime_opts(team, store.clone(), agt.name())
+    let rt = runtime_opts(team, store.clone(), agt.name(), &req.working_dir)
         .with_hooks(hooks)
         .build()
         .map_err(|e| CliError::Runtime(format!("creating runtime: {e}")))?;

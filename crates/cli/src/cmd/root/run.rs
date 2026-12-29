@@ -303,22 +303,16 @@ fn discover_project_default_agent_file() -> Option<String> {
 /// team, the runtime configuration and the resolved agent name. The session
 /// store and the agent name are passed in because callers resolve them from
 /// different sources.
-///
-/// Staged: Go also appends `bootstrap.RuntimeOpts` (model switcher +
-/// budgets), `WithWorkingDir(runConfig.WorkingDir)`, `WithTracer` and (on
-/// interactive login) `WithDeferredChatGPTAuth` — none has a
-/// ruagent-runtime builder counterpart yet; `with_working_dir` is tracked as
-/// pending on the runtime builder wave (docs/port/serve-embeddedchat.md §5).
 pub(super) fn runtime_opts(
     team: &Team,
     session_store: Arc<dyn Store>,
     agent_name: &str,
+    working_dir: &str,
 ) -> LocalRuntimeBuilder {
-    // Go also reads `runConfig.WorkingDir` here; dropped until the runtime
-    // builder grows a working-dir opt.
     LocalRuntime::builder(team.clone())
         .with_session_store(session_store)
         .with_current_agent(agent_name)
+        .with_working_dir(working_dir)
 }
 
 #[derive(Args, Debug, Clone)]
@@ -445,6 +439,7 @@ mod tests {
             io: &mut io,
             root: RootFlags::default(),
             changed: Changed(Some(&m)),
+            context: ruagent_core::Context::background(),
         };
         cmd.validate(&ctx)
     }
@@ -480,13 +475,13 @@ mod tests {
     /// answer ("4"), in text and JSON form. The config dir is redirected to
     /// a temp dir so the machine's user settings cannot leak into the run.
     ///
-    /// DEFERRED: the run fails at provider construction — the OpenAI client
-    /// rejects a non-empty gateway ("models gateway is not supported yet for
-    /// OpenAI clients", openai/client.rs) because Go's `base.NewGatewayClient`
-    /// wiring (client.go:176) is a pending crates/model item (docs/port/model.md
-    /// "gateway client pending"). The `--fake` proxy wiring in run_exec.rs is
-    /// ported and compiles; flip this test on when the model slice lands.
-    #[ignore = "needs openai gateway client (crates/model pending, docs/port/model.md)"]
+    /// Deferred at the model/fake boundary. The Rust request orders the
+    /// Responses JSON as `model,input,stream,reasoning`; the Go cassette is
+    /// `input,model,reasoning,stream`. Go's matcher compares normalized body
+    /// strings, so object-key order still matters after it strips `reasoning`.
+    /// The Rust request also carries `reasoning.effort = low` instead of the
+    /// manifest's medium budget, which is pending kr-5 bootstrap wiring.
+    #[ignore = "OpenAI Responses body order differs from the Go-recorded cassette"]
     #[test]
     fn run_last_with_recorded_thinking() {
         let _lock = crate::test_lock::lock_blocking();
@@ -528,6 +523,7 @@ mod tests {
                 io: &mut io,
                 root: RootFlags::default(),
                 changed: Changed(Some(&m)),
+                context: ruagent_core::Context::background(),
             };
             cmd.run(&mut ctx).unwrap();
             let out = String::from_utf8(o).unwrap();
@@ -902,10 +898,15 @@ mod tests {
         run_config.config.working_dir = dir.path().display().to_string();
 
         let team = loaded.team.clone().unwrap();
-        let _ = &run_config;
-        let rt = runtime_opts(&team, Arc::new(InMemorySessionStore::new()), "root")
-            .build()
-            .expect("runtime builds from the loaded team");
+        let rt = runtime_opts(
+            &team,
+            Arc::new(InMemorySessionStore::new()),
+            "root",
+            &run_config.config.working_dir,
+        )
+        .build()
+        .expect("runtime builds from the loaded team");
         assert_eq!(rt.current_agent().name(), "root");
+        assert_eq!(rt.working_dir(), run_config.config.working_dir);
     }
 }

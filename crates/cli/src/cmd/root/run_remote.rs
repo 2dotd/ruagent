@@ -91,7 +91,7 @@ impl RunCmd {
         messages: &[String],
     ) -> Result<()> {
         let f = &self.flags;
-        let gctx = Context::background();
+        let gctx = ctx.context.clone();
 
         if f.dry_run {
             // Go run.go:539: a dry run initializes the team but runs
