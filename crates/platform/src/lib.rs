@@ -51,6 +51,7 @@ pub mod telemetry;
 pub mod upstream;
 pub mod userconfig;
 pub mod useragent;
+pub mod workspacemedia;
 
 #[cfg(test)]
 mod tests {
