@@ -10,6 +10,7 @@ use clap::Args;
 use ruagent_runtime::runtime::{LocalRuntime, LocalRuntimeBuilder};
 use ruagent_runtime::session::store::Store;
 use ruagent_runtime::team::Team;
+use ruagent_tui::styles;
 
 use super::flags::{
     gateway_pre_run, parse_go_bool, parse_go_duration, validate_session_working_dir_root,
@@ -349,6 +350,55 @@ pub fn validate_safety_flag(value: &str) -> Result<()> {
     }
 }
 
+/// Go `validateTheme`: accept a loadable ref or the `auto` sentinel and list
+/// the available choices when validation fails.
+pub(crate) fn validate_theme(theme_ref: &str) -> Result<()> {
+    if theme_ref == styles::AUTO_THEME_REF {
+        return Ok(());
+    }
+    if styles::load_theme(theme_ref).is_ok() {
+        return Ok(());
+    }
+
+    let detail = styles::list_theme_refs()
+        .ok()
+        .filter(|refs| !refs.is_empty())
+        .map(|mut refs| {
+            refs.insert(0, styles::AUTO_THEME_REF.to_string());
+            format!("; available themes: {}", refs.join(", "))
+        })
+        .unwrap_or_default();
+    Err(CliError::usage(format!(
+        "unknown theme {theme_ref:?}{detail}"
+    )))
+}
+
+/// Go `applyTheme`: explicit flag, then user config, then the built-in
+/// default. Auto falls back to dark when no terminal probe is available.
+pub(crate) fn apply_theme(theme_override: &str) {
+    let settings = userconfig::get();
+    let mut theme_ref = if settings.theme.is_empty() {
+        styles::DEFAULT_THEME_REF.to_string()
+    } else {
+        settings.theme
+    };
+    if !theme_override.is_empty() {
+        theme_ref = theme_override.to_string();
+    }
+
+    if theme_ref == styles::AUTO_THEME_REF {
+        styles::set_auto_theme_enabled(true);
+        styles::set_terminal_dark(true);
+        theme_ref = styles::resolve_theme_ref(&theme_ref);
+    } else {
+        styles::set_auto_theme_enabled(false);
+    }
+
+    let theme =
+        styles::load_theme(&theme_ref).unwrap_or_else(|_| Arc::new(styles::default_theme()));
+    styles::apply_theme(Some(theme));
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnEventHook {
     pub event_type: String,
@@ -376,6 +426,10 @@ impl RunCmd {
         let mut rc = RuntimeConfig::from(&self.runtime);
         gateway_pre_run(&mut rc, &userconfig::load)?;
         self.validate(ctx)?;
+        let use_tui = !self.flags.exec && (self.flags.force_tui || std::io::stdout().is_terminal());
+        if use_tui {
+            apply_theme(&self.flags.theme);
+        }
         self.exec_local(ctx, &rc)
     }
 
@@ -388,8 +442,9 @@ impl RunCmd {
         if f.last && !f.exec {
             return Err(CliError::usage("--last requires --exec"));
         }
-        // Theme names are validated against the TUI theme registry once the
-        // TUI is ported; "auto" is always accepted.
+        if !f.theme.is_empty() {
+            validate_theme(&f.theme)?;
+        }
         validate_safety_flag(&f.safety)?;
         validate_session_working_dir_root(&f.session_workingdir_root)?;
         parse_on_event_flags(&f.on_event)?;

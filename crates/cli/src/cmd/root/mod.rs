@@ -29,6 +29,8 @@ pub mod run_listen;
 mod run_remote;
 mod run_state;
 #[cfg(test)]
+mod run_theme_test;
+#[cfg(test)]
 mod run_user_config_test;
 #[cfg(test)]
 mod run_user_settings_test;
