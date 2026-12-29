@@ -3,6 +3,7 @@
 pub mod agent_delegation;
 pub mod artifacts;
 pub mod budget;
+pub mod cache;
 pub mod commands;
 pub mod compactor;
 pub(crate) mod conversation_state;

@@ -566,6 +566,12 @@ impl LocalRuntime {
         };
         ls.loop_detector = LoopDetector::new(threshold, Vec::<String>::new());
 
+        // Go runStreamLoop: on a response-cache hit the stored answer is
+        // replayed and the model skipped.
+        if self.try_replay_cached_response(ctx, sess, &a, events).await {
+            return;
+        }
+
         loop {
             if self.is_paused() {
                 events.emit(Event::Paused {
@@ -1224,17 +1230,7 @@ impl LocalRuntime {
             ls.structured_output_reminders = 0;
         }
         tracing::debug!(agent = a.name(), "Conversation stopped");
-        self.dispatch_hook(
-            ctx,
-            a,
-            hooks::EVENT_STOP,
-            hooks::Input {
-                session_id: Self::sid(sess),
-                stop_response: answer.content.clone(),
-                ..Default::default()
-            },
-        )
-        .await;
+        self.execute_stop_hooks(ctx, sess, a, &answer.content).await;
 
         // Re-check the steer queue: closes the race with the mid-loop drain.
         if let Some((_, stop)) = self.drain_steered(ctx, sess, a, ls, events).await {
