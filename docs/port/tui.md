@@ -1325,10 +1325,21 @@ New `tui/routing.rs` (from `tui.go` `update`, `dispatch.go`, `handlers.go`):
   now restyles dialogs plus every tab's page and editor (was: active page
   only). Left out: DEC 2031 mode toggling, theme file watcher retarget.
 
+- `/login` / `/logout` (`tui/login.rs`, Go `login.go`): ChatGPT provider
+  (status from the credentials snapshot + fingerprint, env-override
+  detection, `start_login` flow adapter, fingerprint-guarded logout),
+  `OpenLoginDialogMsg` / `OpenLogoutDialogMsg` guards (cassette mode,
+  remote runtime, login/logout mutual exclusion, provider selection and
+  Go's exact error texts), sandbox callback note. The async chatgpt API runs
+  on one long-lived auth runtime so the OAuth callback listener survives
+  between `start` and `wait`. New `TuiApp::is_remote_runtime` default
+  (`false`); `AppModel::login_providers_fn` is the Go `loginProvidersFn`
+  seam. Left out: startup-deferred auth dialogs (`startupDialogCommand`),
+  the per-model `token_key` env-override probe.
+
 Deviation: `replaceActiveSession` does not respawn the workspace runtime
 when the loaded session's working dir differs (no `ReplaceRunnerApp` in
-the Rust supervisor yet). Still left out at the root: context breakdown, side query, plans, login/logout dialogs
-wiring, theme preview/auto theme, tmux visibility, program status/resume,
+the Rust supervisor yet). Still left out at the root: context breakdown, side query, plans, theme preview/auto theme, tmux visibility, program status/resume,
 external editor, shell handoff, tour.
 
 Tests (`tui/tests.rs`, 10 + `tui/settings.rs` 2): URL placeholder escaping, agent command URL/switch guard, unsupported pause/restart/MCP notices, settings apply/save, elicitation resume, paste routing, clipboard target routing,

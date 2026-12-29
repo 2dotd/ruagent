@@ -141,6 +141,11 @@ pub trait TuiApp:
         self.resolve_input(ctx, input)
     }
 
+    /// Go `App.IsRemoteRuntime`: local-credential flows are refused.
+    fn is_remote_runtime(&self) -> bool {
+        false
+    }
+
     fn toggle_pause(&self) -> (bool, bool) {
         (false, false)
     }

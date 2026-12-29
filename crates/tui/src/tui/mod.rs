@@ -5,6 +5,7 @@ mod commands;
 mod composer;
 mod dispatch;
 mod handlers;
+mod login;
 pub mod model;
 mod routing;
 mod settings;

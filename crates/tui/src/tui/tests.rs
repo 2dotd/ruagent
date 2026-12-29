@@ -597,3 +597,76 @@ async fn unsupported_command_paths_notify() {
         "{t:?}"
     );
 }
+
+/// Go `handleOpenLoginDialog` / `handleOpenLogoutDialog` guards.
+#[tokio::test]
+async fn login_logout_openers_guard_providers() {
+    use crate::dialog::common::dialog::OpenDialogMsg;
+    use crate::dialog::LoginProvider;
+    use crate::messages::{OpenLoginDialogMsg, OpenLogoutDialogMsg};
+
+    let texts = |msgs: &[Msg]| -> Vec<String> {
+        msgs.iter()
+            .filter_map(|m| m.downcast_ref::<crate::components::notification::ShowMsg>())
+            .map(|n| n.text.clone())
+            .collect()
+    };
+    let mut m = routing_model();
+    m.login_providers_fn = Some(Arc::new(|| {
+        vec![LoginProvider {
+            id: "chatgpt".into(),
+            name: "ChatGPT".into(),
+            ..Default::default()
+        }]
+    }));
+
+    let msgs = run_msgs(m.update(tea::msg(OpenLoginDialogMsg {
+        provider: "github".into(),
+    })))
+    .await;
+    assert_eq!(
+        texts(&msgs),
+        vec![r#"Unsupported login provider "github" (supported: chatgpt)"#]
+    );
+    let msgs = run_msgs(m.update(tea::msg(OpenLoginDialogMsg {
+        provider: "ChatGPT".into(),
+    })))
+    .await;
+    assert!(
+        msgs.iter().any(|m| m.is::<OpenDialogMsg>()),
+        "login dialog opens"
+    );
+
+    // The provider has no sign-out support.
+    let msgs = run_msgs(m.update(tea::msg(OpenLogoutDialogMsg {
+        provider: String::new(),
+    })))
+    .await;
+    assert_eq!(texts(&msgs), vec!["No sign-out providers are available."]);
+    let msgs = run_msgs(m.update(tea::msg(OpenLogoutDialogMsg {
+        provider: "github".into(),
+    })))
+    .await;
+    assert_eq!(
+        texts(&msgs),
+        vec![r#"Unsupported logout provider "github" (no sign-out providers available)"#]
+    );
+    let msgs = run_msgs(m.update(tea::msg(OpenLogoutDialogMsg {
+        provider: "chatgpt".into(),
+    })))
+    .await;
+    assert_eq!(
+        texts(&msgs),
+        vec![r#"Sign-out is not supported for provider "chatgpt""#]
+    );
+
+    m.cassette_mode = true;
+    let msgs = run_msgs(m.update(tea::msg(OpenLoginDialogMsg {
+        provider: String::new(),
+    })))
+    .await;
+    assert_eq!(
+        texts(&msgs),
+        vec!["/login is disabled during session recording and cassette replay."]
+    );
+}

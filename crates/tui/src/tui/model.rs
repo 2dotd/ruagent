@@ -159,6 +159,9 @@ pub struct AppModel {
     pub(crate) app_version: String,
     pub(crate) disabled_commands: HashSet<String>,
     pub(crate) exit_cleanup: Option<CleanupFn>,
+    /// Test seam for `/login` providers (Go `loginProvidersFn`).
+    pub(crate) login_providers_fn:
+        Option<Arc<dyn Fn() -> Vec<crate::dialog::LoginProvider> + Send + Sync>>,
 }
 
 /// Creates a new top-level TUI model (`tui.New`).
@@ -241,6 +244,7 @@ pub fn new(
         app_version: String::new(),
         disabled_commands: HashSet::new(),
         exit_cleanup: cleanup,
+        login_providers_fn: None,
     };
 
     for opt in opts {
@@ -457,6 +461,10 @@ impl Model for AppModel {
             return self.handle_reorder_tab(re.from_idx, re.to_idx);
         }
 
+        let msg = match self.handle_login_msg(msg) {
+            Ok(cmd) => return cmd,
+            Err(m) => m,
+        };
         let msg = match self.handle_theme_msg(msg) {
             Ok(cmd) => return cmd,
             Err(m) => m,
