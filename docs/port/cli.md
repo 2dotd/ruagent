@@ -8,7 +8,7 @@ Owner: `ru-cli`. Build: `CARGO_TARGET_DIR=target/ru-cli cargo test -p ruagent-cl
 |---|---|---|---|
 | Entry point | `main.go` | `src/main.rs` | ported: `StatusError` → exit code; a Tokio signal watcher maps SIGINT/SIGTERM to the root `Context` cancellation token, which the run path propagates to sandbox, remote, TUI/runner, and `run --listen` teardown |
 | Root command | `cmd/root/root.go` | `cmd::root` | ported: persistent flags, dir precedence, first-run banner, groups help, default→`run`, unknown command → status 1 |
-| Command tree + flags | `cmd/root/*.go` | `cmd::root::{run,new,eval,serve,…}` | **all commands/flags/defaults/help text** parsed; backends stubbed |
+| Command tree + flags | `cmd/root/*.go` | `cmd::root::{run,new,eval,serve,…}` | **all commands/flags/defaults/help text** parsed; backends wired except the rows marked blocked/left out |
 | `version` | `cmd/root/version.go`, `pkg/version` | `cmd::root::version`, `version` | ported |
 | `alias add/list/remove` | `cmd/root/alias.go` | `cmd::root::alias` | ported (real) |
 | `toolsets` | `cmd/root/toolsets.go`, `pkg/teamloader/toolsets/catalog.go` | `cmd::root::toolsets`, `teamloader::toolsets::catalog` | ported (real) |
@@ -27,9 +27,17 @@ Owner: `ru-cli`. Build: `CARGO_TARGET_DIR=target/ru-cli cargo test -p ruagent-cl
 | `doctor` | `cmd/root/doctor.go`, `pkg/codingharness/claudecli.go` (probe) | `cmd::root::doctor` | ported: provider credential sources (no secret values), DMR status, auto model selection, agent-file env requirements, Claude Code harness probe; text + `--json` reports; issues → status 1 |
 | `models` | `cmd/root/models.go` | `cmd::root::models` | ported: gateway-first listing (discover → normalize → default marker, fallback on any discovery failure), non-gateway sources = per-provider defaults + custom provider endpoints + models.dev catalog walk (embedding/non-text filtered), live `/v1/models` fetch for aliases with stale catalog entries, table (tabwriter) + json output |
 | `new` | `cmd/root/new.go`, `pkg/creator` | `cmd::root::new`, `teamloader::creator` | ported (staged): args + `--model` override → `creator::load` (teamloader) → runtime + session (`New agent` title, DMR max-iterations guard, tools pre-approved, captured working dir) → `runner::run` prompt loop (TUI not ported); see Deviations |
-| `share push/pull`, `eval`, `setup`, `debug *`, `plans *`, `sessions diff`, `board`, `getting-started`, `__askpass` | resp. files | resp. modules | flags complete, backends return `not implemented yet` |
+| `plans *` | `cmd/root/plans.go` | `cmd::root::plans` | ported: list/get/create/update/status/export/delete over `ruagent_runtime::plans`, `--json` error contract, conflict exit code 3 |
+| `share push/pull` | `cmd/root/push.go`, `pull.go` | `cmd::root::share_run` | ported: OCI packaging + push/pull, `--key` sign/encrypt and verification |
+| `eval` | `cmd/root/eval.go` | `cmd::root::eval_run` | ported: `ruagent_eval::evaluate`, sessions DB/JSON, `--baseline` gate (evaluator judge factory not wired) |
+| `sessions diff` | `cmd/root/sessions.go` | `cmd::root::sessions` | ported |
+| `debug config/toolsets/skills/title/tool/oauth` | `cmd/root/debug*.go` | `cmd::root::{debug_team, debug_oauth}` | ported (hooks on stock builtins; no `model` hook type) |
+| `debug auth` | `cmd/root/debug_auth.go` | `cmd::root::debug_auth` | parse/render ported; command blocked on `pkg/desktop` |
+| `setup` | `cmd/root/setup.go` | `cmd::root::setup` | ported |
+| `--debug` / `--otel` | `root.go` (`setupLogging`, `initOTelSDK`) | `cmd::root::logging` | `--debug` ported; `--otel` intentionally left out (no OpenTelemetry deps yet) |
+| `board`, `getting-started`, agent picker, `--resume-instance` | `board.go`, `getting_started.go`, `agent_picker.go`, `program_resume.go`, `resume_instance.go` | — | intentionally left out: TUI-only surfaces and the resume reporter (its Go tests fail in go-ref) |
 | userconfig | `pkg/userconfig` | `userconfig` | ported: load/save/update with file lock, legacy migration, aliases, sandbox allowlist, settings, safety validation |
-| teamloader | `pkg/teamloader` | `teamloader` | catalog only; loader waits for ru-config / ru-model / ru-tools APIs |
+| teamloader | `pkg/teamloader` | `ruagent-teamloader` | used by run/debug/new; loader defaults include the deferred-tools factory |
 | pkg/cli printer | `pkg/cli/printer.go` | `cli::printer` | `Printer` ported; tool call formatting deferred with runner |
 
 ## Patterns and mapping
