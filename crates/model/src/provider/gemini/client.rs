@@ -167,6 +167,18 @@ pub(crate) async fn direct_api_key(
 
 /// genai `client.go`: the Vertex default endpoint depends on the location
 /// (global, multi-regional, or regional).
+/// genai `getBaseURL`: an omitted base URL falls back to the backend's
+/// process environment override (read from the OS like the SDK does) before
+/// the SDK default.
+fn env_base_url(vertex: bool) -> String {
+    std::env::var(if vertex {
+        "GOOGLE_VERTEX_BASE_URL"
+    } else {
+        "GOOGLE_GEMINI_BASE_URL"
+    })
+    .unwrap_or_default()
+}
+
 fn vertex_default_base_url(location: &str) -> String {
     match location {
         "global" => DEFAULT_VERTEX_BASE_URL.to_owned(),
@@ -274,7 +286,9 @@ impl Client {
             // genai `NewClient` validation: Vertex needs project+location
             // unless a custom base URL acts as the proxy.
             let config_sufficient = !project.is_empty() && !location.is_empty();
-            let has_custom_base = !cfg.base_url.is_empty();
+            // The environment base URL counts as custom too (genai resolves
+            // it before this check).
+            let has_custom_base = !cfg.base_url.is_empty() || !env_base_url(true).is_empty();
             if location.is_empty() && api_key.is_empty() && !has_custom_base {
                 // No location, no API key, no custom base URL → global.
                 location = "global".to_owned();
@@ -307,8 +321,11 @@ impl Client {
         };
 
         let vertex = api_surface == API_SURFACE_VERTEX_AI;
+        let env_base = env_base_url(vertex);
         let base_url = if !cfg.base_url.is_empty() {
             cfg.base_url.trim_end_matches('/').to_owned()
+        } else if !env_base.is_empty() {
+            env_base.trim_end_matches('/').to_owned()
         } else if vertex {
             vertex_default_base_url(&location)
         } else {

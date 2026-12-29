@@ -211,7 +211,7 @@ Go `test_registry_test.go` `fullTestRegistry` plus the shared `writeSSEChunk`/`d
 | catalog_compat_test.go TestRegistryUnauthenticatedOpenAIEndpoint (2 rows × 2 rounds) | `tests/catalog_compat.rs::registry_unauthenticated_openai_endpoint` | ported (OS `OPENAI_API_KEY` cleared under the lock so the host cannot leak a key) |
 | TestRegistryEndpointEnvironmentPrecedence (openai, anthropic × omitted/explicit × 2 rounds) | `…::registry_endpoint_environment_precedence` | ported; Go's per-request label channel → per-server request counts |
 | TestRegistryExplicitCanonicalEndpointBypassesGateway | `…::registry_explicit_canonical_endpoint_bypasses_gateway` | ported |
-| TestRegistryGoogleEndpointEnvironmentPrecedence | — | deferred: gated on `pkg/testutil/geminiintegration` (not ported) and needs Gemini `GOOGLE_GEMINI_BASE_URL`/`GOOGLE_VERTEX_BASE_URL` endpoint precedence |
+| TestRegistryGoogleEndpointEnvironmentPrecedence (gemini, vertex) | `tests/catalog_compat.rs::registry_google_endpoint_environment_precedence` | ported (kr-5): the Gemini client honours `GOOGLE_GEMINI_BASE_URL`/`GOOGLE_VERTEX_BASE_URL` from the process environment when `base_url` is omitted (genai `getBaseURL`; the Vertex env URL also counts as a custom base). Go's `geminiintegration` gate is not needed (no genai SDK); the "explicit catalog endpoint" row is left out (same branch as "explicit") |
 
 ### openai (Chat Completions client) ? `openai::client::tests`, `openai::headers::tests`
 | Go | Rust | Status |

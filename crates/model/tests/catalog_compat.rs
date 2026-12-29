@@ -4,9 +4,9 @@
 //! `OPENAI_BASE_URL`/`ANTHROPIC_BASE_URL`, which the clients read at
 //! construction; env-mutating cases hold [`env_lock`].
 //!
-//! Deferred: `TestRegistryGoogleEndpointEnvironmentPrecedence` is gated on
-//! `pkg/testutil/geminiintegration` (not ported yet) and needs the Gemini
-//! client to honour `GOOGLE_GEMINI_BASE_URL`/`GOOGLE_VERTEX_BASE_URL`.
+//! `TestRegistryGoogleEndpointEnvironmentPrecedence` runs without Go's
+//! `geminiintegration` gate: the Rust Gemini client is local code, not the
+//! genai SDK, so there is no SDK integration to opt into.
 
 use std::ffi::OsString;
 use std::sync::{Arc, OnceLock};
@@ -206,4 +206,64 @@ async fn registry_explicit_canonical_endpoint_bypasses_gateway() {
     let cloned = clone(&Context::background(), p, vec![]).await.unwrap();
     assert_eq!(cloned.base_config().model_options.gateway(), "");
     assert_eq!(cloned.base_config().model_config.base_url, cfg.base_url);
+}
+
+/// Go `TestRegistryGoogleEndpointEnvironmentPrecedence` (gemini and vertex):
+/// `GOOGLE_GEMINI_BASE_URL`/`GOOGLE_VERTEX_BASE_URL` apply when `base_url`
+/// is omitted; an explicit `base_url` wins.
+#[tokio::test]
+async fn registry_google_endpoint_environment_precedence() {
+    let _lock = env_lock().await;
+    for (backend, var) in [
+        ("gemini", "GOOGLE_GEMINI_BASE_URL"),
+        ("vertex", "GOOGLE_VERTEX_BASE_URL"),
+    ] {
+        let env_srv = server("").await;
+        let explicit_srv = server("").await;
+        let _env = EnvGuard::set(var, &env_srv.uri());
+        for explicit in [false, true] {
+            let mut cfg = ModelConfig::new("google", "gemini-2.0-flash");
+            if explicit {
+                cfg.base_url = explicit_srv.uri();
+            }
+            let mut opts = vec![];
+            if backend == "vertex" {
+                cfg.provider_opts
+                    .insert("project".into(), json!("test-project"));
+                cfg.provider_opts
+                    .insert("location".into(), json!("us-central1"));
+                let source: options::TokenSource =
+                    Arc::new(|_| Box::pin(async { Ok("test-token".to_owned()) }));
+                opts.push(options::with_token_source(source));
+            }
+            let p = new_default_registry()
+                .new_provider(
+                    &Context::background(),
+                    &cfg,
+                    map_env(&[("GOOGLE_API_KEY", "test-key")]),
+                    opts,
+                )
+                .await
+                .unwrap();
+            // Only the endpoint matters; the scripted reply is not a valid stream.
+            let _ = p
+                .create_chat_completion_stream(&Context::background(), &[Message::user("hi")], &[])
+                .await;
+            let (hit, missed) = if explicit {
+                (&explicit_srv, &env_srv)
+            } else {
+                (&env_srv, &explicit_srv)
+            };
+            let before = missed.received_requests().await.unwrap().len();
+            assert!(
+                !hit.received_requests().await.unwrap().is_empty(),
+                "{backend} explicit={explicit}"
+            );
+            assert_eq!(
+                missed.received_requests().await.unwrap().len(),
+                before,
+                "{backend} explicit={explicit}"
+            );
+        }
+    }
 }
