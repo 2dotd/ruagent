@@ -1,27 +1,24 @@
 //! Port of `pkg/tools/builtin/think`. Tool-name constants are frozen API.
 //!
-//! Deviation from Go: `tools.ScratchpadAppender` (runtime.go:85) has no Rust
-//! counterpart yet, so [`ThinkToolSet`] implements only Go's NopRuntime
-//! branch of `callTool` — thoughts are ephemeral (`"Thoughts:\n" + thought`)
-//! and never accumulate conversation-side. Go's
-//! `"think scratchpad unavailable in this runtime"` error for scoped runtimes
-//! disappears with it: until the scratchpad is ported there is nothing to be
-//! unavailable from. Tests covering the appender paths stay in Go
-//! (`think_test.go` `TestThinkTool_Handler`, `_SequentialOutput`,
-//! `_ConcurrentCalls`, `_Failures`).
+//! Deviation from Go: Go type-asserts the runtime to
+//! `tools.ScratchpadAppender` and treats everything but `NopRuntime` as
+//! scoped. Rust asks [`ToolRuntime::scratchpad`] and
+//! [`ToolRuntime::scratchpad_scoped`]; the latter defaults to `false`, so a
+//! host that has not wired a scratchpad keeps ephemeral thoughts instead of
+//! failing every think call.
 
 use std::any::{Any, TypeId};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use ruagent_core::context::Context;
-use ruagent_core::tools::{Tool, ToolAnnotations, ToolCallResult, ToolSet};
+use ruagent_core::tools::{Tool, ToolAnnotations, ToolCallResult, ToolRuntime, ToolSet};
 use ruagent_core::Result;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::capabilities::Instructable;
-use crate::handler::new_handler;
+use crate::handler::new_runtime_handler;
 
 /// Go `ToolNameThink`.
 pub const TOOL_NAME_THINK: &str = "think";
@@ -44,15 +41,22 @@ pub fn think_schema() -> Value {
     })
 }
 
-/// Go `ToolSet` has nonzero size so distinct instances have distinct pointer
-/// identities; the Rust port holds an Arc per load, so the marker is only
-/// documentation.
-pub struct ThinkToolSet;
+/// Scratchpad owner key handed to [`ruagent_core::tools::ScratchpadAppender::append_thought`].
+/// Nonzero size, like Go's `ToolSet{ _ byte }`, so distinct toolsets have
+/// distinct addresses.
+pub struct ScratchpadOwner {
+    _byte: u8,
+}
+
+/// Go `ToolSet`.
+pub struct ThinkToolSet {
+    owner: Arc<ScratchpadOwner>,
+}
 
 impl ThinkToolSet {
     /// Go `New`.
     pub fn new() -> Arc<Self> {
-        Arc::new(Self)
+        Arc::new(Self::default())
     }
 
     /// Go `CreateToolSet` (used by the toolsets registry).
@@ -63,8 +67,35 @@ impl ThinkToolSet {
 
 impl Default for ThinkToolSet {
     fn default() -> Self {
-        Self
+        Self {
+            owner: Arc::new(ScratchpadOwner { _byte: 0 }),
+        }
     }
+}
+
+/// Go `callTool`.
+async fn call_tool(
+    ctx: &Context,
+    owner: &ScratchpadOwner,
+    params: Args,
+    rt: &dyn ToolRuntime,
+) -> Result<ToolCallResult> {
+    let thoughts = if let Some(appender) = rt.scratchpad() {
+        match appender.append_thought(ctx, owner, &params.thought).await {
+            Ok(thoughts) => thoughts,
+            Err(e) => return Ok(ToolCallResult::error(e.to_string())),
+        }
+    } else if rt.scratchpad_scoped() {
+        return Ok(ToolCallResult::error(
+            "think scratchpad unavailable in this runtime",
+        ));
+    } else {
+        vec![params.thought]
+    };
+    Ok(ToolCallResult::success(format!(
+        "Thoughts:\n{}",
+        thoughts.join("\n")
+    )))
 }
 
 impl Instructable for ThinkToolSet {
@@ -83,10 +114,10 @@ Use the think tool as a scratchpad before acting. Think to:
 #[async_trait]
 impl ToolSet for ThinkToolSet {
     async fn tools(&self, _: &Context) -> Result<Vec<Tool>> {
-        let handler = new_handler(think_schema(), |_ctx, a: Args| async move {
-            // Go appends to the runtime scratchpad when it implements
-            // ScratchpadAppender; unported, every thought is ephemeral.
-            Ok(ToolCallResult::success(format!("Thoughts:\n{}", a.thought)))
+        let owner = Arc::clone(&self.owner);
+        let handler = new_runtime_handler(think_schema(), move |ctx, a: Args, rt| {
+            let owner = Arc::clone(&owner);
+            Box::pin(async move { call_tool(ctx, &owner, a, rt).await })
         });
         Ok(vec![Tool {
             name: TOOL_NAME_THINK.into(),
