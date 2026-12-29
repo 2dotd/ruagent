@@ -163,6 +163,27 @@ pub fn parse_slash_command(prompt: &[ContentBlock]) -> Option<SlashCommand> {
     })
 }
 
+/// Go `isCommand` (commands.go:98): the prompt names a builtin or a
+/// configured command of the current agent.
+pub(crate) fn is_command(
+    ctx: &ruagent_core::Context,
+    s: &crate::agent::Session,
+    prompt: &[ContentBlock],
+) -> bool {
+    let Some(parsed) = parse_slash_command(prompt) else {
+        return false;
+    };
+    if matches!(parsed.name.as_str(), "new" | "usage" | "compact") {
+        return true;
+    }
+    s.runtime.as_ref().is_some_and(|rt| {
+        rt.current_agent_info(ctx)
+            .commands
+            .0
+            .contains_key(&parsed.name)
+    })
+}
+
 #[cfg(test)]
 #[path = "commands_tests.rs"]
 mod commands_tests;

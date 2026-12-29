@@ -57,7 +57,7 @@ pub struct Agent {
     description: String,
     welcome_message: String,
     instruction: String,
-    toolsets: Vec<Arc<dyn ToolSet>>,
+    toolsets: RwLock<Vec<Arc<dyn ToolSet>>>,
     models: Vec<Arc<dyn Provider>>,
     fallback_models: Vec<Arc<dyn Provider>>,
     fallback_retries: i32,
@@ -292,8 +292,20 @@ impl Agent {
     pub fn has_evaluator_scope(&self) -> bool {
         self.evaluators.is_some()
     }
-    pub fn tool_sets(&self) -> &[Arc<dyn ToolSet>] {
-        &self.toolsets
+    /// All toolsets currently attached to this agent. Go can apply
+    /// `WithAdditionalToolSets` to an already-built agent; the lock preserves
+    /// that session-scoped extension point for ACP client MCP servers.
+    pub fn tool_sets(&self) -> Vec<Arc<dyn ToolSet>> {
+        self.toolsets.read().unwrap().clone()
+    }
+
+    /// Go `agent.WithAdditionalToolSets` on an already-built agent.
+    pub fn add_tool_set(&self, toolset: Arc<dyn ToolSet>) {
+        self.toolsets.write().unwrap().push(toolset);
+    }
+
+    pub fn has_tool_sets(&self) -> bool {
+        !self.toolsets.read().unwrap().is_empty()
     }
 
     /// Go `Agent.StartToolSets` (agent.go:686): start every toolset
@@ -311,8 +323,8 @@ impl Agent {
         ctx: &Context,
         timeout: Duration,
     ) -> Vec<tokio::sync::oneshot::Receiver<ruagent_tools::start_coordinator::StartOutcome>> {
-        let startable: Vec<Arc<StartableToolSet>> = self
-            .toolsets
+        let toolsets = self.toolsets.read().unwrap().clone();
+        let startable: Vec<Arc<StartableToolSet>> = toolsets
             .iter()
             .filter_map(ruagent_tools::graph::as_::<StartableToolSet>)
             .collect();
@@ -328,8 +340,8 @@ impl Agent {
     /// in `toolsets` are skipped (Go's up-front wrapping makes that
     /// unreachable).
     pub async fn stop_tool_sets(&self, ctx: &Context) -> Result<()> {
-        let listed: Vec<Arc<StartableToolSet>> = self
-            .toolsets
+        let toolsets = self.toolsets.read().unwrap().clone();
+        let listed: Vec<Arc<StartableToolSet>> = toolsets
             .iter()
             .filter_map(ruagent_tools::graph::as_::<StartableToolSet>)
             .collect();
@@ -435,7 +447,8 @@ impl Agent {
     /// Static tools plus every toolset's tools; duplicate names keep the first.
     pub async fn tools(&self, ctx: &Context) -> Result<Vec<Tool>> {
         let mut out = self.tools.clone();
-        for ts in &self.toolsets {
+        let toolsets = self.toolsets.read().unwrap().clone();
+        for ts in &toolsets {
             match ts.tools(ctx).await {
                 Ok(t) => out.extend(t),
                 Err(e) => {
@@ -478,7 +491,7 @@ impl AgentBuilder {
                 description: String::new(),
                 welcome_message: String::new(),
                 instruction,
-                toolsets: Vec::new(),
+                toolsets: RwLock::new(Vec::new()),
                 models: Vec::new(),
                 fallback_models: Vec::new(),
                 fallback_retries: 0,
@@ -575,7 +588,7 @@ impl AgentBuilder {
     /// factory would rebuild toolsets the caller just replaced.
     pub fn with_tool_sets(mut self, ts: impl IntoIterator<Item = Arc<dyn ToolSet>>) -> Self {
         self.a.working_dir_factory = None;
-        self.a.toolsets.extend(ts);
+        self.a.toolsets.get_mut().unwrap().extend(ts);
         self
     }
     pub fn with_tools(mut self, tools: impl IntoIterator<Item = Tool>) -> Self {

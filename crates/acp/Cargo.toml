@@ -12,6 +12,8 @@ ruagent-configload.workspace = true
 ruagent-model.workspace = true
 ruagent-teamloader.workspace = true
 ruagent-platform.workspace = true
+ruagent-tools.workspace = true
+ruagent-mcp.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 base64 = "0.22"
@@ -29,5 +31,12 @@ uuid = { version = "1", features = ["v4"] }
 # ruagent-platform's promptattach (already in the workspace lock).
 image = { version = "0.24", default-features = false, features = ["png"] }
 pretty_assertions.workspace = true
+# portcullis::fake_github_pat for load_tests (Go portcullistest.FakeGitHubPAT).
+ruagent-hooks.workspace = true
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+rmcp = { version = "3.17.0", default-features = false, features = ["base64", "server", "transport-io"] }
+
+[[example]]
+name = "acp_stdio_test_server"
+path = "examples/stdio_test_server.rs"

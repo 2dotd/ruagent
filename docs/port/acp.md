@@ -28,16 +28,16 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | `authentication.go`, `configuration.go`, `delete.go`, `elicitation*.go`, `lifecycle.go`, `replay.go`, `terminal*.go`, `tracing.go` | one module per file, same names | partial — `authentication.go`'s `Authenticate`/`Logout` RPCs ported (minimal synchronous Logout; the full lifecycle-aware Logout pending); rest todo |
 | `runagent.go`, `prompt.go`, `turn.go`, `usage`/`outcome`/`toolcall` wiring of the `Prompt` RPC (`runAgent`/`runAgentEvent` turn machinery, `session/update` emission, tool-call wire layer) | `prompt` | done (10 tests in `prompt_tests.rs`) — steering, elicitation, MCP process lifecycle pending |
 | `toolcall.go` (pure wire content builders: start/complete/update payloads, title+detail, tool kind, locations, argument parsing, todo plan-update trio) | `toolcall` | done (19 tests) — `*fileChange` diff branch of `buildToolCallComplete` pending with filesystem.go |
-| `steering.go` (pure wire types, `parseSteerRequest`, `turnSteering` state machine only) | `steering` | done (21 tests) — `Agent.Steer` RPC, `runSteeredTurn`, session lock/ctx wiring pending |
+| `steering.go`, `extensions.go` (`Agent.Steer` RPC via `_session/steering`, `runSteeredTurn`, `Session.steer`/`settleSteering`, `turnSteering`) | `steering`, `prompt` | done (21 pure tests + steering_test.go 5/5 in `prompt_tests.rs`) |
 | `tool_lifecycle.go` (pure state/helpers of the `toolCallTracker`) | `tool_lifecycle` | done (15 state tests) — wire builders landed in `toolcall`; a test-only wire harness (`tool_lifecycle_wire_tests.rs`) ports 9 wire-side lifecycle Go tests 1:1 (incl. the `ToolCallConfirmation` permission flow); `TestToolLifecycleRuntimeRejectAndPolicyDeny` ignored pending the `Agent.Prompt`/`runtime.New`/session-permission layers; `Prompt`/`promptOutcome` stop reasons pending |
 | `commands.go` (pure `supportedCommand`, `commandInput`, `availableCommands`, `parseSlashCommand` only) | `commands` | done (10 tests: 2 Go tests 1:1 + 8 edge) — `dispatchCommand` pending (the `emitAvailableCommands`/`refreshCommands` emission landed in `prompt.rs`) |
 | `content.go` (resource-link helpers + `buildUserMessage`/`readResourceLink` over a `ResourceLinkClient` seam) | `content` | done (7 tests) — `Agent` method wiring (promptInput/runTurn) + content_test.go ledger rows pending |
-| `mcp.go` (pure validation helpers only) | `mcp` | done (9 tests) — MCP process/session lifecycle (`prepareClientMCP`, generations, toolset wiring) pending |
+| `mcp.go` (validation helpers + `clientMCPTools`/`clientMCPGeneration`/`prepareClientMCP`, wired into NewSession/Load/Resume/close) | `mcp` | done (9 tests; LoadSession client-MCP test in `load_tests.rs`) — mcp_test.go lifecycle tests pending; Go's experimental events/tasks switches and scoped elicitation handler not applied |
 | `filesystem.go` (pure path functions only) | `filesystem` | done (10 tests) — `FilesystemToolset` agent/session layer + tool wiring pending |
 | `tool_name.go` | `tool_name` | done (3 tests) |
 | `message_ids.go` | `message_ids` | done (7 tests) |
 | `pathcase_caseinsensitive.go`, `pathcase_unix.go` | `pathcase` | done (2 tests) |
-| `resume.go` (pure `validateResumeWorkingDir` only) | `resume` | done (11 tests) — session/agent reconnect (`reconnectRegisteredSession`, `reserveReconnect`, `discardClientMCP`) pending |
+| `resume.go`, `replay.go`, `agent.go` LoadSession/ResumeSession/CloseSession | `resume`, `replay`, `agent` | done (11 + load_test.go 22/22) — configuration snapshot and model-override restore staged |
 | `outcome.go` (pure prompt-outcome helper only) | `outcome` | done (15 tests) — `Prompt` wiring pending |
 | `usage.go` (usage accounting of the acp `Session`) | `usage` | done (7 tests) — `Session`/`Prompt` wiring pending |
 | `list.go` (pure `ListSessions` pagination/cursor/path-validation core only) | `list` | done (8 tests) — Agent RPC wiring pending |

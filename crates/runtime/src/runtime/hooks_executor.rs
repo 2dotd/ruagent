@@ -80,6 +80,17 @@ impl HooksExecutors {
     pub(crate) fn get(&self, agent: &str) -> Option<&Executor> {
         self.by_agent.get(agent)
     }
+
+    /// Go `NewLocalRuntime` → `buildHooksExecutors` as an embedder sees
+    /// it: the stock runtime builtins plus the evaluator hook factory
+    /// (runtime.go:853) on a fresh registry. Embedders without their own
+    /// registry (the CLI run path, ACP) build their executors through this.
+    pub fn with_stock_registry(team: &Team, working_dir: &str) -> anyhow::Result<Self> {
+        let registry = Arc::new(Registry::new());
+        ruagent_hooks::builtins::register_runtime(&registry)?;
+        super::evaluator_usage::register_evaluator_hook(&registry, team);
+        Ok(Self::new(team, working_dir, None, Some(registry)))
+    }
 }
 
 /// Field-by-field mapping of the runtime's [`Input`] onto Go `hooks.Input`.

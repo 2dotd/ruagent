@@ -13,6 +13,7 @@ pub mod outcome;
 pub mod pathcase;
 pub mod prompt;
 pub mod registry;
+pub mod replay;
 pub mod resume;
 pub mod run;
 pub mod sdk;

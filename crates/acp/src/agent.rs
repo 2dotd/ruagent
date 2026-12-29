@@ -42,10 +42,11 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use async_trait::async_trait;
 use ruagent_configload::config::runtime::RuntimeConfig;
+use ruagent_core::tools::ToolSet;
 use ruagent_core::Context;
 use ruagent_runtime::runtime::{LocalRuntime, Runtime};
 use ruagent_runtime::session::store::Store;
@@ -209,6 +210,52 @@ pub fn default_working_dir(run_config_working_dir: &str) -> String {
     }
 }
 
+/// Go `validateWorkingDir` (agent.go:1221-1233): the path exists and is a
+/// directory; the empty path validates (the caller falls back to the
+/// default working dir). Deviation: Go wraps the `*fs.PathError` into the
+/// "does not exist" message, so its text reads `... stat <path>: no such
+/// file or directory`; Rust appends the `io::Error` Display instead —
+/// identical prefix, differing OS-error suffix (the resume.rs convention).
+pub fn validate_working_dir(working_dir: &str) -> Result<(), String> {
+    if working_dir.is_empty() {
+        return Ok(());
+    }
+    let info = std::fs::metadata(working_dir)
+        .map_err(|e| format!("working directory does not exist: {e}"))?;
+    if !info.is_dir() {
+        return Err("working directory must be a directory".to_string());
+    }
+    Ok(())
+}
+
+/// Go `resolveAdditionalDirectories` (agent.go:1235-1255): trim, require
+/// absolute, normalize, validate existence, dedupe. The error strings
+/// mirror the Go `fmt.Errorf` calls (`%q` renders like Rust `{:?}` for
+/// these inputs).
+pub fn resolve_additional_directories(dirs: &[String]) -> Result<Vec<String>, String> {
+    let mut resolved = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        let dir = dir.trim();
+        if dir.is_empty() {
+            continue;
+        }
+        if !is_abs_path(dir) {
+            return Err(format!("additional directory must be absolute: {dir}"));
+        }
+        let abs_dir = resolve_working_dir(dir).map_err(|e| e.to_string())?;
+        validate_working_dir(&abs_dir)
+            .map_err(|e| format!("invalid additional directory {dir:?}: {e}"))?;
+        resolved.push(abs_dir);
+    }
+    Ok(dedupe_paths(&resolved))
+}
+
+/// `filepath.IsAbs` (Go, agent.go:1241): the filesystem crate's absolute
+/// probe.
+fn is_abs_path(path: &str) -> bool {
+    std::path::Path::new(path).is_absolute()
+}
+
 // ---------------------------------------------------------------------------
 // resolveSessionPath (agent.go:1140)
 // ---------------------------------------------------------------------------
@@ -285,12 +332,18 @@ pub struct Session {
     pub runtime: Option<Arc<dyn Runtime>>,
     /// Go `s.team`: the session's team.
     pub team: Option<Arc<Team>>,
+    /// Go `s.clientMCP`: stable per-session view whose generation is
+    /// replaced by resume/load requests.
+    pub(crate) client_mcp: Arc<crate::mcp::ClientMCPTools>,
     /// Go `s.workingDir`: the session's working directory.
     pub working_dir: String,
-    /// Go `s.additionalDirs`: additional directories.
-    pub additional_dirs: Vec<String>,
-    /// Go `s.closed`: whether the session is closed.
-    pub closed: bool,
+    /// Go `s.additionalDirs`: additional directories. `Mutex`: the
+    /// reconnect commit (resume.go:87) assigns it under the session lock;
+    /// Rust keeps the field behind interior mutability instead.
+    pub additional_dirs: Mutex<Vec<String>>,
+    /// Go `s.closed`: set by the close path ([`Session::mark_closed`]);
+    /// turn reservations and reconnects refuse once it holds.
+    pub closed: AtomicBool,
     /// Go `s.turns` (agent.go:88): a one-permit semaphore — the live turn
     /// holds the only permit (Go `initTurns` fills the channel with one
     /// token, agent.go:170-175). [`TurnSteering`] steers hand off between
@@ -342,6 +395,189 @@ impl Session {
             cancel.cancel();
         }
     }
+
+    /// The synchronous half of Go `(*Session).close` (agent.go:116-127):
+    /// mark the session closed and cancel its live turn. The asynchronous
+    /// cleanup is [`Session::cleanup`].
+    pub(crate) fn mark_closed(&self) {
+        let _guard = self.turn_lock.lock().unwrap();
+        self.closed.store(true, Ordering::Release);
+        drop(_guard);
+        self.cancel_turn();
+    }
+
+    /// The cleanup goroutine of Go `(*Session).close` (agent.go:144-167):
+    /// retire client MCP immediately, start its transport shutdown, wait for
+    /// the admitted turn (or load replay) to hand the turn token back, then
+    /// stop the session team's toolsets under a detached 30s budget.
+    pub(crate) async fn cleanup(&self, ctx: &Context) -> Result<(), String> {
+        let mcp_close = self.client_mcp.generation().map(|generation| {
+            generation.retire();
+            let ctx = ctx.without_cancel();
+            tokio::spawn(async move { generation.close(&ctx).await })
+        });
+        let _token = self.turns.acquire().await;
+        let mut errors = Vec::new();
+        if let Some(close) = mcp_close {
+            match close.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => errors.push(err),
+                Err(err) => errors.push(err.to_string()),
+            }
+        }
+        if let Some(team) = self.team.as_ref() {
+            let cleanup_ctx = ctx.without_cancel();
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                team.stop_tool_sets(&cleanup_ctx),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => errors.push(format!("stopping ACP toolsets: {err}")),
+                Err(_) => errors.push("stopping ACP toolsets: timed out".to_string()),
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    /// Go `(*Session).finishLoading` (replay.go:33-38): clear the load
+    /// flag. The turn permit handback (`s.turns <- struct{}{}`) is the
+    /// drop of the [`ReplayGuard`]'s owned permit — the two steps are
+    /// ordered flag-first, like Go's under-`s.mu` pair.
+    fn finish_loading(&self) {
+        self.loading.store(false, Ordering::Release);
+    }
+}
+
+/// Go's `release`/`finishLoading` pair (agent.go:716-726, replay.go:33-38):
+/// holds the load's turn permit and the `loading` flag for the replay's
+/// duration. Drop finishes the load (flag clear, then permit handback —
+/// Go's deferred `release()`); [`ReplayGuard::release`] runs the same pair
+/// early, for the cold path's !stored branch (agent.go:727-730) that hands
+/// the session to the registered reconnect.
+struct ReplayGuard {
+    session: Arc<Session>,
+    /// Go's received turn token: `None` once [`ReplayGuard::release`]
+    /// handed it back (the token's return is the permit drop).
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl ReplayGuard {
+    fn new(session: Arc<Session>, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        Self {
+            session,
+            permit: Some(permit),
+        }
+    }
+
+    /// Go's explicit `release()` before the !stored reconnect
+    /// (agent.go:727-729): finish the load without waiting for the drop.
+    fn release(&mut self) {
+        self.session.finish_loading();
+        self.permit = None;
+    }
+}
+
+impl Drop for ReplayGuard {
+    fn drop(&mut self) {
+        // Go's deferred finishLoading: flag first, token second (the
+        // permit drop follows the field teardown).
+        self.session.finish_loading();
+    }
+}
+
+/// Go `newRuntime` adds the stable client-MCP view to every loaded agent,
+/// filtered by that agent's read-only setting.
+fn attach_client_mcp(team: &Team, client_mcp: &Arc<crate::mcp::ClientMCPTools>) {
+    for agent in team.agents() {
+        let read_only = team
+            .agent_config(agent.name())
+            .is_some_and(|config| config.read_only);
+        let toolset: Arc<dyn ToolSet> = client_mcp.clone();
+        agent.add_tool_set(ruagent_teamloader::readonly::with_read_only_filter(
+            toolset, read_only,
+        ));
+    }
+}
+
+/// Go `sessionLifecycle.pending` + the per-operation cancel funcs of
+/// `a.pending` (lifecycle.go:10-45), keyed per session id: the in-flight
+/// reconnects a close must cancel and join.
+#[derive(Default)]
+struct SessionOperations {
+    inner: Mutex<OperationSet>,
+    idle: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct OperationSet {
+    next: u64,
+    tokens: HashMap<u64, CancellationToken>,
+}
+
+impl SessionOperations {
+    /// Go `op.cancel()` for every operation of the lifecycle, then
+    /// `lifecycle.pending.Wait()`.
+    async fn cancel_and_join(&self) {
+        loop {
+            let idle = self.idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            {
+                let ops = self.inner.lock().unwrap();
+                if ops.tokens.is_empty() {
+                    return;
+                }
+                for token in ops.tokens.values() {
+                    token.cancel();
+                }
+            }
+            idle.await;
+        }
+    }
+}
+
+/// Go's `defer a.finishOperation(op)` (lifecycle.go:47-60): the drop
+/// unregisters the operation and wakes a joining close.
+struct OperationGuard {
+    ops: Arc<SessionOperations>,
+    id: u64,
+}
+
+impl Drop for OperationGuard {
+    fn drop(&mut self) {
+        let mut ops = self.ops.inner.lock().unwrap();
+        ops.tokens.remove(&self.id);
+        if ops.tokens.is_empty() {
+            self.ops.idle.notify_waiters();
+        }
+    }
+}
+
+/// Go `errSessionClosed` (agent.go:104): a plain error — the Go SDK's
+/// `toReqErr` maps it to an internal error.
+fn session_closed() -> RequestError {
+    internal_error("ACP session closed")
+}
+
+/// Go's busy answer (resume.go:153): `acp.NewInvalidRequest` with the
+/// message as the data itself — a plain string, not an object (the SDK
+/// passes `data any` through untouched).
+fn reconnect_busy() -> RequestError {
+    RequestError::invalid_request(Some(json!(
+        "session has a running or pending prompt; retry resume after it finishes"
+    )))
+}
+
+/// Go `acp.NewInvalidParams(err.Error())` (resume.go:45, agent.go:650,
+/// 653): the data is the plain message string.
+fn invalid_params_string(msg: &str) -> RequestError {
+    RequestError::invalid_params(Some(json!(msg)))
 }
 
 /// Go `sessionLifecycle` (lifecycle.go:10-19): tracks session lifecycle state.
@@ -374,8 +610,9 @@ pub struct Agent {
     /// Go `a.runConfig`: the runtime configuration. Crate-visible: the
     /// prompt chunk's resource-link client reads its working dir.
     pub(crate) run_config: ruagent_configload::config::runtime::RuntimeConfig,
-    /// Go `a.sessionStore`: the session store.
-    session_store: Arc<dyn Store>,
+    /// Go `a.sessionStore`: the session store. Crate-visible: the replay
+    /// chunk re-reads the stored session through it (replay.go:52).
+    pub(crate) session_store: Arc<dyn Store>,
     /// Go `a.sessions`: the session map. Crate-visible: the prompt
     /// chunk's resource-link client resolves session paths through it.
     pub(crate) sessions: Mutex<HashMap<String, Arc<Session>>>,
@@ -393,6 +630,10 @@ pub struct Agent {
     /// so a strong back-reference would be an unbreakable `Arc` cycle (the
     /// Go SDK relies on GC for the equivalent). See `set_agent_connection`.
     pub(crate) conn: Mutex<Option<Weak<AgentSideConnection>>>,
+    /// Weak self handle used by detached extension turns. It is installed
+    /// with the agent-side connection, whose dispatcher already owns the
+    /// matching `Arc<Agent>`.
+    pub(crate) self_weak: std::sync::OnceLock<Weak<Agent>>,
     /// Go `a.clientFS` (agent.go:37): the client's filesystem capabilities,
     /// set by Initialize. Crate-visible: the prompt chunk's resource-link
     /// client checks `read_text_file`.
@@ -435,6 +676,9 @@ pub struct Agent {
     /// Go `a.authRunConfig` (agent.go:52): the config a successful
     /// Authenticate reloaded with; [`Agent::runtime_config`] prefers it.
     auth_run_config: Mutex<Option<RuntimeConfig>>,
+    /// Go `a.lifecycles[sid].pending` (lifecycle.go): per-session
+    /// in-flight reconnects, cancelled and joined by close/Stop.
+    operations: Mutex<HashMap<String, Arc<SessionOperations>>>,
 }
 
 impl Agent {
@@ -451,6 +695,7 @@ impl Agent {
             sessions: Mutex::new(HashMap::new()),
             team: Mutex::new(None),
             conn: Mutex::new(None),
+            self_weak: std::sync::OnceLock::new(),
             client_fs: Mutex::new(FileSystemCapabilities::default()),
             client_terminal: AtomicBool::new(false),
             client_elicitation: Mutex::new(None),
@@ -466,6 +711,7 @@ impl Agent {
             authenticating: Mutex::new(false),
             logging_out: Mutex::new(false),
             auth_run_config: Mutex::new(None),
+            operations: Mutex::new(HashMap::new()),
         }
     }
 
@@ -493,7 +739,8 @@ impl Agent {
     /// outlives `run` and keeps the transport's writer alive — the Go SDK's
     /// GC hides the equivalent cycle. Callers hold an `Arc` for the
     /// connection's lifetime; readers upgrade only while it is still up.
-    pub fn set_agent_connection(&self, conn: &Arc<AgentSideConnection>) {
+    pub fn set_agent_connection(self: &Arc<Self>, conn: &Arc<AgentSideConnection>) {
+        let _ = self.self_weak.set(Arc::downgrade(self));
         *self.conn.lock().unwrap() = Some(Arc::downgrade(conn));
     }
 
@@ -544,6 +791,15 @@ impl Agent {
         ctx: &Context,
         cwd: String,
     ) -> Result<NewSessionResponse, NewSessionError> {
+        self.new_session_with_servers(ctx, cwd, &[]).await
+    }
+
+    async fn new_session_with_servers(
+        &self,
+        ctx: &Context,
+        cwd: String,
+        servers: &[crate::mcp::ClientMCPServer],
+    ) -> Result<NewSessionResponse, NewSessionError> {
         tracing::debug!(cwd = %cwd, "ACP NewSession called");
 
         // Go: resolveWorkingDir(params.Cwd) + validateWorkingDir — staged:
@@ -584,19 +840,30 @@ impl Agent {
         let team = load_result
             .team
             .ok_or_else(|| NewSessionError::Runtime("agent file produced no team".to_string()))?;
+        let client_mcp = Arc::new(crate::mcp::ClientMCPTools::default());
+        attach_client_mcp(&team, &client_mcp);
 
         let default_agent = team.default_agent().map_err(|e| {
             NewSessionError::Runtime(format!("failed to resolve default agent: {e}"))
         })?;
 
+        let hooks = session_hooks(&team, &cwd).map_err(NewSessionError::Runtime)?;
         let runtime = LocalRuntime::builder((*team).clone())
             .with_current_agent(default_agent.name().to_string())
             .with_session_store(self.session_store.clone())
+            .with_hooks(hooks)
             .build()
             .map_err(|e| NewSessionError::Runtime(format!("creating runtime: {e}")))?;
         // Go's `s.rt` is the Runtime interface: hand the trait object to the
         // session (tests inject their own fake).
         let runtime = Arc::new(runtime) as Arc<dyn Runtime>;
+        let (generation, setup) = crate::mcp::prepare_client_mcp(ctx, servers, &cwd).await;
+        client_mcp.swap(Some(Arc::clone(&generation)));
+        if let Err(err) = setup {
+            let _ = generation.close(ctx).await;
+            let _ = team.stop_tool_sets(&ctx.without_cancel()).await;
+            return Err(NewSessionError::Runtime(err));
+        }
 
         // Go (agent.go:571-576): copy the default agent's limits onto the
         // session, then SetTitle("ACP Session " + sess.ID).
@@ -613,10 +880,13 @@ impl Agent {
         // store snapshots under the session's RLock; the Rust store is async,
         // so snapshot outside the await to avoid holding the guard.
         let snapshot = shared.read().unwrap().clone();
-        self.session_store
-            .add_session(&snapshot)
-            .await
-            .map_err(|e| NewSessionError::Runtime(format!("failed to persist session: {e}")))?;
+        if let Err(err) = self.session_store.add_session(&snapshot).await {
+            let _ = generation.close(ctx).await;
+            let _ = team.stop_tool_sets(&ctx.without_cancel()).await;
+            return Err(NewSessionError::Runtime(format!(
+                "failed to persist session: {err}"
+            )));
+        }
 
         // Go: registerSessionIfAbsent (agent.go:586) — ErrAlreadyExists on a
         // duplicate root id. Go's registerSessionIfAbsent (agent.go:495-517)
@@ -641,9 +911,10 @@ impl Agent {
                 shared_session: shared,
                 runtime: Some(runtime),
                 team: Some(team),
+                client_mcp,
                 working_dir: cwd,
-                additional_dirs: Vec::new(),
-                closed: false,
+                additional_dirs: Mutex::new(Vec::new()),
+                closed: AtomicBool::new(false),
                 turns: Arc::new(tokio::sync::Semaphore::new(1)),
                 turn_cancel: Mutex::new(None),
                 generation: AtomicU64::new(0),
@@ -681,19 +952,87 @@ impl Agent {
         sessions.get(id).cloned()
     }
 
-    /// Go `(*Agent).Stop` (lifecycle.go:211): stop the agent.
-    pub async fn stop(&self, _ctx: &Context) -> Result<(), StopError> {
-        let mut stopped = self.stopped.lock().unwrap();
-        if *stopped {
-            return Ok(());
+    /// Go `(*Agent).Stop` (lifecycle.go:211-251): reject new work, close
+    /// every session (registered or mid-construction) and join their
+    /// drains. Deviations: the agent-wide operations other than reconnects
+    /// (Initialize, Authenticate) are not joined, and a second Stop
+    /// returns at once instead of waiting on the first one's drain.
+    pub async fn stop(&self, ctx: &Context) -> Result<(), StopError> {
+        {
+            let mut stopped = self.stopped.lock().unwrap();
+            if *stopped {
+                return Ok(());
+            }
+            *stopped = true;
         }
-        *stopped = true;
-        drop(stopped);
-
-        // TODO: wait for pending operations, close sessions.
-        // For now, just mark as stopped.
-
+        let mut sids: HashSet<String> = self.sessions.lock().unwrap().keys().cloned().collect();
+        sids.extend(self.operations.lock().unwrap().keys().cloned());
+        let ctx = ctx.without_cancel();
+        let mut failed = false;
+        for sid in sids {
+            if let Err(err) = self.close_session_inner(&ctx, &sid).await {
+                tracing::warn!(%err, session_id = %sid, "ACP session cleanup failed");
+                failed = true;
+            }
+        }
+        let validation_team = self.team.lock().unwrap().take();
+        if let Some(team) = validation_team {
+            if let Err(err) = team.stop_tool_sets(&ctx).await {
+                tracing::warn!(%err, "ACP validation team cleanup failed");
+                failed = true;
+            }
+        }
+        if failed {
+            return Err(StopError::Cleanup);
+        }
         Ok(())
+    }
+
+    /// Go `startOperationLocked` scoped to a session lifecycle
+    /// (lifecycle.go:31-45, 86-124): the reconnect's context, cancelled
+    /// by a close of `sid`, and the guard whose drop finishes it.
+    fn start_operation(&self, ctx: &Context, sid: &str) -> (Context, OperationGuard) {
+        let ops = Arc::clone(
+            self.operations
+                .lock()
+                .unwrap()
+                .entry(sid.to_string())
+                .or_default(),
+        );
+        let op_ctx = ctx.child();
+        let id = {
+            let mut set = ops.inner.lock().unwrap();
+            set.next += 1;
+            let id = set.next;
+            set.tokens.insert(id, op_ctx.cancel.clone());
+            id
+        };
+        (op_ctx, OperationGuard { ops, id })
+    }
+
+    /// Go `closeSessionLocked` + `waitForCleanup` (lifecycle.go:151-207):
+    /// unregister and mark the session closed, cancel the session's
+    /// in-flight reconnects, then join them and the session cleanup. A
+    /// cancelled `ctx` stops the wait (Go's `ctx.Err()`), not the drain.
+    async fn close_session_inner(&self, ctx: &Context, sid: &str) -> Result<(), RequestError> {
+        let s = self.sessions.lock().unwrap().remove(sid);
+        if let Some(s) = &s {
+            s.mark_closed();
+        }
+        let ops = self.operations.lock().unwrap().get(sid).cloned();
+        let drain = async {
+            if let Some(ops) = ops {
+                ops.cancel_and_join().await;
+            }
+            match s {
+                Some(s) => s.cleanup(ctx).await,
+                None => Ok(()),
+            }
+        };
+        tokio::select! {
+            result = drain => result.map_err(|e| internal_error(&e)),
+            _ = ctx.cancel.cancelled() => Err(crate::prompt::cancel_error()),
+        }
     }
 
     /// Go `authenticationErrorLocked` (authentication.go:40-45): the
@@ -866,6 +1205,432 @@ impl Agent {
         }
         Ok(AuthenticateResponse { meta: None })
     }
+
+    // -------------------------------------------------------------------------
+    // LoadSession / reconnect (agent.go:602-752, resume.go)
+    // -------------------------------------------------------------------------
+
+    /// Go `(*Agent).beginSessionConstruction` (lifecycle.go:86-124): the
+    /// construction guards for the reconnect path. Deviation: the
+    /// lifecycle map and the pending-operation registration are staged —
+    /// the deletion check, the lifecycle error/closing branches, and the
+    /// returned operation handle (`a.finishOperation` defer) do not exist
+    /// yet; the remaining guards map Go's plain errors to internal errors
+    /// (the SDK's `toReqErr`).
+    fn begin_session_construction(&self, ctx: &Context, _sid: &str) -> Result<(), RequestError> {
+        if *self.stopped.lock().unwrap() {
+            return Err(internal_error("agent stopped"));
+        }
+        self.authentication_error_locked()?;
+        if self.team.lock().unwrap().is_none() {
+            return Err(internal_error("agent not initialized"));
+        }
+        if ctx.is_cancelled() {
+            return Err(crate::prompt::cancel_error());
+        }
+        Ok(())
+    }
+
+    /// Go `(*Agent).reserveReconnect` (resume.go:127-165): the reconnect
+    /// admission — stopped/map/closed/failed/ctx guards, the live-turn
+    /// probe, then the turn permit with the loading flag. Returns the owned
+    /// permit (Go's channel receive); the caller returns it at scope exit
+    /// (Go's defer: `finishLoading` for replay, the bare token send for
+    /// resume). Lock order mirrors Go's `a.mu` → `s.mu`: the session map,
+    /// then the session.
+    fn reserve_reconnect(
+        &self,
+        ctx: &Context,
+        s: &Arc<Session>,
+        replay: bool,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, RequestError> {
+        let sessions = self.sessions.lock().unwrap();
+        if *self.stopped.lock().unwrap() {
+            return Err(internal_error("agent stopped"));
+        }
+        if !sessions
+            .get(&s.id)
+            .is_some_and(|existing| Arc::ptr_eq(existing, s))
+        {
+            return Err(session_closed());
+        }
+        let _guard = s.turn_lock.lock().unwrap();
+        if s.closed.load(Ordering::Acquire) {
+            return Err(session_closed());
+        }
+        // Go's `s.terminals.failure()` probe: terminals are unported.
+        if let Some(failed) = s.failed.lock().unwrap().clone() {
+            return Err(failed);
+        }
+        // Go's `a.lifecycles[s.id].err` probe: the lifecycle map is staged.
+        if ctx.is_cancelled() {
+            return Err(crate::prompt::cancel_error());
+        }
+        // Go's live-turn probe (`s.cancel != nil`): a running or draining
+        // turn holds the cancel token.
+        if s.turn_cancel.lock().unwrap().is_some() {
+            return Err(reconnect_busy());
+        }
+        // Go's non-blocking `select { case <-s.turns: ... default: busy }`.
+        match s.turns.clone().try_acquire_owned() {
+            Ok(permit) => {
+                s.loading.store(replay, Ordering::Release);
+                Ok(permit)
+            }
+            // A canceled queued prompt can clear cancel while an earlier
+            // turn drains (Go's comment at the default branch).
+            Err(_) => Err(reconnect_busy()),
+        }
+    }
+
+    /// Go `(*Agent).registerSessionIfAbsent` (agent.go:495-517): transfer
+    /// ownership only if this session wins registration. Deviation: the
+    /// lifecycle publication-token check (`a.lifecycles[acpSess.id] !=
+    /// lifecycle || lifecycle.closing` → `errSessionClosed`) and the
+    /// lifecycle error ("session cleanup failed: %w") are staged — no
+    /// lifecycle map exists yet; the remaining guards and the
+    /// winner-takes-all insert mirror Go.
+    fn register_session_if_absent(
+        &self,
+        ctx: &Context,
+        s: &Arc<Session>,
+    ) -> Result<(Arc<Session>, bool), RequestError> {
+        if *self.stopped.lock().unwrap() {
+            return Err(internal_error("agent stopped"));
+        }
+        self.authentication_error_locked()?;
+        if ctx.is_cancelled() {
+            return Err(crate::prompt::cancel_error());
+        }
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(existing) = sessions.get(&s.id) {
+            return Ok((Arc::clone(existing), false));
+        }
+        sessions.insert(s.id.clone(), Arc::clone(s));
+        Ok((Arc::clone(s), true))
+    }
+
+    /// Go `(*Agent).newRuntime` (agent.go:420-492) — the load path: a
+    /// session-owned team and runtime for an existing (stored) session.
+    /// Deviations: the terminal manager and the model-switcher config are
+    /// staged (unported); the team-loading seam takes the config as a
+    /// context value, like [`Agent::new_session`]. Returns the owned
+    /// session — Go's `*Session` gets its `id`/`sess`/`workingDir`
+    /// assignments (agent.go:716-719) at the call site, before the `Arc`
+    /// is shared.
+    async fn new_runtime_for_load(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        working_dir: &str,
+        servers: &[crate::mcp::ClientMCPServer],
+    ) -> Result<Session, RequestError> {
+        // Go: `workingDir = cmp.Or(workingDir, a.defaultWorkingDir())`.
+        let working_dir = if working_dir.is_empty() {
+            default_working_dir(&self.run_config.working_dir)
+        } else {
+            working_dir.to_string()
+        };
+        let load_team = self
+            .load_team
+            .get()
+            .ok_or_else(|| internal_error("team loading not configured"))?;
+        let load_ctx = ctx.clone().with_value(self.runtime_config(ctx));
+        let load_result = load_team(load_ctx, working_dir.clone()).await;
+        let load_result = match load_result {
+            Ok(lr) => lr,
+            Err(err) => {
+                if ctx.is_cancelled() {
+                    return Err(crate::prompt::cancel_error());
+                }
+                if is_authentication_required(&err) {
+                    // Go agent.go:427-431: flag the next Authenticate for
+                    // a credential-bearing reload, then the auth error.
+                    *self.credential_refresh.lock().unwrap() = true;
+                    return Err(host_credentials_required());
+                }
+                return Err(internal_error(&format!(
+                    "failed to load session team: {err}"
+                )));
+            }
+        };
+        let team = load_result
+            .team
+            .ok_or_else(|| internal_error("agent file produced no team"))?;
+        let client_mcp = Arc::new(crate::mcp::ClientMCPTools::default());
+        attach_client_mcp(&team, &client_mcp);
+        let default_agent = team
+            .default_agent()
+            .map_err(|e| internal_error(&format!("failed to resolve default agent: {e}")))?;
+        let hooks = session_hooks(&team, &working_dir).map_err(|e| internal_error(&e))?;
+        let runtime = LocalRuntime::builder((*team).clone())
+            .with_current_agent(default_agent.name().to_string())
+            .with_session_store(self.session_store.clone())
+            .with_hooks(hooks)
+            .build()
+            .map_err(|e| internal_error(&format!("creating runtime: {e}")))?;
+        let runtime = Arc::new(runtime) as Arc<dyn Runtime>;
+        let (generation, setup) = crate::mcp::prepare_client_mcp(ctx, servers, &working_dir).await;
+        client_mcp.swap(Some(Arc::clone(&generation)));
+        if let Err(err) = setup {
+            let cleanup = generation.close(ctx).await.err();
+            let _ = team.stop_tool_sets(&ctx.without_cancel()).await;
+            if ctx.is_cancelled() && cleanup.is_none() {
+                return Err(crate::prompt::cancel_error());
+            }
+            let err = match cleanup {
+                Some(cleanup) => format!("{err}; {cleanup}"),
+                None => err,
+            };
+            return Err(internal_error(&err));
+        }
+        Ok(Session {
+            id: session_id.to_string(),
+            // Go leaves `sess` nil until reconnectSession assigns the
+            // stored session (agent.go:717); the call site replaces this
+            // placeholder before the session is shared.
+            shared_session: RuntimeSession::new().shared(),
+            runtime: Some(runtime),
+            team: Some(team),
+            client_mcp,
+            working_dir: String::new(),
+            additional_dirs: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+            turns: Arc::new(tokio::sync::Semaphore::new(1)),
+            turn_cancel: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            steering: Mutex::new(TurnSteering::new()),
+            loading: AtomicBool::new(false),
+            failed: Mutex::new(None),
+            turn_lock: Mutex::new(()),
+            usage: Mutex::new(crate::usage::UsageTracker::new(session_id.to_string())),
+            title_order: Mutex::new(ruagent_runtime::session::TitleOrder::default()),
+            command_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// Go `(*Agent).reconnectRegisteredSession` (resume.go:41-102): the
+    /// registered-session reconnect — validate the workspace, reserve the
+    /// turn, prepare the next client-MCP generation, commit it with the new
+    /// additional dirs, close the previous one, then replay (load) or
+    /// refresh the commands (resume). Deviation: the session configuration
+    /// snapshot is staged (configuration.go unported).
+    async fn reconnect_registered_session(
+        &self,
+        ctx: &Context,
+        s: &Arc<Session>,
+        working_dir: &str,
+        additional_dirs: &[String],
+        servers: &[crate::mcp::ClientMCPServer],
+        replay: bool,
+    ) -> Result<(), RequestError> {
+        let saved = {
+            let sess = s.shared_session.read().unwrap();
+            let dirs = s.additional_dirs.lock().unwrap();
+            workspace_snapshot(&s.working_dir, Some(&sess), &dirs).0
+        };
+        crate::resume::validate_resume_working_dir(&saved, working_dir)
+            .map_err(|e| invalid_params_string(&e))?;
+        let permit = self.reserve_reconnect(ctx, s, replay)?;
+        let (_permit, _replay_guard) = if replay {
+            (None, Some(ReplayGuard::new(Arc::clone(s), permit)))
+        } else {
+            (Some(permit), None)
+        };
+        let setup_working_dir = if saved.is_empty() {
+            default_working_dir(&self.run_config.working_dir)
+        } else {
+            saved.clone()
+        };
+        let (next, setup) = crate::mcp::prepare_client_mcp(ctx, servers, &setup_working_dir).await;
+        if let Err(err) = setup {
+            let cleanup = next.close(ctx).await.err();
+            if ctx.is_cancelled() && cleanup.is_none() {
+                return Err(crate::prompt::cancel_error());
+            }
+            return Err(internal_error(&match cleanup {
+                Some(cleanup) => format!("{err}; {cleanup}"),
+                None => err,
+            }));
+        }
+
+        // Go's commit section (resume.go:68-91) under a.mu + s.mu; the
+        // lifecycle error case is staged with the lifecycle map.
+        let mut previous = None;
+        let commit_err = {
+            let sessions = self.sessions.lock().unwrap();
+            let _guard = s.turn_lock.lock().unwrap();
+            let registered = sessions
+                .get(&s.id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, s));
+            let err =
+                if *self.stopped.lock().unwrap() || !registered || s.closed.load(Ordering::Acquire)
+                {
+                    Some(session_closed())
+                } else if let Some(failed) = s.failed.lock().unwrap().clone() {
+                    Some(failed)
+                } else if ctx.is_cancelled() {
+                    Some(crate::prompt::cancel_error())
+                } else {
+                    None
+                };
+            if err.is_none() {
+                *s.additional_dirs.lock().unwrap() = additional_dirs.to_vec();
+                previous = s.client_mcp.swap(Some(Arc::clone(&next)));
+            }
+            err
+        };
+        if let Some(err) = commit_err {
+            let cleanup = next.close(ctx).await.err();
+            return Err(cleanup
+                .map(|cleanup| internal_error(&format!("{err}; {cleanup}")))
+                .unwrap_or(err));
+        }
+        if let Some(previous) = previous {
+            if let Err(err) = previous.close(ctx).await {
+                let failed = internal_error(&format!("client MCP cleanup failed: {err}"));
+                *s.failed.lock().unwrap() = Some(failed.clone());
+                s.cancel_turn();
+                if let Some(current) = s.client_mcp.generation() {
+                    current.retire();
+                }
+                return Err(failed);
+            }
+        }
+        // Go's configuration snapshot + `lastConfig` reset (resume.go:95-100):
+        // staged (configuration.go unported).
+        if replay {
+            self.replay_loaded_session(ctx, s).await
+        } else {
+            self.refresh_commands(ctx, s).await;
+            Ok(())
+        }
+    }
+
+    /// Go `(*Agent).reconnectSession` (agent.go:638-752): the shared
+    /// resume/load body — `replay` selects the load path (replay the stored
+    /// transcript, holding the turn for its duration) from the resume path
+    /// (refresh commands). Deviations: the model-override restore
+    /// (agent.go:700-715) and the configuration snapshot are staged
+    /// (unported).
+    async fn reconnect_session(
+        &self,
+        ctx: &Context,
+        params: &ResumeSessionRequest,
+        replay: bool,
+    ) -> Result<(), RequestError> {
+        let sid = params.session_id.clone();
+        tracing::debug!(session_id = %sid, replay, "ACP session reconnect called");
+        if ctx.is_cancelled() {
+            return Err(crate::prompt::cancel_error());
+        }
+        // Go's `defer a.finishOperation(op)`: a close of `sid` cancels this
+        // context and joins the guard's drop, which runs after every other
+        // local (the turn permit included).
+        let (ctx, _op) = self.start_operation(ctx, &sid);
+        let ctx = &ctx;
+        let servers = crate::mcp::validate_client_mcp_servers(&params.mcp_servers)?;
+        let working_dir =
+            resolve_working_dir(&params.cwd).map_err(|e| invalid_params_string(&e.to_string()))?;
+        let additional_dirs = resolve_additional_directories(&params.additional_directories)
+            .map_err(|e| invalid_params_string(&e))?;
+        self.begin_session_construction(ctx, &sid)?;
+
+        let existing = self.sessions.lock().unwrap().get(&sid).cloned();
+        if let Some(existing) = existing {
+            return self
+                .reconnect_registered_session(
+                    ctx,
+                    &existing,
+                    &working_dir,
+                    &additional_dirs,
+                    &servers,
+                    replay,
+                )
+                .await;
+        }
+
+        // Go's cold path: the stored session, then a fresh runtime.
+        let stored = match self.session_store.get_session(&sid).await {
+            Ok(stored) => stored,
+            Err(err) => {
+                if ruagent_runtime::session::store::is_not_found(&err) {
+                    return Err(crate::outcome::session_not_found(&sid));
+                }
+                return Err(internal_error(&format!(
+                    "failed to load session {sid}: {err}"
+                )));
+            }
+        };
+        crate::resume::validate_resume_working_dir(&stored.working_dir, &working_dir)
+            .map_err(|e| invalid_params_string(&e))?;
+
+        // Go: `acpSess, _, err := a.newRuntime(ctx, sid, sess.WorkingDir,
+        // servers)`; a failed setup closes its own client-MCP generation.
+        let mut acp_sess = self
+            .new_runtime_for_load(ctx, &sid, &stored.working_dir, &servers)
+            .await?;
+        // Go's model-override restore (agent.go:700-715): staged (model
+        // switching unported).
+
+        // Go agent.go:716-719: id/sess/workingDir/additionalDirs.
+        acp_sess.working_dir = stored.working_dir.clone();
+        *acp_sess.additional_dirs.lock().unwrap() = additional_dirs.clone();
+        acp_sess.shared_session = Arc::new(RwLock::new(stored));
+        let acp_sess = Arc::new(acp_sess);
+
+        // Go's replay reservation (agent.go:721-734): take the turn permit
+        // and hold the loading flag for the replay's duration; the guard's
+        // drop (or explicit release) is Go's deferred `release()`.
+        let mut guard = if replay {
+            let permit = acp_sess
+                .turns
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("fresh session semaphore is never closed");
+            acp_sess.loading.store(true, Ordering::Release);
+            Some(ReplayGuard::new(Arc::clone(&acp_sess), permit))
+        } else {
+            None
+        };
+
+        // Go: registerSessionIfAbsent — ownership transfers only on a win.
+        let (registered, stored_ok) = self.register_session_if_absent(ctx, &acp_sess)?;
+        if !stored_ok {
+            // Go agent.go:736-749: release the replay reservation, discard
+            // the losing candidate, then reconnect the published winner.
+            if let Some(mut guard) = guard.take() {
+                guard.release();
+            }
+            acp_sess.mark_closed();
+            if let Err(err) = acp_sess.cleanup(ctx).await {
+                return Err(internal_error(&format!(
+                    "discarding ACP session candidate: {err}"
+                )));
+            }
+            return self
+                .reconnect_registered_session(
+                    ctx,
+                    &registered,
+                    &working_dir,
+                    &additional_dirs,
+                    &servers,
+                    replay,
+                )
+                .await;
+        }
+
+        tracing::debug!(session_id = %sid, "ACP session resumed");
+        if replay {
+            // The guard releases the turn permit and the loading flag when
+            // this function returns (Go's defer runs after the return value
+            // is computed).
+            return self.replay_loaded_session(ctx, &registered).await;
+        }
+        self.refresh_commands(ctx, &registered).await;
+        Ok(())
+    }
 }
 
 /// Go `var _ acp.Agent = (*Agent)(nil)` (agent.go:66): the Rust SDK trait is
@@ -881,16 +1646,18 @@ impl Agent {
 #[async_trait]
 impl SdkAgent for Agent {
     /// Go `(*Agent).NewSession` (agent.go:520): validates the client MCP
-    /// servers, then delegates. Go passes the validated servers into
-    /// `newRuntime` (`prepareClientMCP`); that wiring lands with the MCP
-    /// process/session chunk, so the validated list is dropped here.
+    /// servers, then builds the session with them.
     async fn new_session(
         &self,
         ctx: Context,
         params: NewSessionRequest,
     ) -> Result<NewSessionResponse, RequestError> {
-        crate::mcp::validate_client_mcp_servers(params.mcp_servers.as_deref().unwrap_or(&[]))?;
-        match self.new_session(&ctx, params.cwd).await {
+        let servers =
+            crate::mcp::validate_client_mcp_servers(params.mcp_servers.as_deref().unwrap_or(&[]))?;
+        match self
+            .new_session_with_servers(&ctx, params.cwd, &servers)
+            .await
+        {
             Ok(resp) => Ok(resp),
             Err(NewSessionError::AuthRequired(e)) => Err(e),
             Err(e) => Err(RequestError::internal_error(Some(
@@ -1004,8 +1771,8 @@ impl SdkAgent for Agent {
     ///   handles (the auth guards are flags), so the drain is synchronous:
     ///   a second call sees `logging_out` and skips straight to the return,
     ///   observationally equivalent once the first finished.
-    /// - Go closes owned + lifecycle sessions (`closeSessionLocked`); the
-    ///   session-close RPC chunk is staged, so sessions stay registered
+    /// - Go closes owned + lifecycle sessions (`closeSessionLocked`); this
+    ///   Logout does not close them yet, so sessions stay registered
     ///   (prompts are blocked by `authBlocked` regardless).
     /// - `cleanupErr` stickiness (authentication.go:236-238) is staged.
     /// - A ctx cancelled mid-cleanup: Go's `waitForCleanup` returns
@@ -1089,13 +1856,15 @@ impl SdkAgent for Agent {
         Ok(())
     }
 
-    /// Staged: the CloseSession handler is pending.
+    /// Go `(*Agent).CloseSession` (agent.go:614-627).
     async fn close_session(
         &self,
-        _: Context,
-        _: CloseSessionRequest,
+        ctx: Context,
+        params: CloseSessionRequest,
     ) -> Result<CloseSessionResponse, RequestError> {
-        Err(staged("session/close"))
+        tracing::debug!(session_id = %params.session_id, "ACP CloseSession called");
+        self.close_session_inner(&ctx, &params.session_id).await?;
+        Ok(CloseSessionResponse { meta: None })
     }
 
     /// Staged: the list.go RPC wiring is pending (core is ported).
@@ -1127,13 +1896,48 @@ impl SdkAgent for Agent {
             .await
     }
 
-    /// Staged: the resume.go RPC wiring is pending (core is ported).
+    /// Go `(*Agent).LoadSession` (agent.go:602-611): the session/load
+    /// handler — a replay reconnect. The configuration snapshot
+    /// (`ConfigOptions`/`Modes`) is staged (configuration.go unported), so
+    /// the response carries the zero-value shape.
+    async fn load_session(
+        &self,
+        ctx: Context,
+        params: LoadSessionRequest,
+    ) -> Result<LoadSessionResponse, RequestError> {
+        tracing::debug!(session_id = %params.session_id, "ACP LoadSession called");
+        // Go builds the ResumeSessionRequest without Meta; LoadSession's
+        // mcpServers is Option (absent fails validation upstream), the
+        // resume request's is a plain Vec.
+        let params = ResumeSessionRequest {
+            meta: None,
+            additional_directories: params.additional_directories,
+            cwd: params.cwd,
+            mcp_servers: params.mcp_servers.unwrap_or_default(),
+            session_id: params.session_id,
+        };
+        self.reconnect_session(&ctx, &params, true).await?;
+        Ok(LoadSessionResponse {
+            meta: None,
+            config_options: Vec::new(),
+            modes: None,
+        })
+    }
+
+    /// Go `(*Agent).ResumeSession` (agent.go:630-636): a reconnect without
+    /// replay. The configuration snapshot is staged, like LoadSession's.
     async fn resume_session(
         &self,
-        _: Context,
-        _: ResumeSessionRequest,
+        ctx: Context,
+        params: ResumeSessionRequest,
     ) -> Result<ResumeSessionResponse, RequestError> {
-        Err(staged("session/resume"))
+        tracing::debug!(session_id = %params.session_id, "ACP ResumeSession called");
+        self.reconnect_session(&ctx, &params, false).await?;
+        Ok(ResumeSessionResponse {
+            meta: None,
+            config_options: Vec::new(),
+            modes: None,
+        })
     }
 
     /// Staged: configuration.go is pending.
@@ -1153,6 +1957,34 @@ impl SdkAgent for Agent {
     ) -> Result<SetSessionModeResponse, RequestError> {
         Err(staged("session/set_mode"))
     }
+
+    /// Go `(*Agent).HandleExtensionMethod` (agent.go): `_session/steering`
+    /// is the only extension; others answer MethodNotFound.
+    async fn handle_extension_method(
+        &self,
+        ctx: Context,
+        method: &str,
+        params: Option<Box<serde_json::value::RawValue>>,
+    ) -> Result<serde_json::Value, RequestError> {
+        if method != crate::steering::STEERING_METHOD {
+            return Err(RequestError::method_not_found(method));
+        }
+        let raw = params.as_deref().map_or("null", |p| p.get());
+        let response = self.steer(&ctx, raw.as_bytes()).await?;
+        serde_json::to_value(response).map_err(|e| internal_error(&e.to_string()))
+    }
+}
+
+/// Go `newRuntime` → `runtime.NewLocalRuntime`, which always builds the
+/// per-agent hook executors (tool-input transforms such as
+/// `redact_secrets` included); the Rust builder takes them from outside.
+fn session_hooks(
+    team: &Team,
+    working_dir: &str,
+) -> Result<Arc<dyn ruagent_runtime::runtime::hooks::HookDispatcher>, String> {
+    ruagent_runtime::runtime::hooks_executor::HooksExecutors::with_stock_registry(team, working_dir)
+        .map(|h| Arc::new(h) as Arc<dyn ruagent_runtime::runtime::hooks::HookDispatcher>)
+        .map_err(|e| format!("registering hook builtins: {e}"))
 }
 
 /// The staged answer for RPC handlers whose chunk has not landed: an
@@ -1176,7 +2008,8 @@ const PROTOCOL_VERSION: i64 = 1;
 
 /// Go's plain `errors.New` answers (agent.go:345, 349) map to internal
 /// errors through the Go SDK's dispatch; mirror that shape here.
-fn internal_error(msg: &str) -> RequestError {
+/// Crate-visible: the replay chunk's replay errors take it (replay.go).
+pub(crate) fn internal_error(msg: &str) -> RequestError {
     RequestError::internal_error(Some(json!({"error": msg})))
 }
 
@@ -1249,12 +2082,15 @@ impl std::error::Error for NewSessionError {}
 #[derive(Debug)]
 pub enum StopError {
     Timeout,
+    /// Go `a.stopErr`: a session or validation-team cleanup failed.
+    Cleanup,
 }
 
 impl fmt::Display for StopError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Timeout => write!(f, "timeout waiting for operations"),
+            Self::Cleanup => write!(f, "ACP cleanup failed"),
         }
     }
 }
@@ -1264,3 +2100,7 @@ impl std::error::Error for StopError {}
 #[cfg(test)]
 #[path = "agent_tests.rs"]
 mod agent_tests;
+
+#[cfg(test)]
+#[path = "load_tests.rs"]
+mod load_tests;

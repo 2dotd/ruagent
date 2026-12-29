@@ -14,11 +14,8 @@
 //!   resource reads ([`ResourceLinkClient`]).
 //!
 //! Staged (docs/port/acp.md): `dispatchCommand` (commands.go — the slash
-//! path of `promptInput`), `refreshConfiguration` (configuration.go), and
-//! `runSteeredTurn` + `Agent.Steer` (steering.go RPC) — until the Steer
-//! chunk lands, no code path writes steering `queued`/`held`, so
-//! [`FinishDecision::StartNewTurn`] is unreachable and
-//! [`Session::settle_steering`] only withdraws.
+//! path of `promptInput`) and `refreshConfiguration` (configuration.go).
+//! `Agent.Steer` and `runSteeredTurn` live in steering.rs.
 //!
 //! Deviations:
 //! - Go's `Session.mu` covers all session state; the Rust port splits state
@@ -63,7 +60,7 @@ use ruagent_core::tools::{Tool, ToolCall};
 use ruagent_core::Context;
 use ruagent_runtime::runtime::event::{Event, Usage};
 use ruagent_runtime::runtime::{QueuedMessage, ResumeRequest};
-use ruagent_runtime::session::{TitleOrder, TitleSource};
+use ruagent_runtime::session::{Message as SessionMessage, TitleOrder, TitleSource};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -105,13 +102,13 @@ use crate::toolcall::{
 
 /// Go `turnReservation` (agent.go:180-186): a turn that owns a generation
 /// but not yet the run token.
-struct TurnReservation {
+pub(crate) struct TurnReservation {
     /// Go `r.ctx`.
-    ctx: Context,
+    pub(crate) ctx: Context,
     /// Go `r.cancel` — the token stored on `s.cancel`.
-    cancel: CancellationToken,
+    pub(crate) cancel: CancellationToken,
     /// Go `r.generation`.
-    generation: u64,
+    pub(crate) generation: u64,
     /// Go `r.previous`: the preempted turn's canceler (reserve with
     /// `preempt` only).
     previous: Option<CancellationToken>,
@@ -174,7 +171,7 @@ pub enum TurnReserveError {
 /// what runs here; the returned unread list is discarded by Go's
 /// `reserveTurnLocked` call site as well (the follow-up turn arm is
 /// staged).
-fn clear_turn(session: &Session, cancel: &CancellationToken, generation: u64) {
+pub(crate) fn clear_turn(session: &Session, cancel: &CancellationToken, generation: u64) {
     cancel.cancel();
     let _guard = session.turn_lock.lock().unwrap();
     if session.generation.load(Ordering::SeqCst) == generation {
@@ -214,10 +211,43 @@ impl Session {
         preempt: bool,
     ) -> Result<TurnReservation, TurnReserveError> {
         let _guard = self.turn_lock.lock().unwrap();
+        self.reserve_turn_locked(ctx, preempt)
+    }
+
+    /// [`Session::reserve_turn`] with `turn_lock` already held.
+    pub(crate) fn reserve_turn_locked(
+        &self,
+        ctx: &Context,
+        preempt: bool,
+    ) -> Result<TurnReservation, TurnReserveError> {
+        let reservation = self.reserve_generation_locked(ctx, preempt)?;
+        // Go: endSteeringLocked + steering.turn = generation. `start`
+        // returns the queued steers whose CancelSteer withdrawal (Go's
+        // endSteeringLocked probe) must hit the runtime queue.
+        let dropped = {
+            let mut steering = self.steering.lock().unwrap();
+            steering.start(reservation.generation)
+        };
+        for msg in &dropped {
+            if let Some(rt) = self.runtime.as_ref() {
+                rt.cancel_steer(&msg.id);
+            }
+        }
+        Ok(reservation)
+    }
+
+    /// The generation half of Go `reserveTurnLocked`: the guards, the new
+    /// generation and its cancel token. [`Session::settle_steering`] adopts
+    /// the generation inside the steering state it already holds.
+    fn reserve_generation_locked(
+        &self,
+        ctx: &Context,
+        preempt: bool,
+    ) -> Result<TurnReservation, TurnReserveError> {
         if ctx.is_cancelled() {
             return Err(TurnReserveError::Cancelled);
         }
-        if self.closed {
+        if self.closed.load(Ordering::Acquire) {
             return Err(TurnReserveError::SessionClosed);
         }
         if self.loading.load(Ordering::Acquire) {
@@ -237,20 +267,6 @@ impl Session {
         };
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         *self.turn_cancel.lock().unwrap() = Some(turn_ctx.cancel.clone());
-        // Go: endSteeringLocked + steering.turn = generation. `start`
-        // returns the queued steers whose CancelSteer withdrawal (Go's
-        // endSteeringLocked probe) must hit the runtime queue.
-        let dropped = {
-            let mut steering = self.steering.lock().unwrap();
-            steering.start(generation)
-        };
-        for msg in &dropped {
-            // Go's endSteeringLocked probe result feeds the discarded
-            // `unread` list; only the runtime-queue withdrawal matters.
-            if let Some(rt) = self.runtime.as_ref() {
-                rt.cancel_steer(&msg.id);
-            }
-        }
         let cancel = turn_ctx.cancel.clone();
         Ok(TurnReservation {
             ctx: turn_ctx,
@@ -263,7 +279,7 @@ impl Session {
     /// Go `admitTurn` (agent.go:243-286): cancel the preempted turn, race
     /// the turn's cancellation against the run token, re-check the state,
     /// and hand back the [`ActiveTurn`].
-    async fn admit_turn(
+    pub(crate) async fn admit_turn(
         self: Arc<Self>,
         r: TurnReservation,
     ) -> Result<ActiveTurn, TurnReserveError> {
@@ -287,7 +303,7 @@ impl Session {
             Admitted::Permit(permit) => permit,
             Admitted::Cancelled => {
                 clear_turn(&self, &r.cancel, r.generation);
-                if self.closed {
+                if self.closed.load(Ordering::Acquire) {
                     return Err(TurnReserveError::SessionClosed);
                 }
                 return Err(TurnReserveError::Cancelled);
@@ -296,7 +312,7 @@ impl Session {
         let (closed, failed, current, cancelled) = {
             let _guard = self.turn_lock.lock().unwrap();
             (
-                self.closed,
+                self.closed.load(Ordering::Acquire),
                 self.failed.lock().unwrap().clone(),
                 self.generation.load(Ordering::SeqCst) == r.generation,
                 r.ctx.is_cancelled(),
@@ -338,7 +354,7 @@ impl Session {
 
     /// Go `queueHeldSteers` (steering.go:178-182): the run read its steer
     /// queue, which may have room again.
-    fn queue_held_steers(&self, ctx: &Context) {
+    pub(crate) fn queue_held_steers(&self, ctx: &Context) {
         let mut steering = self.steering.lock().unwrap();
         steering.drain(|msg| {
             self.runtime
@@ -347,27 +363,47 @@ impl Session {
         });
     }
 
-    /// Go `settleSteering` (steering.go:199-217) at its runTurn call site
-    /// (agent.go:834): hand the steers a finished turn's run left unread to
-    /// a following turn. Deviation: the follow-up runs via
-    /// `runSteeredTurn` (steering.go:236-250), staged with the `Agent.Steer`
-    /// chunk — the reserve seam returns `None` here, and since only
-    /// [`TurnSteering::steer`] (the pending RPC) writes `queued`/`held`, the
-    /// `StartNewTurn` arm is unreachable until then. The CancelSteer
-    /// withdrawal side effect still runs through the probe.
-    fn settle_steering(&self, generation: u64, finished: bool) {
-        let mut steering = self.steering.lock().unwrap();
-        let mut probe = |msg: &QueuedMessage| {
-            self.runtime
-                .as_ref()
-                .is_some_and(|rt| rt.cancel_steer(&msg.id))
+    /// Go `(*Session).settleSteering` (steering.go:199-217): reserve a
+    /// following turn for the steers a finished turn left unread — the
+    /// first is its prompt, the rest wait for it to go live. The reserve
+    /// runs under `turn_lock` in the same section as the withdrawal, so
+    /// later steers join the new turn.
+    fn settle_steering(
+        &self,
+        ctx: &Context,
+        generation: u64,
+        finished: bool,
+    ) -> Option<(TurnReservation, QueuedMessage)> {
+        let _guard = self.turn_lock.lock().unwrap();
+        let closed = self.closed.load(Ordering::Acquire);
+        let mut reservation = None;
+        let decision = {
+            let mut steering = self.steering.lock().unwrap();
+            let mut probe = |msg: &QueuedMessage| {
+                self.runtime
+                    .as_ref()
+                    .is_some_and(|rt| rt.cancel_steer(&msg.id))
+            };
+            steering.finish(
+                generation,
+                finished && !closed,
+                Some(&mut probe),
+                || match self.reserve_generation_locked(ctx, false) {
+                    Ok(r) => {
+                        let next = r.generation;
+                        reservation = Some(r);
+                        Some(next)
+                    }
+                    Err(err) => {
+                        tracing::warn!(session_id = %self.id, ?err, "Steers dropped");
+                        None
+                    }
+                },
+            )
         };
-        let decision = steering.finish(generation, finished, Some(&mut probe), || None);
-        if matches!(decision, FinishDecision::StartNewTurn(_)) {
-            tracing::warn!(
-                session_id = %self.id,
-                "steered turn dropped: runSteeredTurn is staged"
-            );
+        match decision {
+            FinishDecision::StartNewTurn(prompt) => reservation.map(|r| (r, prompt)),
+            FinishDecision::None => None,
         }
     }
 
@@ -375,7 +411,8 @@ impl Session {
     /// live runtime session, guard released before any await.
     fn wire_working_dir(&self) -> String {
         let guard = self.shared_session.read().ok();
-        workspace_snapshot(&self.working_dir, guard.as_deref(), &self.additional_dirs).0
+        let dirs = self.additional_dirs.lock().unwrap();
+        workspace_snapshot(&self.working_dir, guard.as_deref(), &dirs).0
     }
 }
 
@@ -404,8 +441,21 @@ impl Agent {
         // (commands.go chunk), so the message path goes straight through
         // buildUserMessage.
         let user_msg = build_user_message(&ctx, &sess.id, &prompt, self).await;
+        self.run_turn_message(sess, turn, user_msg).await
+    }
+
+    /// The body of Go `runTurn` after `input` produced the user message;
+    /// `runSteeredTurn` enters here with the steer as the prompt.
+    pub(crate) async fn run_turn_message(
+        &self,
+        sess: Arc<Session>,
+        turn: ActiveTurn,
+        user_msg: SessionMessage,
+    ) -> Result<PromptResponse, RequestError> {
+        let ctx = turn.context().clone();
+        let settle_ctx = ctx.without_cancel();
         if ctx.is_cancelled() {
-            sess.settle_steering(turn.generation(), false);
+            sess.settle_steering(&settle_ctx, turn.generation(), false);
             return Ok(prompt_response(StopReason::cancelled()));
         }
         // Go agent.go:849-852: the emptiness check gates AddMessage; the
@@ -422,19 +472,22 @@ impl Agent {
         // (agent.go:833-834) map onto the explicit settles below plus
         // ActiveTurn's drop.
         if ctx.is_cancelled() {
-            sess.settle_steering(turn.generation(), false);
+            sess.settle_steering(&settle_ctx, turn.generation(), false);
             return Ok(prompt_response(StopReason::cancelled()));
         }
         let stop_reason = match run {
             Ok(reason) => reason,
             Err(err) => {
-                sess.settle_steering(turn.generation(), false);
+                sess.settle_steering(&settle_ctx, turn.generation(), false);
                 return Err(err);
             }
         };
         // Go's defer condition: `err == nil && resp.StopReason == end_turn`.
         let finished = stop_reason == StopReason::end_turn();
-        sess.settle_steering(turn.generation(), finished);
+        if let Some((next, prompt)) = sess.settle_steering(&settle_ctx, turn.generation(), finished)
+        {
+            self.spawn_steered_turn(Arc::clone(&sess), next, prompt);
+        }
         Ok(prompt_response(stop_reason))
     }
 
@@ -747,8 +800,9 @@ impl Agent {
 
     /// Go `sendUpdate` (agent.go:862-874): stamp a uuid `MessageId` on the
     /// chunks that lack one, then notify the client. Go's `traceMeta(ctx,
-    /// nil)` stays `None` (tracing pending).
-    async fn send_update(
+    /// nil)` stays `None` (tracing pending). Crate-visible: the replay
+    /// chunk's `sendReplayUpdate` (replay.go:325) sends through it.
+    pub(crate) async fn send_update(
         &self,
         ctx: &Context,
         session_id: &str,
@@ -808,8 +862,9 @@ impl Agent {
     /// s.rt == nil` check); the dead-`Weak` connection counts as missing,
     /// like Go's nil. Go's `availableCommands(ctx, rt)` reads
     /// `rt.CurrentAgentInfo(ctx).Commands` — here the pure
-    /// [`available_commands`] helper takes the map directly.
-    async fn emit_available_commands(
+    /// [`available_commands`] helper takes the map directly. Crate-visible:
+    /// the replay chunk's `replayLoadedSession` (replay.go:57) emits it.
+    pub(crate) async fn emit_available_commands(
         &self,
         ctx: &Context,
         sess: &Session,
@@ -1216,10 +1271,11 @@ impl ResourceLinkClient for Agent {
             return Err(format!("session {session_id} not found"));
         };
         let guard = acp_sess.shared_session.read().ok();
+        let dirs = acp_sess.additional_dirs.lock().unwrap();
         let (working_dir, roots) = path_roots(
             &acp_sess.working_dir,
             guard.as_deref(),
-            &acp_sess.additional_dirs,
+            &dirs,
             &default_working_dir(&self.run_config.working_dir),
         );
         let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
@@ -1294,8 +1350,9 @@ fn wire_error(msg: impl Into<String>) -> RequestError {
 }
 
 /// Go's `context.Canceled` (the loop cancel check and the post-range
-/// `ctx.Err()`): the SDK's `toReqErr` maps it to -32800.
-fn cancel_error() -> RequestError {
+/// `ctx.Err()`): the SDK's `toReqErr` maps it to -32800. Crate-visible:
+/// the load/reconnect chunk's cancellation answers take it (agent.go:646).
+pub(crate) fn cancel_error() -> RequestError {
     RequestError::request_cancelled(Some(json!({"error": "context canceled"})))
 }
 

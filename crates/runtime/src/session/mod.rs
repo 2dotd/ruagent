@@ -1147,7 +1147,7 @@ pub fn build_invariant_system_messages(a: &Agent) -> Vec<ChatMessage> {
         out.push(ChatMessage::system(a.instruction()));
     }
     for toolset in a.tool_sets() {
-        let instructions = ruagent_tools::capabilities::get_instructions(toolset);
+        let instructions = ruagent_tools::capabilities::get_instructions(&toolset);
         if !instructions.is_empty() {
             out.push(ChatMessage::system(instructions));
         }

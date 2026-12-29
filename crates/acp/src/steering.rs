@@ -6,13 +6,11 @@
 //! `_session/steering` to add a message to the running turn instead of
 //! preempting it.
 //!
-//! The `Agent.Steer` RPC handler (span, `promptSession`, slash-command
-//! rejection, `buildUserMessage`, uuid stamping), `runSteeredTurn`, and the
-//! `Session` lock/ctx plumbing (`reserveTurnLocked`, `admitTurn`,
-//! `clearTurn`, `queueHeldSteers`) need the unported Agent/session layer
-//! and stay pending; this module ports the wire types, the request parser,
-//! and the `turnSteering` transitions as a plain state machine (the future
-//! acp `Session` embeds it and serializes access, like `UsageTracker`).
+//! The wire types, the request parser and the `turnSteering` transitions
+//! are a plain state machine the acp `Session` embeds; `Agent.Steer`,
+//! `Session.steer` and `runSteeredTurn` (bottom of this file) drive it under
+//! `Session::turn_lock` (Go's `s.mu`). Go's `startACPRequest` span is not
+//! ported (no tracing span layer in crates/acp).
 //!
 //! Deviations:
 //! - Go calls `queueHeldLocked` inside `steer`/`startSteering` while holding
@@ -318,3 +316,138 @@ impl TurnSteering {
 #[cfg(test)]
 #[path = "steering_tests.rs"]
 mod steering_tests;
+
+// ---------------------------------------------------------------------------
+// Agent.Steer RPC + session wiring (steering.go:83-165)
+// ---------------------------------------------------------------------------
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Weak};
+
+use ruagent_core::Context;
+use ruagent_runtime::session::Message as SessionMessage;
+
+use crate::agent::{Agent, Session};
+use crate::prompt::{clear_turn, TurnReservation, TurnReserveError};
+
+impl Session {
+    /// Go `(*Session).steer` (steering.go:146-165): add `msg` to the
+    /// steerable turn, or else reserve a turn with `msg` as its prompt that
+    /// waits for any finishing one — a steer never cancels work.
+    pub(crate) fn steer(
+        &self,
+        ctx: &Context,
+        msg: QueuedMessage,
+        may_start: bool,
+    ) -> Result<(SteerOutcome, Option<TurnReservation>), TurnReserveError> {
+        let _guard = self.turn_lock.lock().unwrap();
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(TurnReserveError::SessionClosed);
+        }
+        let decision = self.steering.lock().unwrap().steer(msg, may_start);
+        match decision {
+            SteerDecision::Injected => {
+                self.queue_held_steers(ctx);
+                Ok((SteerOutcome::Injected, None))
+            }
+            SteerDecision::PromptRequired => Ok((SteerOutcome::PromptRequired, None)),
+            SteerDecision::StartNewTurn(_) => {
+                let reservation = self.reserve_turn_locked(ctx, false)?;
+                Ok((SteerOutcome::StartedNewTurn, Some(reservation)))
+            }
+        }
+    }
+}
+
+impl Agent {
+    /// Go `(*Agent).Steer` (steering.go:83-121): handles `_session/steering`.
+    /// The started turn's prompt is the steer itself; its outcome reaches
+    /// the client only through session updates.
+    pub(crate) async fn steer(
+        &self,
+        ctx: &Context,
+        params: &[u8],
+    ) -> Result<SteerResponse, RequestError> {
+        let (req, idle_behavior) = parse_steer_request(params)?;
+        tracing::debug!(session_id = %req.session_id, "ACP Steer called");
+        let acp_sess = self.prompt_session(&req.session_id)?;
+        if crate::commands::is_command(ctx, &acp_sess, &req.prompt) {
+            return Err(invalid_params(
+                "slash commands cannot be steered; send them with session/prompt",
+            ));
+        }
+        // Resolved outside the session lock: it may read client files.
+        let built =
+            crate::content::build_user_message(ctx, &req.session_id, &req.prompt, self).await;
+        let msg = QueuedMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            content: built.message.content,
+            multi_content: built.message.multi_content,
+            recall: false,
+        };
+        let may_start = idle_behavior != IDLE_BEHAVIOR_PROMPT_REQUIRED;
+        let (outcome, reservation) =
+            match acp_sess.steer(&ctx.without_cancel(), msg.clone(), may_start) {
+                Ok(result) => result,
+                Err(TurnReserveError::SessionClosed) => {
+                    return Err(crate::outcome::session_not_found(&req.session_id));
+                }
+                Err(TurnReserveError::Cancelled) => {
+                    return Err(RequestError::request_cancelled(None));
+                }
+                Err(TurnReserveError::Request(err)) => return Err(err),
+            };
+        if let Some(reservation) = reservation {
+            self.spawn_steered_turn(acp_sess, reservation, msg);
+        }
+        let reason = if outcome == SteerOutcome::PromptRequired {
+            "noRunningTurn".to_string()
+        } else {
+            String::new()
+        };
+        Ok(SteerResponse { outcome, reason })
+    }
+
+    /// Go `go a.runSteeredTurn(...)`. The future is boxed as `dyn Send`:
+    /// a steered turn can settle into another steered turn, and the boxed
+    /// type breaks that recursion.
+    pub(crate) fn spawn_steered_turn(
+        &self,
+        sess: Arc<Session>,
+        reservation: TurnReservation,
+        prompt: QueuedMessage,
+    ) {
+        let Some(agent) = self.self_weak.get().and_then(Weak::upgrade) else {
+            tracing::warn!(session_id = %sess.id, "Steered turn dropped: agent not connected");
+            clear_turn(&sess, &reservation.cancel, reservation.generation);
+            return;
+        };
+        let run: Pin<Box<dyn Future<Output = ()> + Send>> =
+            Box::pin(async move { agent.run_steered_turn(sess, reservation, prompt).await });
+        tokio::spawn(run);
+    }
+
+    /// Go `(*Agent).runSteeredTurn` (steering.go:126-140): run a turn no
+    /// session/prompt waits for, with `prompt` as its prompt.
+    async fn run_steered_turn(
+        &self,
+        sess: Arc<Session>,
+        reservation: TurnReservation,
+        prompt: QueuedMessage,
+    ) {
+        let turn = match Arc::clone(&sess).admit_turn(reservation).await {
+            Ok(turn) => turn,
+            Err(err) => {
+                tracing::debug!(session_id = %sess.id, ?err, "Steered turn not admitted");
+                return;
+            }
+        };
+        let mut msg = SessionMessage::user(prompt.content);
+        msg.message.multi_content = prompt.multi_content;
+        let sid = sess.id.clone();
+        if let Err(err) = self.run_turn_message(sess, turn, msg).await {
+            tracing::error!(session_id = %sid, %err, "Steered turn failed");
+        }
+    }
+}

@@ -11,8 +11,8 @@
 //! receiver closes once every sink clone is dropped, after StreamStopped.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use ruagent_core::chat::{FinishReason, Message as ChatMessage, MessageRole};
@@ -22,17 +22,17 @@ use ruagent_core::{Context, Error};
 use tokio::sync::mpsc;
 
 use super::agent_delegation::{
-    HandoffHandler, TOOL_NAME_HANDOFF, TOOL_NAME_TRANSFER_TASK, TransferTaskHandler,
+    HandoffHandler, TransferTaskHandler, TOOL_NAME_HANDOFF, TOOL_NAME_TRANSFER_TASK,
 };
 use super::evaluator_usage::{EvaluatorAccounting, EvaluatorAccountingKey};
 use super::event::{Event, EventSink, MessageUsage};
 use super::fallback::IdleStreamRetryAllowance;
 use super::hooks;
-use super::local::{Inner, LocalRuntime, ModelDefinition, compute_message_cost};
+use super::local::{compute_message_cost, Inner, LocalRuntime, ModelDefinition};
 use super::loop_steps::*;
 use super::message_queue::QueuedMessage;
 use super::session_compaction::added_context_tokens;
-use super::streaming::{StreamResult, canonical_tool_name};
+use super::streaming::{canonical_tool_name, StreamResult};
 use super::toolexec::{Dispatcher, Emitter, LoopDetector, RuntimeToolHandler};
 use crate::agent::Agent;
 use crate::session::{self, SharedSession};
@@ -249,13 +249,13 @@ impl LocalRuntime {
         a: &Agent,
         events: &EventSink,
     ) -> ruagent_core::Result<Vec<Tool>> {
-        if !a.tool_sets().is_empty() {
+        if a.has_tool_sets() {
             events.emit(Event::McpInitStarted {
                 ctx: super::event::AgentContext::new(a.name()),
             });
         }
         let r = a.tools(ctx).await;
-        if !a.tool_sets().is_empty() {
+        if a.has_tool_sets() {
             events.emit(Event::McpInitFinished {
                 ctx: super::event::AgentContext::new(a.name()),
             });

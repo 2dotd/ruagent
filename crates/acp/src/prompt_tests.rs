@@ -11,6 +11,12 @@
 //! - `TestPromptReplacementCancelsQueuedTurnWithoutSideEffects` (:272)
 //! - `TestPromptRejectsCanceledContextBeforeAdmission` (:321)
 //! - `TestACPAuthenticationWire` (authentication_test.go:337)
+//! - steering_test.go: `TestInitializeAdvertisesSteering` (:97),
+//!   `TestSteerRejectsInvalidRequests` (:109),
+//!   `TestSteerInjectsIntoRunningTurn` (:127), `TestSteerWhileIdleStartsTurn`
+//!   (:150), `TestSteerWhileIdleWithPromptRequired` (:171) — here because
+//!   they share this file's prompt fixture; the pure steering tests stay in
+//!   steering_tests.rs. Go's `synctest.Wait` becomes a bounded poll.
 //! - Rust-only addition: the initialize → session/new → session/prompt pipe
 //!   flow against a fake provider (Go's pipe-level coverage lives in the SDK
 //!   connection tests; this pins the acp wiring end to end).
@@ -359,9 +365,10 @@ fn build_session(runtime: Option<Arc<dyn Runtime>>) -> Arc<Session> {
         shared_session: shared,
         runtime,
         team: None,
+        client_mcp: Arc::new(crate::mcp::ClientMCPTools::default()),
         working_dir: String::new(),
-        additional_dirs: Vec::new(),
-        closed: false,
+        additional_dirs: Mutex::new(Vec::new()),
+        closed: AtomicBool::new(false),
         turns: Arc::new(tokio::sync::Semaphore::new(1)),
         turn_cancel: Mutex::new(None),
         generation: AtomicU64::new(0),
@@ -1285,4 +1292,304 @@ async fn acp_pipe_initialize_new_prompt() {
             .any(|chunk| chunk.contains("Hello from the agent!")),
         "assistant chunk missing: {chunks:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// steering_test.go ports (the Agent.Steer RPC over the prompt fixture)
+// ---------------------------------------------------------------------------
+
+/// Go `steeringRuntime` (steering_test.go:22-79): the runtime's steer
+/// queue; a run reads it when it starts and again before it stops.
+/// Go's `close(release)` is the cancellation token.
+struct SteeringRuntime {
+    started: mpsc::UnboundedSender<usize>,
+    release: tokio_util::sync::CancellationToken,
+    state: Arc<Mutex<SteeringState>>,
+}
+
+#[derive(Default)]
+struct SteeringState {
+    calls: usize,
+    queue: Vec<ruagent_runtime::runtime::QueuedMessage>,
+    drained: Vec<Vec<String>>,
+}
+
+impl SteeringState {
+    /// Go `drainLocked`.
+    fn drain(&mut self, sess: &SharedSession) -> Vec<String> {
+        let mut contents = Vec::new();
+        for msg in std::mem::take(&mut self.queue) {
+            sess.write()
+                .unwrap()
+                .add_message(Message::user(msg.content.clone()));
+            contents.push(msg.content);
+        }
+        contents
+    }
+}
+
+fn new_steering_runtime() -> (Arc<SteeringRuntime>, mpsc::UnboundedReceiver<usize>) {
+    let (started, started_rx) = mpsc::unbounded_channel();
+    let rt = Arc::new(SteeringRuntime {
+        started,
+        release: tokio_util::sync::CancellationToken::new(),
+        state: Arc::default(),
+    });
+    (rt, started_rx)
+}
+
+impl SteeringRuntime {
+    /// Go `runs`.
+    fn runs(&self) -> (usize, Vec<Vec<String>>) {
+        let state = self.state.lock().unwrap();
+        (state.calls, state.drained.clone())
+    }
+}
+
+#[async_trait]
+impl Runtime for SteeringRuntime {
+    fn current_agent_info(&self, _ctx: &Context) -> CurrentAgentInfo {
+        CurrentAgentInfo::default()
+    }
+    fn current_agent_name(&self, _ctx: &Context) -> String {
+        "fake".to_string()
+    }
+    fn set_current_agent(&self, _ctx: &Context, _agent_name: &str) -> ruagent_core::Result<()> {
+        Ok(())
+    }
+    async fn current_agent_tools(&self, _ctx: &Context) -> ruagent_core::Result<Vec<Tool>> {
+        Ok(Vec::new())
+    }
+    async fn restart_toolset(&self, _ctx: &Context, _name: &str) -> ruagent_core::Result<()> {
+        Ok(())
+    }
+    async fn emit_startup_info(&self, _ctx: &Context, _sess: &SharedSession, _events: &EventSink) {}
+    fn emit_agent_info(&self, _ctx: &Context, _events: &EventSink) {}
+    fn reset_startup_info(&self) {}
+    fn run_stream(&self, ctx: &Context, sess: SharedSession) -> mpsc::UnboundedReceiver<Event> {
+        let call = {
+            let mut state = self.state.lock().unwrap();
+            state.calls += 1;
+            let drained = state.drain(&sess);
+            state.drained.push(drained);
+            state.calls
+        };
+        let _ = self.started.send(call);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (ctx, release, state) = (ctx.clone(), self.release.clone(), Arc::clone(&self.state));
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = release.cancelled() => {
+                    let mut state = state.lock().unwrap();
+                    let more = state.drain(&sess);
+                    state.drained[call - 1].extend(more);
+                }
+                _ = ctx.cancelled() => {}
+            }
+            drop(tx);
+        });
+        rx
+    }
+    async fn run(
+        &self,
+        _ctx: &Context,
+        _sess: SharedSession,
+    ) -> ruagent_core::Result<Vec<Message>> {
+        Ok(Vec::new())
+    }
+    fn resume(&self, _ctx: &Context, _req: ResumeRequest) {}
+    fn resume_elicitation(
+        &self,
+        _ctx: &Context,
+        _action: ElicitationAction,
+        _content: serde_json::Map<String, serde_json::Value>,
+        _elicitation_id: Option<&str>,
+    ) -> ruagent_core::Result<()> {
+        Ok(())
+    }
+    fn session_store(&self) -> Arc<dyn Store> {
+        Arc::new(InMemorySessionStore::new())
+    }
+    async fn summarize(
+        &self,
+        _ctx: &Context,
+        _sess: &SharedSession,
+        _additional_prompt: &str,
+        _events: &EventSink,
+    ) {
+    }
+    async fn update_session_title(
+        &self,
+        _ctx: &Context,
+        _sess: &SharedSession,
+        _title: &str,
+    ) -> ruagent_core::Result<()> {
+        Ok(())
+    }
+    fn steer(
+        &self,
+        _ctx: &Context,
+        msg: ruagent_runtime::runtime::QueuedMessage,
+    ) -> ruagent_core::Result<()> {
+        self.state.lock().unwrap().queue.push(msg);
+        Ok(())
+    }
+}
+
+/// Go `steer` (steering_test.go:81-95): `_session/steering` through
+/// `HandleExtensionMethod`.
+async fn steer_rpc(
+    agent: &Agent,
+    text: &str,
+    meta: Option<Value>,
+) -> Result<crate::steering::SteerResponse, RequestError> {
+    let mut params = json!({"sessionId": TEST_SESSION_ID, "prompt": [text_block(text)]});
+    if let Some(meta) = meta {
+        params["_meta"] = meta;
+    }
+    raw_steer(agent, params.to_string()).await
+}
+
+async fn raw_steer(
+    agent: &Agent,
+    params: String,
+) -> Result<crate::steering::SteerResponse, RequestError> {
+    let raw = serde_json::value::RawValue::from_string(params).unwrap();
+    let value = SdkAgent::handle_extension_method(
+        agent,
+        Context::background(),
+        crate::steering::STEERING_METHOD,
+        Some(raw),
+    )
+    .await?;
+    Ok(serde_json::from_value(value).expect("steer response shape"))
+}
+
+/// Go `require.Eventually` over the session's user messages.
+async fn eventually_user_messages(sess: &Session, want: &[&str]) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if user_messages(sess) == want {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "user messages {:?} never became {want:?}",
+            user_messages(sess)
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Go `TestInitializeAdvertisesSteering` (steering_test.go:97).
+#[tokio::test]
+async fn initialize_advertises_steering() {
+    let agent = initialized_agent();
+    let response = agent
+        .initialize(Context::background(), InitializeRequest::default())
+        .await
+        .expect("Initialize succeeds");
+    let wire = serde_json::to_string(&response).unwrap();
+    assert!(
+        wire.contains(r#""_meta":{"steering":{"supported":true}}"#),
+        "{wire}"
+    );
+}
+
+/// Go `TestSteerRejectsInvalidRequests` (steering_test.go:109).
+#[tokio::test]
+async fn steer_rejects_invalid_requests() {
+    let (rt, _started) = new_steering_runtime();
+    let (agent, _sess, _fixture) = new_prompt_test_agent(rt);
+    for (params, code) in [
+        (
+            r#"{"prompt":[{"type":"text","text":"x"}]}"#.to_string(),
+            -32602,
+        ),
+        (
+            format!(r#"{{"sessionId":"{TEST_SESSION_ID}","prompt":[]}}"#),
+            -32602,
+        ),
+        (
+            r#"{"sessionId":"missing","prompt":[{"type":"text","text":"x"}]}"#.to_string(),
+            -32002,
+        ),
+        (
+            format!(
+                r#"{{"sessionId":"{TEST_SESSION_ID}","prompt":[{{"type":"text","text":"/compact"}}]}}"#
+            ),
+            -32602,
+        ),
+    ] {
+        let err = raw_steer(&agent, params.clone()).await.expect_err(&params);
+        assert_eq!(err.code, code, "{params}");
+    }
+}
+
+/// Go `TestSteerInjectsIntoRunningTurn` (steering_test.go:127).
+#[tokio::test]
+async fn steer_injects_into_running_turn() {
+    let (rt, mut started) = new_steering_runtime();
+    let (agent, sess, _fixture) = new_prompt_test_agent(Arc::clone(&rt) as Arc<dyn Runtime>);
+
+    let mut done = prompt_async(Arc::clone(&agent), prompt_request("first"));
+    started.recv().await.expect("run started");
+    let resp = steer_rpc(&agent, "also this", None).await.expect("steer");
+    assert_eq!(resp.outcome, crate::steering::SteerOutcome::Injected);
+    assert_eq!(resp.reason, "");
+
+    rt.release.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(5), done.recv())
+        .await
+        .expect("prompt finished")
+        .expect("result delivered")
+        .expect("prompt succeeds");
+    assert_eq!(result.stop_reason, StopReason::end_turn());
+    let (calls, drained) = rt.runs();
+    assert_eq!(calls, 1);
+    assert_eq!(drained, vec![vec!["also this".to_string()]]);
+    assert_eq!(user_messages(&sess), ["first", "also this"]);
+}
+
+/// Go `TestSteerWhileIdleStartsTurn` (steering_test.go:150).
+#[tokio::test]
+async fn steer_while_idle_starts_turn() {
+    let (rt, mut started) = new_steering_runtime();
+    let (agent, sess, _fixture) = new_prompt_test_agent(Arc::clone(&rt) as Arc<dyn Runtime>);
+
+    let resp = steer_rpc(&agent, "hello", None).await.expect("steer");
+    assert_eq!(resp.outcome, crate::steering::SteerOutcome::StartedNewTurn);
+    tokio::time::timeout(Duration::from_secs(5), started.recv())
+        .await
+        .expect("steered run started");
+
+    let resp = steer_rpc(&agent, "more", None).await.expect("steer");
+    assert_eq!(
+        resp.outcome,
+        crate::steering::SteerOutcome::Injected,
+        "the started turn takes later steers"
+    );
+
+    rt.release.cancel();
+    eventually_user_messages(&sess, &["hello", "more"]).await;
+}
+
+/// Go `TestSteerWhileIdleWithPromptRequired` (steering_test.go:171).
+#[tokio::test]
+async fn steer_while_idle_with_prompt_required() {
+    let (rt, _started) = new_steering_runtime();
+    let (agent, sess, _fixture) = new_prompt_test_agent(Arc::clone(&rt) as Arc<dyn Runtime>);
+
+    let resp = steer_rpc(
+        &agent,
+        "hello",
+        Some(json!({"steering": {"idleBehavior": "promptRequired"}})),
+    )
+    .await
+    .expect("steer");
+    assert_eq!(resp.outcome, crate::steering::SteerOutcome::PromptRequired);
+    assert_eq!(resp.reason, "noRunningTurn");
+    let (calls, _) = rt.runs();
+    assert_eq!(calls, 0);
+    assert!(user_messages(&sess).is_empty());
 }

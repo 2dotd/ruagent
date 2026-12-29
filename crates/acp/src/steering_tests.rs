@@ -3,9 +3,8 @@
 //! and the `TurnSteering` transitions (see docs/port/acp.md ledger).
 //!
 //! The Go tests that drive the full `Agent.Steer` RPC (`steer` helper →
-//! `HandleExtensionMethod`) and the fake-runtime drain assertions stay
-//! pending with the Agent/session layer; their state-machine halves port
-//! here 1:1.
+//! `HandleExtensionMethod`) live in prompt_tests.rs, next to the prompt
+//! fixture they share; their state-machine halves port here.
 
 use pretty_assertions::assert_eq;
 use ruagent_runtime::runtime::QueuedMessage;

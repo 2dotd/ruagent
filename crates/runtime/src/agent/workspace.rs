@@ -103,8 +103,9 @@ impl Agent {
     /// owned lifecycle toolsets. Teams dispose them together so shared
     /// resources are released only once.
     pub fn disposable_tool_sets(&self) -> Vec<Arc<dyn ToolSet>> {
-        let mut out = Vec::with_capacity(self.toolsets.len() + self.owned_toolsets.len());
-        out.extend(self.toolsets.iter().cloned());
+        let toolsets = self.toolsets.read().unwrap();
+        let mut out = Vec::with_capacity(toolsets.len() + self.owned_toolsets.len());
+        out.extend(toolsets.iter().cloned());
         for ts in self.owned_toolsets.iter() {
             out.push(ts.clone());
         }

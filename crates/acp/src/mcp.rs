@@ -11,8 +11,11 @@
 //!   `ValidHeaderFieldValue` ([`valid_header_field_name`] /
 //!   [`valid_header_field_value`], x/net v0.63.0 httplex.go).
 //!
-//! The MCP process/session lifecycle (`prepareClientMCP`, generations,
-//! toolset wiring) stays pending — it needs the runtime/tool layer.
+//! The session lifecycle half (mcp.go:127-295): [`ClientMCPTools`] (the
+//! stable per-session view every agent lists), [`ClientMCPGeneration`] and
+//! [`prepare_client_mcp`]. Deviation: Go's `SetExperimentalEvents/Tasks`
+//! and `ConfigureHandlers(ScopedElicitationHandler)` are not applied — the
+//! Rust MCP toolset has no such switches and ACP elicitation is unported.
 //!
 //! # Deviations (documented for the ledger)
 //!
@@ -35,8 +38,16 @@
 //! - Go's `ForceQuery` distinction (trailing single `?` vs cut at first `?`)
 //!   is collapsed: both leave the same remainder for the checks.
 
-use std::collections::{HashMap, HashSet};
+use std::any::{Any, TypeId};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use async_trait::async_trait;
+use ruagent_core::tools::{Tool, ToolCall, ToolCallResult, ToolHandler, ToolRuntime, ToolSet};
+use ruagent_core::{Context, Result as CoreResult};
+use ruagent_mcp::toolset::{merge_child_env, Toolset};
+use ruagent_tools::capabilities::Instructable;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -227,6 +238,341 @@ pub fn client_mcp_tool_name(namespace: &str, name: &str) -> String {
         out.push(HEX[(b & 0xf) as usize] as char);
     }
     out
+}
+
+/// Go `clientMCPSetupTimeout`.
+const CLIENT_MCP_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Go `clientMCPTools`: a stable toolset view shared by all agents in one
+/// ACP session. Reconnects replace its generation without rebuilding the
+/// team or runtime.
+#[derive(Default)]
+pub(crate) struct ClientMCPTools {
+    current: Mutex<Option<Arc<ClientMCPGeneration>>>,
+}
+
+impl ClientMCPTools {
+    pub(crate) fn generation(&self) -> Option<Arc<ClientMCPGeneration>> {
+        self.current.lock().unwrap().clone()
+    }
+
+    /// Go `(*clientMCPTools).swap`: retirement happens while publication is
+    /// serialized so a cached handler cannot acquire the old generation
+    /// after the replacement becomes visible.
+    pub(crate) fn swap(
+        &self,
+        next: Option<Arc<ClientMCPGeneration>>,
+    ) -> Option<Arc<ClientMCPGeneration>> {
+        let mut current = self.current.lock().unwrap();
+        if let Some(previous) = current.as_ref() {
+            previous.retire();
+        }
+        std::mem::replace(&mut *current, next)
+    }
+}
+
+#[async_trait]
+impl ToolSet for ClientMCPTools {
+    async fn tools(&self, ctx: &Context) -> CoreResult<Vec<Tool>> {
+        let Some(generation) = self.generation() else {
+            return Ok(Vec::new());
+        };
+        let (call_ctx, _call) = generation.acquire(ctx)?;
+        let mut result = Vec::new();
+        for server in generation.servers() {
+            let available = server.list_tools(&call_ctx).await?;
+            for mut tool in available {
+                let original_name = tool.name.clone();
+                tool.name = client_mcp_tool_name(&generation.namespace, &original_name);
+                if let Some(handler) = tool.handler.take() {
+                    tool.handler = Some(Arc::new(ClientMCPHandler {
+                        generation: Arc::clone(&generation),
+                        original_name,
+                        handler,
+                    }));
+                }
+                result.push(tool);
+            }
+        }
+        Ok(result)
+    }
+
+    fn provide(self: Arc<Self>, cap: TypeId) -> Option<Box<dyn Any + Send + Sync>> {
+        ruagent_tools::provide_caps!(self, cap, dyn Instructable, Self)
+    }
+}
+
+impl Instructable for ClientMCPTools {
+    fn instructions(&self) -> String {
+        self.generation()
+            .map(|generation| generation.instructions())
+            .unwrap_or_default()
+    }
+}
+
+struct ClientMCPHandler {
+    generation: Arc<ClientMCPGeneration>,
+    original_name: String,
+    handler: Arc<dyn ToolHandler>,
+}
+
+#[async_trait]
+impl ToolHandler for ClientMCPHandler {
+    async fn call(
+        &self,
+        ctx: &Context,
+        call: &ToolCall,
+        runtime: &dyn ToolRuntime,
+    ) -> CoreResult<ToolCallResult> {
+        let (ctx, _call) = match self.generation.acquire(ctx) {
+            Ok(acquired) => acquired,
+            Err(_) => {
+                return Ok(ToolCallResult::error(
+                    "MCP server configuration was replaced; retry with the current tools",
+                ));
+            }
+        };
+        let mut call = call.clone();
+        call.function.name.clone_from(&self.original_name);
+        self.handler.call(&ctx, &call, runtime).await
+    }
+}
+
+#[derive(Default)]
+struct GenerationState {
+    retired: bool,
+    calls: usize,
+    closing: bool,
+    closed: bool,
+    close_error: Option<String>,
+}
+
+/// Go `clientMCPGeneration`: owns one immutable set of session MCP
+/// transports. Calls admitted before retirement drain before close returns.
+pub(crate) struct ClientMCPGeneration {
+    namespace: String,
+    servers: Mutex<Vec<Arc<Toolset>>>,
+    instructions: Mutex<String>,
+    lifetime: tokio_util::sync::CancellationToken,
+    state: Mutex<GenerationState>,
+    changed: tokio::sync::Notify,
+}
+
+impl ClientMCPGeneration {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            namespace: uuid::Uuid::new_v4().to_string(),
+            servers: Mutex::new(Vec::new()),
+            instructions: Mutex::new(String::new()),
+            lifetime: tokio_util::sync::CancellationToken::new(),
+            state: Mutex::new(GenerationState::default()),
+            changed: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn servers(&self) -> Vec<Arc<Toolset>> {
+        self.servers.lock().unwrap().clone()
+    }
+
+    fn instructions(&self) -> String {
+        self.instructions.lock().unwrap().clone()
+    }
+
+    fn acquire(self: &Arc<Self>, ctx: &Context) -> CoreResult<(Context, ClientMCPCall)> {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.retired {
+                return Err(ruagent_core::Error::Other(anyhow::anyhow!(
+                    "MCP generation retired"
+                )));
+            }
+            state.calls += 1;
+        }
+        let call_ctx = ctx.child();
+        let cancellation = call_ctx.cancel.clone();
+        let lifetime = self.lifetime.clone();
+        let watcher = tokio::spawn(async move {
+            lifetime.cancelled().await;
+            cancellation.cancel();
+        });
+        Ok((
+            call_ctx.clone(),
+            ClientMCPCall {
+                generation: Arc::clone(self),
+                context: call_ctx,
+                watcher,
+            },
+        ))
+    }
+
+    pub(crate) fn retire(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.retired = true;
+        self.lifetime.cancel();
+    }
+
+    /// Go `(*clientMCPGeneration).close`: exactly-once shutdown, then wait
+    /// for admitted calls. Toolset Stop starts before the join so blocked
+    /// stdio writes are force-closed by their owned-session shutdown hook.
+    pub(crate) async fn close(self: &Arc<Self>, ctx: &Context) -> Result<(), String> {
+        let leader = {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                return match &state.close_error {
+                    Some(err) => Err(err.clone()),
+                    None => Ok(()),
+                };
+            }
+            if state.closing {
+                false
+            } else {
+                state.closing = true;
+                true
+            }
+        };
+        if !leader {
+            loop {
+                let changed = self.changed.notified();
+                if self.state.lock().unwrap().closed {
+                    let state = self.state.lock().unwrap();
+                    return match &state.close_error {
+                        Some(err) => Err(err.clone()),
+                        None => Ok(()),
+                    };
+                }
+                changed.await;
+            }
+        }
+
+        self.retire();
+        let cleanup_ctx = ctx.without_cancel();
+        let timer_ctx = cleanup_ctx.clone();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(CLIENT_MCP_SETUP_TIMEOUT).await;
+            timer_ctx.cancel.cancel();
+        });
+        let mut stops = tokio::task::JoinSet::new();
+        for server in self.servers() {
+            let cleanup_ctx = cleanup_ctx.clone();
+            stops.spawn(async move { server.stop(&cleanup_ctx).await.map_err(|e| e.to_string()) });
+        }
+        let mut errors = Vec::new();
+        while let Some(result) = stops.join_next().await {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => errors.push(err),
+                Err(err) => errors.push(err.to_string()),
+            }
+        }
+        loop {
+            let changed = self.changed.notified();
+            if self.state.lock().unwrap().calls == 0 {
+                break;
+            }
+            changed.await;
+        }
+        timer.abort();
+        let close_error = (!errors.is_empty()).then(|| errors.join("; "));
+        {
+            let mut state = self.state.lock().unwrap();
+            state.closed = true;
+            state.close_error.clone_from(&close_error);
+        }
+        self.changed.notify_waiters();
+        match close_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+struct ClientMCPCall {
+    generation: Arc<ClientMCPGeneration>,
+    context: Context,
+    watcher: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ClientMCPCall {
+    fn drop(&mut self) {
+        self.watcher.abort();
+        self.context.cancel.cancel();
+        let mut state = self.generation.state.lock().unwrap();
+        state.calls -= 1;
+        if state.calls == 0 {
+            self.generation.changed.notify_waiters();
+        }
+    }
+}
+
+/// Go `prepareClientMCP`. The generation is returned even on failure so the
+/// caller can stop any servers that started before a later setup error.
+pub(crate) async fn prepare_client_mcp(
+    ctx: &Context,
+    specs: &[ClientMCPServer],
+    working_dir: &str,
+) -> (Arc<ClientMCPGeneration>, Result<(), String>) {
+    let generation = ClientMCPGeneration::new();
+    let setup_ctx = ctx.child();
+    let timer_ctx = setup_ctx.clone();
+    let timer = tokio::spawn(async move {
+        tokio::time::sleep(CLIENT_MCP_SETUP_TIMEOUT).await;
+        timer_ctx.cancel.cancel();
+    });
+    let prefix = format!("acp_{}", uuid::Uuid::new_v4().simple());
+    let prefix = &prefix[..20];
+    let mut instructions = Vec::new();
+    for (index, spec) in specs.iter().enumerate() {
+        let name = format!("{prefix}_{index}");
+        let server = if let Some(stdio) = &spec.stdio {
+            let configured = stdio
+                .env
+                .iter()
+                .map(|variable| format!("{}={}", variable.name, variable.value))
+                .collect();
+            Toolset::new_session_command(
+                &name,
+                &stdio.command,
+                stdio.args.clone(),
+                merge_child_env(configured),
+                working_dir,
+            )
+        } else {
+            Toolset::new_session_remote(
+                &name,
+                &spec.url,
+                &spec.transport,
+                spec.headers
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+        };
+        generation.servers.lock().unwrap().push(Arc::clone(&server));
+        if let Err(err) = server.start(&setup_ctx).await {
+            timer.abort();
+            return (
+                generation,
+                Err(format!("starting client MCP server {index}: {err}")),
+            );
+        }
+        if let Err(err) = server.list_tools(&setup_ctx).await {
+            timer.abort();
+            return (
+                generation,
+                Err(format!("listing client MCP server {index} tools: {err}")),
+            );
+        }
+        let instruction = server.instructions();
+        if !instruction.is_empty() {
+            instructions.push(instruction);
+        }
+    }
+    timer.abort();
+    if setup_ctx.is_cancelled() || ctx.is_cancelled() {
+        return (generation, Err("client MCP setup canceled".to_string()));
+    }
+    *generation.instructions.lock().unwrap() = instructions.join("\n\n");
+    (generation, Ok(()))
 }
 
 /// Go `http.CanonicalHeaderKey` (= `textproto.CanonicalMIMEHeaderKey`):
