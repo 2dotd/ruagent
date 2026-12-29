@@ -901,6 +901,14 @@ impl Runtime for LocalRuntime {
     ) -> Result<super::context_breakdown::ContextBreakdown> {
         self.compute_context_breakdown(ctx, sess).await
     }
+    /// Go `PrepareSideQuery` (see `side_query`).
+    async fn prepare_side_query(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+    ) -> Result<super::side_query::SideQuery> {
+        self.prepare_side_query_snapshot(ctx, sess).await
+    }
     /// Go `RunSkillFork` (see `skill_fork_entry`).
     async fn run_skill_fork_for_session(
         &self,

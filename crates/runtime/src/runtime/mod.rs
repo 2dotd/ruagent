@@ -32,6 +32,7 @@ pub mod resume;
 pub(crate) mod routing;
 pub mod run_loop;
 pub mod session_compaction;
+pub mod side_query;
 pub(crate) mod skill_fork_entry;
 pub(crate) mod skill_runner;
 pub mod streaming;
@@ -345,6 +346,15 @@ pub trait Runtime: Send + Sync {
         _ctx: &Context,
         _sess: &SharedSession,
     ) -> Result<context_breakdown::ContextBreakdown> {
+        Err(unsupported())
+    }
+    /// Go `sideQueryPreparer.PrepareSideQuery`: a `/btw` snapshot of `sess`.
+    /// Default: unsupported (remote runtimes, external harnesses).
+    async fn prepare_side_query(
+        &self,
+        _ctx: &Context,
+        _sess: &SharedSession,
+    ) -> Result<side_query::SideQuery> {
         Err(unsupported())
     }
     /// Go `RunSkillFork`: runs a `context: fork` skill as an isolated
