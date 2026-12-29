@@ -1159,7 +1159,7 @@ impl ChatPage {
             .is_some_and(|a| a.skill_command_fork(&self.ctx(), content).is_some())
     }
 
-    fn enqueue_message(&mut self, msg: SendMsg) -> Cmd {
+    pub(crate) fn enqueue_message(&mut self, msg: SendMsg) -> Cmd {
         if self.message_queue.len() >= MAX_QUEUED_MESSAGES {
             return notification::warning_cmd(format!(
                 "Queue full (max {MAX_QUEUED_MESSAGES} messages). Please wait."

@@ -1221,6 +1221,20 @@ remain non-blocking. Tests that render global styles hold
 | message TestStyledAssistantLinesTransformRunsOnce | — | S (lipgloss subset has no `Style.Transform`) |
 | message TestStyledAssistantLinesEvaluatesBorderColorPerLine | — | S (lipgloss colours are values, no dynamic `color.Color` interface) |
 
+### Gap pass (wt/w-tui): page/chat queue + generated media
+
+| Go test | Rust | Status |
+|---|---|---|
+| TestQueueFlow_PopFromQueue, TestReadOnly_AllowsSlashCommands, TestReadOnly_RejectsBypassQueueCommands | `page::chat::tests::queue_test::{queue_flow_pop_from_queue, read_only_allows_slash_commands, read_only_rejects_bypass_queue_commands}` | P |
+| TestHandleSendMsg_ForkSkillRunsViaFork | queue_test::handle_send_msg_fork_skill_runs_via_fork | A (`MockChatApp.fork_skills` stands in for the skills toolset; bounded poll replaces `synctest.Wait`) |
+| TestHandleSendMsg_InlineSkillRunsViaResolveInput | queue_test::handle_send_msg_inline_skill_runs_via_resolve_input | A (mock `resolve_input` is identity, so the `<skill>` expansion is asserted in the app crate, not here) |
+| TestFollowUpFlow_BusyAgent_UsesRuntimeFollowUpQueue, TestSteerFlow_BusyAgent_SteersMessage, TestSteerFlow_ExplicitQueue_SkipsSteering, TestSteerFlow_QueueSendMode_QueuesPlainSend, TestSteerFlow_SteerRejected_FallsBackToQueue, TestSteerFlow_ForkSkillWhileBusy_Queues, TestSteerFlow_NoApp_FallsBackToQueue, TestHandleSendMsg_BypassQueueExecutesWhileWorking | matching snake_case tests in queue_test.rs | P |
+| TestRecallFlow_KeepsProvenance | queue_test::recall_flow_keeps_provenance | A (recall travels on the context via `with_recall`; asserted with `is_recall` at the steer, follow-up and run seams) |
+| TestOptionUpRecallsStartupPrompts, TestOptionUpRestoresAllPendingMessageTypes, TestConsumedSteerIsNotRestored | matching snake_case tests | P (runtime-side withdrawal asserted through `MockChatApp.cancelled_pending`) |
+| TestHiddenSkillSubmission | — | S (needs `build_command_categories` over a real app; the TUI crate only has the `CommandCategoriesSource` seam) |
+| generated_media TestMessageAdded_* (13), TestInit_RestoredSessionResolvesGeneratedMedia, TestCollectRestoredGeneratedMedia_{TargetsOwningMessage,NoCapability}, TestMessageAddedReturnsResolutionOnlyAsLocalWork, TestLocalMediaResultCannotReplaceReloadedPlaceholder, TestCanonical* (4) | matching snake_case tests in generated_media_test.rs | A (placeholders read from the messages list state and updates from `GeneratedMediaResolvedMsg`, instead of Go's recording wrapper) |
+| TestMessageAdded_ExternalRootRefStaysUnavailable | covered by message_added_unknown_root_ref_stays_unavailable | A (`ArtifactRootKind` has no unknown variant; "external" and "" both decode to `None`) |
+
 ## Deferred (next round / later waves)
 
 `scrollbar`, `scrollview`, `statusbar`,
