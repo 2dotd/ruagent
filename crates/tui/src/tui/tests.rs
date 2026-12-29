@@ -30,6 +30,8 @@ struct MockTuiApp {
     sess: SharedSession,
     read_only: bool,
     elicitations: std::sync::Mutex<Vec<(ElicitationAction, String)>>,
+    commands: HashMap<String, Command>,
+    switch_err: Option<String>,
 }
 
 impl Default for MockTuiApp {
@@ -38,6 +40,8 @@ impl Default for MockTuiApp {
             sess: Arc::new(std::sync::RwLock::new(Session::default())),
             read_only: false,
             elicitations: std::sync::Mutex::new(Vec::new()),
+            commands: HashMap::new(),
+            switch_err: None,
         }
     }
 }
@@ -85,7 +89,7 @@ impl ChatApp for MockTuiApp {
     ) {
     }
     fn current_agent_commands(&self, _ctx: &Context) -> HashMap<String, Command> {
-        HashMap::new()
+        self.commands.clone()
     }
     fn current_agent_skills(&self, _ctx: &Context) -> Vec<Skill> {
         Vec::new()
@@ -197,6 +201,9 @@ impl TuiApp for MockTuiApp {
     }
     fn as_app_handle(self: Arc<Self>) -> Arc<dyn AppHandle> {
         self
+    }
+    fn switch_agent(&self, _agent_name: &str) -> Result<(), String> {
+        self.switch_err.clone().map_or(Ok(()), Err)
     }
 }
 
@@ -489,4 +496,104 @@ async fn apply_settings_updates_tabs_and_reports_save() {
         .map(|n| n.text.clone())
         .collect();
     assert!(texts.contains(&"Settings applied but could not be saved".to_string()));
+}
+
+/// Go `expandSessionPlaceholder`: the ID is query-escaped so it cannot
+/// inject parameters.
+#[test]
+fn url_command_placeholder_is_query_escaped() {
+    use super::commands::expand_session_placeholder;
+    assert_eq!(
+        "https://x/s?id=a%26b%3Dc+d",
+        expand_session_placeholder("https://x/s?id={{session_id}}", "a&b=c d")
+    );
+    assert_eq!("https://x/", expand_session_placeholder("https://x/", "id"));
+}
+
+/// Go `handleAgentCommand`: a URL command opens the browser instead of
+/// prompting; a failed agent switch never sends to the wrong agent.
+#[tokio::test]
+async fn agent_commands_open_urls_and_guard_agent_switch() {
+    use crate::messages::{AgentCommandMsg, OpenURLMsg};
+    let mut mock = MockTuiApp::default();
+    mock.commands.insert(
+        "docs".into(),
+        Command {
+            url: "https://example.com/{{session_id}}".into(),
+            ..Default::default()
+        },
+    );
+    mock.commands.insert(
+        "review".into(),
+        Command {
+            instruction: "review it".into(),
+            agent: "reviewer".into(),
+            ..Default::default()
+        },
+    );
+    mock.switch_err = Some("no such agent".into());
+    let session_id = mock.sess.read().unwrap().id.clone();
+    let app: Arc<dyn TuiApp> = Arc::new(mock);
+    let mut m = new(&Context::background(), None, app, "/work/app", None, vec![]);
+
+    let msgs = run_msgs(m.update(tea::msg(AgentCommandMsg {
+        command: "/docs".into(),
+    })))
+    .await;
+    let open = msgs
+        .iter()
+        .find_map(|m| m.downcast_ref::<OpenURLMsg>())
+        .expect("URL command opens the browser");
+    assert_eq!(format!("https://example.com/{session_id}"), open.url);
+
+    // The switch fails: the prompt must not be sent.
+    let msgs = run_msgs(m.update(tea::msg(AgentCommandMsg {
+        command: "/review".into(),
+    })))
+    .await;
+    let texts: Vec<String> = msgs
+        .iter()
+        .filter_map(|m| m.downcast_ref::<crate::components::notification::ShowMsg>())
+        .map(|n| n.text.clone())
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.starts_with("Failed to switch agent")),
+        "{texts:?}"
+    );
+    assert!(!m.tabs.get(&m.active_tab_id).unwrap().chat_page.is_working());
+}
+
+#[tokio::test]
+async fn unsupported_command_paths_notify() {
+    use crate::messages::{MCPPromptMsg, RestartToolsetMsg, TogglePauseMsg};
+    let mut m = routing_model();
+    let texts = |msgs: Vec<Msg>| -> Vec<String> {
+        msgs.iter()
+            .filter_map(|m| m.downcast_ref::<crate::components::notification::ShowMsg>())
+            .map(|n| n.text.clone())
+            .collect()
+    };
+    let t = texts(run_msgs(m.update(tea::msg(TogglePauseMsg))).await);
+    assert_eq!(t, vec!["Pause is not supported with remote runtimes"]);
+    let t = texts(
+        run_msgs(m.update(tea::msg(RestartToolsetMsg {
+            name: String::new(),
+        })))
+        .await,
+    );
+    assert_eq!(t, vec!["usage: /toolset-restart <name>"]);
+    let t = texts(
+        run_msgs(m.update(tea::msg(MCPPromptMsg {
+            prompt_name: "greet".into(),
+            arguments: HashMap::new(),
+        })))
+        .await,
+    );
+    assert_eq!(t.len(), 1);
+    assert!(
+        t[0].starts_with("Error executing MCP prompt 'greet'"),
+        "{t:?}"
+    );
 }

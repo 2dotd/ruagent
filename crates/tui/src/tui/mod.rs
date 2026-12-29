@@ -1,6 +1,7 @@
 //! Port of `docker-agent/pkg/tui` (`tui.go` and supporting root modules).
 
 pub mod app;
+mod commands;
 mod composer;
 mod dispatch;
 mod handlers;

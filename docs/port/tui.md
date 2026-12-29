@@ -1306,13 +1306,26 @@ New `tui/routing.rs` (from `tui.go` `update`, `dispatch.go`, `handlers.go`):
   Left out: image-writer toggle, tab-bar title length / hide-single,
   top-margin resize, scroll-edge fade and sticky-user globals.
 
+- Commands (`tui/commands.rs`): `AgentCommandMsg` (URL commands open the
+  browser with `{{session_id}}` query-escaped; `agent:` commands switch
+  first and never send when the switch fails), `MCPPromptMsg`,
+  `ShowMCPPromptInputMsg` (opens the prompt input dialog),
+  `RestartToolsetMsg` (async, usage error on empty name), `TogglePauseMsg`
+  (pausing / paused / resumed states).
+  New `TuiApp` defaults: `execute_mcp_prompt` (unsupported),
+  `lookup_command` (from `current_agent_commands`), `resolve_command`
+  (`resolve_input`). **Blocked (cross-crate):** `ruagent-app`'s
+  `AppTuiAdapter` should override these to delegate to `App::lookup_command`
+  / `App::resolve_command` / `App::execute_mcp_prompt`; not done here
+  because the disk rule limits builds to `ruagent-tui`.
+
 Deviation: `replaceActiveSession` does not respawn the workspace runtime
 when the loaded session's working dir differs (no `ReplaceRunnerApp` in
 the Rust supervisor yet). Still left out at the root: context breakdown, side query, plans, login/logout dialogs
 wiring, theme preview/auto theme, tmux visibility, program status/resume,
 external editor, shell handoff, tour.
 
-Tests (`tui/tests.rs`, 7): elicitation resume, paste routing, clipboard target routing,
+Tests (`tui/tests.rs`, 10 + `tui/settings.rs` 2): URL placeholder escaping, agent command URL/switch guard, unsupported pause/restart/MCP notices, settings apply/save, elicitation resume, paste routing, clipboard target routing,
 attach-file picker/attach/failure, last-tab close, pending restore,
 unsupported-dialog notices.
 

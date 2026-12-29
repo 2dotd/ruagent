@@ -118,6 +118,29 @@ pub trait TuiApp:
 
     fn replace_session(&self, _ctx: &Context, _session: SharedSession) {}
 
+    /// Go `App.ExecuteMCPPrompt`: renders the prompt to send.
+    fn execute_mcp_prompt(
+        &self,
+        _ctx: &Context,
+        _name: &str,
+        _args: &std::collections::HashMap<String, String>,
+    ) -> Result<String, String> {
+        Err("MCP prompts are not supported by this runtime".to_string())
+    }
+
+    /// Go `App.LookupCommand`: the agent command named by `/name args`.
+    fn lookup_command(&self, ctx: &Context, input: &str) -> Option<ruagent_config::types::Command> {
+        let name = input.trim().strip_prefix('/')?.split_whitespace().next()?;
+        ChatApp::current_agent_commands(self, ctx)
+            .get(name)
+            .cloned()
+    }
+
+    /// Go `App.ResolveCommand`: expands `/command args` into its prompt.
+    fn resolve_command(&self, ctx: &Context, input: &str) -> String {
+        self.resolve_input(ctx, input)
+    }
+
     fn toggle_pause(&self) -> (bool, bool) {
         (false, false)
     }

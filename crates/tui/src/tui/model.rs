@@ -457,6 +457,10 @@ impl Model for AppModel {
             return self.handle_reorder_tab(re.from_idx, re.to_idx);
         }
 
+        let msg = match self.handle_command_msg(msg) {
+            Ok(cmd) => return cmd,
+            Err(m) => m,
+        };
         let msg = match self.handle_settings_msg(msg) {
             Ok(cmd) => return cmd,
             Err(m) => m,
