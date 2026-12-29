@@ -8,7 +8,7 @@
 //! Staged: the TUI is not ported, so an interactive `run` uses the CLI
 //! runner's prompt loop. The `--remote` path dispatches to `run_remote`
 //! (the remote runtime); `--sandbox` dispatches to `sandbox::run_in_sandbox`
-//! (`--cloud` is not ported) and `--record` fails with a clear error.
+//! (`--cloud` is not ported); `--fake`/`--record` go through `record.rs`.
 //! Global-permissions merging and the keep-awake/snapshot
 //! builtin opts are not ported, and `applyStoredModelOverrides` is a no-op
 //! (model switching is not wired) — see docs/port/cli.md. The `--worktree`
@@ -147,9 +147,6 @@ impl RunCmd {
             flags.apply_alias_options(&alias);
         }
 
-        if !f.record.is_empty() {
-            return Err(CliError::not_implemented("run --record", "not ported yet"));
-        }
         let agent_file = first_arg(&args).to_string();
         let messages: Vec<String> = args.iter().skip(1).cloned().collect();
 
@@ -177,15 +174,35 @@ impl RunCmd {
         // model traffic through it. Deviation: Go's evaluator transport
         // wrapper (record.go:22-24) has no Rust counterpart — the gateway
         // override sends evaluator traffic to the proxy as well.
-        let fake = ruagent_fake::recording::setup_fake_proxy(
+        let mut gateway = rc.models_gateway.clone();
+        let fake = super::record::setup_fake_proxy(
             &self.flags.fake,
             self.flags.fake_stream.max(0) as u64,
+            &mut gateway,
         )
-        .await
-        .map_err(|e| CliError::Runtime(format!("starting fake proxy: {e}")))?;
+        .await?;
+        // Go run.go:513-525: --record captures AI traffic through a proxy
+        // whose upstream is the configured gateway.
+        let (cassette, record) =
+            super::record::setup_recording_proxy(&self.flags.record, &mut gateway).await?;
+        if record.is_some() {
+            // statusOut: stdout, or stderr under --last.
+            let status_out = if self.flags.last {
+                ctx.err()
+            } else {
+                ctx.out()
+            };
+            writeln!(status_out, "Recording mode enabled, cassette: {cassette}")?;
+        }
+        let gateway = (gateway != rc.models_gateway).then_some(gateway);
         let res = self
-            .exec_backend(ctx, rc, flags, agent_file, messages, fake.as_ref())
+            .exec_backend(ctx, rc, flags, agent_file, messages, gateway)
             .await;
+        if let Some(proxy) = &record {
+            if let Err(e) = proxy.cleanup().await {
+                tracing::error!(error = %e, "Failed to cleanup recording proxy");
+            }
+        }
         if let Some(proxy) = &fake {
             if let Err(e) = proxy.cleanup().await {
                 // Go logs cleanup failures and continues.
@@ -203,7 +220,7 @@ impl RunCmd {
         flags: RunFlags,
         agent_file: &str,
         messages: &[String],
-        fake: Option<&ruagent_fake::Proxy>,
+        gateway_override: Option<String>,
     ) -> Result<()> {
         let f = &self.flags;
         let gctx = ctx.context.clone();
@@ -211,9 +228,9 @@ impl RunCmd {
         let source = resolve(agent_file, None, &ResolveOptions::default())
             .map_err(|e| CliError::Runtime(e.to_string()))?;
         let mut run_config = loader_runtime_config(rc)?;
-        if let Some(proxy) = fake {
-            // Go record.go:21: the fake proxy becomes the models gateway.
-            run_config.models_gateway = proxy.url().to_string();
+        if let Some(url) = gateway_override {
+            // Go record.go: the fake/recording proxy becomes the models gateway.
+            run_config.models_gateway = url;
         }
 
         // Go run.go :562 — the base directory is the process working
