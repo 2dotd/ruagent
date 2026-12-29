@@ -1228,6 +1228,16 @@ impl App {
         }
     }
 
+    /// Go `AgentConfigInfo`: the agent inspector view of `agent_name`;
+    /// default (empty) when the runtime cannot inspect agents (remote).
+    pub fn agent_config_info(
+        &self,
+        ctx: &Context,
+        agent_name: &str,
+    ) -> ruagent_runtime::runtime::inspection::AgentConfigInfo {
+        Self::block_on(self.runtime.agent_config_info(ctx, agent_name)).unwrap_or_default()
+    }
+
     /// Go `CurrentAgentSkills`: the available skills when skills are enabled
     /// for the current agent.
     pub fn current_agent_skills(&self) -> Vec<ruagent_tools::skills::Skill> {
