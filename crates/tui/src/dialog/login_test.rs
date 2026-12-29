@@ -1,15 +1,16 @@
 //! Port of `docker-agent/pkg/tui/dialog/login_test.go`.
 
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use ruagent_core::context::Context;
 
 use crate::ansi;
 use crate::components::notification::{ShowMsg, Type as NotificationType};
 use crate::core::cmd_handler;
-use crate::core::layout::Model;
+use crate::core::layout::{Model, Sizeable};
 use crate::dialog;
 use crate::dialog::common::dialog::{CloseAllDialogsMsg, Dialog, OpenDialogMsg};
 use crate::dialog::dialog::{CloseLoginDialogMsg, DialogManager, Manager};
@@ -17,8 +18,8 @@ use crate::dialog::exit_confirmation::new_exit_confirmation_dialog;
 use crate::dialog::internal::testutil::collect_msgs;
 use crate::dialog::login::{
     is_auth_dialog, is_login_dialog, new_login_dialog, with_login_clipboard_writer,
-    with_login_success_command, AuthError, LoginDialog, LoginFlow, LoginOutcome, LoginProvider,
-    LoginStatus, LoginStep, LoginTickMsg, StartFn,
+    with_login_success_command, AuthError, LoginBrowserOpenedMsg, LoginDialog, LoginFlow,
+    LoginOutcome, LoginProvider, LoginStatus, LoginStep, LoginTickMsg, StartFn,
 };
 use crate::lipgloss;
 use crate::styles;
@@ -579,4 +580,321 @@ fn login_dialog_sanitizes_control_sequences_in_error_body() {
     assert!(view.contains("bad"));
     assert!(view.contains("msg"));
     assert!(!view.contains('\x07'));
+}
+
+fn fake_start(flow: &Arc<FakeLoginFlow>) -> Option<StartFn> {
+    let flow = Arc::clone(flow);
+    Some(Arc::new(move |_| {
+        Ok(Arc::clone(&flow) as Arc<dyn LoginFlow>)
+    }))
+}
+
+fn esc() -> Msg {
+    Box::new(KeyPressMsg(Key::new(KEY_ESCAPE, KeyMod::NONE)))
+}
+
+#[test]
+fn login_dialog_cancel_does_not_wait_for_commit() {
+    let _guard = styles::test_lock();
+    let flow = FakeLoginFlow::new("https://example.test/authorize");
+    let mut d_box = new_login_dialog(
+        Context::background(),
+        chatgpt_test_provider(Some(LoginStatus::default()), fake_start(&flow)),
+        Vec::new(),
+    );
+    let d = d_box.as_any_mut().downcast_mut::<LoginDialog>().unwrap();
+    let _ = start_dialog_to_authorizing(d);
+
+    // Hold the flow lock (credentials being saved) on a helper thread; the
+    // timeout keeps a blocking Esc from deadlocking the test.
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let holder_flow = Arc::clone(&flow);
+    let holder = std::thread::spawn(move || {
+        let mut g = holder_flow.state.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        g.0 = Some(LoginOutcome {
+            account_label: "committed".to_string(),
+        });
+    });
+    locked_rx.recv().unwrap();
+
+    let started = Instant::now();
+    let cmd = d.update(esc());
+    let elapsed = started.elapsed();
+    let _ = release_tx.send(());
+    holder.join().unwrap();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "Esc blocked the UI while credentials were being saved"
+    );
+
+    let msgs = collect_msgs(cmd);
+    assert!(msgs[0].is::<CloseLoginDialogMsg>());
+    assert!(msgs[1]
+        .downcast_ref::<ShowMsg>()
+        .unwrap()
+        .text
+        .contains("committed"));
+}
+
+struct ListenerLoginFlow {
+    inner: Arc<FakeLoginFlow>,
+    listener: Mutex<Option<TcpListener>>,
+}
+
+impl LoginFlow for ListenerLoginFlow {
+    fn auth_url(&self) -> String {
+        self.inner.auth_url()
+    }
+
+    fn open_browser(&self, ctx: &Context) -> Result<(), AuthError> {
+        self.inner.open_browser(ctx)
+    }
+
+    fn wait(&self, ctx: &Context) -> Result<LoginOutcome, AuthError> {
+        self.inner.wait(ctx)
+    }
+
+    fn cancel(&self) -> Result<LoginOutcome, AuthError> {
+        drop(self.listener.lock().unwrap().take());
+        self.inner.cancel()
+    }
+
+    fn close(&self) -> Result<(), AuthError> {
+        drop(self.listener.lock().unwrap().take());
+        self.inner.close()
+    }
+}
+
+#[test]
+fn login_dialog_cancel_during_startup_closes_listener_without_message_delivery() {
+    let _guard = styles::test_lock();
+    let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = ln.local_addr().unwrap();
+
+    let inner = FakeLoginFlow::new("https://auth.openai.com/oauth/authorize?state=startupcancel");
+    let flow = Arc::new(ListenerLoginFlow {
+        inner: Arc::clone(&inner),
+        listener: Mutex::new(Some(ln)),
+    });
+
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let release_rx = Mutex::new(release_rx);
+    let flow_for_start = Arc::clone(&flow);
+    let start: StartFn = Arc::new(move |_| {
+        drop(entered_tx.lock().unwrap().take());
+        let _ = release_rx.lock().unwrap().recv();
+        Ok(Arc::clone(&flow_for_start) as Arc<dyn LoginFlow>)
+    });
+    let login = new_login_dialog(
+        Context::background(),
+        chatgpt_test_provider(Some(LoginStatus::default()), Some(start)),
+        Vec::new(),
+    );
+
+    let mut mgr = dialog::new();
+    let _ = mgr.update(Box::new(WindowSizeMsg {
+        width: 100,
+        height: 40,
+    }));
+    let open_cmd = mgr.update(Box::new(OpenDialogMsg {
+        model: login,
+        originating_event: None,
+    }));
+    let start_done = std::thread::spawn(move || run_non_tick_cmds(open_cmd).len());
+
+    // Dropping the sender signals that Start has been entered.
+    let _ = entered_rx.recv();
+
+    // Esc removes the dialog before LoginStartedMsg is ever delivered.
+    let esc_cmd = mgr.update(esc());
+    for m in collect_msgs(esc_cmd) {
+        let _ = mgr.update(m);
+    }
+    let dm = mgr.as_any_mut().downcast_mut::<DialogManager>().unwrap();
+    assert!(!dm.open(), "dialog should be removed from manager");
+
+    release_tx.send(()).unwrap();
+    let _ = start_done.join().unwrap();
+
+    assert_eq!(
+        inner.close_calls.load(Ordering::SeqCst),
+        1,
+        "cancelled startup must close the bound flow even if LoginStartedMsg is dropped"
+    );
+    let rebound = TcpListener::bind(addr)
+        .expect("callback port must be released and rebindable after cancelled startup");
+    drop(rebound);
+}
+
+#[test]
+fn login_dialog_success_view_qualifies_env_override() {
+    let _guard = styles::test_lock();
+    let flow = FakeLoginFlow::new("https://auth.openai.com/oauth/authorize?state=overrideenv");
+    let status = LoginStatus {
+        signed_in: true,
+        account_label: "old@example.com".to_string(),
+        env_override_active: true,
+        ..Default::default()
+    };
+    let mut d_box = new_login_dialog(
+        Context::background(),
+        chatgpt_test_provider(Some(status), fake_start(&flow)),
+        Vec::new(),
+    );
+    let d = d_box.as_any_mut().downcast_mut::<LoginDialog>().unwrap();
+    let _ = d.set_size(90, 40);
+
+    let wait_cmd = start_dialog_to_authorizing(d);
+    flow.send_result(Ok(LoginOutcome {
+        account_label: "new@example.com".to_string(),
+    }));
+    for m in run_non_tick_cmds(wait_cmd) {
+        let _ = d.update(m);
+    }
+
+    let normalized = normalize_dialog_view(&d.view());
+    assert!(normalized.contains("An explicit token (CHATGPT_OAUTH_TOKEN or token_key)"));
+}
+
+#[test]
+fn login_dialog_warns_shared_scope_before_authorization() {
+    let _guard = styles::test_lock();
+    const REALISTIC_AUTH_URL: &str = "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid+profile+email+offline_access&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&state=0123456789abcdef0123456789abcdef";
+    let replaces: &[&str] = &[
+        "replaces shared login for all tabs & processes",
+        "Esc cancels",
+        "https://auth.openai.com/oauth/authorize",
+        "Esc cancel",
+    ];
+    let replaces_unreadable: &[&str] = &[
+        "replaces unreadable shared login for all tabs & processes",
+        "Esc cancels",
+        "https://auth.openai.com/oauth/authorize",
+        "Esc cancel",
+    ];
+    let cases: Vec<(&str, LoginStatus, &[&str], &[&str])> = vec![
+        (
+            "signed in with account label",
+            LoginStatus {
+                signed_in: true,
+                account_label: "alice@example.com (pro)".to_string(),
+                ..Default::default()
+            },
+            replaces,
+            &["alice@example.com (pro)"],
+        ),
+        (
+            "signed in without label",
+            LoginStatus {
+                signed_in: true,
+                ..Default::default()
+            },
+            replaces,
+            &[],
+        ),
+        (
+            "corrupt credentials",
+            LoginStatus {
+                corrupt: true,
+                ..Default::default()
+            },
+            replaces_unreadable,
+            &[],
+        ),
+        (
+            "unreadable credentials",
+            LoginStatus {
+                unreadable: true,
+                ..Default::default()
+            },
+            replaces_unreadable,
+            &[],
+        ),
+        (
+            "fresh sign in",
+            LoginStatus::default(),
+            &[
+                "Shared login applies to all tabs & processes",
+                "https://auth.openai.com/oauth/authorize",
+                "Esc cancel",
+            ],
+            &[],
+        ),
+    ];
+
+    for (name, status, initial_wants, scrolled_wants) in cases {
+        let start: StartFn =
+            Arc::new(|_| Ok(FakeLoginFlow::new(REALISTIC_AUTH_URL) as Arc<dyn LoginFlow>));
+        let mut d_box = new_login_dialog(
+            Context::background(),
+            chatgpt_test_provider(Some(status), Some(start)),
+            Vec::new(),
+        );
+        let d = d_box.as_any_mut().downcast_mut::<LoginDialog>().unwrap();
+        // Compact 60x16 with a production-length URL: the shared-scope warning
+        // must be visible before the user can press o/c/p.
+        let _ = d.set_size(60, 16);
+        let init_cmd = d.init();
+        for m in run_non_tick_cmds(init_cmd) {
+            let _ = d.update(m);
+        }
+        assert_eq!(d.step, LoginStep::Authorizing, "{name}");
+
+        let initial = d.view();
+        assert!(lipgloss::height(&initial) <= 16, "{name}");
+        assert!(lipgloss::width(&initial) <= 60, "{name}");
+        let plain_initial = normalize_dialog_view(&initial);
+        for want in initial_wants {
+            assert!(
+                plain_initial.contains(want),
+                "{name}: missing {want:?} in {plain_initial:?}"
+            );
+        }
+
+        if !scrolled_wants.is_empty() {
+            let mut all_frames = plain_initial.clone();
+            for _ in 0..30 {
+                let _ = d.update(Box::new(KeyPressMsg(Key::new(KEY_DOWN, KeyMod::NONE))));
+                all_frames.push(' ');
+                all_frames.push_str(&normalize_dialog_view(&d.view()));
+            }
+            for want in scrolled_wants {
+                assert!(all_frames.contains(want), "{name}: missing {want:?}");
+            }
+        }
+        d.close();
+    }
+}
+
+#[test]
+fn login_dialog_cancel_prevents_queued_browser_launch_and_reports_pending_copy() {
+    let _guard = styles::test_lock();
+    let flow = FakeLoginFlow::new("https://auth.openai.com/oauth/authorize?state=safe");
+    let mut d_box = new_login_dialog(
+        Context::background(),
+        chatgpt_test_provider(Some(LoginStatus::default()), fake_start(&flow)),
+        Vec::new(),
+    );
+    let d = d_box.as_any_mut().downcast_mut::<LoginDialog>().unwrap();
+    let _ = d.set_size(75, 20);
+    let _ = start_dialog_to_authorizing(d);
+    let _ = d.update(Box::new(KeyPressMsg(Key::rune('p'))));
+    let copy_cmd = d.update(Box::new(KeyPressMsg(Key::rune('c'))));
+    assert!(!copy_cmd.is_none());
+    let plain = normalize_dialog_view(&d.view());
+    assert!(plain.contains("Copying"));
+    assert!(!plain.contains("Copied"));
+
+    let browser = d.update(Box::new(KeyPressMsg(Key::rune('o'))));
+    assert!(!browser.is_none());
+    let _ = d.update(esc());
+    let msgs = collect_msgs(browser);
+    let result = msgs[0].downcast_ref::<LoginBrowserOpenedMsg>().unwrap();
+    assert_eq!(result.err, Some(AuthError::Canceled));
+    assert_eq!(flow.browser_calls.load(Ordering::SeqCst), 0);
 }

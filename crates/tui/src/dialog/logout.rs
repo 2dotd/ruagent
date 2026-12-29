@@ -52,10 +52,10 @@ impl Broadcastable for LogoutStatusLoadedMsg {
 
 #[derive(Clone)]
 pub(crate) struct LogoutCompletedMsg {
-    owner: usize,
-    seq: usize,
-    removed: bool,
-    err: Option<AuthError>,
+    pub(crate) owner: usize,
+    pub(crate) seq: usize,
+    pub(crate) removed: bool,
+    pub(crate) err: Option<AuthError>,
 }
 
 impl Broadcastable for LogoutCompletedMsg {
@@ -116,10 +116,10 @@ pub struct LogoutDialog {
     pub(crate) status_loading: bool,
     verify_on_close: bool,
     status_seq: usize,
-    logout_seq: usize,
+    pub(crate) logout_seq: usize,
     cancel: Option<Context>,
-    closed: bool,
-    cancelling: bool,
+    pub(crate) closed: bool,
+    pub(crate) cancelling: bool,
     started_at: SystemTime,
     pub(crate) frame: usize,
     removed: bool,
@@ -683,7 +683,7 @@ impl LogoutDialog {
             ));
             blocks.push(String::new());
             blocks.push(st.dialog_content_style.clone().width(w).render(label));
-            blocks.push(st.dialog_content_style.render(&wrap_hard_chars(&path, w)));
+            blocks.push(st.dialog_content_style.render(&hardwrap(&path, w)));
             return blocks.join("\n");
         }
 
@@ -931,19 +931,27 @@ fn render_wrapped_help_lines(width: i32, pairs: &[String]) -> Vec<String> {
     lines
 }
 
-fn wrap_hard_chars(s: &str, width: usize) -> String {
-    if width == 0 || s.chars().count() <= width {
+/// Plain-text `ansi.Hardwrap(s, width, true)`: breaks by display cells, not
+/// chars, so wide (CJK) runes never overflow and get truncated by the frame.
+fn hardwrap(s: &str, width: usize) -> String {
+    if width == 0 || ansi::string_width(s) <= width {
         return s.to_string();
     }
-    let runes: Vec<char> = s.chars().collect();
-    let mut out = String::new();
-    for (idx, chunk) in runes.chunks(width).enumerate() {
-        if idx > 0 {
+    let mut out = String::with_capacity(s.len() + s.len() / width);
+    let mut line_width = 0;
+    let mut rest = s;
+    while !rest.is_empty() {
+        let (cluster, w) = ansi::first_grapheme_cluster(rest);
+        if cluster.is_empty() {
+            break;
+        }
+        if line_width > 0 && line_width + w > width {
             out.push('\n');
+            line_width = 0;
         }
-        for &c in chunk {
-            out.push(c);
-        }
+        out.push_str(cluster);
+        line_width += w;
+        rest = &rest[cluster.len()..];
     }
     out
 }

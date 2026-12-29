@@ -226,7 +226,7 @@ impl Broadcastable for LoginCompletedMsg {
 #[derive(Clone)]
 pub(crate) struct LoginBrowserOpenedMsg {
     owner: usize,
-    err: Option<AuthError>,
+    pub(crate) err: Option<AuthError>,
 }
 
 impl Broadcastable for LoginBrowserOpenedMsg {
