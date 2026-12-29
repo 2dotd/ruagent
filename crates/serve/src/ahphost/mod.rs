@@ -1,5 +1,6 @@
 //! Port of `pkg/ahphost`.
 
+pub mod agents;
 pub mod chats;
 pub mod protocol;
 pub mod reduce;

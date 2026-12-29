@@ -25,7 +25,8 @@ Protocol revision pinned: **v1.1.0** (`PROTOCOL_VERSION`), supported negotiation
 | `pkg/ahphost/protocol/` (engine: `jsonrpc.go`, `hub.go`, `conn.go`, `server.go`) | `protocol/{jsonrpc,hub,conn,server}.rs` | done |
 | `pkg/ahphost/chats/` (sessions, chats, runner, client tools, completions) | `chats/` | done (28/29 Go tests; see chats slice) |
 | `pkg/ahphost/translate/` (`turn.go`, `elicitation.go`) | `translate/{mod,turn,elicitation}.rs` + `translate/turn_tests.rs` | done (qw-a4) |
-| `pkg/ahphost/agents/`, `terminals/`, `files/`, `trust/`, `telemetry/` | same-named modules | pending (assignments: qw-f3 `reduce/` → `translate/` → `terminals/` → `agents/` → `chats/` → `server.rs`; qw-f2 `trust/` + `telemetry/`; qw-f4 `files/`) |
+| `pkg/ahphost/agents/` | `agents/{mod,teamchat,tests}.rs` | done (0 Go tests; 8 Rust integration tests) |
+| `pkg/ahphost/terminals/`, `files/`, `trust/`, `telemetry/` | same-named modules | pending (assignments: qw-f3 `reduce/` → `translate/` → `terminals/` → `chats/` → `server.rs`; qw-f2 `trust/` + `telemetry/`; qw-f4 `files/`) |
 | `pkg/ahphost/terminals/` | `terminals/{mod,actions,reduce,terminals_test}.rs` | done (1/1 Go test) |
 | `pkg/ahphost/ahptest/` harness (in-memory transport) | ported inside `protocol/tests.rs` (`MemTransport` + `TestClient` + `Notes`) — no standalone module; no real network | done |
 
@@ -319,6 +320,42 @@ Reduce-slice deviations / type fixes:
   `time.Parse(time.RFC3339Nano)`. Output is `…%.3fZ` UTC (milliseconds truncated, as in
   Go). Invalid input and `duration·1e6` overflow both panic with Go's messages.
 
+### Slice — `agents/` (`backend.go`, `teamchat.go`): **0/0 Go tests; 8 Rust integration tests**
+
+Rust: `agents/{mod,teamchat,tests}.rs`. [`Backend`] loads and describes one
+team per conversation, resolves serve safety, and implements
+`chats::Backend`; [`TeamChat`] implements every `chats::Conversation` method,
+installs active client tools before each run, preserves `ExtraToolSets` across
+truncate (but not branch), and disposes its team with a without-cancel context.
+Runtime construction wires the loaded budgets, conversation working directory,
+and `toolexec::ClientExecutedApproval`.
+
+Go ships no tests in `pkg/ahphost/agents`; the Rust tests cover model and agent
+metadata, default/named/unknown agents, safety resolution, unknown providers,
+session limits and working directory, client-tool installation, truncation
+identity/title/toolset preservation, branch isolation, and close/disposal.
+
+Agents deviations:
+
+- **A-1 loader defaults.** Go appends `loaderdefaults.Opts()` internally. Rust
+  takes [`agents::Options::load_opts`], so the embedding supplies its provider
+  registry and config-version registrar. The working directory is always added
+  per load.
+- **A-2 model switching.** `runtime::modelcatalog::Config`, the runtime provider
+  registry and the lazy models.dev fallback are not ported. Loaded teams still
+  use their concrete providers, but `TeamChat::set_model` returns the runtime's
+  unsupported error.
+- **A-3 elicitation.** Go sets `WithForegroundElicitationOnly`; Rust has no
+  background-agent elicitation bridge and `LocalRuntime::resume_elicitation`
+  remains unsupported. No no-op builder option is installed.
+- **A-4 tracing.** Go installs the CLI's OpenTelemetry tracer. The Rust runtime
+  has no OTel tracer dependency or runtime span plumbing, so no no-op tracer
+  option is installed.
+- **A-5 Send bridge.** `chats::{Backend, Conversation}` require Send futures,
+  while `teamloader::load_with_config` currently holds non-Sync model-selector
+  callbacks across an await. The adapter serializes loads like Go and constructs
+  and polls that future on one Tokio blocking-pool thread.
+
 ### Slice — `chats/` (owner kr-6): **28 of 29 Go tests ported** (29 `func Test` excluding `TestMain`, which is harness plumbing)
 
 Files mirror Go 1:1: `chats/{mod (chats.go), state, sessions, session_actions,
@@ -360,7 +397,7 @@ over the in-memory transport; the root channel reduces with
 | `TestMentionCompletions` | `settings_test::mention_completions` |
 | `TestSessionListsMcpServers` | `settings_test::session_lists_mcp_servers` |
 | `trust_test.go` `TestWorkspaceTrustGatesSessions` | `trust_test::workspace_trust_gates_sessions` (against the pushed `trust` port; `start_host` registers `Trust` as Go's `startHost` does) |
-| `clienttools_test.go` `TestClientToolRunsUnderTheDefaultPolicy` | **deferred — the only one.** It runs the real `runtime.NewLocalRuntime` and needs two runtime prerequisites `ruagent-runtime` does not have: (1) **`Session.client_tools`** — Go's `session.Session.ClientTools []tools.Tool` (`sess.ClientTools = clientToolList(...)`), the per-session tool list the run loop offers the model next to the agent's tools; `ruagent_runtime::session::Session` has no such field; (2) **`ClientExecutedApproval`** — Go's `toolexec.ClientExecutedApproval`, the approval policy passed with `runtime.WithToolApproval(...)` that lets client-executed calls run under the session's safety policy; `ruagent_runtime::runtime::toolexec` has no such value. Port it once both land. |
+| `clienttools_test.go` `TestClientToolRunsUnderTheDefaultPolicy` | **deferred to the chats owner.** The former blockers are now ported: `Session.client_tools`, `toolexec::ClientExecutedApproval`, and the production agents adapter's runnable/runtime wiring. The agents tests pin client-tool installation, while the runtime approval tests pin the policy decision; the original end-to-end chats test remains to be added in its owning slice. |
 
 Chats deviations:
 
@@ -378,9 +415,9 @@ Chats deviations:
   `truncate`, `set_safety`, `set_client_tools`, `toolsets`, `position`; model
   switch, tools, branch, restart and close are async. `Continue` is
   `r#continue`. Streams are `mpsc::UnboundedReceiver<Event>`, as
-  `Runtime::run_stream`. No production adapter over `ruagent_runtime` yet
-  (Go's lives in `agents/teamchat.go`, kr-2's slice). The adapter surface is
-  public: `ahphost::chats::{Conversation, Backend, FolderPolicy, Chats, Now,
+  `Runtime::run_stream`. The production adapter is
+  `ahphost::agents::{Backend, TeamChat}`. The adapter surface is public:
+  `ahphost::chats::{Conversation, Backend, FolderPolicy, Chats, Now,
   ElicitationHandler}` (`Chats::new`, `with_clock`, `register`, `close`,
   `chat_session`, `on_session_disposed`); `trust::Trust` implements
   `FolderPolicy`.
