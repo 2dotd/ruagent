@@ -13,6 +13,8 @@ mod evaluator_preflight_test;
 pub mod flags;
 pub mod getting_started;
 mod mcp;
+#[cfg(test)]
+mod mock_script_test;
 pub mod models;
 pub mod new;
 pub mod plans;
