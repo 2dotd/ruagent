@@ -4,6 +4,8 @@
 pub mod alias;
 pub mod askpass;
 pub mod board;
+#[cfg(test)]
+mod catalog_fallback_test;
 pub mod completion;
 pub mod debug;
 pub mod doctor;

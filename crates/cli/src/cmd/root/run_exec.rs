@@ -793,7 +793,7 @@ pub(crate) fn loader_runtime_config(rc: &RuntimeConfig) -> Result<LoaderRuntimeC
             model: model.clone(),
             ..Default::default()
         });
-    Ok(LoaderConfig {
+    let mut loader_config: LoaderRuntimeConfig = LoaderConfig {
         env_files: rc.env_files.clone(),
         models_gateway: rc.models_gateway.clone(),
         default_model,
@@ -808,7 +808,14 @@ pub(crate) fn loader_runtime_config(rc: &RuntimeConfig) -> Result<LoaderRuntimeC
         mcp_oauth_redirect_uri: rc.mcp_oauth_redirect_uri.clone(),
         ..Default::default()
     }
-    .into())
+    .into();
+    // Go addRuntimeConfigFlags installs the checked-in models.dev snapshot as
+    // the final fallback, so a cold cache and failed fetch still leave the CLI
+    // with a usable offline catalog.
+    loader_config.models_dev_fallback = Some(Arc::new(|| {
+        Some(ruagent_platform::modelsdev::embedded::snapshot().to_store())
+    }));
+    Ok(loader_config)
 }
 
 #[cfg(test)]
