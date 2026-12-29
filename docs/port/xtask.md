@@ -7,9 +7,9 @@ Owner: ru-tooling (wave 7). Binary `xtask` (`publish = false`), run with
 | Go | Rust | Command |
 |---|---|---|
 | `lint/` (rubocop-go cops, `go run ./lint`) | `src/lint/` (syn-based cops) | `xtask lint [--strict] [path...]` |
-| `scripts/gotestreport` | pending (next chunk) | `xtask gotestreport` |
-| `scripts/wasmpack` | see ledger below | — |
-| `scripts/wasmsmall` | see ledger below | — |
+| `scripts/gotestreport` | `src/gotestreport.rs` | `xtask gotestreport -out FILE < events.json` |
+| `scripts/wasmpack` | dropped (see below) | — |
+| `scripts/wasmsmall` | dropped (see below) | — |
 
 ## Lint: patterns (Go → Rust)
 
@@ -98,3 +98,32 @@ Totals: 36 Go tests ported/adapted, 59 dropped with reason; 43 Rust tests.
   HTTPClientTransport resolves `Client` only through `reqwest::` paths or a
   `use reqwest::Client` import.
 - The repo check runs inside `cargo test -p xtask` instead of a separate CI task.
+
+## scripts/gotestreport
+
+Straight port: tee raw events to `-out`, buffer output per package and per
+root test, print only output of failing/unfinished tests plus package-level
+lines, write the "Go test timing" summary to `$GITHUB_STEP_SUMMARY` (append)
+or stderr. Errors are joined like Go `errors.Join` (one per line).
+
+| Go test | Rust test | Status |
+|---|---|---|
+| TestRunBuffersInterleavedPackagesAndPreservesFailedOutput | `run_buffers_interleaved_packages_and_preserves_failed_output` | ported |
+| TestRunGroupsInterleavedParallelRootFailures | `run_groups_interleaved_parallel_root_failures` | ported (exact-output assert subsumes Go's per-block attribution loop) |
+| TestRunPreservesPackageFailureWithoutTestFailure | `run_preserves_package_failure_without_test_failure` | ported |
+| TestRunPreservesBackgroundPanicWithoutTestFailure | `run_preserves_background_panic_without_test_failure` | ported |
+| TestRunFlushesTruncatedPackagesAtEOF | `run_flushes_truncated_packages_at_eof` | ported |
+| TestRunWritesStepSummaryAndReturnsParseErrors | `run_writes_step_summary_and_returns_parse_errors` | ported |
+| TestReportIncludesOnlyTerminalTimingsAndSortsThem | `report_includes_only_terminal_timings_and_sorts_them` | ported |
+| TestProcessReportsWriteFailure | `process_reports_write_failure` | ported |
+| TestProcessReportsLiveOutputWriteFailure | `process_reports_live_output_write_failure` | ported (both subcases) |
+| — | `pipe_in_names_is_escaped` | added |
+
+## scripts/wasmpack and scripts/wasmsmall
+
+| Go test | Status | Reason |
+|---|---|---|
+| wasmpack TestPackRebuildsTheTableAtStart, TestPackedModuleInstantiatesToTheSameMemory, TestPackLeavesOtherModulesAlone, TestSplitStaysWithinTheSegmentLimit, TestSplitOfAnEmptyImage, TestLEB128 | dropped | wasmpack removes Go's `runtime.findfunctab` (320 bytes/function, an artefact of the Go wasm linker giving each function 64 KiB of PC space) and re-splits data segments. rustc/LLVM emits no such table; Rust size work is `opt-level="z"`, LTO and `wasm-opt`, all configured in `crates/wasm` |
+| wasmsmall TestSmallProfileDependencies, TestLazySource, TestLazySourceRejectsUnexpectedInit | dropped | wasmsmall writes a `small.mod` with patched copies of the anthropic/openai Go SDKs and ordered-map (lazy union registries, YAML stripped). The Rust small profile is Cargo features on `crates/wasm` (default features off); there are no third-party SDK sources to patch |
+
+Totals for scripts: 9 Go tests ported (10 Rust tests); 9 dropped with reason.
