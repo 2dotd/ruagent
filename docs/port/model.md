@@ -573,7 +573,7 @@ Deviations (discovery):
 - Default-port URLs drop the explicit port (url-crate normalization), inherited from the gateway wrapper.
 
 Deviations (gateway wrapper):
-- Go `desktop.InvalidateToken(rejected)` before re-auth is not ported (`pkg/desktop` absent); the cached token is left to expire.
+- Go `desktop.InvalidateToken(rejected)` before re-auth is ported (kr-5, `ruagent_platform::desktop::invalidate_token`).
 - Go panics on a nil env with a trusted gateway; Rust takes `Option<Arc<dyn Provider>>` and treats `None` as "no token" (safer, unreachable in practice).
 - Go re-encodes merged query params sorted (`url.Values.Encode`); Rust appends in insertion order.
 - Encrypted-config body injection works on buffered bodies only (reqwest exposes no bytes for streaming bodies; Go mutates `[]byte` always).

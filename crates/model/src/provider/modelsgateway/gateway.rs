@@ -82,9 +82,9 @@ async fn env_token(env: Option<&Arc<dyn environment::Provider>>) -> String {
 /// can't be refreshed and must not be second-guessed).
 ///
 /// Go returns `[]httpclient.Opt{WithUnauthorizedRetry(...)}`; the Rust
-/// httpclient has no Opt system, so this is the middleware itself. Go also
-/// calls `desktop.InvalidateToken(rejected)` before re-authenticating;
-/// `pkg/desktop` is not ported yet, so the cached token is left to expire.
+/// httpclient has no Opt system, so this is the middleware itself. The
+/// rejected token is forgotten (`desktop.InvalidateToken`) before
+/// re-authenticating.
 pub fn gateway_auth_retry(
     env: Option<&Arc<dyn environment::Provider>>,
     gateway: &str,
@@ -131,6 +131,8 @@ impl Middleware for AuthRetryMiddleware {
         let Some(rejected) = presented_token(attempt.headers()) else {
             return Ok(resp);
         };
+        tracing::warn!("The Docker AI gateway rejected our token, re-authenticating");
+        ruagent_platform::desktop::invalidate_token(&rejected);
         let fresh = gateway_auth_token(self.env.as_ref(), &self.gateway)
             .await
             .unwrap_or_default();
