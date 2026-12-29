@@ -15,7 +15,7 @@ thiserror.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_yaml.workspace = true
 tokio.workspace = true
 tokio-util = { workspace = true, features = ["io"] }
@@ -33,6 +33,18 @@ flate2 = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 cap-std = "3"
 chrono = { version = "0.4.38", default-features = false, features = ["clock", "std", "serde"] }
+# protect
+aes-gcm = "0.10"
+ed25519-dalek = { version = "2.1", features = ["pkcs8", "pem", "rand_core"] }
+hkdf = "0.12"
+hmac = "0.12"
+p256 = { version = "0.13", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
+p384 = { version = "0.13", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
+p521 = { version = "0.13", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+rsa = { version = "0.9", features = ["sha2", "pem"] }
+ssh-key = { version = "0.6", features = ["std", "ed25519", "ecdsa", "p256", "p384", "p521", "rsa"] }
+subtle = "2"
 
 [dev-dependencies]
 pretty_assertions.workspace = true

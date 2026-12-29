@@ -1,6 +1,6 @@
-# ruagent-platform-ext port (ru-runtime-loop modules)
+# ruagent-platform-ext port
 
-Crate: `crates/platform-ext`. This ledger covers only the modules owned by `ru-runtime-loop`: `content`, `gateway`, `remote`, `protect`. `promptfiles`, `snapshot`, `skills`, `evaluator`, `attachment` belong to `ru-hooks`; `toolinstall` predates this round (completed separately — see "toolinstall" section below).
+Crate: `crates/platform-ext`. Owner (this round): w-platform-ext. Modules: `content`, `gateway`, `remote`, `promptfiles`, `snapshot`, `toolinstall`, `worktree`, `protect`. Packages from the brief that live in other crates are listed under "Modules from the brief that live in other crates".
 Also owned: `crates/platform/src/httpclient/ssrf.rs` (SSRF dial guard, 9 tests).
 
 ## Go → Rust mapping
@@ -11,7 +11,7 @@ Also owned: `crates/platform/src/httpclient/ssrf.rs` (SSRF dial guard, 9 tests).
 | `pkg/gateway` (`types.go`, `catalog.go`) | `gateway` | done |
 | `pkg/remote` (`pull.go`, `push.go`) | `remote` (+ `remote::name` for the go-containerregistry `name` subset, `remote::registry` for the OCI distribution client) | done |
 | `pkg/remote/transport.go` | not ported | deviation: Docker Desktop proxy transport (`desktop/transport`) is not ported; requests go direct |
-| `pkg/protect` | none | **pending**: not started (stopped by FINISH.md). See hand-off below |
+| `pkg/protect` | `protect` (`key`, `sign`, `encrypt`, `attestation`, `annotations`, `pem`) | done (see "protect" section) |
 
 ## Public API (for `ru-configload` seams)
 
@@ -66,7 +66,7 @@ Port of `pkg/worktree` — throwaway git worktrees for agent isolation (`.worktr
 | `worktree.go` (helpers: `parsePRRef`, `validateName`, `filepath.Base`, `repoRoot`, `repoCommonDir`, `absoluteCommonDir`, `commonDirKey`, `canonicalPath`, `gitOutput`) | `worktree::mod` (Error enum, Worktree/Status, `git_run`/`git_output`, the helpers above, `lock_identity` cfg unix/other) | done (committed `e8392d9`, main `8c2fca1`) |
 | `lock_identity_unix.go` / `lock_identity_other.go` | `worktree::mod::lock_identity` (cfg-gated) | done (in `e8392d9`) |
 | `include.go`, `include_unix.go`, `include_other.go` | `worktree::include` (warnings budgets 20/512/64, `is_local` port, `check_ignored_paths`/`check_destination_paths` bisection, `open_directory`, `parent_traverse`, `copy_included_file` w/ O_NONBLOCK, `copy_included_files`) | done (committed `e8392d9`, main `8c2fca1`) |
-| `worktree.go` (Create/CreatePR/Status/Remove/fetchBase/isRemote/gh/lockAdds) | `worktree::mod` (`create`/`create_pr`, `Worktree::status`/`remove`, `fetch_base`/`is_remote`/`gh_exec`/`git_exec`/`command_exists`, `CreateOptions`, `lock_adds` via `Map<String, Arc<Semaphore>>`) | done — gate GREEN (222 tests, clippy 0 warnings); commit pending |
+| `worktree.go` (Create/CreatePR/Status/Remove/fetchBase/isRemote/gh/lockAdds) | `worktree::mod` (`create`/`create_pr`, `Worktree::status`/`remove`, `fetch_base`/`is_remote`/`gh_exec`/`git_exec`/`command_exists`, `CreateOptions`, `lock_adds` via `Map<String, Arc<Semaphore>>`) | done — gate GREEN (222 tests, clippy 0 warnings); committed |
 
 Deviations (documented in code):
 - Go's `var gitOutput` test seam (global swap + `t.Cleanup`) → fixture-scoped `#[cfg(test)] probe_override` Mutex + Drop guard; only intercepts registered dirs (Rust tests run in parallel, Go tests swap globally).
@@ -102,18 +102,46 @@ Go `pkg/worktree` census: 57 `func Test` (+ `TestMain` harness) — `worktree_te
 | `TestRepoCommonDirFallbackTiesAliases` | `worktree::tests::test_repo_common_dir_fallback_ties_aliases` | done |
 | namesgenerator (Go has NO tests) | `worktree::namesgenerator::tests::{get_random_name_shape, get_random_name_retry_appends_digit, lists_match_go_lengths}` | additions (3) |
 | 22 `worktree_test.go` tests: `TestCreateWorktree`, `TestCreateWithName`, `TestCreateWithBaseBranchesFromRef`, `TestCreateWithEmptyBaseUsesHead`, `TestCreateWithInvalidBase`, `TestCreateWithRemoteBaseFetches`, `TestCreateWithRemoteBaseUpdatesTrackingRefWithoutFetchConfig`, `TestCreateFromSubfolder`, `TestCreateOutsideGitRepo`, `TestCreateRejectsUnsafeNames` (8 subcases in one loop), `TestCreateRejectsDuplicateName`, `TestStatusClean`, `TestStatusDetectsUntracked`, `TestStatusDetectsModified`, `TestStatusDetectsNewCommits`, `TestRemove`, `TestRemoveDiscardsDirtyWork`, `TestCreatePRValidatesRefBeforeGit`, `TestCreateWaitsForInflightAdd`, `TestCreateLockSharedAcrossLinkedCheckouts`, `TestLockAddsCancelsWaiter`, `TestCreateCancelledDuringRepoProbe` | `worktree::tests::*` — 1:1 ports, snake_case mirrors of the Go names (+ `git_out`/`is_random_name_shape` helpers) | done — gate GREEN |
-| 31 `include_test.go` tests: `TestWorktreeIncludeSelection`, `TestWorktreeIncludeDoesNotOverwriteBase`, `TestWorktreeIncludeSourceAgentsIgnore`, `TestWorktreeIncludeDoesNotCopyAgentsIgnoreVariants`, `TestWorktreeIncludeUppercaseActiveAgentsIgnore`, `TestWorktreeIncludeUnsafePaths`, `TestWorktreeIncludeWarningsDoNotLoseWorktree`, `TestWorktreeIncludePR`, `TestWorktreeIncludeDestinationIgnore`, `TestWorktreeIncludeSourcePathspecMagic`, `TestWorktreeIncludeDoesNotCopyIgnoreFiles`, `TestWorktreeIncludeDestinationSymlinkDoesNotBlockOtherFiles`, `TestCheckDestinationPathsGitBatchSplitting`, `TestCheckDestinationPathsFailures`, `TestCheckDestinationPathsGlobalError`, `TestCheckDestinationPathsBoundedFailures`, `TestCheckDestinationPathsBoundedMixedFailures`, `TestCheckDestinationPathsUnevenAndSparseGitConflicts`, `TestCheckDestinationPathsCancellationAtLimit`, `TestCheckDestinationPathsCancellation`, `TestWorktreeIncludeDestinationCheckFailure`, `TestWorktreeIncludePrivateDirectories`, `TestWorktreeIncludeProtectedDestinationSymlink`, `TestWorktreeIncludeWarningBudget`, `TestWorktreeIncludeCancellationRemovesPartialFile`, `TestIncludeWarningsTruncateUTF8`, `TestWorktreeIncludePrivateSourceAncestor`, `TestWorktreeIncludeCancellationBetweenFiles`, `TestWorktreeIncludeCancelledWithoutConfig`, `TestWorktreeIncludePrivateDirectoryWithPublicAncestors`, `TestWorktreeIncludePrivateRepositoryRootWithPublicAncestors` | `worktree::tests::*` — 1:1 ports, snake_case mirrors (+ helpers `include_file`/`git_bytes`/`make_symlink`/`set_mode`/`perm_of`/`public_ancestors`/`set_path_front`, fakes `FakeCheck`/`CountingRealCheck`) | done — gate GREEN (253 tests, clippy 0 warnings); commit pending |
+| 31 `include_test.go` tests: `TestWorktreeIncludeSelection`, `TestWorktreeIncludeDoesNotOverwriteBase`, `TestWorktreeIncludeSourceAgentsIgnore`, `TestWorktreeIncludeDoesNotCopyAgentsIgnoreVariants`, `TestWorktreeIncludeUppercaseActiveAgentsIgnore`, `TestWorktreeIncludeUnsafePaths`, `TestWorktreeIncludeWarningsDoNotLoseWorktree`, `TestWorktreeIncludePR`, `TestWorktreeIncludeDestinationIgnore`, `TestWorktreeIncludeSourcePathspecMagic`, `TestWorktreeIncludeDoesNotCopyIgnoreFiles`, `TestWorktreeIncludeDestinationSymlinkDoesNotBlockOtherFiles`, `TestCheckDestinationPathsGitBatchSplitting`, `TestCheckDestinationPathsFailures`, `TestCheckDestinationPathsGlobalError`, `TestCheckDestinationPathsBoundedFailures`, `TestCheckDestinationPathsBoundedMixedFailures`, `TestCheckDestinationPathsUnevenAndSparseGitConflicts`, `TestCheckDestinationPathsCancellationAtLimit`, `TestCheckDestinationPathsCancellation`, `TestWorktreeIncludeDestinationCheckFailure`, `TestWorktreeIncludePrivateDirectories`, `TestWorktreeIncludeProtectedDestinationSymlink`, `TestWorktreeIncludeWarningBudget`, `TestWorktreeIncludeCancellationRemovesPartialFile`, `TestIncludeWarningsTruncateUTF8`, `TestWorktreeIncludePrivateSourceAncestor`, `TestWorktreeIncludeCancellationBetweenFiles`, `TestWorktreeIncludeCancelledWithoutConfig`, `TestWorktreeIncludePrivateDirectoryWithPublicAncestors`, `TestWorktreeIncludePrivateRepositoryRootWithPublicAncestors` | `worktree::tests::*` — 1:1 ports, snake_case mirrors (+ helpers `include_file`/`git_bytes`/`make_symlink`/`set_mode`/`perm_of`/`public_ancestors`/`set_path_front`, fakes `FakeCheck`/`CountingRealCheck`) | done — gate GREEN (253 tests, clippy 0 warnings); committed |
 
 Validation: `cargo test -p ruagent-platform-ext` + `cargo clippy -p ruagent-platform-ext --all-targets --no-deps -- -D warnings` (crate-scoped only, per manager instruction).
 
-## Hand-off: `protect` (pending)
+## protect (done)
 
-Not started in Rust. When resumed:
-- Go files: `key.go`, `sign.go`, `encrypt.go`, `attestation.go`, `annotations.go`; tests `protect_test.go`, `attestation_test.go`.
-- Approved crates (brief): rsa 0.9, p256/p384/p521 0.13, ed25519-dalek 2, ssh-key 0.6, hmac, hkdf, aes-gcm, pkcs8/spki/pkcs1/sec1, subtle. They were added to `Cargo.toml` and removed again because nothing uses them yet.
-- Cross-check plan: a small Go program in a `testdata/gogen` module (with `replace github.com/docker/docker-agent => <path>`) that calls the real `protect` package to emit fixtures (keys in every encoding, signatures, encrypted blobs, annotations) and to verify Rust-produced ones. `go list ./pkg/protect` works on this machine (Go 1.26 with auto toolchain).
-- Format details to match: DSSE PAE `"DSSEv1 <len> <type> <len> <body>"`; AEAD AAD `"docker-agent/agent-yaml/v1\0encrypt\0<alg>\0"`; HKDF-SHA256 with no salt, info `"docker-agent/aes-256-gcm"` or `"docker-agent/ecies" || ephPub || recipientPub`; GCM blob `nonce(12) || ct`; RSA-OAEP-SHA256 label `"rsa-oaep-sha256-aes-256-gcm"`; PSS salt = hash length; ECDSA signatures ASN.1 DER; ECIES uses uncompressed SEC1 points.
+Port of `pkg/protect`. Go file → Rust module: `key.go` → `protect::key`, `sign.go` → `protect::sign`, `encrypt.go` → `protect::encrypt`, `attestation.go` → `protect::attestation`, `annotations.go` → `protect::annotations`; Go `encoding/pem.Decode` subset → `protect::pem`.
+
+Crates added (crate `Cargo.toml` only): rsa 0.9, p256/p384/p521 0.13 (ecdsa+ecdh+pkcs8), ed25519-dalek 2, ssh-key 0.6, hmac 0.12, hkdf 0.12, aes-gcm 0.10, rand_core 0.6, subtle 2; `serde_json` gains `raw_value` (predicate kept byte-exact).
+
+Wire formats match Go: DSSE PAE `"DSSEv1 <len> <type> <len> <body>"`; AEAD AAD `"docker-agent/agent-yaml/v1\0encrypt\0<alg>\0"`; HKDF-SHA256 (no salt) info `docker-agent/aes-256-gcm` or `docker-agent/ecies || ephPub || recipientPub`; GCM blob `nonce(12) || ct`; RSA-OAEP-SHA256 label `rsa-oaep-sha256-aes-256-gcm`; PSS salt = 32; ECDSA ASN.1 DER; ECIES uncompressed SEC1 points; algorithm names `ecies-p256|p384|p521-aes-256-gcm`.
+
+Deviations (also in `protect/mod.rs` docs):
+- Go sentinel errors → `protect::Error { kind: ErrorKind, message }`; `err.is(ErrorKind::X)` replaces `errors.Is`. Messages keep Go's wrap text.
+- `Mode` is an enum with `Unknown(String)` so Go's `Mode("bogus")` stays expressible.
+- ECDSA: P-224 unsupported (Go parses it but cannot encrypt to it). SHA-256 prehash is left-padded to the field size (RustCrypto refuses short prehashes on P-521); same integer as Go's `hashToInt`.
+- Statement JSON via serde_json: no `<>&` HTML escaping (Go escapes). Verification parses the exact signed bytes, so only byte identity differs. Field names are matched case-sensitively (Go's decoder is case-insensitive) and trailing JSON after the value is rejected (Go ignores it); both are stricter.
+- `sk-*` FIDO OpenSSH public keys are refused as unsupported.
+- rsa crate caps RSA public keys at 4096 bits (Go accepts larger).
+
+Tests: Go `protect_test.go` 17 + `attestation_test.go` 16 = 33 → 33 ported 1:1 (snake_case `test_*` names), + 6 additions (`pem` 3, `p384_and_p521_round_trip`, `describe_and_debug_never_leak_material`, `is_protected_reports_either_annotation`). Table subtests loop with labelled asserts.
+
+| Go test | Rust test | Status |
+|---|---|---|
+| `TestParseKey_Symmetric`, `_RejectsShortSecret`, `_OpenSSHWithOptions`, `_SecretsMustNotLookLikeKeys`, `_RejectsSmallRSA`, `_MalformedAsymmetricIsNotASecret` (13 rows), `_RejectsEncryptedAndX25519` | `protect::tests::test_parse_key_*` | ported (encrypted OpenSSH key is a `ssh-keygen -N pw` fixture: creating one needs ssh-key's `encryption` feature) |
+| `TestAsymmetric_Capabilities`, `_SignMode`, `_EncryptMode`, `_EncryptedCopyAloneIsNotProof`, `_SwappedEncryptedCopyIsDetected` | `protect::tests::test_asymmetric_*` | ported; RSA keys are `testdata/rsa_{a,b}.pem` fixtures (RSA keygen takes seconds in debug builds); other keys generated per test like Go |
+| `TestSymmetric_BothModes`, `TestDomainSeparation`, `TestVerifyAnnotations_Errors`, `TestLoadKey`, `TestResolveKey` | `protect::tests::test_*` | ported (`HOME` via `testenv::lock`) |
+| `TestPAEEncoding`, `TestAttestation_WireFormat`, `TestPredicateTypeAnnotation_IsNotTrusted`, `TestAttestation_VerifiableWithoutThisPackage`, `TestEnvelope_AcceptsURLSafeBase64`, `TestEnvelope_KeyIDIsNotTrusted`, `TestAttestation_IsAuthenticated`, `TestPredicate_UnknownFieldsStillVerify`, `TestPredicate_UnknownTypeIsNotFatal`, `TestStatement_RoundTripPreservesUnknownPredicateFields`, `TestAttestation_CheckSubject`, `TestStatement_MultipleSubjects`, `TestStatement_Fields`, `TestStatement_MustDescribeData`, `TestParseStatement_StrictEnvelope` (12 rows), `TestParseEnvelope_Malformed` (8 rows) | `protect::attestation_tests::test_*` | ported |
+
+## Modules from the brief that live in other crates
+
+These Go packages were assigned to platform-ext but were already ported elsewhere before this round. They are not duplicated here; moving them would be a cross-crate refactor outside this lane.
+
+| Go package | Go tests | Where | Rust tests | Status |
+|---|--:|---|--:|---|
+| `pkg/skills` | 86 (+`TestMain`) | `crates/tools/src/skills` (owner ru-tools, slices in progress) | ~56 | in another crate; 48/87 Go names matched; gap is `github.go` resolution/download + `github_archive.go` (not yet ported there) and the agents-dir precedence tests |
+| `pkg/workspacemedia` | 24 | `crates/platform/src/workspacemedia` | 24 | done in platform |
+| `pkg/modelsgateway` | 13 | `crates/model/src/provider/modelsgateway` | 14 (+5 relay) | done in model |
+| `pkg/evaluator/provider` | 52 (incl. 2 `main_test`) | `crates/model/src/evaluator/provider` | 51 | done in model |
 
 ## Risks
 
-- RUSTSEC-2023-0071 (rsa crate, Marvin timing side channel on decryption) applies once `protect` uses `rsa` for OAEP decryption. Must be noted again when `protect` lands.
+- RUSTSEC-2023-0071 (rsa crate, Marvin timing side channel on decryption) applies: `protect` uses `rsa` 0.9 for OAEP decryption of the wrapped AES key. No fixed rsa release exists yet; exposure is local decryption of artifacts the user pulls.

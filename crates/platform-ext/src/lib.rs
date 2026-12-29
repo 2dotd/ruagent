@@ -4,6 +4,7 @@
 pub mod content;
 pub mod gateway;
 pub mod promptfiles;
+pub mod protect;
 pub mod remote;
 pub mod snapshot;
 pub mod toolinstall;
