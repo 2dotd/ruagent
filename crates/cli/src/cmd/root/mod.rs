@@ -11,6 +11,7 @@ pub mod debug;
 pub mod debug_auth;
 pub mod debug_oauth;
 pub mod debug_team;
+pub mod dmr;
 pub mod doctor;
 pub mod eval;
 mod eval_run;
@@ -429,6 +430,10 @@ where
     {
         crate::selfupdate::run(io.stdin, io.stderr, &[]);
     }
+
+    // Go Execute (standalone): DMR talks to the engine the docker CLI would
+    // select (context, host, TLS) via `docker model …`.
+    let context = dmr::with_dmr_docker_connection(&context).map_err(CliError::Runtime)?;
 
     let mut argv = vec!["ruagent".to_string()];
     argv.extend(args.iter().cloned());
