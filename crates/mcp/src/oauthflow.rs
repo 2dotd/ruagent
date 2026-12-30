@@ -30,7 +30,7 @@
 // test-only, which trips dead_code (house pattern: oauth.rs).
 #![allow(dead_code)]
 
-pub(crate) mod server;
+pub mod server;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -187,7 +187,7 @@ pub(crate) fn http_client_for_allow_private_ips(allow_private_ips: bool) -> reqw
 
 /// Go `GenerateState` (oauthflow.go:107): a random state parameter for
 /// OAuth CSRF protection — 16 bytes, base64url without padding.
-pub(crate) fn generate_state() -> Result<String> {
+pub fn generate_state() -> Result<String> {
     let mut b = [0u8; 16];
     // Go's crypto/rand.Read error path is surfaced 1:1; rand 0.8's
     // try_fill_bytes is the equivalent fallible CSPRNG call.
@@ -200,7 +200,7 @@ pub(crate) fn generate_state() -> Result<String> {
 /// Go `GeneratePKCEVerifier` (oauthflow.go:435) → x/oauth2
 /// `GenerateVerifier` (pkce.go:27): a 32-octet random sequence,
 /// base64url-encoded to a 43-char URL-safe string (RFC 7636 §4.1).
-pub(crate) fn generate_pkce_verifier() -> String {
+pub fn generate_pkce_verifier() -> String {
     let mut b = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut b);
     URL_SAFE_NO_PAD.encode(b)
@@ -208,7 +208,7 @@ pub(crate) fn generate_pkce_verifier() -> String {
 
 /// Go `oauth2.S256ChallengeFromVerifier` (x/oauth2 pkce.go:49): SHA-256 of
 /// the verifier, base64url without padding.
-pub(crate) fn s256_challenge_from_verifier(verifier: &str) -> String {
+pub fn s256_challenge_from_verifier(verifier: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(verifier.as_bytes());
     URL_SAFE_NO_PAD.encode(hasher.finalize())
@@ -287,7 +287,7 @@ impl FormParams {
 /// Deviation: on a parse failure Go degrades to `url.URL{Path: endpoint}`
 /// (which re-escapes the path on String()); no test covers that branch,
 /// so Rust appends the encoded query to the raw endpoint verbatim.
-pub(crate) fn build_authorization_url(
+pub fn build_authorization_url(
     auth_endpoint: &str,
     client_id: &str,
     redirect_uri: &str,
@@ -526,7 +526,7 @@ pub(crate) async fn exchange_code_for_token(
 /// Go `ExchangeCodeForTokenWithResource` (oauthflow.go:147): exchanges an
 /// authorization code and sends the RFC 8707 resource indicator to token
 /// endpoints that require it.
-pub(crate) async fn exchange_code_for_token_with_resource(
+pub async fn exchange_code_for_token_with_resource(
     token_endpoint: &str,
     code: &str,
     code_verifier: &str,
@@ -545,6 +545,35 @@ pub(crate) async fn exchange_code_for_token_with_resource(
         redirect_uri,
         resource_url,
         "",
+    )
+    .await
+}
+
+/// Go `ExchangeCodeForTokenWithClient(DefaultHTTPClient(), …, authMethod)`
+/// for callers outside this crate (the remote runtime's OAuth elicitation):
+/// the default SSRF-safe client with the registered token endpoint auth
+/// method.
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_code_for_token_with_auth_method(
+    token_endpoint: &str,
+    code: &str,
+    code_verifier: &str,
+    client_id: &str,
+    client_secret: &str,
+    redirect_uri: &str,
+    resource_url: &str,
+    auth_method: &str,
+) -> Result<OAuthToken> {
+    exchange_code_for_token_with_client(
+        &default_http_client(),
+        token_endpoint,
+        code,
+        code_verifier,
+        client_id,
+        client_secret,
+        redirect_uri,
+        resource_url,
+        auth_method,
     )
     .await
 }
@@ -709,7 +738,7 @@ fn truncate_error_body(bytes: &[u8]) -> String {
 
 /// Go `RegisterClient` (oauthflow.go:303): performs dynamic client
 /// registration.
-pub(crate) async fn register_client(
+pub async fn register_client(
     auth_metadata: &AuthorizationServerMetadata,
     redirect_uri: &str,
     scopes: &[String],

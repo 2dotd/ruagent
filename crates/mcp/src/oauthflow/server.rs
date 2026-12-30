@@ -51,23 +51,23 @@ use super::constant_time_state_equal;
 /// authorization. Contains no server resources; may be retained after the
 /// flow returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CallbackAddress {
+pub struct CallbackAddress {
     port: u16,
 }
 
 impl CallbackAddress {
-    pub(crate) fn port(&self) -> u16 {
+    pub fn port(&self) -> u16 {
         self.port
     }
 
     /// Go `RedirectURI`.
-    pub(crate) fn redirect_uri(&self) -> String {
+    pub fn redirect_uri(&self) -> String {
         format!("http://127.0.0.1:{}/callback", self.port)
     }
 
     /// Go `ResolveRedirectURI`: substitutes the bound port without
     /// rewriting the override.
-    pub(crate) fn resolve_redirect_uri(&self, configured: &str) -> String {
+    pub fn resolve_redirect_uri(&self, configured: &str) -> String {
         build_redirect_uri(configured, &self.redirect_uri(), self.port)
     }
 }
@@ -75,7 +75,7 @@ impl CallbackAddress {
 /// Go `AuthorizationRequest` (server.go:37): prepared after the callback
 /// endpoint is bound.
 #[derive(Debug, Clone)]
-pub(crate) struct AuthorizationRequest {
+pub struct AuthorizationRequest {
     pub url: String,
     pub state: String,
 }
@@ -84,7 +84,7 @@ pub(crate) struct AuthorizationRequest {
 /// builds the authorization URL. It must honor ctx, including when serving
 /// fails. Deviation: async in Rust (boxed future) because the credential
 /// resolution (DCR) and metadata discovery are async reqwest calls.
-pub(crate) type PrepareAuthorization = Arc<
+pub type PrepareAuthorization = Arc<
     dyn Fn(Context, CallbackAddress) -> BoxFuture<'static, Result<AuthorizationRequest>>
         + Send
         + Sync,
@@ -380,7 +380,7 @@ impl CallbackListener for tokio::net::TcpListener {
 /// loopback port (0 selects a free port), prepares authorization, opens the
 /// browser and waits for the callback. All listener, serving and
 /// request-handler resources are joined before return.
-pub(crate) async fn request_authorization_code(
+pub async fn request_authorization_code(
     ctx: Context,
     port: u16,
     prepare: PrepareAuthorization,
