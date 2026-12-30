@@ -53,6 +53,7 @@ pub struct MemoryBm25Db {
 }
 
 impl MemoryBm25Db {
+    /// Go `newMemoryBM25DB`.
     pub fn new() -> Self {
         Self::default()
     }
@@ -160,6 +161,7 @@ pub struct MemoryVectorDb {
 }
 
 impl MemoryVectorDb {
+    /// Go `newMemoryVectorDB`.
     pub fn new(vector_dimensions: usize, keep_embedding_input: bool) -> Self {
         Self {
             vector_dimensions,

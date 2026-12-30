@@ -40,6 +40,7 @@ pub fn new(config: &Config) -> Result<Box<dyn Fusion>> {
             }
             Ok(Box::new(WeightedFusion::new(config.weights.clone())))
         }
+        // Go `NewMaxScoreFusion`: a unit struct.
         "max" => Ok(Box::new(MaxScoreFusion)),
         other => Err(anyhow!("unknown fusion strategy: {other}")),
     }
@@ -102,6 +103,7 @@ pub struct ReciprocalRankFusion {
 }
 
 impl ReciprocalRankFusion {
+    /// Go `NewReciprocalRankFusion`.
     pub fn new(k: i64) -> Self {
         Self {
             k: if k == 0 { 60 } else { k },
@@ -158,6 +160,7 @@ pub struct WeightedFusion {
 }
 
 impl WeightedFusion {
+    /// Go `NewWeightedFusion`.
     pub fn new(weights: BTreeMap<String, f64>) -> Self {
         Self { weights }
     }

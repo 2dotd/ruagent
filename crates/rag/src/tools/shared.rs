@@ -113,6 +113,7 @@ pub(crate) fn default_registry() -> Arc<SharedRegistry> {
 }
 
 impl SharedRegistry {
+    /// Go `newSharedRegistry`.
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -180,6 +181,7 @@ pub struct SharedToolSet {
 }
 
 impl SharedToolSet {
+    /// Go `newSharedToolSet`.
     pub fn new(reg: Arc<SharedRegistry>, key: SharedKey, own: RagToolSet) -> Arc<Self> {
         Arc::new(Self {
             reg,
@@ -223,6 +225,7 @@ impl SharedToolSet {
             self.reg.release(&self.key, &e);
             return Err(err);
         }
+        // Go `setEntry`.
         *self.entry.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
         self.forward_from(&mut life, &e.ts);
         Ok(())

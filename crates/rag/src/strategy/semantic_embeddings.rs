@@ -81,6 +81,7 @@ pub async fn new_semantic_embeddings_from_config(ctx: &Context, cfg: &RAGStrateg
         chunking,
         should_ignore: build_should_ignore(build_ctx, &cfg.params),
     }));
+    // Go `newLLMSemanticEmbeddingBuilder`.
     store.set_embedding_input_builder(Some(Arc::new(LlmSemanticEmbeddingBuilder {
         provider: chat,
         env: Some(build_ctx.env.clone()),

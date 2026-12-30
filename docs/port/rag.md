@@ -1,3 +1,5 @@
+LOGIC: 224/224 Go funcs = 100% (pkg/rag/** except types/prompts, which model.md counts, + pkg/tools/builtin/rag; non-test). N/A by design: none (database_js.go maps to `cfg(target_family = "wasm")` constructors).
+
 # Port: `crates/rag` (owner: ru-rag)
 
 Sources (docker-agent, read-only): `pkg/rag/**` → `ruagent_rag::*`, `pkg/tools/builtin/rag` → `ruagent_rag::tools`.
@@ -68,7 +70,7 @@ Sources (docker-agent, read-only): `pkg/rag/**` → `ruagent_rag::*`, `pkg/tools
 3. **`database.VectorSearchResultData.Embedding`** (deprecated, always nil) is dropped.
 4. **`Embedder.EmbedBatch`** returns `(Result<Vec<_>>, tokens)` so partial usage survives an error (Go returns both values).
 5. **Seams** (`seams.rs`), to swap when the owners publish: `RuntimeConfig` (RAG subset; `RuntimeConfig::from_configload` converts the now-published `ruagent_configload::config::RuntimeConfig`, bridging its platform env provider to the model crate's env trait), `ProviderSource` (+ `RegistrySource` over `model::provider::factory::Registry`), `ModelStore`/`Cost` (modelsdev pricing is not in `platform::modelsdev` yet), `expand` (engine-less `pkg/js` expander, `expand_off.go` semantics), `AUTO_EMBEDDING_MODELS` (configload `AutoEmbeddingModelConfigs`).
-6. **Telemetry**: OTel spans become `tracing` spans; `telemetry.RecordTokenUsage` in the tool handler is skipped (no telemetry crate yet).
+6. **Telemetry**: OTel spans become `tracing` spans; `telemetry.RecordTokenUsage` in the tool handler goes through `ruagent_platform::telemetry::record_token_usage` (model falls back to the tool name).
 7. **Session ID**: Go clears the HTTP session ID on the shared index context; ruagent has no session-ID context value yet, so this is a no-op (test pending).
 8. **Events receiver**: Go shares `<-chan Event`; Rust `mpsc::Receiver` has one owner, so it is taken at Start and restored at Stop/failed Start.
 9. **SQLite calls are synchronous** behind a `Mutex<Connection>` inside async fns (short statements; Go also serialises through one connection).

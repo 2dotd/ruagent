@@ -40,6 +40,7 @@ pub struct LlmReranker {
 }
 
 impl LlmReranker {
+    /// Go `NewLLMReranker`.
     pub fn new(config: Config) -> Result<Self> {
         let model = config.model.ok_or_else(|| anyhow!("reranking model is required"))?;
         tracing::debug!(model_id = %model.id(), top_k = config.top_k, threshold = config.threshold,
@@ -84,12 +85,17 @@ impl Reranker for LlmReranker {
             .await
             .map_err(|e| wrapf!(e, "reranking failed"))?;
         if scores.len() != n {
+            tracing::error!(expected = n, received = scores.len(), "[Reranker] Score count mismatch");
             return Err(anyhow!(
                 "reranking returned {} scores but expected {}",
                 scores.len(),
                 n
             ));
         }
+        let (min_score, max_score, avg_score) = calculate_score_stats(&scores);
+        tracing::debug!(num_scores = scores.len(), min_score, max_score, avg_score,
+            "[Reranker] Received reranking scores");
+        let input_count = results.len();
         let mut out = Vec::with_capacity(results.len());
         let mut rest = results;
         let tail = rest.split_off(n);
@@ -102,8 +108,27 @@ impl Reranker for LlmReranker {
         }
         out.extend(tail);
         out.sort_by(|a, b| desc(a.similarity, b.similarity));
+        let (final_min_score, final_max_score, final_avg_score) = calculate_score_stats(&extract_scores(&out));
+        tracing::debug!(input_count, reranked_count = n, output_count = out.len(), final_min_score,
+            final_max_score, final_avg_score, "[Reranker] Reranking complete");
         Ok(out)
     }
+}
+
+/// Go `calculateScoreStats`: (min, max, avg), all zero for no scores.
+fn calculate_score_stats(scores: &[f64]) -> (f64, f64, f64) {
+    let Some(&first) = scores.first() else {
+        return (0.0, 0.0, 0.0);
+    };
+    let (min, max, sum) = scores
+        .iter()
+        .fold((first, first, 0.0), |(lo, hi, sum), &s| (lo.min(s), hi.max(s), sum + s));
+    (min, max, sum / scores.len() as f64)
+}
+
+/// Go `extractScores`.
+fn extract_scores(results: &[SearchResult]) -> Vec<f64> {
+    results.iter().map(|r| r.similarity).collect()
 }
 
 #[cfg(test)]

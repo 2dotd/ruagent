@@ -120,6 +120,7 @@ fn base_name(p: &str) -> String {
 }
 
 impl VectorStore {
+    /// Go `NewVectorStore`.
     pub fn new(cfg: VectorStoreConfig) -> Self {
         Self {
             name: cfg.name,
@@ -751,6 +752,7 @@ impl Strategy for VectorStore {
             watcher,
             doc_paths,
         };
+        // Go `watchLoop`.
         watch_file_changes(ctx, &mut events, &mut errors, &self.name, doc_paths, self.should_ignore.as_ref(), &hooks).await
     }
 

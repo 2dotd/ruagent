@@ -129,7 +129,9 @@ impl Manager {
     pub async fn initialize(&self, ctx: &Context) -> Result<()> {
         let span = tracing::debug_span!("rag.initialize", rag_name = %self.name, num_strategies = self.strategies.len());
         async {
-            let (tx, mut rx) = mpsc::channel(self.strategies.len());
+            tracing::debug!(rag_name = %self.name, strategies = ?get_strategy_names(&self.strategies),
+            "[RAG Manager] Multi-strategy query (hybrid)");
+        let (tx, mut rx) = mpsc::channel(self.strategies.len());
             for (name, s) in &self.strategies {
                 let cfg = &self.strategy_configs[name];
                 let (s, docs, chunking, ctx, tx, name) = (s.clone(), cfg.docs.clone(), cfg.chunking, ctx.clone(), tx.clone(), name.clone());
@@ -364,6 +366,11 @@ impl Manager {
 }
 
 /// Keeps the first (highest-ranked) result per identical content.
+/// Go `getStrategyNames` (logging only).
+fn get_strategy_names<V>(strategies: &BTreeMap<String, V>) -> Vec<&str> {
+    strategies.keys().map(String::as_str).collect()
+}
+
 fn deduplicate_results(results: Vec<SearchResult>) -> Vec<SearchResult> {
     let mut seen = HashSet::new();
     results

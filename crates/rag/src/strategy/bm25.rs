@@ -89,6 +89,7 @@ fn now_nanos() -> u128 {
 }
 
 impl Bm25Strategy {
+    /// Go `newBM25Strategy`.
     pub fn new(
         name: &str,
         db: Arc<dyn Bm25Database>,
@@ -531,6 +532,7 @@ impl Strategy for Bm25Strategy {
             watcher,
             doc_paths,
         };
+        // Go `watchLoop`, shared with the vector store.
         watch_file_changes(ctx, &mut events, &mut errors, &self.name, doc_paths, self.should_ignore.as_ref(), &hooks).await
     }
 

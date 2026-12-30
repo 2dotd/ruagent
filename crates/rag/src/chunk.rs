@@ -30,6 +30,7 @@ pub struct TextDocumentProcessor {
 }
 
 impl TextDocumentProcessor {
+    /// Go `NewTextDocumentProcessor`.
     pub fn new(size: i64, overlap: i64, respect_word_boundaries: bool) -> Self {
         let size = if size <= 0 { 1000 } else { size as usize };
         let mut overlap = overlap.max(0) as usize;

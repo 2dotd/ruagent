@@ -228,16 +228,20 @@ impl RagToolSet {
     }
 
     /// Go `handleQueryRAG`.
-    pub(crate) async fn handle_query_rag(manager: Option<&Arc<dyn Backend>>, ctx: &Context, query: &str) -> ruagent_core::Result<ToolCallResult> {
+    pub(crate) async fn handle_query_rag(manager: Option<&Arc<dyn Backend>>, tool_name: &str, ctx: &Context, query: &str) -> ruagent_core::Result<ToolCallResult> {
         if query.is_empty() {
             return Err(ruagent_core::Error::Other(anyhow::anyhow!("query cannot be empty")));
         }
         let m = manager.ok_or_else(|| ruagent_core::Error::Other(anyhow::anyhow!("RAG query failed: no manager")))?;
-        let (results, _usage) = m
+        let (results, usage) = m
             .query(ctx, query)
             .await
             .map_err(|e| into_core(crate::wrapf!(e, "RAG query failed")))?;
-        // Token usage telemetry (Go telemetry.RecordTokenUsage) is not ported yet.
+        if usage.total_tokens > 0 || usage.cost > 0.0 {
+            // Strategies without a model ID (e.g. BM25) report under the tool name.
+            let model = if usage.model_id.is_empty() { tool_name } else { usage.model_id.as_str() };
+            ruagent_platform::telemetry::record_token_usage(ctx, model, usage.total_tokens, 0, usage.cost);
+        }
         let mut out: Vec<QueryResult> = results
             .into_iter()
             .map(|r| QueryResult {
@@ -262,9 +266,10 @@ impl RagToolSet {
         }
         let params = parameters_schema();
         let manager = self.manager.clone();
+        let tool_name = self.tool_name.clone();
         let handler = new_handler(params.clone(), move |ctx: Context, args: QueryArgs| {
-            let manager = manager.clone();
-            async move { RagToolSet::handle_query_rag(manager.as_ref(), &ctx, &args.query).await }
+            let (manager, tool_name) = (manager.clone(), tool_name.clone());
+            async move { RagToolSet::handle_query_rag(manager.as_ref(), &tool_name, &ctx, &args.query).await }
         });
         vec![Tool {
             name: self.tool_name.clone(),
