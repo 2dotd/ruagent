@@ -354,6 +354,7 @@ pub(super) async fn run_in_sandbox(
             workspace: wd.clone().into(),
             flavors: run_config.flavors.clone(),
             resolver: Some(Arc::new(ConfigSources)),
+            skills: Some(Arc::new(kit::HostLocalSkills::new(wd.clone()))),
             ..Default::default()
         };
         match kit::build(ctx, &kit_opts).await {

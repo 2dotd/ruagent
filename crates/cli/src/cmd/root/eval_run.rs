@@ -128,6 +128,7 @@ fn eval_runtime_config(rc: &RuntimeConfig) -> Result<evaluation::RuntimeConfig> 
         env_provider: Some(env.clone()),
         provider_registry: Some(ruagent_model::provider::providers::new_default_registry()),
         config_loader: Some(Arc::new(CliConfigLoader { env })),
+        evaluator_factory: Some(Arc::new(evaluation::ProviderEvaluatorFactory)),
         ..Default::default()
     })
 }
