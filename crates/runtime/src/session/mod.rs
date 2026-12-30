@@ -934,7 +934,8 @@ impl Session {
         self.evaluation_usage_history.push(e.clone());
     }
 
-    /// Go `EvaluationUsageHistorySnapshot`.
+    /// Go `EvaluationUsageHistorySnapshot`: an owned copy (Go
+    /// `cloneEvaluations`).
     pub fn evaluation_usage_history_snapshot(&self) -> Vec<Evaluation> {
         self.evaluation_usage_history.clone()
     }

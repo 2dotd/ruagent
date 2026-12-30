@@ -723,6 +723,44 @@ pub struct SqliteSessionStore {
     conn: Mutex<Option<Connection>>,
 }
 
+/// Why [`SqliteSessionStore::open_classified`] failed.
+enum OpenFailure {
+    /// A reset cannot help (filesystem-level or transient).
+    Fatal(CoreError),
+    /// Schema setup failed; a fresh database may succeed.
+    Recoverable(CoreError),
+}
+
+/// Go `backupDatabase`: moves the database and its WAL/SHM files to
+/// `<path>.bak`, or `<path>.bak.<unix-ts>` when an earlier backup exists so
+/// the last known-good copy is never overwritten. A missing file is fine.
+fn backup_database(path: &Path) -> std::io::Result<()> {
+    let mut backup = format!("{}.bak", path.display());
+    if Path::new(&backup).exists() {
+        backup = format!("{}.bak.{}", path.display(), Utc::now().timestamp());
+    }
+    tracing::info!(from = %path.display(), to = %backup, "Backing up database");
+    match std::fs::rename(path, &backup) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("failed to move database file: {e}"),
+            ));
+        }
+    }
+    for suffix in ["-wal", "-shm"] {
+        let side = format!("{}{suffix}", path.display());
+        if Path::new(&side).exists() {
+            if let Err(e) = std::fs::rename(&side, format!("{backup}{suffix}")) {
+                tracing::warn!(error = %e, file = %side, "Failed to move SQLite side file");
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn sql_err(e: rusqlite::Error) -> CoreError {
     CoreError::Other(anyhow::Error::new(e))
 }
@@ -734,6 +772,73 @@ impl SqliteSessionStore {
         let conn = ruagent_support::sqliteutil::open_db(path)
             .map_err(|e| CoreError::Other(anyhow::Error::new(e)))?;
         Self::from_connection(conn)
+    }
+
+    /// Go `sqlitestore.New`: [`SqliteSessionStore::open`], and when the
+    /// schema setup fails for a reason a fresh database can fix, the file
+    /// (with its WAL/SHM) is moved aside to `<path>.bak` and a new one is
+    /// created. Filesystem-level open failures and transient errors (busy,
+    /// locked, interrupted) are returned as-is: a reset cannot fix them and
+    /// would discard healthy history.
+    pub fn new(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let err = match Self::open_classified(path) {
+            Ok(store) => return Ok(store),
+            Err(OpenFailure::Fatal(e)) => return Err(e),
+            Err(OpenFailure::Recoverable(e)) => e,
+        };
+        tracing::warn!(error = %err, "Failed to open session store, attempting recovery");
+        if let Err(backup) = backup_database(path) {
+            tracing::error!(error = %backup, "Failed to backup database for recovery");
+            return Err(CoreError::Other(anyhow::anyhow!(
+                "migration failed: {err} (backup also failed: {backup})"
+            )));
+        }
+        let store = Self::open(path).map_err(|e| {
+            CoreError::Other(anyhow::anyhow!(
+                "migration failed even after database reset: {e}"
+            ))
+        })?;
+        tracing::info!("Successfully recovered session store with fresh database");
+        Ok(store)
+    }
+
+    /// Go `sqlitestore.open` with `New`'s recovery classification.
+    fn open_classified(path: &Path) -> std::result::Result<Self, OpenFailure> {
+        use ruagent_support::sqliteutil::{self, Error as DbError};
+        let conn = match sqliteutil::open_db(path) {
+            Ok(c) => c,
+            Err(e) => {
+                let recoverable = match &e {
+                    DbError::Sqlite(inner) => {
+                        !sqliteutil::is_cant_open_error(inner)
+                            && !sqliteutil::is_transient_error(&e)
+                    }
+                    DbError::CreateDir { .. } | DbError::Diagnosed { .. } => false,
+                };
+                let e = CoreError::Other(anyhow::Error::new(e));
+                return Err(if recoverable {
+                    OpenFailure::Recoverable(e)
+                } else {
+                    OpenFailure::Fatal(e)
+                });
+            }
+        };
+        Self::from_connection(conn).map_err(|e| {
+            let fatal = match &e {
+                CoreError::Other(any) => any.chain().any(|c| {
+                    sqliteutil::is_transient_error(c)
+                        || c.downcast_ref::<rusqlite::Error>()
+                            .is_some_and(sqliteutil::is_cant_open_error)
+                }),
+                _ => false,
+            };
+            if fatal {
+                OpenFailure::Fatal(e)
+            } else {
+                OpenFailure::Recoverable(e)
+            }
+        })
     }
 
     pub fn in_memory() -> Result<Self> {

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use ruagent_core::chat::{FinishReason, Message as ChatMessage, MessageRole, Usage};
+use ruagent_core::chat::{FinishReason, Message as ChatMessage, MessageRole, Usage, UsageAttempt};
 use ruagent_core::provider::Provider;
 use ruagent_core::{Context, Error, Result};
 
@@ -97,6 +97,7 @@ impl SideQuery {
             .await?;
         let mut content = String::new();
         let mut usage = None;
+        let mut attempts = Vec::new();
         let mut stream_err = None;
         while let Some(response) = stream.next().await {
             if ctx.is_cancelled() {
@@ -112,6 +113,9 @@ impl SideQuery {
             };
             if response.usage.is_some() {
                 usage = response.usage.clone();
+            }
+            if !response.usage_attempts.is_empty() {
+                attempts = response.usage_attempts.clone();
             }
             let Some(choice) = response.choices.first() else {
                 continue;
@@ -130,7 +134,7 @@ impl SideQuery {
             }
         }
         if let Some(usage) = usage {
-            if let Err(e) = self.record_usage(ctx, usage).await {
+            if let Err(e) = self.record_usage(ctx, usage, &attempts).await {
                 return Err(match stream_err {
                     Some(se) => err(format!("{se}\nsaving /btw usage: {e}")),
                     None => err(format!("saving /btw usage: {e}")),
@@ -151,14 +155,29 @@ impl SideQuery {
     /// Go `PrepareSideQuery` run tail: bills the side request as an
     /// [`AuxiliaryUsage`] record on the session and, when the store supports
     /// it, persists the record after the session itself.
-    async fn record_usage(&self, ctx: &Context, usage: Usage) -> Result<()> {
+    async fn record_usage(
+        &self,
+        ctx: &Context,
+        mut usage: Usage,
+        attempts: &[UsageAttempt],
+    ) -> Result<()> {
         let id = self.provider.id();
         let def = self.rt.model_definition(ctx, &id).await;
+        let mut cost = compute_message_cost(Some(&usage), def.as_ref());
+        // A server fallback spread the answer across models: bill each
+        // attempt at its own rates, never the repeated last-attempt usage.
+        if !attempts.is_empty() {
+            cost = self.rt.attempts_cost(ctx, attempts, &id).await;
+            usage = Usage::default();
+            for attempt in attempts.iter().filter(|a| a.billed) {
+                usage.add(Some(&attempt.usage()));
+            }
+        }
         let record = AuxiliaryUsage {
             id: uuid::Uuid::new_v4().to_string(),
             purpose: "/btw".to_string(),
             model: id.to_string(),
-            cost: compute_message_cost(Some(&usage), def.as_ref()),
+            cost,
             usage: Some(usage),
         };
         let (snapshot, sid) = {

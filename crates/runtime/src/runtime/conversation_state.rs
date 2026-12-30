@@ -222,7 +222,7 @@ pub(crate) struct ConversationTodoLists {
 impl ConversationTodoLists {
     /// Go `todoLists` / `bindTodoLists`: `None` when the store cannot keep
     /// lists or no todo toolset keeps its list with the conversation.
-    pub(crate) fn bind(
+    pub(crate) fn bind_todo_lists(
         store: Arc<dyn Store>,
         sess: &SharedSession,
         caller: &Agent,

@@ -119,6 +119,9 @@ pub trait Telemetry: Send + Sync {
     );
 }
 
+/// Go `WithResponseCacheBypass`'s predicate, keyed by session ID.
+pub type ResponseCacheBypass = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Go `defaultTelemetry`: forwards to the package-level helpers in
 /// `ruagent_platform::telemetry`, which no-op when no client rides on the
 /// context — "telemetry is best-effort" in production code.
@@ -234,6 +237,8 @@ pub(crate) struct Inner {
     /// Go `toolListTimeout` / `toolStartTimeout`.
     pub(crate) tool_list_timeout: Duration,
     pub(crate) tool_start_timeout: Duration,
+    /// Go `responseCacheBypass`: sessions kept out of the response cache.
+    pub(crate) response_cache_bypass: Option<ResponseCacheBypass>,
     /// Go `harnessFactory` (`WithHarnessFactory`): `None` = the global
     /// driver, `Some(None)` = harnesses disabled.
     pub(crate) harness_factory: Option<Option<super::harness::HarnessFactory>>,
@@ -302,6 +307,7 @@ pub struct LocalRuntimeBuilder {
     harness_factory: Option<Option<super::harness::HarnessFactory>>,
     tool_list_timeout: Duration,
     tool_start_timeout: Duration,
+    response_cache_bypass: Option<ResponseCacheBypass>,
     command_evaluator: Option<Option<super::commands::CommandEvaluatorFactory>>,
     model_resolver: Option<Arc<dyn ModelResolver>>,
 }
@@ -472,6 +478,14 @@ impl LocalRuntimeBuilder {
     }
     /// Go `WithTelemetry` (runtime.go): tests inject a recording
     /// implementation; production keeps [`DefaultTelemetry`].
+    /// Go `WithResponseCacheBypass`: keeps the sessions `bypass` reports
+    /// out of the agents' response cache, lookup and storage alike; the
+    /// cache keys on the question alone, which does not determine their
+    /// answers.
+    pub fn with_response_cache_bypass(mut self, bypass: ResponseCacheBypass) -> Self {
+        self.response_cache_bypass = Some(bypass);
+        self
+    }
     pub fn with_telemetry(mut self, t: Arc<dyn Telemetry>) -> Self {
         self.telemetry = Some(t);
         self
@@ -619,6 +633,7 @@ impl LocalRuntimeBuilder {
                 live_sessions: Default::default(),
                 command_evaluator: self.command_evaluator,
                 tool_start_timeout: self.tool_start_timeout,
+                response_cache_bypass: self.response_cache_bypass,
             }),
         })
     }
@@ -662,6 +677,7 @@ impl LocalRuntime {
             tool_list_timeout: DEFAULT_TOOL_LIST_TIMEOUT,
             command_evaluator: None,
             tool_start_timeout: ruagent_tools::startable::DEFAULT_START_TIMEOUT,
+            response_cache_bypass: None,
         }
     }
 

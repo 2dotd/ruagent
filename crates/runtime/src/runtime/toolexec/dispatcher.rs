@@ -663,6 +663,20 @@ impl<'a> Call<'a> {
             .await;
     }
 
+    /// Go `hookDispatcher.NotifyUserInput`: on_user_input fires just before
+    /// the call blocks waiting for the user.
+    async fn notify_user_input(&self, ctx: &Context, label: &str) {
+        if self.d.hooks.is_none() {
+            return;
+        }
+        let input = hooks::Input {
+            reason: label.into(),
+            ..self.hooks_input()
+        };
+        self.dispatch_hook(ctx, hooks::EVENT_ON_USER_INPUT, input)
+            .await;
+    }
+
     /// Go `reportedCall`: the call as events, approval hooks and response
     /// transforms see it.
     fn reported_call(&self) -> ToolCall {
@@ -1314,14 +1328,7 @@ impl<'a> Call<'a> {
             tool_definition: self.tool.clone(),
             metadata: self.confirmation_metadata(hook_meta),
         });
-        if self.d.hooks.is_some() {
-            let input = hooks::Input {
-                reason: "tool confirmation".into(),
-                ..self.hooks_input()
-            };
-            self.dispatch_hook(ctx, hooks::EVENT_ON_USER_INPUT, input)
-                .await;
-        }
+        self.notify_user_input(ctx, "tool confirmation").await;
         let req = tokio::select! {
             r = rx.recv() => r,
             _ = ctx.cancelled() => None,

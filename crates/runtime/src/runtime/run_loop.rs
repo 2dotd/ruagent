@@ -587,7 +587,13 @@ impl LocalRuntime {
         self.inner
             .telemetry
             .record_session_start(ctx, &self.stream_start_agent_name(sess), &sid);
+        let plan_subscriptions = self.subscribe_plan_changes(sess, events);
         self.run_stream_body(ctx, sess, &mut ls, events).await;
+        // Released before the stream's last events so no subscription
+        // outlives its sink.
+        for unsub in plan_subscriptions {
+            unsub();
+        }
         self.finalize(ctx, sess, &stream_id, &ls, events).await;
     }
 
@@ -1372,7 +1378,7 @@ impl LocalRuntime {
             resume: self.inner.resume.clone(),
             // Go `PrepareConfirmation: r.armResume`.
             prepare_confirmation: Some(Arc::new(|rx| while rx.try_recv().is_ok() {})),
-            todo_lists: ConversationTodoLists::bind(store.clone(), sess, caller),
+            todo_lists: ConversationTodoLists::bind_todo_lists(store.clone(), sess, caller),
             todo_order: Default::default(),
             append_thought: Some(Arc::new(ThoughtAppender::bind(store, sess, caller).await)),
             recall: Some(Arc::new(move |ctx: &Context, message: &str| {
@@ -1517,6 +1523,18 @@ impl LocalRuntime {
                 };
             }
             ls.structured_output_reminders = 0;
+        }
+        // Streams carry no media deltas yet, so every answer is text-only.
+        if a.structured_output().is_none()
+            && !answer.content.is_empty()
+            && super::image_generation_intent::has_explicit_image_generation_intent(
+                &sess.read().unwrap().get_last_user_message_content(),
+            )
+        {
+            events.emit(Event::warning(
+                super::image_generation_intent::MISSING_GENERATED_IMAGE_WARNING,
+                a.name(),
+            ));
         }
         tracing::debug!(agent = a.name(), "Conversation stopped");
         self.execute_stop_hooks(ctx, sess, a, &answer.content).await;

@@ -205,6 +205,7 @@ fn copy_session_metadata(dst: &mut Session, src: &Session, title_fn: &dyn Fn(&st
     dst.starred = src.starred;
     dst.permissions = src.permissions.clone();
     dst.attributes = src.attributes.clone();
+    // Go `cloneStringMap`: an owned copy.
     dst.agent_model_overrides = src.agent_model_overrides.clone();
     dst.custom_models_used = src.custom_models_used.clone();
     dst.attached_files = src.attached_files.clone();

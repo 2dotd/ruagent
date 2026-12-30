@@ -6,15 +6,18 @@
 //! Deviation: RAG event forwarding (`subscribeToolsetEvents`) waits for the
 //! RAG toolsets (wave-3 rag crate).
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use ruagent_core::Context;
+use ruagent_tools::builtin::plan::{Change, ChangeCallback, ChangeNotifier};
 use ruagent_tools::capabilities::{ChangeSubscriber, Unsubscribe};
 
 use super::ContextSinkHandler;
-use super::event::Event;
+use super::event::{AgentContext, Event, EventSink};
 use super::local::LocalRuntime;
+use crate::session::SharedSession;
 
 /// Go `toolsChangedTimeout`.
 pub const TOOLS_CHANGED_TIMEOUT: Duration = Duration::from_secs(10);
@@ -83,6 +86,46 @@ impl LocalRuntime {
         unsubs
     }
 
+    /// Go `subscribePlanChanges`: forwards every plan change of the
+    /// session's and the team's plan toolsets as a PlanChanged event while
+    /// the stream runs. Each notifier is subscribed once even when several
+    /// agents share it. Callers release the returned subscriptions before
+    /// the stream's events end.
+    pub(crate) fn subscribe_plan_changes(
+        &self,
+        sess: &SharedSession,
+        events: &EventSink,
+    ) -> Vec<Unsubscribe> {
+        // The callback fires from another session's tool call: never block.
+        let sink = events.non_blocking();
+        let forward: ChangeCallback = Arc::new(move |c: &Change| {
+            sink.emit(Event::PlanChanged {
+                ctx: AgentContext::new(""),
+                scope: "shared".into(),
+                name: c.name.clone(),
+                action: c.action.into(),
+                version: c.revision,
+            });
+        });
+        let mut toolsets = sess.read().unwrap().extra_tool_sets.0.clone();
+        for name in self.team().agent_names() {
+            if let Ok(a) = self.team().agent(&name) {
+                toolsets.extend(a.tool_sets());
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut unsubs = Vec::new();
+        for ts in &toolsets {
+            for notifier in ruagent_tools::graph::find_all::<dyn ChangeNotifier>(ts) {
+                if !seen.insert(pointer_identity(&notifier)) {
+                    continue;
+                }
+                unsubs.push(notifier.subscribe_changes(Some(forward.clone())));
+            }
+        }
+        unsubs
+    }
+
     /// Go `emitToolsChanged`: re-reads the current agent's tools and pushes
     /// a ToolsetInfo event.
     pub(crate) async fn emit_tools_changed(&self) {
@@ -137,4 +180,10 @@ impl LocalRuntime {
             h(event);
         }
     }
+}
+
+/// Go `pointerIdentity`: the address behind a shared capability, so the
+/// same toolset reached through several agents is subscribed once.
+fn pointer_identity<T: ?Sized>(v: &Arc<T>) -> usize {
+    Arc::as_ptr(v).cast::<()>() as usize
 }

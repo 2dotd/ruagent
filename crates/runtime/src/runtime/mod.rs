@@ -3,6 +3,7 @@
 pub mod agent_delegation;
 pub mod agent_router;
 pub mod artifacts;
+pub mod attempt_cost;
 pub mod budget;
 pub mod cache;
 pub mod commands;
@@ -19,8 +20,10 @@ pub mod fallback;
 pub mod harness;
 pub mod hooks;
 pub mod hooks_executor;
+pub mod image_generation_intent;
 pub mod inspection;
 pub mod jscommands;
+pub mod lazy_model_store;
 pub mod live_session;
 pub mod local;
 pub mod loop_steps;

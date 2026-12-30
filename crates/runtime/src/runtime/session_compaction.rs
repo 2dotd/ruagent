@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use ruagent_core::chat::{Message as ChatMessage, Usage as ChatUsage};
+use ruagent_core::chat::{Message as ChatMessage, MessageRole, Usage as ChatUsage};
 use ruagent_core::{Context, Error, Result};
 
 use super::compactor;
@@ -464,6 +464,31 @@ impl LocalRuntime {
         .await;
         COMPACTION_OUTCOME_APPLIED
     }
+}
+
+/// Go `hasPendingCompactionTools`: whether the newest assistant turn since
+/// the last summary still waits for a tool result. Compacting then would
+/// cut a call from its answer.
+pub fn has_pending_compaction_tools(sess: &Session) -> bool {
+    let mut results = std::collections::HashSet::new();
+    for item in sess.messages.iter().rev() {
+        if !item.summary.is_empty() {
+            break;
+        }
+        let Some(m) = &item.message else { continue };
+        let message = &m.message;
+        if message.role == MessageRole::Tool {
+            results.insert(message.tool_call_id.as_str());
+        }
+        if message.role != MessageRole::Assistant {
+            continue;
+        }
+        return message
+            .tool_calls
+            .iter()
+            .any(|call| !results.contains(call.id.as_str()));
+    }
+    false
 }
 
 /// Go `addedContextTokens`: estimated size of messages added since

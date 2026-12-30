@@ -41,6 +41,20 @@ fn prompt_has_attachments(sess: &SharedSession) -> bool {
 }
 
 impl LocalRuntime {
+    /// Go `skipsResponseCache`: a session whose answers the text of the
+    /// question does not determine.
+    fn skips_response_cache(&self, sess: &SharedSession) -> bool {
+        prompt_has_attachments(sess)
+            || self
+                .inner
+                .response_cache_bypass
+                .as_ref()
+                .is_some_and(|bypass| {
+                    let id = sess.read().unwrap().id.clone();
+                    bypass(&id)
+                })
+    }
+
     /// Go `tryReplayCachedResponse`: on a hit, the cached answer is recorded
     /// as the agent's reply and the stop hooks run; the model is skipped.
     pub(crate) async fn try_replay_cached_response(
@@ -53,7 +67,7 @@ impl LocalRuntime {
         let Some(cache) = a.cache() else {
             return false;
         };
-        if prompt_has_attachments(sess) {
+        if self.skips_response_cache(sess) {
             return false;
         }
         let question = sess.read().unwrap().get_last_user_message_content();
@@ -144,7 +158,9 @@ impl LocalRuntime {
         .await;
         // Go `cacheResponseBuiltin`.
         if let Some(cache) = a.cache() {
-            if !question.is_empty() && !response.trim().is_empty() && !prompt_has_attachments(sess)
+            if !question.is_empty()
+                && !response.trim().is_empty()
+                && !self.skips_response_cache(sess)
             {
                 cache.store(&question, response);
             }
