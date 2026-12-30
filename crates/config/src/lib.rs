@@ -7,6 +7,8 @@ pub mod error;
 pub mod godur;
 pub mod hcl;
 pub mod hook_events;
+// Server-side relay; reqwest on wasm32 has no redirect policy or chunked reads.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod httprelay;
 pub mod latest;
 pub mod legacy;
