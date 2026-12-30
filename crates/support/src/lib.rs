@@ -10,6 +10,7 @@ pub mod effort;
 pub mod elicitationform;
 pub mod fsx;
 pub mod fuzzy;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod gitbranch;
 pub mod gitroot;
 pub mod history;
@@ -23,7 +24,9 @@ pub mod mermaid;
 pub mod modelerrors;
 pub mod path;
 pub mod paths;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod profiling;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod programresume;
 pub mod programstatus;
 pub mod pty;
@@ -32,6 +35,7 @@ pub mod runregistry;
 pub mod safety;
 pub mod shellpath;
 pub mod sound;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod sqliteutil;
 pub mod testutil;
 pub mod tour;

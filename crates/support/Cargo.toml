@@ -10,7 +10,6 @@ thiserror.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tempfile.workspace = true
@@ -20,17 +19,26 @@ url = "2"
 httpdate = "1"
 globset = "0.4"
 ignore = "0.4"
-rusqlite = { version = "0.32.1", features = ["bundled"] }
 base64 = "0.22"
 sha2 = "0.10"
-notify = "8"
 crossbeam-channel = "0.5"
 time = { version = "0.3", features = ["serde-human-readable"] }
-libc = "0.2"
 http = "1"
 tower-layer = "0.3"
 tower-service = "0.3"
 subtle = "2.6"
+
+# Host-only: wasm32-unknown-unknown has no mio/process backend, no C
+# toolchain for bundled SQLite and no fs watcher (see docs/port/wasm.md).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio.workspace = true
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+notify = "8"
+libc = "0.2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", features = ["sync", "macros", "io-util", "rt", "time"] }
+getrandom = { version = "0.2", features = ["js"] }
 
 [dev-dependencies]
 anyhow.workspace = true

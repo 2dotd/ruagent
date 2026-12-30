@@ -4450,6 +4450,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "crossbeam-channel",
+ "getrandom 0.2.17",
  "globset",
  "http",
  "http-body-util",
