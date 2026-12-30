@@ -354,6 +354,12 @@ pub trait Runtime: Send + Sync {
     ) -> Option<inspection::AgentConfigInfo> {
         None
     }
+    /// Go's `interface{ CurrentAgent() *agent.Agent }` probe (pkg/app
+    /// `CurrentModelConfigs`): the current agent, for runtimes that hold
+    /// one locally. Default: `None` (remote runtimes).
+    fn current_agent_handle(&self) -> Option<Arc<crate::agent::Agent>> {
+        None
+    }
     /// Go `RefreshModelsCatalog` (optional, LocalRuntime only): forces a
     /// models.dev catalog refetch. Default: unsupported (remote runtimes).
     async fn refresh_models_catalog(&self, _ctx: &Context) -> Result<()> {

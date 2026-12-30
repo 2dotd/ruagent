@@ -1183,6 +1183,9 @@ pub(crate) fn format_tool_warning(a: &Agent, warnings: &[String]) -> String {
 
 #[async_trait]
 impl Runtime for LocalRuntime {
+    fn current_agent_handle(&self) -> Option<Arc<Agent>> {
+        Some(self.current_agent())
+    }
     /// Go `CurrentAgentSkillsToolset`.
     fn current_agent_skills_toolset(
         &self,
