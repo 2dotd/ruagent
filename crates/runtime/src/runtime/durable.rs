@@ -20,9 +20,9 @@ use ruagent_core::{Context, Error, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use super::Runtime;
 use super::event::{Event, EventSink};
 use super::local::LocalRuntime;
-use super::Runtime;
 use crate::agent::Agent;
 use crate::session::instruction_context::InstructionContextState;
 use crate::session::run::{Run, RunStore};
@@ -191,7 +191,10 @@ pub struct Checkpoint {
 impl Checkpoint {
     /// Go `runState.RetryOf`, read from the opaque state.
     fn retry_of(&self) -> &str {
-        self.state.get("retry_of").and_then(|v| v.as_str()).unwrap_or_default()
+        self.state
+            .get("retry_of")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
     }
 }
 
@@ -201,8 +204,7 @@ fn err(msg: String) -> Error {
 
 /// Go `readCheckpoint`: validates version and phase.
 pub fn read_checkpoint(run: &Run) -> Result<Checkpoint> {
-    let cp: Checkpoint =
-        serde_json::from_slice(&run.checkpoint).map_err(|e| err(e.to_string()))?;
+    let cp: Checkpoint = serde_json::from_slice(&run.checkpoint).map_err(|e| err(e.to_string()))?;
     if cp.version != CHECKPOINT_VERSION {
         return Err(err(format!(
             "it was written by another version ({}, this one reads {CHECKPOINT_VERSION})",
@@ -329,7 +331,11 @@ impl RunRecord {
     }
 
     /// Go `begin`: records the run as it starts.
-    pub async fn begin(&self, ctx: &Context, input: Option<&crate::session::Message>) -> Result<()> {
+    pub async fn begin(
+        &self,
+        ctx: &Context,
+        input: Option<&crate::session::Message>,
+    ) -> Result<()> {
         let data = {
             let mut st = self.state.lock().unwrap();
             st.cp.agent.current = self.rt.current_name();
@@ -339,10 +345,7 @@ impl RunRecord {
             }
         };
         let snap = self.sess.read().unwrap().clone();
-        let res = self
-            .runs
-            .begin_run(&snap, input, &data)
-            .await;
+        let res = self.runs.begin_run(&snap, input, &data).await;
         if let Err(e) = res {
             let mut st = self.state.lock().unwrap();
             return Err(self.fail(&mut st, ctx, e));
@@ -449,7 +452,12 @@ impl RunRecord {
     pub async fn call_started(&self, ctx: &Context, call_id: &str, call: &ToolCall) -> Result<()> {
         {
             let st = self.state.lock().unwrap();
-            if st.cp.calls.get(call_id).is_some_and(|c| c.progress == CallProgress::Started) {
+            if st
+                .cp
+                .calls
+                .get(call_id)
+                .is_some_and(|c| c.progress == CallProgress::Started)
+            {
                 return st.failed.clone().map_or(Ok(()), |f| Err(err(f)));
             }
         }
@@ -512,7 +520,12 @@ impl RunRecord {
     }
 
     /// Go `finishCall`: a call finished outside the journal is noted once.
-    pub async fn finish_call(rec: Option<&Self>, ctx: &Context, call_id: &str, record: Box<dyn FnOnce() + Send>) {
+    pub async fn finish_call(
+        rec: Option<&Self>,
+        ctx: &Context,
+        call_id: &str,
+        record: Box<dyn FnOnce() + Send>,
+    ) {
         let Some(rec) = rec else {
             record();
             return;
@@ -520,7 +533,9 @@ impl RunRecord {
         if rec.call(call_id).progress == CallProgress::Finished {
             return;
         }
-        let _ = rec.call_finished(ctx, call_id, CallOutcome::default(), Some(record)).await;
+        let _ = rec
+            .call_finished(ctx, call_id, CallOutcome::default(), Some(record))
+            .await;
     }
 
     /// Go `settle`: a suspended run stays resumable, a finished or
@@ -572,8 +587,11 @@ impl DurableRuntime {
             .resume_run(session_id)
             .await
             .map_err(|e| err(format!("continuing the run of session {session_id:?}: {e}")))?;
-        let cp = read_checkpoint(&run)
-            .map_err(|e| err(format!("reading the run record of session {session_id:?}: {e}")))?;
+        let cp = read_checkpoint(&run).map_err(|e| {
+            err(format!(
+                "reading the run record of session {session_id:?}: {e}"
+            ))
+        })?;
         let sess = self.session_at(session_id, &cp).await?;
         if run.crashes >= MAX_RUN_CRASHES {
             return Err(self
@@ -600,7 +618,9 @@ impl DurableRuntime {
             return Err(self
                 .give_up(
                     &sess,
-                    err(format!("the run of session {session_id:?} cannot be continued: {e}")),
+                    err(format!(
+                        "the run of session {session_id:?} cannot be continued: {e}"
+                    )),
                 )
                 .await);
         }
@@ -650,16 +670,22 @@ impl DurableRuntime {
             .update_session(sess)
             .await
             .map_err(|e| err(format!("storing session {:?}: {e}", sess.id)))?;
-        self.runs
-            .end_run(&sess.id)
-            .await
-            .map_err(|e| err(format!("dropping the run record of session {:?}: {e}", sess.id)))
+        self.runs.end_run(&sess.id).await.map_err(|e| {
+            err(format!(
+                "dropping the run record of session {:?}: {e}",
+                sess.id
+            ))
+        })
     }
 
     /// Go `restoreAgent`: every agent the checkpoint names must still exist.
     fn restore_agent(&self, sess: &mut Session, cp: &Checkpoint) -> Result<()> {
         let state = &cp.agent;
-        let mut needed = vec![state.pinned.as_str(), state.handoff.as_str(), state.route.as_str()];
+        let mut needed = vec![
+            state.pinned.as_str(),
+            state.handoff.as_str(),
+            state.route.as_str(),
+        ];
         if let Some(a) = &cp.answer {
             needed.push(&a.agent);
         }
@@ -668,7 +694,8 @@ impl DurableRuntime {
         }
         sess.agent_name = state.pinned.clone();
         if state.pinned.is_empty() {
-            self.rt.set_current_agent(&Context::background(), &state.current)?;
+            self.rt
+                .set_current_agent(&Context::background(), &state.current)?;
         }
         if state.handoffs {
             sess.allow_agent_handoffs = true;
