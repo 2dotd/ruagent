@@ -90,6 +90,7 @@ impl super::Database for Database {
         }
         check_ctx(ctx)?;
         let mut mems = self.write();
+        // Go `indexOf`.
         let Some(m) = mems.iter_mut().find(|m| m.id == memory.id) else {
             return Err(Error::MemoryNotFound(memory.id));
         };
@@ -126,7 +127,10 @@ pub(crate) mod tests {
         db.add_memory(&ctx(), memory.clone()).await.unwrap();
 
         let err = db.add_memory(&ctx(), memory.clone()).await.unwrap_err();
-        assert!(matches!(err, Error::DuplicateId(ref id) if id == "test-id-1"), "{err}");
+        assert!(
+            matches!(err, Error::DuplicateId(ref id) if id == "test-id-1"),
+            "{err}"
+        );
 
         let err = db
             .add_memory(&ctx(), new_memory("", "Empty ID memory", ""))
@@ -149,11 +153,18 @@ pub(crate) mod tests {
         db.add_memory(&ctx(), second.clone()).await.unwrap();
 
         let mut memories = db.get_memories(&ctx()).await.unwrap();
-        assert_eq!(memories, vec![first, second], "insertion order is preserved");
+        assert_eq!(
+            memories,
+            vec![first, second],
+            "insertion order is preserved"
+        );
 
         memories[0].memory = "mutated".into();
         let memories = db.get_memories(&ctx()).await.unwrap();
-        assert_eq!(memories[0].memory, "First test memory", "callers get a copy");
+        assert_eq!(
+            memories[0].memory, "First test memory",
+            "callers get a copy"
+        );
     }
 
     #[tokio::test]
@@ -169,17 +180,33 @@ pub(crate) mod tests {
             .expect("deleting a non-existent memory is not an error");
     }
 
-    pub(crate) fn search_cases() -> Vec<(&'static str, &'static str, &'static str, Vec<&'static str>)> {
+    pub(crate) fn search_cases(
+    ) -> Vec<(&'static str, &'static str, &'static str, Vec<&'static str>)> {
         vec![
             ("single keyword", "Go", "", vec!["2", "3"]),
             ("multi-word AND", "Go backend", "", vec!["3"]),
             ("category filter only", "", "preference", vec!["1", "3"]),
             ("keyword plus category", "Go", "project", vec!["2"]),
-            ("empty query returns all", "", "", vec!["1", "2", "3", "4", "5"]),
-            ("whitespace query returns all", "  \t ", "", vec!["1", "2", "3", "4", "5"]),
+            (
+                "empty query returns all",
+                "",
+                "",
+                vec!["1", "2", "3", "4", "5"],
+            ),
+            (
+                "whitespace query returns all",
+                "  \t ",
+                "",
+                vec!["1", "2", "3", "4", "5"],
+            ),
             ("no matches", "nonexistent", "", vec![]),
             ("case insensitive", "go", "", vec!["2", "3"]),
-            ("case insensitive category", "", "PREFERENCE", vec!["1", "3"]),
+            (
+                "case insensitive category",
+                "",
+                "PREFERENCE",
+                vec!["1", "3"],
+            ),
             ("unknown category", "", "nope", vec![]),
             ("LIKE wildcards are literal", "100%", "", vec!["5"]),
             ("underscore is literal", "done_now", "", vec!["5"]),
@@ -221,7 +248,10 @@ pub(crate) mod tests {
         db.add_memory(&ctx(), new_memory("u", "Ünïcode Straße", "Kategorie"))
             .await
             .unwrap();
-        let got = db.search_memories(&ctx(), "üNÏCODE", "kategorie").await.unwrap();
+        let got = db
+            .search_memories(&ctx(), "üNÏCODE", "kategorie")
+            .await
+            .unwrap();
         assert_eq!(got.len(), 1);
     }
 
@@ -247,7 +277,10 @@ pub(crate) mod tests {
         assert_eq!(memories.len(), 1);
         assert_eq!(memories[0].memory, "Updated content");
         assert_eq!(memories[0].category, "decision");
-        assert_eq!(memories[0].created_at, memory.created_at, "CreatedAt is preserved");
+        assert_eq!(
+            memories[0].created_at, memory.created_at,
+            "CreatedAt is preserved"
+        );
 
         // not found
         let err = db
@@ -272,11 +305,23 @@ pub(crate) mod tests {
         c.cancel.cancel();
         let memory = new_memory("test-id", "Test memory", "");
 
-        assert!(matches!(db.add_memory(&c, memory.clone()).await, Err(Error::Cancelled)));
+        assert!(matches!(
+            db.add_memory(&c, memory.clone()).await,
+            Err(Error::Cancelled)
+        ));
         assert!(matches!(db.get_memories(&c).await, Err(Error::Cancelled)));
-        assert!(matches!(db.delete_memory(&c, memory.clone()).await, Err(Error::Cancelled)));
-        assert!(matches!(db.search_memories(&c, "test", "").await, Err(Error::Cancelled)));
-        assert!(matches!(db.update_memory(&c, memory).await, Err(Error::Cancelled)));
+        assert!(matches!(
+            db.delete_memory(&c, memory.clone()).await,
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            db.search_memories(&c, "test", "").await,
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            db.update_memory(&c, memory).await,
+            Err(Error::Cancelled)
+        ));
 
         assert!(
             db.get_memories(&ctx()).await.unwrap().is_empty(),
@@ -294,9 +339,12 @@ pub(crate) mod tests {
             let db = db.clone();
             handles.push(tokio::spawn(async move {
                 for i in 0..PER_WORKER {
-                    db.add_memory(&ctx(), new_memory(&format!("worker-{w}-{i}"), "concurrent add", ""))
-                        .await
-                        .unwrap();
+                    db.add_memory(
+                        &ctx(),
+                        new_memory(&format!("worker-{w}-{i}"), "concurrent add", ""),
+                    )
+                    .await
+                    .unwrap();
                 }
             }));
         }
@@ -334,10 +382,16 @@ pub(crate) mod tests {
         };
         for i in 0..100 {
             let id = format!("rw-{i}");
-            db.add_memory(&ctx(), new_memory(&id, "initial", "")).await.unwrap();
-            db.update_memory(&ctx(), new_memory(&id, "updated", "")).await.unwrap();
+            db.add_memory(&ctx(), new_memory(&id, "initial", ""))
+                .await
+                .unwrap();
+            db.update_memory(&ctx(), new_memory(&id, "updated", ""))
+                .await
+                .unwrap();
             if i % 3 == 0 {
-                db.delete_memory(&ctx(), new_memory(&id, "", "")).await.unwrap();
+                db.delete_memory(&ctx(), new_memory(&id, "", ""))
+                    .await
+                    .unwrap();
             }
         }
         done.store(true, std::sync::atomic::Ordering::Relaxed);

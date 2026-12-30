@@ -18,7 +18,8 @@ use super::{Error, Result};
 
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Go `processLocks`: OS advisory locks do not exclude other handles of the
+/// Go `processLocks` + `newProcessLock` (acquired in `lockProcess` style
+/// via `acquire_owned` in [`FileLock::lock`]): OS advisory locks do not exclude other handles of the
 /// same process reliably on every platform, so one semaphore per absolute
 /// path serialises lockers inside this process first.
 fn process_lock(path: &Path) -> Arc<Semaphore> {
@@ -95,6 +96,7 @@ impl FileLock {
         };
 
         let file = self.open_file()?;
+        // Go `lockFileExclusive` (flock / LockFileEx) via fs4.
         loop {
             match file.try_lock_exclusive() {
                 Ok(true) => {
@@ -127,6 +129,7 @@ impl FileLock {
         let Some(h) = self.held.lock().await.take() else {
             return Ok(());
         };
+        // Go `unlockFile`.
         h.release().map_err(|source| Error::Unlock {
             path: self.display(),
             source,

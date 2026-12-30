@@ -19,6 +19,7 @@ mod display_name;
 mod image;
 mod image_metadata;
 mod mime;
+mod tool_result;
 
 pub use attach::{process_attachment_with_metadata, AttachError};
 pub use base64_bounded::{decode_base64_bounded, Base64BoundedError};
@@ -32,6 +33,10 @@ pub use image_metadata::{
 pub use mime::{
     detect_content_type, detect_mime_type, is_image_file, is_image_mime_type,
     is_supported_mime_type, is_text_file, read_file_for_inline, ReadFileForInlineError,
+};
+pub use tool_result::{
+    build_tool_result_multi_content, summary_message_content, tool_document_part,
+    visible_assistant_content,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -79,7 +84,7 @@ pub struct MessageFile {
     pub mime_type: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MessagePart {
     #[serde(rename = "type", skip_serializing_if = "Option::is_none", default)]
     pub kind: Option<MessagePartType>,

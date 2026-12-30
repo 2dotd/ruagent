@@ -1,3 +1,5 @@
+LOGIC: 32/32 Go funcs = 100% (pkg/memory/database, inmemory, sqlite; lock_unix/lock_windows via fs4). N/A by design: lock_js.go (3 funcs, js/wasm build has no file locks).
+
 # Port: `crates/memory` (owner: ru-memory-model)
 
 Source (docker-agent, read-only): `pkg/memory/database/**`. SQLite helpers come from `ruagent_support::sqliteutil` (port of `pkg/sqliteutil`, added by ru-memory-model with coordinator approval).
