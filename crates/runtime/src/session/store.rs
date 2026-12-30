@@ -16,15 +16,15 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ruagent_core::chat::MessageRole;
 use ruagent_core::{Error as CoreError, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
-use super::title::{
-    merge_title_state, normalize_title_source, TitleChange, TitleSource, TitleState,
-};
 use super::generated_media_manifest::{
     GeneratedFile, GeneratedMediaBlobStore, GeneratedMediaManifest,
 };
 use super::think_scratchpad::{ScratchpadState, ThinkScratchpadStore};
+use super::title::{
+    TitleChange, TitleSource, TitleState, merge_title_state, normalize_title_source,
+};
 use super::todo_lists::{TodoListState, TodoListStore};
 use super::{Error as SessionError, Evaluation, Item, Message, Session, Termination};
 
@@ -447,7 +447,9 @@ impl Store for InMemorySessionStore {
         // Go store.go:442-457: the child is stored under its own id (with
         // its parent link) as well as embedded in the parent.
         let mut g = self.sessions.lock().unwrap();
-        let parent = g.get_mut(parent_id).ok_or_else(|| err_not_found(parent_id))?;
+        let parent = g
+            .get_mut(parent_id)
+            .ok_or_else(|| err_not_found(parent_id))?;
         let mut child = sub.clone();
         child.parent_id = parent_id.to_string();
         parent.messages.push(Item::sub_session(child.clone()));
@@ -903,12 +905,15 @@ pub async fn resolve_session_id(store: &dyn Store, r: &str) -> Result<String> {
         .get_session_summaries()
         .await
         .map_err(|e| CoreError::Other(anyhow::anyhow!("getting session summaries: {e}")))?;
-    summaries.get(offset - 1).map(|s| s.id.clone()).ok_or_else(|| {
-        CoreError::Other(anyhow::anyhow!(
-            "session offset {offset} out of range (have {} sessions)",
-            summaries.len()
-        ))
-    })
+    summaries
+        .get(offset - 1)
+        .map(|s| s.id.clone())
+        .ok_or_else(|| {
+            CoreError::Other(anyhow::anyhow!(
+                "session offset {offset} out of range (have {} sessions)",
+                summaries.len()
+            ))
+        })
 }
 
 fn insert_item(conn: &Connection, session_id: &str, item: &Item) -> Result<i64> {
@@ -1505,7 +1510,11 @@ impl Store for SqliteSessionStore {
                 return Err(err_not_found(session_id));
             }
             let stored: Option<i64> = c
-                .query_row(STORED_USER_MESSAGE, params![session_id, row_id, prompt_id], |r| r.get(0))
+                .query_row(
+                    STORED_USER_MESSAGE,
+                    params![session_id, row_id, prompt_id],
+                    |r| r.get(0),
+                )
                 .optional()
                 .map_err(sql_err)?;
             match stored {
@@ -2485,10 +2494,11 @@ CREATE TABLE IF NOT EXISTS sessions (
             assert_eq!(inner(&got), inner(&a2a_session), "{name}");
 
             // Known id, wrong origin: not found (Go collapses both cases).
-            assert!(st
-                .get_session_by_origin(&run_session.id, "a2a")
-                .await
-                .is_err());
+            assert!(
+                st.get_session_by_origin(&run_session.id, "a2a")
+                    .await
+                    .is_err()
+            );
             let err = st.get_session_by_origin("", "a2a").await.unwrap_err();
             assert!(err.to_string().contains("empty"), "{name}: {err}");
 
@@ -2827,13 +2837,15 @@ CREATE TABLE IF NOT EXISTS sessions (
             })],
             ..Session::new()
         };
-        assert!(sess.messages[0]
-            .message
-            .as_ref()
-            .unwrap()
-            .message
-            .message_id
-            .is_empty());
+        assert!(
+            sess.messages[0]
+                .message
+                .as_ref()
+                .unwrap()
+                .message
+                .message_id
+                .is_empty()
+        );
         st.add_session(&sess).await.unwrap();
         let got = st.get_session(&sess.id).await.unwrap();
         let message_id = &got.messages[0].message.as_ref().unwrap().message.message_id;
