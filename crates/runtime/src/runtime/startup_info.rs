@@ -14,12 +14,20 @@ use ruagent_core::{Context, Error, Result};
 use ruagent_tools::start_coordinator::StartOutcomeKind;
 
 use super::event::{Event, EventSink};
-use super::local::{LocalRuntime, DEFAULT_TOOL_LIST_TIMEOUT};
+use super::local::{DEFAULT_TOOL_LIST_TIMEOUT, LocalRuntime};
 use crate::agent::Agent;
 
 /// Go `listToolsWithTimeout`: a blocked `tools()` is abandoned.
-pub async fn list_tools_with_timeout(ctx: &Context, ts: &Arc<dyn ToolSet>, timeout: Duration) -> Result<Vec<Tool>> {
-    let timeout = if timeout.is_zero() { DEFAULT_TOOL_LIST_TIMEOUT } else { timeout };
+pub async fn list_tools_with_timeout(
+    ctx: &Context,
+    ts: &Arc<dyn ToolSet>,
+    timeout: Duration,
+) -> Result<Vec<Tool>> {
+    let timeout = if timeout.is_zero() {
+        DEFAULT_TOOL_LIST_TIMEOUT
+    } else {
+        timeout
+    };
     let tool_ctx = ctx.child();
     match tokio::time::timeout(timeout, ts.tools(&tool_ctx)).await {
         Ok(r) => r,
@@ -32,7 +40,12 @@ pub async fn list_tools_with_timeout(ctx: &Context, ts: &Arc<dyn ToolSet>, timeo
 
 impl LocalRuntime {
     /// Go `contextLimitForAgentModel`.
-    pub async fn context_limit_for_agent_model(&self, ctx: &Context, a: &Agent, model_id: Option<&ModelId>) -> i64 {
+    pub async fn context_limit_for_agent_model(
+        &self,
+        ctx: &Context,
+        a: &Agent,
+        model_id: Option<&ModelId>,
+    ) -> i64 {
         let Some(id) = model_id else { return 0 };
         let primary = self.context_limit(ctx, id).await;
         self.effective_context_limit(ctx, a, primary).await
@@ -52,13 +65,20 @@ impl LocalRuntime {
         } else {
             (
                 model_id.as_ref().map(|m| m.to_string()).unwrap_or_default(),
-                self.context_limit_for_agent_model(ctx, a, model_id.as_ref()).await,
+                self.context_limit_for_agent_model(ctx, a, model_id.as_ref())
+                    .await,
             )
         };
         if ctx.is_cancelled() {
             return None;
         }
-        events.emit(Event::agent_info(a.name(), &label, a.description(), a.welcome_message(), limit));
+        events.emit(Event::agent_info(
+            a.name(),
+            &label,
+            a.description(),
+            a.welcome_message(),
+            limit,
+        ));
         let (details, pending) = self.agent_details_from_team_with_pending(ctx).await;
         if ctx.is_cancelled() {
             return None;
@@ -113,7 +133,12 @@ impl LocalRuntime {
     /// Go `emitToolsProgressively`: toolsets start concurrently and are
     /// counted in configuration order; slow or failing ones are skipped with
     /// a warning the next run surfaces.
-    pub(crate) async fn emit_tools_progressively(&self, ctx: &Context, a: &Agent, events: &EventSink) {
+    pub(crate) async fn emit_tools_progressively(
+        &self,
+        ctx: &Context,
+        a: &Agent,
+        events: &EventSink,
+    ) {
         let toolsets = a.tool_sets();
         let name = self.current_name();
         if toolsets.is_empty() {
