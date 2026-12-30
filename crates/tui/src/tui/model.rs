@@ -98,6 +98,11 @@ pub fn with_banner_snow_opt() -> TuiOption {
     Box::new(|m| m.banner_snow = true)
 }
 
+/// Enables image overlays for the cell-based renderer (`WithImageWriter`).
+pub fn with_image_writer(writer: crate::image::Writer) -> TuiOption {
+    Box::new(move |m| m.image_writer = Some(writer))
+}
+
 pub fn with_disabled_commands(cmds: Vec<String>) -> TuiOption {
     Box::new(move |m| {
         for c in cmds {
@@ -128,7 +133,6 @@ pub struct AppModel {
     pub(crate) notification: NotificationManager,
     pub(crate) dialog_mgr: Box<dyn DialogManager>,
     pub(crate) status_bar: StatusBar,
-    #[allow(dead_code)]
     pub(crate) completions: CompletionManager,
     pub(crate) context_bar: ContextBar,
     pub(crate) composer: ComposerHeight,
@@ -162,6 +166,12 @@ pub struct AppModel {
     /// Test seam for `/login` providers (Go `loginProvidersFn`).
     pub(crate) login_providers_fn:
         Option<Arc<dyn Fn() -> Vec<crate::dialog::LoginProvider> + Send + Sync>>,
+    /// Kitty image overlays for the cell renderer (Go `imageWriter`).
+    pub(crate) image_writer: Option<crate::image::Writer>,
+    /// Overlay layers painted by the last `view` (Go `foreground`).
+    pub(crate) foreground: super::sidebar_resize::ViewForeground,
+    /// Scratch editor cells the notification stack avoids.
+    pub(crate) notification_occupied: Vec<crate::lipgloss::Rect>,
 }
 
 /// Creates a new top-level TUI model (`tui.New`).
@@ -245,6 +255,9 @@ pub fn new(
         disabled_commands: HashSet::new(),
         exit_cleanup: cleanup,
         login_providers_fn: None,
+        image_writer: None,
+        foreground: Default::default(),
+        notification_occupied: Vec::new(),
     };
 
     for opt in opts {
@@ -418,6 +431,129 @@ impl Model for AppModel {
     }
 
     fn update(&mut self, msg: Msg) -> Cmd {
+        let previous_tab = self.active_tab_id.clone();
+        let pointer_cmd = self.update_scrollbar_pointer(&msg);
+        let cmd = self.update_msg(msg);
+        self.clear_inactive_scrollbar_pointer(&previous_tab);
+        let avoid_cmd = self.sync_notification_avoidance();
+        tea::batch(vec![cmd, pointer_cmd, avoid_cmd])
+    }
+
+    fn view(&mut self) -> tea::View {
+        let width = self.width;
+        let d = self.composer_dock();
+
+        let chat_view = self
+            .tabs
+            .get_mut(&self.active_tab_id)
+            .map(|t| t.chat_page.view())
+            .unwrap_or_default();
+
+        let mut rows = Vec::new();
+        if self.composer.separator_rows > 0 {
+            rows.push(composer_rows(&"─".repeat(width), 0, width, 1));
+        }
+        if self.composer.tab_rows > 0 {
+            let tv = self.tab_bar.view();
+            rows.push(composer_rows(
+                &tv,
+                d.tab_origin(),
+                d.tab_width(),
+                self.composer.tab_rows,
+            ));
+        }
+        if let Some(tab) = self.tabs.get_mut(&self.active_tab_id) {
+            let ev = tab.editor.view();
+            rows.push(composer_rows(&ev, 0, width, tab.editor.get_size().1.max(1)));
+        }
+        if self.composer.strip_rows > 0 {
+            let cv = self.context_bar.view();
+            rows.push(composer_rows(
+                &cv,
+                d.strip_origin(),
+                d.strip_width(),
+                self.composer.strip_rows,
+            ));
+        }
+        if self.composer.footer_rows > 0 {
+            let sv = self.status_bar.view();
+            rows.push(composer_rows(&sv, 0, width, self.composer.footer_rows));
+        }
+
+        let composer = rows.join("\n");
+        let mut base = lipgloss::join_vertical(Position::TOP, &[&chat_view, &composer]);
+        self.compose_foreground();
+        if let Some(writer) = self.image_writer.as_mut() {
+            // Extract markers before the compositor consumes their APC sequences.
+            let layers = super::sidebar_resize::image_layers(&self.foreground.layers);
+            base = writer.set_content(&base, &layers);
+        }
+        if !self.foreground.layers.is_empty() {
+            base = self.foreground.compose(&base);
+        }
+        if !self.lean_mode {
+            // Banner dots never paint over overlays.
+            let masks = super::sidebar_resize::foreground_bounds(&self.foreground.layers);
+            if let Some(tab) = self.tabs.get(&self.active_tab_id) {
+                base = chat::composite_banner(tab.chat_page.as_ref(), &base, &masks);
+            }
+        }
+        tea::View::new(base)
+    }
+}
+
+impl AppModel {
+    /// Overlay stacking of Go `composeView`: dialogs, notifications and
+    /// completions, with Help painted last over the completion it explains.
+    fn compose_foreground(&mut self) {
+        self.foreground = Default::default();
+        let has_overlays = !self.lean_mode
+            && (self.dialog_mgr.open() || self.notification.open() || self.completions.open());
+        if !has_overlays {
+            return;
+        }
+        let help_on_top = self
+            .dialog_mgr
+            .top_dialog()
+            .is_some_and(crate::dialog::is_help_dialog);
+        let plain_copy =
+            crate::dialog::uses_native_text_selection(self.dialog_mgr.top_dialog().map(|d| &*d));
+        let mut dialog_layers = self.dialog_mgr.get_layers();
+        let help_layer = if help_on_top {
+            dialog_layers.pop()
+        } else {
+            None
+        };
+        let completion_layers =
+            if self.completions.open() && (!self.dialog_mgr.open() || help_layer.is_some()) {
+                self.completions.get_layers()
+            } else {
+                Vec::new()
+            };
+        let mut layers = Vec::new();
+        if plain_copy {
+            // The borderless copy surface stays above runtime toasts.
+            layers.extend(self.notification.get_layers());
+            layers.extend(dialog_layers);
+        } else {
+            layers.extend(dialog_layers);
+            layers.extend(self.notification.get_layers());
+        }
+        layers.extend(completion_layers);
+        if let Some(help) = help_layer {
+            self.foreground.help_bounds = super::sidebar_resize::foreground_layer_bounds(&help);
+            layers.push(help);
+        }
+        self.foreground.layers = layers;
+    }
+
+    fn update_msg(&mut self, msg: Msg) -> Cmd {
+        if let Some(copied) =
+            msg.downcast_ref::<super::notification_clipboard::NotificationCopiedMsg>()
+        {
+            self.notification.mark_copied(copied.id);
+            return Cmd::none();
+        }
         if let Some(ws) = msg.downcast_ref::<WindowSizeMsg>() {
             self.width = ws.width;
             self.height = ws.height;
@@ -518,6 +654,22 @@ impl Model for AppModel {
         }
 
         if let Some(mc) = msg.downcast_ref::<MouseClickMsg>() {
+            if !self.lean_mode {
+                let (x, y) = (mc.0.x, mc.0.y);
+                let cmd = self.notification.handle_click(x, y);
+                if !cmd.is_none() {
+                    return cmd;
+                }
+                if let Some((id, text)) = self.notification.copy_hit(x, y) {
+                    return super::notification_clipboard::copy_notification_to_clipboard(id, text);
+                }
+                // An unhovered body does not copy, but still covers controls behind it.
+                if self.notification.body_hit(x, y).is_some()
+                    && mc.0.button == crate::tea::MouseButton::Left
+                {
+                    return Cmd::none();
+                }
+            }
             if self.dialog_mgr.open() {
                 return self.dialog_mgr.update(tea::msg(*mc));
             }
@@ -547,52 +699,5 @@ impl Model for AppModel {
             return self.dialog_mgr.update(msg);
         }
         self.update_active_tab(msg)
-    }
-
-    fn view(&mut self) -> tea::View {
-        let width = self.width;
-        let d = self.composer_dock();
-
-        let chat_view = self
-            .tabs
-            .get_mut(&self.active_tab_id)
-            .map(|t| t.chat_page.view())
-            .unwrap_or_default();
-
-        let mut rows = Vec::new();
-        if self.composer.separator_rows > 0 {
-            rows.push(composer_rows(&"─".repeat(width), 0, width, 1));
-        }
-        if self.composer.tab_rows > 0 {
-            let tv = self.tab_bar.view();
-            rows.push(composer_rows(
-                &tv,
-                d.tab_origin(),
-                d.tab_width(),
-                self.composer.tab_rows,
-            ));
-        }
-        if let Some(tab) = self.tabs.get_mut(&self.active_tab_id) {
-            let ev = tab.editor.view();
-            rows.push(composer_rows(&ev, 0, width, tab.editor.get_size().1.max(1)));
-        }
-        if self.composer.strip_rows > 0 {
-            let cv = self.context_bar.view();
-            rows.push(composer_rows(
-                &cv,
-                d.strip_origin(),
-                d.strip_width(),
-                self.composer.strip_rows,
-            ));
-        }
-        if self.composer.footer_rows > 0 {
-            let sv = self.status_bar.view();
-            rows.push(composer_rows(&sv, 0, width, self.composer.footer_rows));
-        }
-
-        let composer = rows.join("\n");
-        let base = lipgloss::join_vertical(Position::TOP, &[&chat_view, &composer]);
-        let _ = (self.notification.view(), self.dialog_mgr.view());
-        tea::View::new(base)
     }
 }

@@ -1,7 +1,10 @@
 //! Port of `docker-agent/pkg/tui/components/editor/clipboard_image.go`.
 
+use std::io::Read;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use ruagent_core::chat::MAX_INLINE_BINARY_SIZE;
 
@@ -45,7 +48,12 @@ pub(crate) fn parse_file_uri(raw: &str) -> Option<String> {
 
 pub(crate) fn clean_file_uri_path(raw_path: &str, is_windows: bool) -> String {
     let bytes = raw_path.as_bytes();
-    let p = if is_windows && bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+    let p = if is_windows
+        && bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
         &raw_path[1..]
     } else {
         raw_path
@@ -53,18 +61,83 @@ pub(crate) fn clean_file_uri_path(raw_path: &str, is_windows: bool) -> String {
     PathBuf::from(p).to_string_lossy().into_owned()
 }
 
-pub(crate) fn read_system_clipboard_text() -> Result<String, String> {
-    Err("system clipboard unavailable".to_string())
+#[cfg(target_os = "macos")]
+#[path = "clipboard_image_darwin.rs"]
+mod platform;
+#[cfg(all(not(target_os = "macos"), not(windows)))]
+#[path = "clipboard_image_unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "clipboard_image_windows.rs"]
+mod platform;
+
+pub(crate) use platform::{
+    read_system_clipboard_files, read_system_clipboard_image, read_system_clipboard_text,
+};
+
+/// Go `clipboardReadTimeout`: Bubble Tea commands carry no request context,
+/// so every external clipboard read is bounded by this deadline.
+const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Go `readBoundedClipboardStream`.
+fn read_bounded_clipboard_stream(r: impl Read, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    let res = r.take(max_bytes as u64 + 1).read_to_end(&mut data);
+    if data.len() > max_bytes {
+        return Err(err_clipboard_too_large());
+    }
+    res.map_err(|e| e.to_string())?;
+    Ok(data)
 }
 
-#[allow(dead_code)]
-pub(crate) fn read_system_clipboard_image() -> Result<Vec<u8>, String> {
-    Err("system clipboard unavailable".to_string())
+/// Go `readClipboardCommand`: runs `name args...` and returns its stdout,
+/// capped at `MAX_INLINE_BINARY_SIZE` and killed after the read timeout.
+pub(crate) fn read_clipboard_command(name: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut child = Command::new(name)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("clipboard command has no stdout")?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read_bounded_clipboard_stream(
+            stdout,
+            MAX_INLINE_BINARY_SIZE,
+        ));
+    });
+    let data = match rx.recv_timeout(CLIPBOARD_READ_TIMEOUT) {
+        Ok(Ok(data)) => data,
+        Ok(Err(err)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("context deadline exceeded".to_string());
+        }
+    };
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(status.to_string());
+    }
+    Ok(data)
 }
 
-#[allow(dead_code)]
-pub(crate) fn read_system_clipboard_files() -> Result<Vec<String>, String> {
-    Err("system clipboard unavailable".to_string())
+/// Go `exec.LookPath`: the first executable named `bin` on `PATH`.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+pub(crate) fn look_path(bin: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(bin))
+        .find(|p| p.is_file())
 }
 
 impl ClipboardMsg {

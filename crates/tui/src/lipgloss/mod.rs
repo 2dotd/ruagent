@@ -125,16 +125,76 @@ impl Rect {
     }
 }
 
-/// Minimal `lipgloss.Compositor` for computing layer bounds.
+/// `lipgloss.Compositor`: layer bounds plus a line-splicing `Render`.
 #[derive(Debug, Clone, Default)]
 pub struct Compositor {
     bounds: Rect,
+    layers: Vec<Layer>,
 }
 
 impl Compositor {
     pub fn bounds(&self) -> Rect {
         self.bounds
     }
+
+    /// `Compositor.Render`: paints layers in order, each covering its full
+    /// `width × height` cell box (spaces included) over what is beneath.
+    /// DEVIATION: Go composites through an ultraviolet cell buffer; this
+    /// splices ANSI lines with `ansi::cut`, resetting SGR at each seam.
+    pub fn render(&self) -> String {
+        let mut canvas: Vec<String> = Vec::new();
+        for l in &self.layers {
+            let (w, _) = size(&l.content);
+            if w == 0 || l.x + (w as i32) <= 0 {
+                continue;
+            }
+            for (i, line) in l.content.split('\n').enumerate() {
+                let row = l.y + i as i32;
+                if row < 0 {
+                    continue;
+                }
+                let row = row as usize;
+                if canvas.len() <= row {
+                    canvas.resize(row + 1, String::new());
+                }
+                canvas[row] = splice_line(&canvas[row], line, l.x, w);
+            }
+        }
+        canvas.join("\n")
+    }
+}
+
+/// Overwrites `width` cells of `base` starting at column `x` with `line`
+/// (right-padded to `width`).
+fn splice_line(base: &str, line: &str, x: i32, width: usize) -> String {
+    let (line, x, width) = if x < 0 {
+        let skip = x.unsigned_abs() as usize;
+        (
+            crate::ansi::truncate_left(line, skip, ""),
+            0,
+            width.saturating_sub(skip),
+        )
+    } else {
+        (line.to_string(), x as usize, width)
+    };
+    let base_w = crate::ansi::string_width(base);
+    let mut out = String::new();
+    if x > 0 {
+        let left = crate::ansi::truncate(base, x, "");
+        let left_w = crate::ansi::string_width(&left);
+        out.push_str(&left);
+        out.push_str("\x1b[m");
+        out.push_str(&" ".repeat(x - left_w));
+    }
+    let line_w = crate::ansi::string_width(&line);
+    out.push_str(&line);
+    out.push_str("\x1b[m");
+    out.push_str(&" ".repeat(width.saturating_sub(line_w)));
+    let end = x + width.max(line_w);
+    if base_w > end {
+        out.push_str(&crate::ansi::cut(base, end, base_w));
+    }
+    out
 }
 
 /// `lipgloss.NewCompositor`.
@@ -158,6 +218,7 @@ pub fn new_compositor(layers: &[Layer]) -> Compositor {
     }
     Compositor {
         bounds: bounds.unwrap_or_default(),
+        layers: layers.to_vec(),
     }
 }
 

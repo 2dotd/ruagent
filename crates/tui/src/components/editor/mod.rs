@@ -7,9 +7,9 @@ pub mod completions;
 pub mod content_height;
 pub mod occupancy;
 pub mod paste;
-pub mod pending_paste;
 #[cfg(test)]
 mod paste_test;
+pub mod pending_paste;
 #[cfg(test)]
 mod tests;
 
@@ -42,16 +42,16 @@ use crate::tea::{
 use self::attachment_preview::AttachmentPreview;
 use self::banner::{AttachmentBanner, BannerItem};
 use self::clipboard_image::{
-    read_system_clipboard_text, ClipboardFilesReader, ClipboardImageReader, ClipboardMsg,
-    ClipboardTextReader,
+    read_system_clipboard_files, read_system_clipboard_image, read_system_clipboard_text,
+    ClipboardFilesReader, ClipboardImageReader, ClipboardMsg, ClipboardTextReader,
 };
 use self::completions::Completion;
 use self::content_height::{ContentHeight, ContentLineCounter};
 use self::occupancy::{TextOccupancy, TextOccupancyCache};
 use self::paste::is_supported_file_type;
 use self::pending_paste::create_paste_attachment;
-use crate::human_size::human_size;
 use self::pending_paste::PendingPaste;
+use crate::human_size::human_size;
 
 pub const COMPACT_THRESHOLD: usize = 70;
 pub const COMPACT_PROMPT: &str = "> ";
@@ -70,9 +70,7 @@ pub fn clean_file_path(raw: &str) -> String {
     if let Some(p) = clipboard_image::parse_file_uri(trimmed) {
         return p;
     }
-    trimmed
-        .trim_matches(|c| c == '"' || c == '\'')
-        .to_string()
+    trimmed.trim_matches(|c| c == '"' || c == '\'').to_string()
 }
 
 pub type HistoryRecallFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
@@ -292,8 +290,13 @@ pub fn new(opts: Vec<EditorOption>) -> EditorModel {
         user_typed: false,
         image_counter: 0,
         read_clipboard_text: cfg.read_clipboard_text,
-        read_clipboard_files: cfg.read_clipboard_files,
-        read_clipboard_image: cfg.read_clipboard_image,
+        // Go `New` defaults both readers to the platform clipboard.
+        read_clipboard_files: cfg
+            .read_clipboard_files
+            .or_else(|| Some(Arc::new(read_system_clipboard_files))),
+        read_clipboard_image: cfg
+            .read_clipboard_image
+            .or_else(|| Some(Arc::new(read_system_clipboard_image))),
 
         width: 80,
         height: 3,
@@ -375,7 +378,9 @@ impl EditorModel {
     }
 
     pub fn has_attachment_placeholder(&self, placeholder: &str) -> bool {
-        self.attachments.iter().any(|a| a.placeholder == placeholder)
+        self.attachments
+            .iter()
+            .any(|a| a.placeholder == placeholder)
     }
 
     /// Go `addImage`.
@@ -396,8 +401,8 @@ impl EditorModel {
             .map_err(|e| format!("cannot resolve path {path}: {e}"))?
             .to_string_lossy()
             .to_string();
-        let info = paste::validate_file_path(&abs)
-            .map_err(|e| format!("invalid file path {abs}: {e}"))?;
+        let info =
+            paste::validate_file_path(&abs).map_err(|e| format!("invalid file path {abs}: {e}"))?;
         if !info.is_file() {
             return Err(format!("not a regular file: {abs}"));
         }
@@ -427,7 +432,10 @@ impl EditorModel {
 
     /// Go `addFileAttachment`.
     pub(crate) fn add_file_attachment(&mut self, placeholder: &str) -> Result<(), String> {
-        let path = placeholder.strip_prefix('@').unwrap_or(placeholder).to_string();
+        let path = placeholder
+            .strip_prefix('@')
+            .unwrap_or(placeholder)
+            .to_string();
         self.register_file(placeholder, &path)
     }
 
@@ -460,7 +468,10 @@ impl EditorModel {
         for p in paths {
             if !is_supported_file_type(p) {
                 self.attachments = prev;
-                let base = Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p);
+                let base = Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(p);
                 return Err(format!("unsupported file type: {base}"));
             }
             let placeholder = format!("@{p}");
@@ -479,7 +490,9 @@ impl EditorModel {
     pub fn buffer_paste(&mut self, content: &str) -> Result<String, String> {
         self.paste_counter += 1;
         let att = match &self.pastes_dir {
-            Some(dir) => pending_paste::create_paste_attachment_in(dir, content, self.paste_counter)?,
+            Some(dir) => {
+                pending_paste::create_paste_attachment_in(dir, content, self.paste_counter)?
+            }
             None => create_paste_attachment(content, self.paste_counter)?,
         };
         let placeholder = att.placeholder.clone();
@@ -875,24 +888,31 @@ impl EditorModel {
         Cmd::none()
     }
 
-    fn start_completion(&mut self, comp: Arc<dyn Completion>, start_pos: usize, query: &str) -> Cmd {
+    fn start_completion(
+        &mut self,
+        comp: Arc<dyn Completion>,
+        start_pos: usize,
+        query: &str,
+    ) -> Cmd {
         if let Some(prev) = self.completion_session.take() {
             prev.close();
         }
         let load_fn: Option<completion::LoadFn> = comp.as_async_loader().map(|_| {
             let comp_clone = Arc::clone(&comp);
-            Arc::new(move |cancel: CancellationToken, full: bool| -> Option<Vec<Item>> {
-                let loader = comp_clone.as_async_loader()?;
-                let mut rx = if full {
-                    loader.load_items_async(&cancel)
-                } else {
-                    loader.load_initial_items_async(&cancel)
-                };
-                if let Ok(items) = rx.try_recv() {
-                    return Some(items);
-                }
-                None
-            }) as completion::LoadFn
+            Arc::new(
+                move |cancel: CancellationToken, full: bool| -> Option<Vec<Item>> {
+                    let loader = comp_clone.as_async_loader()?;
+                    let mut rx = if full {
+                        loader.load_items_async(&cancel)
+                    } else {
+                        loader.load_initial_items_async(&cancel)
+                    };
+                    if let Ok(items) = rx.try_recv() {
+                        return Some(items);
+                    }
+                    None
+                },
+            ) as completion::LoadFn
         });
         let sess = Session::new(load_fn);
         let q_msg = sess.query(query);
@@ -1022,11 +1042,7 @@ impl EditorModel {
         let mut offset = 0;
         for (i, line) in val.split('\n').enumerate() {
             if i == target_line {
-                let col_bytes: usize = line
-                    .graphemes(true)
-                    .take(target_col)
-                    .map(|g| g.len())
-                    .sum();
+                let col_bytes: usize = line.graphemes(true).take(target_col).map(|g| g.len()).sum();
                 return offset + col_bytes;
             }
             offset += line.len() + 1;
@@ -1168,7 +1184,9 @@ impl EditorModel {
             return Cmd::none();
         }
         if let Some(motion) = msg.downcast_ref::<MouseMotionMsg>() {
-            return self.banner.hover(motion.0.x.max(0) as usize, motion.0.y.max(0) as usize);
+            return self
+                .banner
+                .hover(motion.0.x.max(0) as usize, motion.0.y.max(0) as usize);
         }
         if let Some(click) = msg.downcast_ref::<MouseClickMsg>() {
             if click.0.button == MouseButton::Left {
@@ -1275,7 +1293,10 @@ impl EditorModel {
                 self.sync_banner();
                 return self.update_completion_query();
             }
-            if k.code == '!' as u32 && k.modifiers == KeyMod::NONE && self.textarea.value().is_empty() {
+            if k.code == '!' as u32
+                && k.modifiers == KeyMod::NONE
+                && self.textarea.value().is_empty()
+            {
                 return Cmd::msg(StartShellMsg);
             }
             if k.modifiers.contains(KeyMod::CTRL) && k.code == 'o' as u32 {

@@ -48,6 +48,22 @@ impl AppModel {
         self.dispatch_effects(effects, false)
     }
 
+    /// Go `updateAllChatsCmd`: delivers a fresh `make()` message to every
+    /// tab's chat page; only the active tab's visible effects run.
+    pub(crate) fn update_all_chats_cmd(&mut self, make: impl Fn() -> Msg) -> Cmd {
+        let ids: Vec<String> = self.tabs.keys().cloned().collect();
+        let mut cmds = Vec::with_capacity(ids.len());
+        for id in ids {
+            let visible = id == self.active_tab_id;
+            let Some(tab) = self.tabs.get_mut(&id) else {
+                continue;
+            };
+            let effects = tab.chat_page.update_effects(make());
+            cmds.push(self.dispatch_effects(effects, visible));
+        }
+        tea::batch(cmds)
+    }
+
     pub(crate) fn dispatch_effects(&mut self, effects: Effects, is_visible: bool) -> Cmd {
         let mut cmds = Vec::new();
         if !effects.immediate.is_none() {

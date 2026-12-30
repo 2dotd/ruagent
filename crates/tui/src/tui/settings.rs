@@ -132,6 +132,11 @@ impl AppModel {
             state.set_expand_thinking(p.expand_thinking);
             state.set_hide_tool_results(p.hide_tool_results);
         }
+        if let Some(writer) = self.image_writer.as_mut() {
+            let before = writer.rendering_enabled();
+            writer.set_enabled(p.render_images);
+            cmds.push(self.sync_image_rendering(before));
+        }
         cmds.push(self.update_active_tab(tea::msg(SessionToggleChangedMsg)));
         cmds.push(self.relayout_active_tab());
 
