@@ -6,6 +6,7 @@ mod display;
 mod escape;
 mod generated_media_prompt_filename;
 mod materialize;
+pub mod media_markers;
 mod media_save_failure;
 mod resolve;
 
