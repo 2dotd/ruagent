@@ -1,6 +1,11 @@
 # ruagent-runtime port
 
-LOGIC: 1277/1531 Go funcs = 83.4% (2027-01-02 kr-2; `python3 crates/runtime/logic_metric.py [x [y]]`: a Go func of the owned packages, `pkg/runtime/remote` excluded, counts as migrated when its snake_case name appears in crates/runtime or tools/builtin/agent, or its Go name is cited in backticks on a Rust line that does not say it is left out/deferred/missing. `x` lists per-file gaps, `y` adds the missing names.)
+LOGIC: 1381/1531 Go funcs = 90.2% (2027-01-03 kr-2; `python3 crates/runtime/logic_metric.py [x [y]]`: a Go func of the owned packages, `pkg/runtime/remote` excluded, counts as migrated when its snake_case name appears in crates/runtime or tools/builtin/agent, or its Go name is cited in backticks on a Rust line that does not say it is left out/deferred/missing. `x` lists per-file gaps, `y` adds the missing names.)
+
+## Status (2027-01-03, kr-2): LOGIC target (90%) reached
+
+Second session (src only, no new tests): `session::run` (durable run records over `session_runs`), `runtime::durable` (checkpoints, call journal, `DurableRuntime::continue_stream`/`discard_run`; the loop does not resume from a checkpoint phase yet), `runtime::persistence` (answer drafts, `store_answer`, `store_sub_session`), `live_session` registry + `compact_live_session`, `runtime::startup_info` (progressive toolset startup, harness TeamInfo refresh), `runtime::agent_router` (transfer stack behind the current agent), commands.go session-scoped lookup/resolve + `with_command_evaluator_factory`, tool_dispatch.go emitter helpers, team details with cooldown/harness labels, `artifacts::media_markers`, loop.go helpers, title generator split. Remaining gaps: `toolexec/dispatcher.go` (12: client-tool deferral, replay safety, journal start), `mcp_apps.go`, `background_runtime.go`, `native_compaction.go`, `fallback.go` serving-model attribution, OTel spans.
+
 
 ## Handoff (2027-01-02, kr-2 → next runtime session)
 
