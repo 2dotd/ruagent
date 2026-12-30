@@ -907,7 +907,10 @@ impl LocalRuntime {
     pub async fn agent_details_from_team_with_pending(
         &self,
         ctx: &Context,
-    ) -> (Vec<AgentDetails>, Vec<ruagent_config::latest::HarnessConfig>) {
+    ) -> (
+        Vec<AgentDetails>,
+        Vec<ruagent_config::latest::HarnessConfig>,
+    ) {
         let mut details = self.agent_details();
         let mut pending = Vec::new();
         for d in &mut details {
@@ -915,7 +918,9 @@ impl LocalRuntime {
                 continue;
             };
             if let Some(h) = a.harness() {
-                let (label, waiting) = self.harness_thinking_label_with_pending(ctx, Some(&h)).await;
+                let (label, waiting) = self
+                    .harness_thinking_label_with_pending(ctx, Some(&h))
+                    .await;
                 d.thinking = label;
                 if waiting {
                     pending.push(h);
@@ -942,7 +947,10 @@ impl LocalRuntime {
     }
 
     /// Go `AgentToolsetStatuses`: side-effect-free; unknown agents yield none.
-    pub async fn agent_toolset_statuses(&self, name: &str) -> Vec<ruagent_tools::status::ToolsetStatus> {
+    pub async fn agent_toolset_statuses(
+        &self,
+        name: &str,
+    ) -> Vec<ruagent_tools::status::ToolsetStatus> {
         match self.inner.team.agent(name) {
             Ok(a) => agent_toolset_statuses(&a).await,
             Err(_) => Vec::new(),
