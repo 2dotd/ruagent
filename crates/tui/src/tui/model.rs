@@ -172,6 +172,8 @@ pub struct AppModel {
     pub(crate) foreground: super::sidebar_resize::ViewForeground,
     /// Scratch editor cells the notification stack avoids.
     pub(crate) notification_occupied: Vec<crate::lipgloss::Rect>,
+    /// Terminal program-resume seam (Go `resumeUpdate`/`instanceTabs`…).
+    pub(crate) program_resume: super::program_resume::ProgramResumeState,
 }
 
 /// Creates a new top-level TUI model (`tui.New`).
@@ -258,6 +260,7 @@ pub fn new(
         image_writer: None,
         foreground: Default::default(),
         notification_occupied: Vec::new(),
+        program_resume: Default::default(),
     };
 
     for opt in opts {
@@ -266,6 +269,7 @@ pub fn new(
 
     let initial_tab = model.build_tab(tab_id.clone(), initial_app, ss, wd, false);
     model.tabs.insert(tab_id, initial_tab);
+    model.init_program_resume(ctx.cancel.clone());
     model.sync_tabs_to_bar();
     model
 }
@@ -427,13 +431,18 @@ impl Model for AppModel {
             }));
         }
         let _ = userconfig::interface_settings();
+        self.update_program_resume();
         tea::batch(cmds)
     }
 
     fn update(&mut self, msg: Msg) -> Cmd {
         let previous_tab = self.active_tab_id.clone();
         let pointer_cmd = self.update_scrollbar_pointer(&msg);
+        let resume = super::program_resume::should_update_program_resume(&msg);
         let cmd = self.update_msg(msg);
+        if resume {
+            self.update_program_resume();
+        }
         self.clear_inactive_scrollbar_pointer(&previous_tab);
         let avoid_cmd = self.sync_notification_avoidance();
         tea::batch(vec![cmd, pointer_cmd, avoid_cmd])

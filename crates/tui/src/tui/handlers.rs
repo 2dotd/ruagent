@@ -47,11 +47,15 @@ impl AppModel {
                     originating_event: None,
                 }));
             }
+            self.clear_program_resume();
             self.cleanup_on_exit();
             return Some(tea::quit());
         }
 
         if msg.is::<ExitConfirmedMsg>() || msg.is::<ExitAfterFirstResponseMsg>() {
+            if msg.is::<ExitConfirmedMsg>() {
+                self.clear_program_resume();
+            }
             self.cleanup_on_exit();
             return Some(tea::quit());
         }
