@@ -1,3 +1,5 @@
+LOGIC: 464/466 Go funcs = 99.6% (g-base audit: every non-test func of the 39 support packages in INVENTORY §support + programresume/programstatus/runregistry; `pkg/jsonpatch` counted in `crates/serve/src/agui/jsonpatch.rs`, `pkg/markdowntransform` display in `crates/tui/src/markdowntransform.rs`, `pkg/worktree/namesgenerator` in `crates/platform-ext/src/worktree`, `pkg/browser` in `crates/platform/src/chatgpt`). Not migrated: `markdowntransform.killOnCloseJob` (Windows job object; only the shell is killed there), `processGroupKiller` (windows) as a consequence counted with it. N/A by design: `testutil/child_windows.go` `LiveWindowsChild` (Windows-only test fixture).
+
 # `ruagent-support` port notes
 
 Owner: `qw-e1` (team E). Crate: `crates/support`. Ports `pkg/fuzzy` and its
@@ -162,3 +164,16 @@ cassette/reviewer fixtures should call `require()` first.
 | Go package | Rust home | Note |
 |---|---|---|
 | `pkg/jsonpatch` | `ruagent-serve::agui::jsonpatch` (only consumer) | Team F already pushed the complete port (`crates/serve/src/agui/jsonpatch.rs`, all 9 `patch_test.go` tests, commit `774e8be`). `pkg/agui` is its only Go consumer, so no `support` copy. The `.wt/qw-e1/crates/support/src/jsonpatch/` WIP (testdata only, no Rust files) was deleted. |
+## g-base audit additions
+
+| Go | Rust | Notes |
+|---|---|---|
+| `pkg/history` | `support::history` | Full port: data-dir default, `.cagent` layout, `NewAtDir`, legacy `history.json` migration, parallel `redactMessages`. Deviation: the redactor is a constructor argument because portcullis lives in `ruagent-hooks` (pass `ruagent_hooks::portcullis::redact`). `tui::history` / `leantui::shims::history` are older partial ports that can switch to this one. |
+| `pkg/input` | `support::input::read_line` | Cancellation via `CancellationToken`; the blocking read keeps running on its thread, as in Go. |
+| `pkg/tour` | `support::tour` | Same file (`<config>/.cagent_tour`), statuses and env vars. |
+| `pkg/echolog` | `support::echolog::redacted_request_logger` | tower `Layer` instead of Echo middleware; logs the path only. Remote IP comes from `X-Forwarded-For`/`X-Real-IP` (a generic tower service cannot see the socket). |
+| `pkg/testutil/home.go` | `support::testutil::{run_with_temp_home, require_temp_home}` | Rust has no `TestMain`; call from a `harness = false` test or helper binary before threads start. |
+| `pkg/markdowntransform` `command.go`, `rpc.go`, `transformer.go`, `process_*.go`, `Config`/`Input`/`apply` | `support::markdowntransform` | Blocking API for the tui `Display` worker thread. Unix: shell leads a process group that is SIGKILLed right after the shell is reaped. Windows: no job object (see LOGIC). |
+| `pkg/programresume/instance_unix.go`, `instance_acl_{linux,darwin}.go`, `instance_parent_other.go` | `programresume::trusted` | Descriptor walk from `/` with ownership/mode/ACL checks per component, macOS `/var -> private/var` handling, `verifyPrivateFile`; `InstanceStore` holds the verified dir fd (Go `os.Root`) and does all I/O with `*at` calls. Other platforms fail closed like Go. |
+
+Renamed (counted as migrated): `ForOpenAI`→`effort::for_openai`, `NewContextOverflowError`→`ContextOverflowError::new`, `NewMap`/`NewSlice`→`::new`, mermaid `isMermaid*`/`addMermaid*`/`appendUniqueMermaid`/`validMermaidDirection`/`mermaidPseudoStateID`/`addMermaidSubgraphNode`/`parseMermaidSequenceNote`→ same names without the `mermaid` infix, `readAgentsIgnorePatterns`→`fsx::read_patterns`, `watchHeadDir`→inline in `gitbranch::watch`/`run_loop`, `isPathSeparator`→`path::has_parent_segment`, `lookPowerShell`→inline loop in `shellpath::detect_windows_shell`, `execCmd`→`std::process::Command`, fuzzy `posArray`/`alloc16`/`isASCII`→`Vec` allocation and `all_ascii`, `lrucache.entryOf`, `profiling.noop`, `programresume.nonNilSlice` (serde default), `OpenInstanceStore`/`OpenExistingInstanceStore`→`InstanceStore::open`/`open_existing`, jsonpatch `decodeValue`/`toFloat`→`decode`/`to_f64` (writer `WriteByte`/`WriteString` are Go buffer plumbing).

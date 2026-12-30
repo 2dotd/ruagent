@@ -1,19 +1,21 @@
 //! Instance state storage for terminal session restoration.
 //! Ported from `docker-agent/pkg/programresume/instance.go`.
 //!
-//! The Go code uses `os.Root` for confined file I/O and platform-specific
-//! FD-based security (openTrustedInstanceRoot). In Rust we use standard
-//! filesystem APIs with security checks appropriate for each platform.
+//! Go confines file I/O with `os.Root` after `openTrustedInstanceRoot`; here
+//! the verified directory descriptor from [`super::trusted`] does the same
+//! through `*at` calls.
 
 use anyhow::{bail, Context, Result};
 use rand::Rng;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
+
+use super::trusted;
 
 /// Instance version (on-disk format version).
 pub const INSTANCE_VERSION: i32 = 1;
@@ -70,7 +72,11 @@ pub struct Tab {
     pub canonical: String,
     #[serde(rename = "safety")]
     pub safety: String,
-    #[serde(rename = "permissions_hash", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "permissions_hash",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub permissions_hash: String,
 }
 
@@ -99,8 +105,8 @@ pub fn permissions_hash(allow: &[String], ask: &[String], deny: &[String]) -> St
         return String::new();
     }
 
-    use sha2::{Sha256, Digest};
     use serde_json::json;
+    use sha2::{Digest, Sha256};
 
     let canonical = json!({
         "allow": if allow.is_empty() { Vec::<String>::new() } else { allow.to_vec() },
@@ -142,7 +148,9 @@ pub fn validate_instance(instance: &Instance) -> Result<()> {
             "" | "strict" | "balanced" | "restricted" | "autonomous" => {}
             _ => bail!("invalid instance tab safety"),
         }
-        if !tab.permissions_hash.is_empty() && !permissions_hash_pattern().is_match(&tab.permissions_hash) {
+        if !tab.permissions_hash.is_empty()
+            && !permissions_hash_pattern().is_match(&tab.permissions_hash)
+        {
             bail!("invalid instance tab permissions hash");
         }
     }
@@ -167,11 +175,17 @@ fn instance_name(id: &str) -> Result<String> {
     Ok(format!("{}.json", id))
 }
 
-/// InstanceStore confines reads and atomic replacements to the private state directory.
+/// InstanceStore confines reads and atomic replacements to the private state
+/// directory. On Linux and macOS it holds the verified directory descriptor
+/// (Go's `os.Root`) and every file operation is relative to it.
 pub struct InstanceStore {
+    #[allow(dead_code)]
     root: PathBuf,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    dir: std::os::fd::OwnedFd,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl InstanceStore {
     /// OpenInstanceStore opens (creating if necessary) the private instance state
     /// directory inside a verified dataDir.
@@ -185,49 +199,18 @@ impl InstanceStore {
         Self::open_internal(data_dir, false)
     }
 
+    /// Go `openInstanceStore`.
     fn open_internal(data_dir: &str, create: bool) -> Result<Self> {
-        if !data_dir.starts_with('/') {
+        if !Path::new(data_dir).is_absolute() {
             bail!("instance data directory must be absolute");
         }
+        let (dir, root) = trusted::open_trusted_instance_root(data_dir, create)?;
+        Ok(Self { root, dir })
+    }
 
-        let data_path = Path::new(data_dir);
-        let sub_dir = data_path.join(INSTANCE_DIR_NAME);
-
-        if create {
-            fs::create_dir_all(&sub_dir).with_context(|| format!("failed to create {}", sub_dir.display()))?;
-            // Ensure the subdirectory has private permissions (0700)
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&sub_dir, fs::Permissions::from_mode(0o700))?;
-            }
-        } else if !sub_dir.exists() {
-            bail!("instance state directory does not exist");
-        }
-
-        // Security checks: verify ownership and permissions
-        // Use symlink_metadata to detect if sub_dir is a symlink (must reject)
-        let metadata = fs::symlink_metadata(&sub_dir).with_context(|| format!("failed to stat {}", sub_dir.display()))?;
-
-        // Check that it's a directory (not a symlink, not a file)
-        if !metadata.is_dir() {
-            bail!("unsafe instance state directory");
-        }
-
-        // On Unix, check permissions (0700 for private)
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = metadata.permissions().mode();
-            if mode & 0o077 != 0 {
-                bail!("unsafe instance state directory");
-            }
-            // Check ownership (must be owned by current user)
-            // Note: Rust std doesn't expose uid directly, but we can check via libc if needed.
-            // For now, we rely on the directory being under user-controlled data_dir.
-        }
-
-        Ok(Self { root: sub_dir })
+    fn dir_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.dir.as_raw_fd()
     }
 
     /// Save writes an instance state atomically.
@@ -240,104 +223,69 @@ impl InstanceStore {
             bail!("instance state exceeds maximum size");
         }
 
-        let random_id = new_instance_id()?;
-        let tmp_name = format!(".{}.tmp", random_id);
-        let tmp_path = self.root.join(&tmp_name);
-        let final_path = self.root.join(&name);
-
-        // Write to temp file
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .with_context(|| format!("failed to create {}", tmp_path.display()))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-
-        file.write_all(&data)?;
-        file.sync_all()?;
-        drop(file);
-
-        // Atomic rename
-        fs::rename(&tmp_path, &final_path)
-            .with_context(|| format!("failed to rename {} to {}", tmp_path.display(), final_path.display()))?;
-
-        Ok(())
+        let tmp = format!(".{}.tmp", new_instance_id()?);
+        let fd = trusted::open_at(
+            self.dir_fd(),
+            &tmp,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+        .with_context(|| format!("failed to create {tmp}"))?;
+        let res = (|| -> Result<()> {
+            let mut file = File::from(fd);
+            trusted::verify_private_file(&file)?;
+            file.write_all(&data)?;
+            file.sync_all()?;
+            drop(file);
+            trusted::rename_at(self.dir_fd(), &tmp, &name)
+                .with_context(|| format!("failed to rename {tmp} to {name}"))?;
+            Ok(())
+        })();
+        // Go `defer root.Remove(tmp)`: a no-op once the rename succeeded.
+        let _ = trusted::unlink_at(self.dir_fd(), &tmp);
+        res
     }
 
     /// Load reads an instance state.
     pub fn load(&self, id: &str) -> Result<Instance> {
         let name = instance_name(id)?;
-        let path = self.root.join(&name);
-
-        let metadata = fs::symlink_metadata(&path)
-            .with_context(|| format!("failed to stat {}", path.display()))?;
-
-        // Security checks
-        if !metadata.is_file() {
+        let info = trusted::lstat_at(self.dir_fd(), &name)
+            .with_context(|| format!("failed to stat {name}"))?;
+        if !info.is_regular() || info.mode & 0o077 != 0 || info.size > MAX_INSTANCE_BYTES as i64 {
             bail!("unsafe instance state file");
         }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = metadata.permissions().mode();
-            if mode & 0o077 != 0 {
-                bail!("unsafe instance state file");
-            }
+        let fd = trusted::open_at(
+            self.dir_fd(),
+            &name,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0,
+        )
+        .with_context(|| format!("failed to open {name}"))?;
+        let file = File::from(fd);
+        match trusted::fstat(std::os::fd::AsRawFd::as_raw_fd(&file)) {
+            Ok(opened) if trusted::same_unix_stat(&info, &opened) => {}
+            _ => bail!("instance state file changed"),
         }
-
-        if metadata.len() > MAX_INSTANCE_BYTES as u64 {
-            bail!("instance state file too large");
-        }
-
-        let mut file = File::open(&path).with_context(|| format!("failed to open {}", path.display()))?;
+        trusted::verify_private_file(&file)?;
         let mut buf = Vec::new();
-        file.read_to_end(&mut buf)?;
-
-        if buf.len() > MAX_INSTANCE_BYTES {
-            bail!("instance state exceeds maximum size");
-        }
-
-        // Deserialize (strict: no unknown fields, no trailing data)
-        let mut de = serde_json::Deserializer::from_slice(&buf);
-        let state: Instance = serde::Deserialize::deserialize(&mut de)
-            .context("invalid instance state")?;
-        // Reject trailing data (Go: dec.Decode(&struct{}{}) != io.EOF)
-        de.end().map_err(|_| anyhow::anyhow!("trailing instance state"))?;
-
-        validate_instance(&state)?;
-        Ok(state)
+        file.take(MAX_INSTANCE_BYTES as u64 + 1)
+            .read_to_end(&mut buf)?;
+        decode_instance(&buf)
     }
 
     /// Delete removes an instance state file.
     pub fn delete(&self, id: &str) -> Result<()> {
         let name = instance_name(id)?;
-        let path = self.root.join(&name);
-        fs::remove_file(&path).with_context(|| format!("failed to remove {}", path.display()))
+        trusted::unlink_at(self.dir_fd(), &name).with_context(|| format!("failed to remove {name}"))
     }
 
     /// Exists reports whether a regular private instance state file currently exists for id.
     pub fn exists(&self, id: &str) -> bool {
-        if let Ok(name) = instance_name(id) {
-            let path = self.root.join(&name);
-            if let Ok(metadata) = fs::symlink_metadata(&path) {
-                if metadata.is_file() {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        return metadata.permissions().mode() & 0o077 == 0;
-                    }
-                    #[cfg(not(unix))]
-                    return true;
-                }
-            }
-        }
-        false
+        let Ok(name) = instance_name(id) else {
+            return false;
+        };
+        trusted::lstat_at(self.dir_fd(), &name)
+            .is_ok_and(|st| st.is_regular() && st.mode & 0o077 == 0)
     }
 
     /// Prune removes abandoned instance files and leftover temporary files older
@@ -346,51 +294,84 @@ impl InstanceStore {
         if max_age.is_zero() {
             return;
         }
-
-        let keep_name = format!("{}.json", keep_id);
-        let entries = match fs::read_dir(&self.root) {
-            Ok(entries) => entries,
-            Err(_) => return,
+        // Names come from the path listing; every check and removal goes
+        // through the held descriptor.
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return;
         };
-
+        let keep_name = format!("{keep_id}.json");
         for entry in entries.flatten() {
-            let name = match entry.file_name().into_string() {
-                Ok(n) => n,
-                Err(_) => continue,
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
             };
-
             if name == keep_name {
                 continue;
             }
-
-            let is_instance = name.ends_with(".json") && valid_instance_id(name.trim_end_matches(".json"));
+            let is_instance = name.strip_suffix(".json").is_some_and(valid_instance_id);
             let is_temp = name.starts_with('.') && name.ends_with(".tmp");
-
             if !is_instance && !is_temp {
                 continue;
             }
-
-            let metadata = match entry.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
+            let Ok(st) = trusted::lstat_at(self.dir_fd(), &name) else {
+                continue;
             };
-
-            if !metadata.is_file() {
+            if !st.is_regular() {
                 continue;
             }
-
-            let modified = match metadata.modified() {
-                Ok(t) => t,
-                Err(_) => continue,
+            let Some(modified) = st.modified() else {
+                continue;
             };
-
-            if let Ok(age) = now.duration_since(modified) {
-                if age > max_age {
-                    let _ = fs::remove_file(entry.path());
-                }
+            if now.duration_since(modified).is_ok_and(|age| age > max_age) {
+                let _ = trusted::unlink_at(self.dir_fd(), &name);
             }
         }
     }
+}
+
+/// Go `instance_parent_other.go`: instance storage fails closed where
+/// private ACLs cannot be verified.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl InstanceStore {
+    pub fn open(_data_dir: &str) -> Result<Self> {
+        trusted::unsupported().map(|_| unreachable!())
+    }
+
+    pub fn open_existing(_data_dir: &str) -> Result<Self> {
+        trusted::unsupported().map(|_| unreachable!())
+    }
+
+    pub fn save(&self, _id: &str, _state: &Instance) -> Result<()> {
+        trusted::unsupported()
+    }
+
+    pub fn load(&self, _id: &str) -> Result<Instance> {
+        trusted::unsupported().map(|_| unreachable!())
+    }
+
+    pub fn delete(&self, _id: &str) -> Result<()> {
+        trusted::unsupported()
+    }
+
+    pub fn exists(&self, _id: &str) -> bool {
+        false
+    }
+
+    pub fn prune(&self, _now: SystemTime, _max_age: Duration, _keep_id: &str) {}
+}
+
+/// Strict decode: no unknown fields, no trailing data, valid launch context.
+fn decode_instance(buf: &[u8]) -> Result<Instance> {
+    if buf.len() > MAX_INSTANCE_BYTES {
+        bail!("instance state exceeds maximum size");
+    }
+    let mut de = serde_json::Deserializer::from_slice(buf);
+    let state: Instance =
+        serde::Deserialize::deserialize(&mut de).context("invalid instance state")?;
+    // Go: dec.Decode(&struct{}{}) != io.EOF
+    de.end()
+        .map_err(|_| anyhow::anyhow!("trailing instance state"))?;
+    validate_instance(&state)?;
+    Ok(state)
 }
 
 // Inline hex encoding for instance IDs (avoid external crate).
@@ -428,7 +409,11 @@ mod tests {
                     working_dir: dir.path().to_string_lossy().to_string(),
                     canonical: dir.path().to_string_lossy().to_string(),
                     safety: "strict".to_string(),
-                    permissions_hash: permissions_hash(&["read_file".to_string()], &[], &["shell".to_string()]),
+                    permissions_hash: permissions_hash(
+                        &["read_file".to_string()],
+                        &[],
+                        &["shell".to_string()],
+                    ),
                 },
             ],
             active: "-1".to_string(),
@@ -528,7 +513,13 @@ mod tests {
         let state = test_instance();
 
         // Invalid IDs
-        for bad_id in &["", "../escape", &format!("{}/../x", id), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "not-a-hex-id"] {
+        for bad_id in &[
+            "",
+            "../escape",
+            &format!("{}/../x", id),
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "not-a-hex-id",
+        ] {
             assert!(store.save(bad_id, &state).is_err());
             assert!(store.load(bad_id).is_err());
             assert!(store.delete(bad_id).is_err());
@@ -586,10 +577,18 @@ mod tests {
         let dir = test_instance_data_dir();
         let store = InstanceStore::open(dir.path().to_str().unwrap()).unwrap();
         let id = new_instance_id().unwrap();
-        let name = dir.path().join(INSTANCE_DIR_NAME).join(format!("{}.json", id));
+        let name = dir
+            .path()
+            .join(INSTANCE_DIR_NAME)
+            .join(format!("{}.json", id));
 
         // Various malformed / invalid JSON payloads
-        for contents in &["{", r#"{"version":999}"#, r#"{"version":1,"unknown":true}"#, "{} {}"] {
+        for contents in &[
+            "{",
+            r#"{"version":999}"#,
+            r#"{"version":1,"unknown":true}"#,
+            "{} {}",
+        ] {
             fs::write(&name, contents.as_bytes()).unwrap();
             #[cfg(unix)]
             {
@@ -675,7 +674,10 @@ mod tests {
         store.save(&id, &test_instance()).unwrap();
 
         // Make file world-readable (0644) → load should fail
-        let file_path = dir.path().join(INSTANCE_DIR_NAME).join(format!("{}.json", id));
+        let file_path = dir
+            .path()
+            .join(INSTANCE_DIR_NAME)
+            .join(format!("{}.json", id));
         fs::set_permissions(&file_path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(store.load(&id).is_err(), "0644 file should be rejected");
 
@@ -686,7 +688,10 @@ mod tests {
         // Make subdir world-readable (0755) → open_existing should fail
         let sub_dir = dir.path().join(INSTANCE_DIR_NAME);
         fs::set_permissions(&sub_dir, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(InstanceStore::open_existing(dir.path().to_str().unwrap()).is_err(), "0755 subdir should be rejected");
+        assert!(
+            InstanceStore::open_existing(dir.path().to_str().unwrap()).is_err(),
+            "0755 subdir should be rejected"
+        );
 
         // Restore
         fs::set_permissions(&sub_dir, fs::Permissions::from_mode(0o700)).unwrap();
