@@ -193,13 +193,17 @@ fn validate_content(content: &str) -> Result<()> {
     Ok(())
 }
 
+/// Go `invalidScopeError`.
+fn invalid_scope_error(scope: &str) -> PlansError {
+    PlansError::Validation(format!(
+        "invalid plan scope {scope:?}: use {SCOPE_SHARED:?}"
+    ))
+}
+
 /// Go `checkRef`.
 fn check_ref(r: &Ref) -> Result<()> {
     if r.scope.0 != SCOPE_SHARED {
-        return Err(PlansError::Validation(format!(
-            "invalid plan scope {:?}: use {SCOPE_SHARED:?}",
-            r.scope.0
-        )));
+        return Err(invalid_scope_error(&r.scope.0));
     }
     plan::validate_name(&r.name).map_err(|e| PlansError::Validation(e.to_string()))
 }

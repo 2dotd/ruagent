@@ -28,6 +28,7 @@ pub struct LoopDetector {
 }
 
 impl LoopDetector {
+    /// Go `NewLoopDetector`: `exempt` tools never count toward a loop.
     pub fn new<I: IntoIterator<Item = S>, S: Into<String>>(threshold: usize, exempt: I) -> Self {
         Self {
             last_signature: String::new(),

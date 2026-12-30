@@ -891,8 +891,10 @@ impl LocalRuntime {
         sources: &[InstructionSource],
         legacy_extras: &[ChatMessage],
     ) -> std::result::Result<Vec<ChatMessage>, String> {
-        self.check_prompt_files(ctx, sess, a, guard_sources).await?;
-        if !self.inner.cache_stable_prompts {
+        let stable = self.inner.cache_stable_prompts;
+        self.check_prompt_files(ctx, sess, a, guard_sources, stable)
+            .await?;
+        if !stable {
             let cleared = sess.write().unwrap().clear_instruction_context();
             if cleared {
                 self.store_session_metadata(sess).await;

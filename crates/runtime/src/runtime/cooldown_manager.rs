@@ -24,6 +24,7 @@ pub struct CooldownManager {
 }
 
 impl CooldownManager {
+    /// Go `newCooldownManager`.
     pub fn new(now: Clock) -> Self {
         Self {
             now,

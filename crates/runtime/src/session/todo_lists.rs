@@ -67,6 +67,15 @@ fn validate_todo_list_key(root_id: &str, key: &TodoListKey) -> Result<()> {
     Ok(())
 }
 
+/// Go `cloneTodoList`: the update callback works on its own copy, so a
+/// failed update leaves the stored list untouched.
+fn clone_todo_list(list: &List) -> List {
+    List {
+        todos: list.todos.clone(),
+        last_id: list.last_id,
+    }
+}
+
 /// Go `InMemorySessionStore.todoLists` / `todoListOwners` (guarded by
 /// `todoListMu`). Lock order: scratchpad, todo lists, then sessions.
 #[derive(Default)]
@@ -78,7 +87,7 @@ pub(super) struct TodoListState {
 impl TodoListState {
     /// Go `deleteTodoListsLocked`: drop the lists of deleted sessions and of
     /// deleted roots.
-    pub(super) fn prune(&mut self, deleted: &HashSet<String>) {
+    pub(super) fn delete_todo_lists_locked(&mut self, deleted: &HashSet<String>) {
         self.lists.retain(|root_id, lists| {
             if deleted.contains(root_id) {
                 return false;
@@ -94,7 +103,7 @@ impl TodoListState {
 
 impl InMemorySessionStore {
     /// Go `checkTodoListOwnerLocked`.
-    fn check_todo_list_owner(
+    fn check_todo_list_owner_locked(
         &self,
         ctx: &Context,
         state: &TodoListState,
@@ -129,12 +138,12 @@ impl TodoListStore for InMemorySessionStore {
     ) -> Result<List> {
         validate_todo_list_key(root_id, key)?;
         let mut state = self.todo_lists.lock().unwrap();
-        self.check_todo_list_owner(ctx, &state, root_id, &key.session_id)?;
+        self.check_todo_list_owner_locked(ctx, &state, root_id, &key.session_id)?;
         let current = state
             .lists
             .get(root_id)
             .and_then(|l| l.get(key))
-            .cloned()
+            .map(clone_todo_list)
             .unwrap_or_default();
         let list = update(current)?;
         state
@@ -156,7 +165,7 @@ impl TodoListStore for InMemorySessionStore {
     ) -> Result<List> {
         validate_todo_list_key(root_id, key)?;
         let state = self.todo_lists.lock().unwrap();
-        self.check_todo_list_owner(ctx, &state, root_id, &key.session_id)?;
+        self.check_todo_list_owner_locked(ctx, &state, root_id, &key.session_id)?;
         Ok(state
             .lists
             .get(root_id)

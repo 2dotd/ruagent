@@ -171,6 +171,12 @@ impl Team {
     /// Go `WithPermissions` (team.go:45): installs the team permission
     /// checker. Deviation: Go shares the caller's `*Checker`; Rust stores a
     /// copy (`Checker` is cheap: three `Vec<String>`).
+    /// Go `WithAgents`: replaces the team's agents.
+    pub fn with_agents(mut self, agents: Vec<Arc<Agent>>) -> Self {
+        self.agents = agents;
+        self
+    }
+
     pub fn with_permissions(mut self, checker: Checker) -> Self {
         self.permissions = Some(checker);
         self

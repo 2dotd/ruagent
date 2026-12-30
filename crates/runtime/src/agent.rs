@@ -449,6 +449,15 @@ impl Agent {
         }
     }
 
+    /// Go `TitleModels`: the dedicated title model first, then the agent's
+    /// model and its fallbacks, in the order title generation tries them.
+    pub fn title_models(&self) -> Vec<Arc<dyn Provider>> {
+        let mut models: Vec<Arc<dyn Provider>> = self.title_model.iter().cloned().collect();
+        models.extend(self.model());
+        models.extend(self.fallback_models.iter().cloned());
+        models
+    }
+
     pub fn fallback_models(&self) -> &[Arc<dyn Provider>] {
         &self.fallback_models
     }
@@ -781,6 +790,11 @@ impl AgentBuilder {
     }
     pub fn with_fallback_cooldown(mut self, d: Duration) -> Self {
         self.a.fallback_cooldown = d;
+        self
+    }
+    /// Go `WithInstruction`: replaces the instruction given to the builder.
+    pub fn with_instruction(mut self, instruction: impl Into<String>) -> Self {
+        self.a.instruction = instruction.into();
         self
     }
     pub fn with_title_model(mut self, m: Arc<dyn Provider>) -> Self {

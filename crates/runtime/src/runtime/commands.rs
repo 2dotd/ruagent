@@ -277,7 +277,7 @@ pub(crate) fn parse_tool_commands(instruction: &str) -> Vec<ToolCommand> {
         let start = i;
         i += 1;
         let name_start = i;
-        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+        while i < b.len() && is_word_char(b[i]) {
             i += 1;
         }
         if i == name_start || i >= b.len() || b[i] != b'(' {
@@ -295,6 +295,11 @@ pub(crate) fn parse_tool_commands(instruction: &str) -> Vec<ToolCommand> {
         i = end;
     }
     out
+}
+
+/// Go `isWordChar`: `[A-Za-z0-9_]`.
+fn is_word_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 /// Index just past the `)` matching `b[open]`.

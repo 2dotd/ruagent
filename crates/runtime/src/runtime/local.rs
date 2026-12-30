@@ -630,6 +630,16 @@ impl LocalRuntime {
         &self.inner.team
     }
 
+    /// Go `AgentExecutionCapabilities` (execution_capabilities.go): the
+    /// execution integration of the team agent `name`; `None` when unknown.
+    pub fn agent_execution_capabilities(
+        &self,
+        name: &str,
+    ) -> Option<super::inspection::ExecutionCapabilities> {
+        let a = self.inner.team.agent(name).ok()?;
+        super::inspection::capabilities(Some(&a))
+    }
+
     /// Go `workingDir`.
     pub fn working_dir(&self) -> &str {
         &self.inner.working_dir

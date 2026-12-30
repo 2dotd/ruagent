@@ -285,6 +285,12 @@ pub fn strip_unsupported_modalities(
     if mc.supports_image() && mc.supports_audio() && mc.supports_video() {
         return msgs;
     }
+    strip_unsupported_media_content(msgs, &mc)
+}
+
+/// Go `stripUnsupportedMediaContent`: drops media parts `mc` cannot take,
+/// keeping generated artifacts for `strip_generated_media`.
+fn strip_unsupported_media_content(msgs: Vec<Message>, mc: &ModelCapabilities) -> Vec<Message> {
     msgs.into_iter()
         .map(|mut msg| {
             if msg.multi_content.is_empty() {
@@ -298,7 +304,7 @@ pub fn strip_unsupported_modalities(
                     return true;
                 }
                 match part_media_kind(part) {
-                    Some(kind) if !supports_media_kind(&mc, kind) => {
+                    Some(kind) if !supports_media_kind(mc, kind) => {
                         tracing::debug!(kind, role = ?msg.role, "strip_unsupported_modalities: stripped media part");
                         false
                     }

@@ -593,6 +593,18 @@ impl<'a> Call<'a> {
         }
     }
 
+    /// Go `NewPostToolHooksInput`: the pre-tool input plus the result.
+    fn new_post_tool_hooks_input(&self, tc: &ToolCall, res: Option<&ToolCallResult>) -> hooks::Input {
+        let mut input = self.hooks_input_for(tc);
+        if let Some(res) = res {
+            input.tool_response = res.output.clone();
+            input.tool_error = res.is_error;
+            input.tool_result_meta = res.meta.clone();
+            input.tool_documents = res.documents.clone();
+        }
+        input
+    }
+
     fn hooks_input(&self) -> hooks::Input {
         self.hooks_input_for(&self.tc)
     }
@@ -664,6 +676,16 @@ impl<'a> Call<'a> {
 
     /// Go `canceled`: records the cancellation verdict and returns the
     /// matching outcome.
+    /// Go `hookCanceled`: a context canceled during hook dispatch ends the
+    /// call with the canceled outcome.
+    async fn hook_canceled(&mut self, ctx: &Context) -> Option<CallOutcome> {
+        if !ctx.is_cancelled() {
+            return None;
+        }
+        tracing::debug!(tool = %self.tc.function.name, "Context cancelled during hook dispatch");
+        Some(self.canceled(ctx).await)
+    }
+
     async fn canceled(&mut self, ctx: &Context) -> CallOutcome {
         self.notify_approval(ctx, "canceled", APPROVAL_SOURCE_CONTEXT_CANCELED)
             .await;
@@ -828,8 +850,8 @@ impl<'a> Call<'a> {
         let result = self
             .dispatch_hook(ctx, hooks::EVENT_TOOL_INPUT_TRANSFORM, input)
             .await;
-        if ctx.is_cancelled() {
-            return (self.canceled(ctx).await, true);
+        if let Some(outcome) = self.hook_canceled(ctx).await {
+            return (outcome, true);
         }
         let Some(result) = result else {
             return (CallOutcome::default(), false);
@@ -887,8 +909,8 @@ impl<'a> Call<'a> {
     /// approving or prompting.
     async fn consult_mandatory_hooks(&mut self, ctx: &Context) -> (CallOutcome, bool) {
         let guard = self.consult_tool_guard(ctx).await;
-        if ctx.is_cancelled() {
-            return (self.canceled(ctx).await, true);
+        if let Some(outcome) = self.hook_canceled(ctx).await {
+            return (outcome, true);
         }
         if let Some(g) = &guard {
             if !g.allowed || g.decision == Decision::Deny {
@@ -904,8 +926,8 @@ impl<'a> Call<'a> {
             }
         }
         let preempt = self.consult_pre_tool_use_pre_yolo(ctx).await;
-        if ctx.is_cancelled() {
-            return (self.canceled(ctx).await, true);
+        if let Some(outcome) = self.hook_canceled(ctx).await {
+            return (outcome, true);
         }
         if let Some(p) = &preempt {
             if !p.allowed || p.decision == Decision::Deny {
@@ -1738,11 +1760,7 @@ impl<'a> Call<'a> {
     /// Go `postHook`: fires the post-tool-use hook. A terminating verdict is
     /// propagated via the (stop, message) return.
     pub(crate) async fn post_hook(&self, ctx: &Context, res: &ToolCallResult) -> (bool, String) {
-        let mut input = self.hooks_input_for(&self.tc);
-        input.tool_response = res.output.clone();
-        input.tool_error = res.is_error;
-        input.tool_result_meta = res.meta.clone();
-        input.tool_documents = res.documents.clone();
+        let input = self.new_post_tool_hooks_input(&self.tc, Some(res));
         match self
             .dispatch_hook(ctx, hooks::EVENT_POST_TOOL_USE, input)
             .await

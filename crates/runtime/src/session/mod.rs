@@ -272,7 +272,22 @@ pub struct Evaluation {
     pub created_at: String,
 }
 
-/// Go `session.Item` (auxiliary-usage / routing variants deferred).
+/// Go `session.AuxiliaryUsage` (auxiliary.go): the cost of a paid side
+/// request (e.g. `/btw`) without its prompt or answer, mirroring the
+/// transient-record pattern of [`Evaluation`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AuxiliaryUsage {
+    pub id: String,
+    pub purpose: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+}
+
+/// Go `session.Item` (routing variant deferred).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Item {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -285,6 +300,8 @@ pub struct Item {
     pub termination: Option<Termination>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evaluation: Option<Evaluation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auxiliary_usage: Option<AuxiliaryUsage>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
     #[serde(default, skip_serializing_if = "is_zero_i")]
@@ -332,6 +349,12 @@ impl Item {
     pub fn evaluation(e: Evaluation) -> Self {
         Self {
             evaluation: Some(e),
+            ..Default::default()
+        }
+    }
+    pub fn auxiliary_usage(record: AuxiliaryUsage) -> Self {
+        Self {
+            auxiliary_usage: Some(record),
             ..Default::default()
         }
     }
@@ -858,6 +881,21 @@ impl Session {
         self.cost = self.total_cost();
     }
 
+    /// Go `Session.AddAuxiliaryUsage` (auxiliary.go): appends the record once
+    /// by ID, even when the runtime and an in-memory store share this
+    /// session. (Go `cloneAuxiliaryUsage` is the owned clone below.)
+    pub fn add_auxiliary_usage(&mut self, record: &AuxiliaryUsage) {
+        if self.messages.iter().any(|i| {
+            i.auxiliary_usage
+                .as_ref()
+                .is_some_and(|a| a.id == record.id)
+        }) {
+            return;
+        }
+        self.messages.push(Item::auxiliary_usage(record.clone()));
+        self.cost = self.total_cost();
+    }
+
     /// Go `persistenceCostLocked`: legacy scalar costs are kept unless
     /// evaluator items are present.
     pub fn persistence_cost(&self) -> f64 {
@@ -868,10 +906,12 @@ impl Session {
         }
     }
 
-    /// Go `hasEvaluationsLocked` (auxiliary-usage items are not ported).
+    /// Go `hasEvaluationsLocked`: evaluator or auxiliary-usage items.
     pub fn has_evaluations(&self) -> bool {
         self.messages.iter().any(|i| {
-            i.evaluation.is_some() || i.sub_session.as_ref().is_some_and(|s| s.has_evaluations())
+            i.evaluation.is_some()
+                || i.auxiliary_usage.is_some()
+                || i.sub_session.as_ref().is_some_and(|s| s.has_evaluations())
         })
     }
 
@@ -1042,8 +1082,11 @@ impl Session {
     /// Go `PromptItem`: the newest explicit user prompt with its position,
     /// normalised to carry a prompt ID; anything newer means no prompt.
     pub fn prompt_item(&mut self) -> Option<(Message, usize)> {
-        // Go also skips auxiliary-usage items, which this port does not carry.
-        let position = self.messages.len().checked_sub(1)?;
+        // Auxiliary-usage records can land behind a prompt before its run.
+        let position = self
+            .messages
+            .iter()
+            .rposition(|i| i.auxiliary_usage.is_none())?;
         let item = &mut self.messages[position];
         let m = item.message.as_ref()?;
         if m.implicit || m.message.role != MessageRole::User {
@@ -1379,6 +1422,10 @@ impl Session {
                     i.cost
                         + i.message.as_ref().map_or(0.0, |m| m.message.cost)
                         + i.evaluation.as_ref().and_then(|e| e.cost).unwrap_or(0.0)
+                        + i.auxiliary_usage
+                            .as_ref()
+                            .and_then(|a| a.cost)
+                            .unwrap_or(0.0)
                 })
                 .sum::<f64>(),
         )

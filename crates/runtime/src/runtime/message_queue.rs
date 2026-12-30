@@ -66,6 +66,7 @@ pub struct InMemoryMessageQueue {
 }
 
 impl InMemoryMessageQueue {
+    /// Go `NewInMemoryMessageQueue`.
     pub fn new(capacity: usize) -> Self {
         Self {
             messages: Mutex::new(Vec::new()),

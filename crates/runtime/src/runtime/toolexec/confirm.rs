@@ -188,13 +188,7 @@ impl Gate {
         res.output = c
             .apply_tool_response_transform(ctx, res.output.clone(), is_error)
             .await;
-        self.emitter.emit_tool_call_response(
-            &c.tc.id,
-            tool.clone(),
-            Some(res.clone()),
-            &res.output,
-            self.agent.name(),
-        );
+        self.emit_response(&c.tc, &tool, &res);
         if let (true, message) = c.post_hook(ctx, &res).await {
             return Err(Error::Other(anyhow::Error::new(StopRunError { message })));
         }
@@ -205,6 +199,17 @@ impl Gate {
             })));
         }
         Ok(res.output)
+    }
+
+    /// Go `Gate.emitResponse`.
+    fn emit_response(&self, tc: &ToolCall, tool: &Tool, res: &ToolCallResult) {
+        self.emitter.emit_tool_call_response(
+            &tc.id,
+            tool.clone(),
+            Some(res.clone()),
+            &res.output,
+            self.agent.name(),
+        );
     }
 }
 

@@ -151,10 +151,7 @@ impl Session {
             match &previous {
                 Some(p) if p.hash == current.hash => continue,
                 None => {
-                    // Go `appendMissing`.
-                    if !state.order.contains(&source.key) {
-                        state.order.push(source.key.clone());
-                    }
+                    append_missing(&mut state.order, &source.key);
                     rendered.push(format!(
                         "Additional context is now available under \"{}\":\n\n{}",
                         source_label(source),
@@ -272,6 +269,13 @@ fn go_json_string(s: &str) -> String {
         .replace('&', "\\u0026")
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
+}
+
+/// Go `appendMissing`: keeps `order` a set in first-seen order.
+fn append_missing(values: &mut Vec<String>, value: &str) {
+    if !values.iter().any(|v| v == value) {
+        values.push(value.to_string());
+    }
 }
 
 #[cfg(test)]

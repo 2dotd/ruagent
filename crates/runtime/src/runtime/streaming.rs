@@ -145,6 +145,11 @@ struct State<'a> {
     response_started: bool,
 }
 
+/// Go `toolCallIDs`.
+fn tool_call_ids(calls: &[ToolCall]) -> Vec<String> {
+    calls.iter().map(|c| c.id.clone()).collect()
+}
+
 impl State<'_> {
     fn retract_streamed(&self) {
         let ids: Vec<_> = self
@@ -409,7 +414,7 @@ pub async fn handle_stream(
                     // Refused or truncated turns must never execute their calls.
                     tracing::warn!(agent = agent_name, finish_reason = ?reason, tool_calls = st.calls.len(), "dropping tool calls from refused or truncated turn");
                     sink.emit(Event::tool_calls_retracted(
-                        st.calls.iter().map(|c| c.id.clone()).collect(),
+                        tool_call_ids(&st.calls),
                         agent_name,
                     ));
                     st.calls.clear();

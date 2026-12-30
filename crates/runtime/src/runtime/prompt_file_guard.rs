@@ -4,9 +4,8 @@
 //! approved before it reaches the model; a rejected or unavailable one stops
 //! the turn.
 //!
-//! Deviation: Go also re-checks the stored instruction-context state when
-//! cache-stable prompts are enabled; that state is not wired into the Rust
-//! run loop, so only freshly loaded sources are checked.
+//! With cache-stable prompts the stored instruction-context state is
+//! re-checked as well (Go `checkStoredPromptFiles`).
 
 use ruagent_core::Context;
 use ruagent_hooks::builtins::{ADD_PROMPT_FILES, PROMPT_FILES_INSTRUCTION_GROUP};
@@ -16,6 +15,7 @@ use super::hooks::{self, HookResult};
 use super::local::LocalRuntime;
 use crate::agent::Agent;
 use crate::session::SharedSession;
+use crate::session::instruction_context::InstructionContextState;
 
 /// Go `errPromptFileRejected`.
 pub(crate) const ERR_PROMPT_FILE_REJECTED: &str =
@@ -54,24 +54,29 @@ impl LocalRuntime {
             .is_some_and(|h| h.has(a, hooks::EVENT_PROMPT_FILE_GUARD))
     }
 
-    /// Go `checkPromptFiles`: `Err` carries the shutdown message.
+    /// Go `checkPromptFiles`: `Err` carries the shutdown message. With
+    /// cache-stable prompts (`stable`) the stored instruction-context state
+    /// is checked too, since it reaches the model verbatim.
     pub(crate) async fn check_prompt_files(
         &self,
         ctx: &Context,
         sess: &SharedSession,
         a: &Agent,
         sources: &[InstructionContext],
+        stable: bool,
     ) -> Result<(), String> {
         if !self.has_prompt_file_guard(a) {
             return Ok(());
         }
-        let rejected = || Err(ERR_PROMPT_FILE_REJECTED.to_string());
+        if ctx.is_cancelled() {
+            return Err(ERR_PROMPT_FILE_REJECTED.to_string());
+        }
         for source in sources
             .iter()
             .filter(|s| s.group == PROMPT_FILES_INSTRUCTION_GROUP)
         {
             if source.unavailable {
-                return rejected();
+                return Err(ERR_PROMPT_FILE_REJECTED.to_string());
             }
             if source.set_marker {
                 continue;
@@ -84,29 +89,94 @@ impl LocalRuntime {
                 &source.removed_content,
             ]
             .join("\n\n");
-            if ctx.is_cancelled() {
-                return rejected();
-            }
-            let sid = sess.read().unwrap().id.clone();
-            let result = self
-                .dispatch_hook(
-                    ctx,
-                    a,
-                    hooks::EVENT_PROMPT_FILE_GUARD,
-                    hooks::Input {
-                        session_id: sid,
-                        source: "loaded".into(),
-                        prompt_file: Some(PromptFile {
-                            path: source.path.clone(),
-                            content,
-                        }),
-                        ..Default::default()
-                    },
-                )
+            self.check_prompt_file(ctx, sess, a, "loaded", &source.path, content)
+                .await?;
+        }
+        if stable {
+            let state = sess.read().unwrap().instruction_context_snapshot();
+            return self
+                .check_stored_prompt_files(ctx, sess, a, state.as_ref())
                 .await;
-            if !result.is_some_and(|r| r.allowed) || ctx.is_cancelled() {
-                return rejected();
+        }
+        Ok(())
+    }
+
+    /// Go `checkStoredPromptFiles`: prompt-file values of the frozen and
+    /// current instruction context, in key order, then the older merged
+    /// updates (which carry no file provenance).
+    pub(crate) async fn check_stored_prompt_files(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        a: &Agent,
+        state: Option<&InstructionContextState>,
+    ) -> Result<(), String> {
+        let Some(state) = state else {
+            return Ok(());
+        };
+        if !self.has_prompt_file_guard(a) {
+            return Ok(());
+        }
+        for values in [&state.initial, &state.current] {
+            let mut keys: Vec<&String> = values.keys().collect();
+            keys.sort();
+            for key in keys {
+                let value = &values[key];
+                if value.group != PROMPT_FILES_INSTRUCTION_GROUP {
+                    continue;
+                }
+                let content = [
+                    key.as_str(),
+                    &value.label,
+                    &value.content,
+                    &value.removed_content,
+                ]
+                .join("\n\n");
+                self.check_prompt_file(ctx, sess, a, "stored", &value.path, content)
+                    .await?;
             }
+        }
+        for update in &state.updates {
+            self.check_prompt_file(ctx, sess, a, "update", "", update.content.clone())
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Go `checkPromptFile`: one `prompt_file_guard` verdict; no verdict,
+    /// a denial or a cancellation rejects the turn.
+    async fn check_prompt_file(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        a: &Agent,
+        source: &str,
+        path: &str,
+        content: String,
+    ) -> Result<(), String> {
+        let rejected = || Err(ERR_PROMPT_FILE_REJECTED.to_string());
+        if ctx.is_cancelled() {
+            return rejected();
+        }
+        let sid = sess.read().unwrap().id.clone();
+        let result = self
+            .dispatch_hook(
+                ctx,
+                a,
+                hooks::EVENT_PROMPT_FILE_GUARD,
+                hooks::Input {
+                    session_id: sid,
+                    source: source.into(),
+                    prompt_file: Some(PromptFile {
+                        path: path.into(),
+                        content,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        if !result.is_some_and(|r| r.allowed) || ctx.is_cancelled() {
+            return rejected();
         }
         Ok(())
     }

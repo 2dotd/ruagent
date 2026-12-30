@@ -26,7 +26,49 @@ use super::title::{
     TitleChange, TitleSource, TitleState, merge_title_state, normalize_title_source,
 };
 use super::todo_lists::{TodoListState, TodoListStore};
-use super::{Error as SessionError, Evaluation, Item, Message, Session, Termination};
+use super::{
+    AuxiliaryUsage, Error as SessionError, Evaluation, Item, Message, Session, Termination,
+};
+
+/// Go `Session.storeSnapshotLocked`: the session's metadata (no items)
+/// with `cost` as the stored cost, so a persisted row never aliases the
+/// live transcript.
+pub fn store_snapshot_locked(sess: &Session, cost: f64) -> Session {
+    let mut snapshot = sess.clone();
+    snapshot.messages = Vec::new();
+    snapshot.title_source = normalize_title_source(&sess.title, sess.title_source);
+    snapshot.cost = cost;
+    snapshot
+}
+
+/// Go `compactionSessionSnapshot`: the stored snapshot carrying the
+/// post-compaction tokens, plus the canonical resulting cost (tree total +
+/// the summary item's own cost).
+pub fn compaction_session_snapshot(
+    sess: &Session,
+    input: i64,
+    output: i64,
+    item: &Item,
+) -> (Session, f64) {
+    let resulting = sess.total_cost() + item.cost;
+    let mut snapshot = store_snapshot_locked(sess, resulting);
+    snapshot.input_tokens = input;
+    snapshot.output_tokens = output;
+    (snapshot, resulting)
+}
+
+/// Go `InMemorySessionStore.ResumeMetadata`: the resume-relevant fields of
+/// `sess` only.
+pub fn resume_metadata_of(sess: &Session) -> Session {
+    let policy = sess.get_safety_policy();
+    let mut out = Session::new();
+    out.id = sess.id.clone();
+    out.working_dir = sess.working_dir.clone();
+    out.safety_policy = policy;
+    out.tools_approved = policy == super::SafetyPolicy::Autonomous;
+    out.permissions = sess.permissions.clone();
+    out
+}
 
 /// Go `session.Summary`.
 #[derive(Debug, Clone, PartialEq)]
@@ -138,6 +180,23 @@ pub trait Store: Send + Sync {
     /// Go `Store.AddEvaluation` (store.go:142): appends evaluator usage once
     /// per evaluation ID.
     async fn add_evaluation(&self, session_id: &str, e: &Evaluation) -> Result<()>;
+    /// Go `AuxiliaryUsageStore` (auxiliary.go): stores that predate side
+    /// request accounting report `false` here, like a failed Go type
+    /// assertion, and keep the no-op [`Store::add_auxiliary_usage`].
+    fn supports_auxiliary_usage(&self) -> bool {
+        false
+    }
+    /// Go `AuxiliaryUsageStore.AddAuxiliaryUsage`.
+    async fn add_auxiliary_usage(&self, _session_id: &str, _record: &AuxiliaryUsage) -> Result<()> {
+        Ok(())
+    }
+    /// Go `ResumeMetadataStore.ResumeMetadata` (resume_metadata.go): only
+    /// the fields needed to validate a resume. The default loads the whole
+    /// session and trims it like the in-memory store.
+    async fn resume_metadata(&self, id: &str) -> Result<Session> {
+        let sess = self.get_session(id).await?;
+        Ok(resume_metadata_of(&sess))
+    }
     async fn update_session_tokens(
         &self,
         session_id: &str,
@@ -361,7 +420,7 @@ impl Store for InMemorySessionStore {
             self.delete_generated_media(&cur);
         }
         pad.prune(&seen);
-        todos.prune(&seen);
+        todos.delete_todo_lists_locked(&seen);
         Ok(())
     }
     async fn update_session(&self, s: &Session) -> Result<()> {
@@ -470,10 +529,9 @@ impl Store for InMemorySessionStore {
         if sess.id.is_empty() {
             return Err(err_empty_id());
         }
-        // Go `compactionSessionSnapshot`: a missing row is upserted; an
-        // existing row keeps its origin and takes the canonical compaction
-        // cost (total + summary item).
-        let resulting = sess.total_cost() + item.cost;
+        // A missing row is upserted; an existing row keeps its origin and
+        // takes the canonical compaction cost.
+        let (_, resulting) = compaction_session_snapshot(sess, input, output, item);
         let mut g = self.sessions.lock().unwrap();
         match g.get_mut(&sess.id) {
             Some(existing) => {
@@ -510,6 +568,12 @@ impl Store for InMemorySessionStore {
             return Err(err_empty_id());
         }
         self.with(session_id, |s| s.add_evaluation(e))
+    }
+    fn supports_auxiliary_usage(&self) -> bool {
+        true
+    }
+    async fn add_auxiliary_usage(&self, session_id: &str, record: &AuxiliaryUsage) -> Result<()> {
+        self.with(session_id, |s| s.add_auxiliary_usage(record))
     }
     async fn update_session_tokens(
         &self,
@@ -977,6 +1041,15 @@ fn insert_item_at(conn: &Connection, session_id: &str, position: i64, item: &Ite
                 None,
                 None,
             )
+        } else if let Some(a) = &item.auxiliary_usage {
+            (
+                "auxiliary_usage",
+                None,
+                Some(serde_json::to_string(a)?),
+                false,
+                None,
+                None,
+            )
         } else {
             (
                 "summary",
@@ -1339,6 +1412,7 @@ fn load_items(conn: &Connection, id: &str) -> Result<Vec<Item>> {
             "error" => Item::error(serde_json::from_str(&json)?),
             "termination" => Item::termination(serde_json::from_str(&json)?),
             "evaluation" => Item::evaluation(serde_json::from_str(&json)?),
+            "auxiliary_usage" => Item::auxiliary_usage(serde_json::from_str(&json)?),
             _ => serde_json::from_str(&json)?,
         };
         items.push(item);
@@ -1626,7 +1700,7 @@ impl Store for SqliteSessionStore {
                 )
                 .optional()
                 .map_err(sql_err)?;
-            let resulting = s.total_cost() + item.cost;
+            let (mut snapshot, resulting) = compaction_session_snapshot(s, input, output, item);
             match existing {
                 Some(o) if o != s.origin => {
                     return Err(CoreError::Other(anyhow::anyhow!(
@@ -1637,10 +1711,8 @@ impl Store for SqliteSessionStore {
                 }
                 Some(_) => {}
                 None => {
-                    let mut snapshot = s.clone();
-                    snapshot.input_tokens = input;
-                    snapshot.output_tokens = output;
-                    snapshot.cost = resulting;
+                    // The row is new: its items are the session's own.
+                    snapshot.messages = s.messages.clone();
                     insert_session(&tx, &snapshot, None)?;
                 }
             }
@@ -1681,6 +1753,68 @@ impl Store for SqliteSessionStore {
             )
             .map_err(sql_err)?;
             Ok(())
+        })
+    }
+    fn supports_auxiliary_usage(&self) -> bool {
+        true
+    }
+    /// Go `SQLiteSessionStore.AddAuxiliaryUsage`: the payload goes in
+    /// message_json, deduplicated by ID like `add_evaluation`.
+    async fn add_auxiliary_usage(&self, session_id: &str, record: &AuxiliaryUsage) -> Result<()> {
+        if session_id.is_empty() {
+            return Err(err_empty_id());
+        }
+        let json = serde_json::to_string(record)
+            .map_err(|e| CoreError::Other(anyhow::anyhow!("marshaling auxiliary usage: {e}")))?;
+        self.run(|c| {
+            c.execute(
+                "INSERT INTO session_items (session_id, position, item_type, message_json)
+                 SELECT ?1, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?1), 'auxiliary_usage', ?2
+                 WHERE NOT EXISTS (SELECT 1 FROM session_items WHERE session_id = ?1 AND item_type = 'auxiliary_usage' AND json_extract(message_json, '$.id') = ?3)",
+                params![session_id, json, record.id],
+            )
+            .map_err(sql_err)?;
+            Ok(())
+        })
+    }
+    /// Go `SQLiteSessionStore.ResumeMetadata`: reads the resume fields
+    /// without loading the transcript. The schema has no `safety_policy`
+    /// column yet, so the policy stays legacy and follows `tools_approved`.
+    async fn resume_metadata(&self, id: &str) -> Result<Session> {
+        if id.is_empty() {
+            return Err(err_empty_id());
+        }
+        let id = id.to_string();
+        self.run(move |c| {
+            let row = c
+                .query_row(
+                    "SELECT id, working_dir, tools_approved, permissions FROM sessions WHERE id = ?1",
+                    params![id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, bool>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(sql_err)?;
+            let Some((sid, dir, approved, permissions)) = row else {
+                return Err(err_not_found(&id));
+            };
+            let mut sess = Session::new();
+            sess.id = sid;
+            sess.working_dir = dir.unwrap_or_default();
+            sess.tools_approved = approved;
+            sess.permissions = match permissions.filter(|p| !p.is_empty()) {
+                Some(p) => Some(serde_json::from_str(&p).map_err(|e| {
+                    CoreError::Other(anyhow::anyhow!("invalid session permissions: {e}"))
+                })?),
+                None => None,
+            };
+            Ok(sess)
         })
     }
     async fn update_session_tokens(

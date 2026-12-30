@@ -224,6 +224,19 @@ impl LocalRuntime {
         }
     }
 
+    /// Go `compactionController.BeforeTurn`: the threshold check before a
+    /// model call, with nothing added since the last measured usage.
+    pub(crate) async fn before_turn(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        a: &Agent,
+        limit: i64,
+        events: &EventSink,
+    ) {
+        self.check_compaction(ctx, sess, a, limit, 0, events).await;
+    }
+
     /// Go `compactWithReason`.
     pub async fn compact_with_reason(
         &self,

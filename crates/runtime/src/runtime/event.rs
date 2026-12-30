@@ -981,6 +981,24 @@ impl Event {
         }
         e
     }
+    /// Go `UserMessageEvent.sessionMessage`: the message a user-message
+    /// event announces, as the session store keeps it; `None` for other
+    /// events.
+    pub fn session_message(&self) -> Option<crate::session::Message> {
+        let Event::UserMessage {
+            message_id,
+            message,
+            multi_content,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let mut msg = crate::session::Message::user(message.clone());
+        msg.message.multi_content = multi_content.clone();
+        msg.message.message_id = message_id.clone();
+        Some(msg)
+    }
     pub fn error_for_session(session_id: &str, code: &str, msg: &str) -> Self {
         Event::Error {
             session_id: session_id.into(),
@@ -1147,6 +1165,18 @@ impl EventSink {
         (Self { tx }, rx)
     }
 
+    /// Go `NewChannelSink`: bridges a caller-created event channel.
+    pub fn new_channel_sink(tx: mpsc::UnboundedSender<Event>) -> Self {
+        Self { tx }
+    }
+
+    /// Go `nonBlocking`: a sink safe for long-lived tasks that may outlive
+    /// the consumer. The channel is unbounded, so every sink already never
+    /// blocks and drops events once the receiver is gone.
+    pub fn non_blocking(&self) -> Self {
+        self.clone()
+    }
+
     /// Dropped receivers are ignored: the consumer went away.
     pub fn emit(&self, e: Event) {
         let _ = self.tx.send(e);
@@ -1210,6 +1240,30 @@ pub const EVENT_TYPES: &[&str] = &[
     "user_message",
     "warning",
 ];
+
+/// Go `EventTypes`: a copy of the registry of wire `type` tags.
+pub fn event_types() -> Vec<&'static str> {
+    EVENT_TYPES.to_vec()
+}
+
+/// Go `NewEvent`: decodes `payload` as the event registered under
+/// `event_type`; `None` for unregistered tags. Go returns a zero value to
+/// decode into, Rust decodes in one step (the tag is forced to
+/// `event_type`).
+pub fn new_event(
+    event_type: &str,
+    payload: &serde_json::Value,
+) -> Option<serde_json::Result<Event>> {
+    if !EVENT_TYPES.contains(&event_type) {
+        return None;
+    }
+    let mut v = match payload {
+        serde_json::Value::Object(m) => m.clone(),
+        _ => serde_json::Map::new(),
+    };
+    v.insert("type".into(), serde_json::Value::String(event_type.into()));
+    Some(serde_json::from_value(serde_json::Value::Object(v)))
+}
 
 #[cfg(test)]
 mod tests {

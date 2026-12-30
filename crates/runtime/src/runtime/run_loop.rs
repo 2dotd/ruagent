@@ -269,6 +269,20 @@ impl Drop for RootStreamGuard {
     }
 }
 
+/// Go `toolCallLoopSink.exemptCalls`: IDs of calls whose tool permits
+/// repetition; they never count toward a tool-call loop.
+fn exempt_calls(calls: &[ToolCall], tools: &[Tool]) -> Vec<String> {
+    calls
+        .iter()
+        .filter(|c| {
+            tools
+                .iter()
+                .any(|x| x.name == c.function.name && x.allow_repeated_calls)
+        })
+        .map(|c| c.id.clone())
+        .collect()
+}
+
 impl LocalRuntime {
     /// Go `runStream`; `idle_retry` enables the one-shot idle retry used by
     /// direct transfer_task children.
@@ -861,7 +875,7 @@ impl LocalRuntime {
             }
             events.emit(info);
 
-            self.check_compaction(ctx, sess, &a, context_limit, 0, events)
+            self.before_turn(ctx, sess, &a, context_limit, events)
                 .await;
             if let Some((before, stop)) = self.drain_steered(ctx, sess, &a, ls, false, events).await
             {
@@ -1379,17 +1393,7 @@ impl LocalRuntime {
             return Some((TurnControl::Exit, TURN_END_REASON_BUDGET_EXCEEDED));
         }
 
-        // Calls whose tool permits repetition never count as a loop.
-        let exempt: Vec<String> = answer
-            .calls
-            .iter()
-            .filter(|c| {
-                t.tools
-                    .iter()
-                    .any(|x| x.name == c.function.name && x.allow_repeated_calls)
-            })
-            .map(|c| c.id.clone())
-            .collect();
+        let exempt = exempt_calls(&answer.calls, &t.tools);
         if ls.record_tool_calls(&answer.calls, &exempt) {
             let tool = answer
                 .calls

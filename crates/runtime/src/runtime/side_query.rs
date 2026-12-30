@@ -7,9 +7,10 @@
 //!   overrides, so the request goes to the agent's model as configured: Go's
 //!   `WithNoThinking` / `WithMaxTokens(2048)` / `WithTextOnly` overrides are
 //!   not applied (no tools are sent, and reasoning deltas are ignored).
-//! - Usage accounting (`AuxiliaryUsage` on the session + store) is not
-//!   ported: the session has no auxiliary-usage records yet, so `/btw` usage
-//!   is not persisted. Go refuses to run when the store lacks that support.
+//! - Go refuses to prepare when the store lacks `AuxiliaryUsageStore`; here
+//!   such stores still answer and the usage record stays on the session
+//!   (`Store::supports_auxiliary_usage`). Usage attempts are not split per
+//!   serving model: the terminal usage is priced against the agent model.
 //! - Go's server-fallback guard is absent: Rust deltas carry no
 //!   `ServerFallback` marker.
 
@@ -17,17 +18,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use ruagent_core::chat::{FinishReason, Message as ChatMessage, MessageRole};
+use ruagent_core::chat::{FinishReason, Message as ChatMessage, MessageRole, Usage};
 use ruagent_core::provider::Provider;
 use ruagent_core::{Context, Error, Result};
 
-use super::local::LocalRuntime;
+use super::local::{LocalRuntime, compute_message_cost};
 use crate::compaction;
-use crate::session::{conversation_items, Session, SharedSession};
+use crate::session::{AuxiliaryUsage, Session, SharedSession, conversation_items};
 
 const SIDE_QUERY_INSTRUCTION: &str = "Answer only the user's side question, concisely, using the conversation as background. Do not continue the main task. You have no tools and cannot inspect files or take actions. If the context does not contain the answer, say so. The conversation snapshot may omit work still in progress.";
 
 const SIDE_QUERY_TIMEOUT: Duration = Duration::from_secs(120);
+const SIDE_QUERY_PERSIST_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_SIDE_QUERY_LIMIT: i64 = 32768;
 const SIDE_QUERY_RESERVE: i64 = 4096;
 
@@ -42,6 +44,7 @@ pub struct SideQuery {
     rt: LocalRuntime,
     provider: Arc<dyn Provider>,
     messages: Vec<ChatMessage>,
+    sess: SharedSession,
 }
 
 impl std::fmt::Debug for SideQuery {
@@ -93,29 +96,90 @@ impl SideQuery {
             .create_chat_completion_stream(ctx, &prompt, &[])
             .await?;
         let mut content = String::new();
+        let mut usage = None;
+        let mut stream_err = None;
         while let Some(response) = stream.next().await {
             if ctx.is_cancelled() {
-                return Err(err("context canceled"));
+                stream_err = Some(err("context canceled"));
+                break;
             }
-            let response = response?;
+            let response = match response {
+                Ok(r) => r,
+                Err(e) => {
+                    stream_err = Some(e);
+                    break;
+                }
+            };
+            if response.usage.is_some() {
+                usage = response.usage.clone();
+            }
             let Some(choice) = response.choices.first() else {
                 continue;
             };
             if !choice.delta.tool_calls.is_empty() || choice.delta.function_call.is_some() {
-                return Err(err("side questions cannot call tools"));
+                stream_err = Some(err("side questions cannot call tools"));
+                break;
             }
             if !choice.delta.content.is_empty() {
                 content.push_str(&choice.delta.content);
                 emit(&choice.delta.content);
             }
             if choice.finish_reason == Some(FinishReason::Length) {
-                return Err(err("answer reached the output limit"));
+                stream_err = Some(err("answer reached the output limit"));
+                break;
             }
+        }
+        if let Some(usage) = usage {
+            if let Err(e) = self.record_usage(ctx, usage).await {
+                return Err(match stream_err {
+                    Some(se) => err(format!("{se}\nsaving /btw usage: {e}")),
+                    None => err(format!("saving /btw usage: {e}")),
+                });
+            }
+        }
+        if let Some(e) = stream_err {
+            return Err(e);
         }
         if content.trim().is_empty() {
             return Err(err("model returned an empty answer"));
         }
         Ok(())
+    }
+}
+
+impl SideQuery {
+    /// Go `PrepareSideQuery` run tail: bills the side request as an
+    /// [`AuxiliaryUsage`] record on the session and, when the store supports
+    /// it, persists the record after the session itself.
+    async fn record_usage(&self, ctx: &Context, usage: Usage) -> Result<()> {
+        let id = self.provider.id();
+        let def = self.rt.model_definition(ctx, &id).await;
+        let record = AuxiliaryUsage {
+            id: uuid::Uuid::new_v4().to_string(),
+            purpose: "/btw".to_string(),
+            model: id.to_string(),
+            cost: compute_message_cost(Some(&usage), def.as_ref()),
+            usage: Some(usage),
+        };
+        let (snapshot, sid) = {
+            let mut s = self
+                .sess
+                .write()
+                .map_err(|_| err("session lock poisoned"))?;
+            s.add_auxiliary_usage(&record);
+            (s.clone(), s.id.clone())
+        };
+        let store = &self.rt.inner.session_store;
+        let persist = async {
+            store.update_session(&snapshot).await?;
+            if store.supports_auxiliary_usage() {
+                store.add_auxiliary_usage(&sid, &record).await?;
+            }
+            Ok::<_, Error>(())
+        };
+        tokio::time::timeout(SIDE_QUERY_PERSIST_TIMEOUT, persist)
+            .await
+            .unwrap_or_else(|_| Err(err("context deadline exceeded")))
     }
 }
 
@@ -161,6 +225,7 @@ impl LocalRuntime {
             rt: self.clone(),
             provider,
             messages: side_query_messages(&history),
+            sess: sess.clone(),
         })
     }
 }
