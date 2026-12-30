@@ -7,6 +7,7 @@
 //! `codeblock`, SGR replay in `sgr`, sanitization in `sanitize`.
 
 pub(crate) mod codeblock;
+pub mod highlight;
 mod incremental;
 mod inline;
 mod sanitize;
