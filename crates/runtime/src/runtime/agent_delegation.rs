@@ -367,7 +367,10 @@ impl LocalRuntime {
 
         // Go swapCurrentAgent: the child is current until the transfer pops.
         let child_sid = s.read().unwrap().id.clone();
-        let transfer = self.inner.current_agent.push_transfer(&child_sid, child.name());
+        let transfer = self
+            .inner
+            .current_agent
+            .push_transfer(&child_sid, child.name());
         let mut rx = self.run_stream_with(ctx, s.clone(), Some(true));
         let mut sub_err = None;
         while let Some(e) = rx.recv().await {
@@ -386,7 +389,9 @@ impl LocalRuntime {
             hooks::AGENT_SWITCH_KIND_TRANSFER_TASK_RETURN,
         )
         .await;
-        self.inner.current_agent.pop_transfer(transfer, caller.name());
+        self.inner
+            .current_agent
+            .pop_transfer(transfer, caller.name());
         events.emit(Event::agent_switching(false, child.name(), caller.name()));
         let back = self.resolve_session_agent(parent);
         let model = self
