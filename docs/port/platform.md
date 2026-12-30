@@ -575,8 +575,8 @@ Deviations:
   active span rides the `Context` as `OtelParent` (the Rust `Context` is not
   an OTel context).
 - Streams have no `Close`: the wrapped stream ends its span when exhausted,
-  on an error item, or on drop. Go's optional `StreamAttributer` has no
-  implementer and is not ported.
+  on an error item, or on drop. Go's optional `StreamAttributer` is passed
+  explicitly through `wrap_stream_with_attributer`.
 - Metric instruments bind on first use (Go's global meter delegates).
 - `EmitEvaluationResult` emits a `tracing` INFO event on target
   `gen_ai.evaluation.result` (0.27 has no global logger provider; logs are
