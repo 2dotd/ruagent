@@ -30,6 +30,7 @@ pub mod model_resolver;
 pub mod model_switcher;
 pub mod modelcatalog;
 pub mod payload;
+pub mod persistence;
 pub mod pricing;
 pub(crate) mod prompt_file_guard;
 pub mod resume;

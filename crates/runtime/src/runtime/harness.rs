@@ -768,7 +768,7 @@ impl LocalRuntime {
         if ctx.is_cancelled() || !sess.write().unwrap().mark_prompt_accepted(prompt) {
             return;
         }
-        self.store_session_metadata(sess).await;
+        self.persist_metadata(sess).await;
     }
 
     /// Go `recordHarnessAssistantMessage`.
