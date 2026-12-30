@@ -2,7 +2,8 @@
 //! (trust, chats, files, terminals) over the agents backend and serves it
 //! over WebSocket until the context is cancelled.
 //!
-//! The telemetry relay (`pkg/ahphost/telemetry`) relays logs only; see
+//! The telemetry relay (`pkg/ahphost/telemetry`) relays logs, traces and
+//! metrics; see
 //! `telemetry.rs` for its deviations.
 
 use std::net::SocketAddr;

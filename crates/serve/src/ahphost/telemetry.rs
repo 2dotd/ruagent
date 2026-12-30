@@ -1,15 +1,17 @@
-//! Port of docker-agent `pkg/ahphost/telemetry`: relays the host's logs to
-//! the clients that subscribe to its telemetry channels, as `otlp/export*`
-//! notifications carrying OTLP/JSON payloads.
+//! Port of docker-agent `pkg/ahphost/telemetry`: relays the host's logs,
+//! traces and metrics to the clients that subscribe to its telemetry
+//! channels, as `otlp/export*` notifications carrying OTLP/JSON payloads.
 //!
 //! Deviations (no OpenTelemetry SDK in the workspace):
 //! - Go installs OTLP exporters whose transport (`relay.RoundTrip`) turns
 //!   each protobuf export into a notification, re-encoded by `otlpJSON` +
-//!   `hexIDs`. Here a `tracing` layer builds the OTLP/JSON log export
-//!   directly, so there is no protobuf to re-encode.
-//! - Only logs are relayed. The traces and metrics channels are registered
-//!   (a client may subscribe) but not advertised in `initialize`, since no
-//!   spans or metrics are produced.
+//!   `hexIDs`. Here a `tracing` layer builds the OTLP/JSON log export, and
+//!   API-level tracer/meter providers ([`otel`]) build the trace and metric
+//!   exports directly, so there is no protobuf to re-encode.
+//! - Go keeps an existing SDK tracer provider (`--otel`) and only adds a
+//!   span processor; the Rust process never installs an SDK provider, so
+//!   the relay always swaps in its own providers and restores the previous
+//!   ones on stop (Go's other branch).
 //! - Go swaps `slog.Default` for a tee of the previous handler and the OTel
 //!   handler and restores it on stop. `tracing`'s global dispatcher is set
 //!   once per process, so the relay installs [`log_layer`] as the global
@@ -20,11 +22,15 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use opentelemetry::global::{self, GlobalTracerProvider};
+use opentelemetry::metrics::MeterProvider;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::{Context as LayerContext, Layer};
+
+mod otel;
 
 use super::protocol::hub::{Channel, Hub, HubError, ReduceOutcome};
 use super::protocol::server::Server;
@@ -59,6 +65,10 @@ pub struct Relay {
     capabilities: TelemetryCapabilities,
     hub: Arc<Hub>,
     buffer: Arc<Buffer>,
+    /// Spans and metrics of the relay's OTel providers.
+    signals: Arc<otel::Signals>,
+    /// Go `restore`: the providers to put back on stop; taken once.
+    restore: Mutex<Option<(GlobalTracerProvider, Arc<dyn MeterProvider + Send + Sync>)>>,
     stop: CancellationToken,
 }
 
@@ -90,10 +100,19 @@ pub fn start(hub: Arc<Hub>, interval: Duration) -> Result<Arc<Relay>, HubError> 
         capabilities.logs = Some(LOGS_CHANNEL.into());
     }
     *active().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&buffer));
+    let signals = Arc::new(otel::Signals::default());
+    let previous_meter = global::meter_provider();
+    let previous_tracer =
+        global::set_tracer_provider(otel::RelayTracerProvider(Arc::clone(&signals)));
+    global::set_meter_provider(otel::RelayMeterProvider(Arc::clone(&signals)));
+    capabilities.traces = Some(TRACES_CHANNEL.into());
+    capabilities.metrics = Some(METRICS_CHANNEL.into());
     let relay = Arc::new(Relay {
         capabilities,
         hub,
         buffer,
+        signals,
+        restore: Mutex::new(Some((previous_tracer, previous_meter))),
         stop: CancellationToken::new(),
     });
     if tokio::runtime::Handle::try_current().is_ok() {
@@ -139,12 +158,53 @@ impl Relay {
                 *current = None;
             }
         }
+        if let Some((tracer, meter)) = self
+            .restore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            global::set_meter_provider(otel::PreviousMeterProvider(meter));
+            global::set_tracer_provider(tracer);
+        }
         self.flush();
     }
 
-    /// Go `relay.RoundTrip` for logs: an export without subscribers is
+    /// Go `relay.RoundTrip` per signal: an export without subscribers is
     /// dropped.
     fn flush(&self) {
+        self.flush_logs();
+        if let Some(scope_spans) = self.signals.take_scope_spans() {
+            let channel = URI::from(TRACES_CHANNEL);
+            if self.hub.subscribed(&channel) {
+                let payload = json!({"resourceSpans": [{
+                    "resource": resource(),
+                    "scopeSpans": scope_spans,
+                }]});
+                self.hub.notify(
+                    channel.clone(),
+                    "otlp/exportTraces",
+                    json!({"channel": channel, "payload": payload}),
+                );
+            }
+        }
+        let channel = URI::from(METRICS_CHANNEL);
+        if self.hub.subscribed(&channel) {
+            if let Some(scope_metrics) = self.signals.collect_scope_metrics() {
+                let payload = json!({"resourceMetrics": [{
+                    "resource": resource(),
+                    "scopeMetrics": scope_metrics,
+                }]});
+                self.hub.notify(
+                    channel.clone(),
+                    "otlp/exportMetrics",
+                    json!({"channel": channel, "payload": payload}),
+                );
+            }
+        }
+    }
+
+    fn flush_logs(&self) {
         let records = std::mem::take(
             &mut *self
                 .buffer
@@ -173,16 +233,21 @@ impl Relay {
 fn export_logs_request(records: Vec<Value>) -> Value {
     json!({
         "resourceLogs": [{
-            "resource": {"attributes": [
-                string_attribute("service.name", APP_NAME),
-                string_attribute("service.version", env!("CARGO_PKG_VERSION")),
-            ]},
+            "resource": resource(),
             "scopeLogs": [{
                 "scope": {"name": APP_NAME},
                 "logRecords": records,
             }],
         }],
     })
+}
+
+/// Go's `resource.NewSchemaless(service.name, service.version)`.
+fn resource() -> Value {
+    json!({"attributes": [
+        string_attribute("service.name", APP_NAME),
+        string_attribute("service.version", env!("CARGO_PKG_VERSION")),
+    ]})
 }
 
 fn string_attribute(key: &str, value: &str) -> Value {

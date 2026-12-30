@@ -1,4 +1,4 @@
-LOGIC: 397/398 = 99% (pkg/ahphost/**, 28 source files; by-design N/A: telemetry `relay.RoundTrip`, `otlpJSON`, `hexIDs` (no OTLP protobuf exporter: the log layer builds OTLP/JSON directly), `otelHandler.WithAttrs/WithGroup`, `teeHandler.*` (slog handler API; replaced by a `tracing` layer). Partial: telemetry `Start` relays logs only; traces/metrics channels are registered but not advertised.)
+LOGIC: 389/389 applicable Go funcs = 100% (pkg/ahphost/**, 28 source files; 398 total). By-design N/A, excluded (9): telemetry `relay.RoundTrip`, `otlpJSON`, `hexIDs` (no OTLP protobuf exporter: the relay's own `tracing` layer and OTel API tracer/meter providers build OTLP/JSON directly), `otelHandler.WithAttrs/WithGroup`, `teeHandler.Enabled/Handle/WithAttrs/WithGroup` (slog handler API; replaced by a `tracing` layer). Telemetry `Start` now relays logs, traces and metrics: `telemetry/otel.rs` installs relay tracer/meter providers (cumulative sums/gauges/histograms with the Go SDK default bounds), advertises all three channels, and `Stop` restores the previous providers.
 # ruagent-serve ahphost port
 
 Owner: `qw-f3`. Crate: `crates/serve` (module `crates/serve/src/ahphost/`).
@@ -27,7 +27,7 @@ Protocol revision pinned: **v1.1.0** (`PROTOCOL_VERSION`), supported negotiation
 | `pkg/ahphost/chats/` (sessions, chats, runner, client tools, completions) | `chats/` | done (28/29 Go tests; see chats slice) |
 | `pkg/ahphost/translate/` (`turn.go`, `elicitation.go`) | `translate/{mod,turn,elicitation}.rs` + `translate/turn_tests.rs` | done (qw-a4) |
 | `pkg/ahphost/agents/` | `agents/{mod,teamchat,tests}.rs` | done (0 Go tests; 8 Rust integration tests) |
-| `pkg/ahphost/terminals/`, `files/`, `trust/`, `telemetry/` | same-named modules | done (telemetry: logs relay, see LOGIC line) — was pending (assignments: qw-f3 `reduce/` → `translate/` → `terminals/` → `chats/` → `server.rs`; qw-f2 `trust/` + `telemetry/`; qw-f4 `files/`) |
+| `pkg/ahphost/terminals/`, `files/`, `trust/`, `telemetry/` | same-named modules | done (telemetry: logs/traces/metrics relay, see LOGIC line) — was pending (assignments: qw-f3 `reduce/` → `translate/` → `terminals/` → `chats/` → `server.rs`; qw-f2 `trust/` + `telemetry/`; qw-f4 `files/`) |
 | `pkg/ahphost/terminals/` | `terminals/{mod,actions,reduce,terminals_test}.rs` | done (1/1 Go test) |
 | `pkg/ahphost/ahptest/` harness (in-memory transport) | ported inside `protocol/tests.rs` (`MemTransport` + `TestClient` + `Notes`) — no standalone module; no real network | done |
 
