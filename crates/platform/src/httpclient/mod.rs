@@ -3,6 +3,7 @@
 //! default `MaxRetries(2)`).
 
 pub mod desktop_transport;
+pub mod egress;
 pub mod session;
 pub mod sse;
 pub mod ssrf;

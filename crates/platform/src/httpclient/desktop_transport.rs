@@ -5,10 +5,8 @@
 //! Go composes `http.RoundTripper`s; reqwest has no transport seam, so the
 //! same layering is expressed with [`RoundTripper`]. Deviations:
 //! - Desktop detection and the Desktop proxy branch come from
-//!   [`crate::desktop::transport`], whose probe and unix-socket proxy are not
-//!   ported yet; until then the direct path serves every request.
-//! - Go's `wrapBrowserEgress` only applies to js/wasm builds, which Rust does
-//!   not target.
+//!   [`crate::desktop::transport`] / [`crate::desktop::proxy`].
+//! - Go's `wrapBrowserEgress` lives in [`super::egress`] (wasm32 only).
 
 use std::fmt;
 use std::net::IpAddr;

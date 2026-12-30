@@ -193,6 +193,23 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Go `GlobalHooks`: the user-level hooks, or `None` (with a warning)
+    /// when they fail to decode or validate. The raw section is kept so a
+    /// later save does not destroy it.
+    pub fn global_hooks(&self) -> Option<ruagent_config::latest::HooksConfig> {
+        let value = self.hooks.as_ref()?;
+        let parsed = serde_yaml::from_value::<ruagent_config::latest::HooksConfig>(value.clone())
+            .map_err(|e| e.to_string())
+            .and_then(|h| h.validate().map(|()| h).map_err(|e| e.to_string()));
+        match parsed {
+            Ok(hooks) => Some(hooks),
+            Err(error) => {
+                tracing::warn!(path = %path().display(), %error, "Ignoring invalid global hooks from user config");
+                None
+            }
+        }
+    }
+
     pub fn get_layout(&self) -> LayoutSettings {
         self.layout.clone().unwrap_or_default()
     }

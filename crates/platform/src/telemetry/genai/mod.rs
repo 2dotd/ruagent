@@ -15,7 +15,7 @@ pub mod errors;
 mod metrics;
 pub mod runtime;
 pub mod span;
-mod span_util;
+pub(crate) mod span_util;
 pub mod stream;
 #[doc(hidden)]
 pub mod testing;

@@ -1,4 +1,4 @@
-LOGIC (kr-5 lanes: `pkg/desktop` + `socket` + `transport`, `pkg/telemetry/genai`): 154/157 Go funcs = 98.1%; not migrated: `applyExtraAttribute` (Go's optional `StreamAttributer`, no implementer), `resetDesktopDetectionForTest` (test-only), `connection_js.go` `dialBackend` (js build)
+LOGIC: 718/727 = 98.8%
 
 # Port: `crates/platform` — ru-platform-b modules
 
@@ -19,8 +19,8 @@ module.
 | `pkg/promptattach` (`promptattach.go`) | `promptattach` | done; Go stdlib `mime` parse/format hand-ported in `mediatype.rs` |
 | `pkg/chatgpt` (`chatgpt.go`, `token.go`, `login.go`, `lock*.go`) | `chatgpt` | done — production + all test files ported (`login_test.go` 23/23, `chatgpt_test.go` 25/25, `lock_process_test.go` 1/1); ledger below |
 | `pkg/hubauth` | `hubauth` | done (slices 1/2a/2b) — see [hubauth.md](hubauth.md) |
-| `pkg/telemetry` | `telemetry` | slices 1-3 done (`types.go`/`utils.go`/`context.go` + the `Record*` bookkeeping from `events.go`; slice 2: `client.go` → `client.rs`, `global.go` → `global.rs`; slice 3: `events.go` → `events.rs` (track machinery), `http.go` → `http.rs` (create/send)); `genai/` ported (kr-5, see `### telemetry/genai` below); deferred: `mcp/` — see the telemetry ledger below |
-| `pkg/js` command evaluator (`expand.go`, `braces.go`) | `js::Evaluator` | command-evaluation slice done for `runtime/jscommands`: `${...}` expressions, `args`, tool bindings, per-expression failure fallback |
+| `pkg/telemetry` | `telemetry` | slices 1-3 done (`types.go`/`utils.go`/`context.go` + the `Record*` bookkeeping from `events.go`; slice 2: `client.go` → `client.rs`, `global.go` → `global.rs`; slice 3: `events.go` → `events.rs` (track machinery), `http.go` → `http.rs` (create/send)); `genai/` ported (kr-5, see `### telemetry/genai` below); `mcp/` ported (qw-f2, `telemetry::mcp`) |
+| `pkg/js` (`expand.go`, `expand_off.go`, `braces.go`) | `js::{Evaluator, Expander, expand_map_func}` | done: command evaluator (`args`, tool bindings) plus the `NewJsExpander` template expander (`Expand`/`ExpandMap`/`ExpandCommands`, lazy `env` dynamic object) and `ExpandMapFunc`; `--no-default-features` gives the engine-free `expand_off.go` behaviour |
 | `pkg/desktop` | `desktop` | ported (kr-5) — see `### desktop` below |
 | `pkg/environment/expand.go` (+ `pkg/path` subset: `NormalizeEnvRefs`, `ExpandHomeDir`, `ValidatePathInDirectory`) | `environment::{expand, path_util}` | done; `normalize_env_refs`/`expand_home_dir` re-exported from `ruagent_support::path` (DEDUPE 2026-12-26) |
 | `pkg/evaluator` (`evaluator.go`, `terminal.go`, `usage.go`) | `evaluator` | done (core only; `pkg/evaluator/provider` NOT ported — see the evaluator ledger below) |
@@ -248,7 +248,7 @@ Still deferred:
 | Item | Status |
 |---|---|
 | `TestMain` / `TestTempHomeIsolation` (`main_test.go`) | deferred — binary-wide HOME isolation; the port isolates per client construction (`enabled_client`'s temp config dir) |
-| `genai/`, `mcp/` subtrees | deferred — later slices |
+| `mcp/` tests | not ported (production ported by qw-f2; no new tests in that pass) |
 
 ## Deviations
 
@@ -549,7 +549,7 @@ Validation: `cargo test -p ruagent-platform` (never --workspace).
 Deviations:
 - The snapshot lives at `crates/platform/src/modelsdev/embedded/` (copied from docker-agent at 2026-12-14T06:28:02Z). `snapshot_dir` looks for that path from the workspace root.
 - `snapshot_dir` takes the working dir as an argument instead of reading the process cwd, so its test does not `chdir`.
-- `store.go` (cache, fetcher, `WithFallback`, `NewDatabaseStore`, `Cost.forModel` and the fast multiplier) is still not ported. `Cost`'s unexported `fastMultiplier` is left out of the wire type.
+- `store.go` is ported in `modelsdev::store` (qw-f2, see the audit below). `Cost`'s unexported `fastMultiplier` is left out of the wire type.
 - The JSON float formatting of a regenerated snapshot can differ from Go's encoder; the values are the same.
 
 | Go test | Rust test | Status |
@@ -637,3 +637,51 @@ unix-socket server (JSON, chunked bodies, error status text, missing
 socket), the Desktop token when the engine is down plus refused tokens,
 the secrets-engine session winning over Desktop, the Connect proto wire
 format and `ConnectError` hint, and pattern matching.
+
+## Function audit (qw-f2)
+
+Every non-test `func` in `pkg/{environment,httpclient,chatgpt,modelsdev,modelinfo,desktop/**,hubauth,useragent,telemetry/**,attachment,evaluator/**,js,upstream,cache,harness,promptattach,userconfig}`
+(727 funcs) was matched to Rust by name inside the corresponding module, then
+each miss was checked by hand. Counted as migrated: direct ports, idiomatic
+equivalents (`Error`/`Unwrap` → `Display`/`source`, unlock funcs → `Drop`,
+nil-safe getters → plain fields, `NewX` → `X::new`) and logic that lives in
+another crate:
+
+| Go | Rust home |
+|---|---|
+| `httpclient/client.go` gateway options (`WithProxiedBaseURL`, `WithProvider`, `WithModel*`, `WithQuery`, `WithEncryptedConfigBody`, `injectEncryptedConfigBody`), `authretry.go` | `ruagent-model` `provider/modelsgateway/gateway.rs` middlewares (`RemoveEncryptedConfig` in `ruagent-fake`) |
+| `httpclient/sse_filter.go` | `httpclient::sse::Decoder` (comments/data-less events dropped; Gemini adapter ignores keepalive events) |
+| `harness/harness.go` | `ruagent-runtime` `runtime/harness.rs` |
+| `evaluator/provider/**` | `ruagent-model` `evaluator/provider` |
+
+Migrated in this pass:
+
+- `pkg/js` `expand.go`/`expand_off.go` → `js::expander{,_off}` (`braces.go`
+  shared in `js::braces`). Deviation: the async env provider is read on a
+  short-lived runtime on another thread per `env.X` access (Go's `Get` is
+  synchronous).
+- `pkg/modelsdev/store.go` → `modelsdev::store` (`NewStore` + options,
+  `NewDatabaseStore`, `GetDatabase`, `Refresh`, `Fetch`, `fetchFromAPI`
+  through the Desktop-aware transport, ETag/304, 24 h cache, fallback never
+  memoized, known-provider gating, google-vertex `@region` fallback).
+  Deviations: lookups stay synchronous, so the default fetcher blocks on a
+  helper thread; `all_models` (borrowed view) is memoized on first use.
+- `pkg/modelinfo` `LookupFamily`, `IsClaudeFamily`, store-aware `IsClaude`
+  (`is_claude_with_store`; `is_claude` keeps the nil-store form).
+- `pkg/telemetry/mcp` → `telemetry::mcp` (spans, duration histograms,
+  `_meta` inject/extract/ensure, conversation ID).
+- `pkg/httpclient/egress.go` (+ `wrapBrowserEgress`) and the OTel transport
+  wrapper (`SetOTelTransportWrapper`, `WrapWithOTel`, `TracedDefaultClient`
+  → `traced_default_transport`) → `httpclient::egress`.
+- `pkg/userconfig` `Settings.GlobalHooks` → `Settings::global_hooks`.
+
+Not migrated (9):
+
+| Go | Reason |
+|---|---|
+| `desktop/connection_js.go` `dialBackend`, `desktop/sockets_js.go` `getDockerDesktopPaths` | js/wasm build only |
+| `cache/lock_js.go` `lockExclusive`, `unlockFile` | js/wasm no-op lock |
+| `httpclient/egress_js.go` `wrapBrowserEgressWith`, `isNodeProcess` | js/wasm fetch plumbing (the proxy transport itself is ported) |
+| `desktop/transport` `resetDesktopDetectionForTest` | test-only |
+| `telemetry/genai/errors.go` `applyExtraAttribute` | optional `StreamAttributer`, no implementer |
+| `httpclient/client.go` `TracedClient` | takes `*http.Client` option funcs; no reqwest equivalent beyond `traced_default_transport` |

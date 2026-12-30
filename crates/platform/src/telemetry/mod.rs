@@ -19,6 +19,7 @@ pub mod events;
 pub mod genai;
 pub mod global;
 pub mod http;
+pub mod mcp;
 pub mod types;
 pub mod utils;
 
