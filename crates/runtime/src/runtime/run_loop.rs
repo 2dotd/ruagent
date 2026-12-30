@@ -359,7 +359,13 @@ impl LocalRuntime {
 
     /// Go `drainSteeredQueue`: appends the queued messages and fires
     /// user_steering_messages_submit.
-    async fn drain_steered_queue(&self, ctx: &Context, sess: &SharedSession, a: &Agent, events: &EventSink) -> SteerResult {
+    async fn drain_steered_queue(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        a: &Agent,
+        events: &EventSink,
+    ) -> SteerResult {
         let steered = self.inner.steer_queue.drain(ctx);
         if steered.is_empty() {
             return SteerResult::default();
@@ -388,7 +394,13 @@ impl LocalRuntime {
 
     /// Go `drainAndEmitSteered`: a routed invocation keeps input queued
     /// until its boundary.
-    async fn drain_and_emit_steered(&self, ctx: &Context, sess: &SharedSession, a: &Agent, events: &EventSink) -> SteerResult {
+    async fn drain_and_emit_steered(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        a: &Agent,
+        events: &EventSink,
+    ) -> SteerResult {
         if sess.read().unwrap().is_routed() {
             return SteerResult::default();
         }
@@ -422,7 +434,8 @@ impl LocalRuntime {
     ) -> bool {
         if sr.stop {
             tracing::warn!(agent = a.name(), session_id = %Self::sid(sess), reason = %sr.stop_msg, "user_steering_messages_submit hook signalled run termination");
-            self.emit_hook_driven_shutdown(ctx, a, sess, &sr.stop_msg, events).await;
+            self.emit_hook_driven_shutdown(ctx, a, sess, &sr.stop_msg, events)
+                .await;
             return true;
         }
         ls.user_prompt_msgs = sr.context_msgs;
@@ -440,7 +453,8 @@ impl LocalRuntime {
         events: &EventSink,
     ) -> Option<(usize, bool)> {
         let sr = if at_boundary {
-            self.drain_steered_queue_at_boundary(ctx, sess, a, ls, events).await
+            self.drain_steered_queue_at_boundary(ctx, sess, a, ls, events)
+                .await
         } else {
             self.drain_and_emit_steered(ctx, sess, a, events).await
         };
@@ -448,7 +462,10 @@ impl LocalRuntime {
             return None;
         }
         let before = sr.message_count_before;
-        Some((before, self.apply_steering(ctx, sess, a, ls, sr, events).await))
+        Some((
+            before,
+            self.apply_steering(ctx, sess, a, ls, sr, events).await,
+        ))
     }
 
     /// Go `runStreamLoop`.
@@ -787,7 +804,8 @@ impl LocalRuntime {
 
             self.check_compaction(ctx, sess, &a, context_limit, 0, events)
                 .await;
-            if let Some((before, stop)) = self.drain_steered(ctx, sess, &a, ls, false, events).await {
+            if let Some((before, stop)) = self.drain_steered(ctx, sess, &a, ls, false, events).await
+            {
                 if stop {
                     return;
                 }
@@ -1340,7 +1358,9 @@ impl LocalRuntime {
         }
         ls.prev_turn_made_tool_calls = !answer.calls.is_empty();
         ls.tool_model_override = resolve_model_override(&answer.calls, &t.tools);
-        if let Some((before_steer, stop)) = self.drain_steered(ctx, sess, a, ls, false, events).await {
+        if let Some((before_steer, stop)) =
+            self.drain_steered(ctx, sess, a, ls, false, events).await
+        {
             if stop {
                 return Some((TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED));
             }
