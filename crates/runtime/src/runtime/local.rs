@@ -187,6 +187,8 @@ pub(crate) struct Inner {
     pub(crate) non_interactive: bool,
     /// Go `foregroundElicitationOnly` (`WithForegroundElicitationOnly`).
     pub(crate) foreground_elicitation_only: bool,
+    /// Go `liveSessions` (`liveSessionsMu`).
+    pub(crate) live_sessions: super::live_session::LiveSessions,
     /// Go `toolListTimeout` / `toolStartTimeout`.
     pub(crate) tool_list_timeout: Duration,
     pub(crate) tool_start_timeout: Duration,
@@ -562,6 +564,7 @@ impl LocalRuntimeBuilder {
                 foreground_elicitation_only: self.foreground_elicitation_only,
                 harness_factory: self.harness_factory,
                 tool_list_timeout: self.tool_list_timeout,
+                live_sessions: Default::default(),
                 tool_start_timeout: self.tool_start_timeout,
             }),
         })
@@ -1287,6 +1290,16 @@ impl Runtime for LocalRuntime {
 
     fn on_background_event(&self, handler: Option<Arc<dyn Fn(Event) + Send + Sync>>) {
         self.set_background_event_handler(handler);
+    }
+
+    fn compact_live_session(
+        &self,
+        _ctx: &Context,
+        session_id: &str,
+        additional_prompt: &str,
+        events: EventSink,
+    ) -> Option<Result<()>> {
+        Some(self.compact_live_session_request(session_id, additional_prompt, events))
     }
 
     fn on_background_event_with_context(&self, handler: Option<super::ContextSinkHandler>) {

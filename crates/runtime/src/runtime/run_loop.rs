@@ -282,7 +282,10 @@ impl LocalRuntime {
             // Go elicitationBridge.swap / finalizeEventChannel: nested
             // streams keep the parent's elicitation pipe.
             let previous = rt.inner.elicitation.bridge.swap(Some(sink.sender()));
+            // Go runStream: the session is live for the stream's lifetime.
+            let entry = rt.register_live_session(&sess);
             rt.run_stream_loop(&ctx, &sess, idle, &sink).await;
+            rt.finish_live_session(&ctx, &entry).await;
             rt.inner.elicitation.bridge.restore_and_close(previous);
         });
         rx
@@ -849,6 +852,11 @@ impl LocalRuntime {
         ls: &mut LoopState,
     ) -> (TurnControl, &'static str) {
         ls.finish_reason = None;
+        // Go runQueuedCompaction: an explicit /compact of a live session runs
+        // at its next turn boundary.
+        if let Some(entry) = self.live_session_entry(&Self::sid(t.sess)) {
+            self.run_queued_compaction(ctx, &entry).await;
+        }
         let (ctrl, mut reason) = self.run_turn_body(ctx, t, ls).await;
         if ctx.is_cancelled() && reason == TURN_END_REASON_NORMAL {
             reason = TURN_END_REASON_CANCELED;
