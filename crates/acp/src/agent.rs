@@ -1881,7 +1881,7 @@ impl Agent {
         // Go agent.go:695-710: restore the persisted model overrides; a
         // stale reference fails the cold load (the candidate is discarded).
         if let Some(switcher) = acp_sess.config.switcher().cloned() {
-            for (name, model_ref) in stored.agent_model_overrides.clone() {
+            for (name, model_ref) in stored.model_state_snapshot().0 {
                 match switcher.set_agent_model(ctx, &name, &model_ref).await {
                     Ok(snapshot) => acp_sess
                         .config
