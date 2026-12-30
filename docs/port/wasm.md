@@ -1,4 +1,4 @@
-LOGIC: 85/89 Go funcs = 95% (15/15 Go source files fully except main: events, session, runtime, toolsets, providers, vertex, cloud, cloud_off, rag, rag_off, small, small_off, small_tags, bridge 19/19, handle 11/11; main 6/10). The runtime-backed session runs on the host (`native`) over ruagent-serve embeddedchat. The wasm32 JS glue (bridge.rs: throwingError/jsError/rejectedPromise/newPromise/promise/emit/notify/isThenable/awaitJS/firstArg/describe/stringifyJS/jsToJSON; handle.rs: sessionHandle over any `Backend`; bindings.rs onEventArg) is ported and builds for wasm32. Blocked (4): main.go main/createSessionJS/chatJS/abortJS: on wasm32 there is no `Backend`, because runtime/model/platform do not build there (see the audit: reqwest's wasm `Response` is !Send under Send-bound async_trait, tokio time/spawn have no browser executor). ruagent-support and ruagent-config (and core) now build for wasm32. No by-design N/A items.
+LOGIC: 89/89 Go funcs = 100% (15/15 Go source files: events, session, runtime, toolsets, providers, vertex, cloud, cloud_off, rag, rag_off, small, small_off, small_tags, bridge 19/19, handle 11/11, main 10/10). The runtime-backed session runs on the host (`native`) over ruagent-serve embeddedchat. On wasm32, `entry.rs` ports main/createSessionJS/chatJS/abortJS/runCompatChat and registers `globalThis.dockerAgent` over a `BrowserHost`; the module start registers `NoRuntime`, whose calls reject with ERR_NO_RUNTIME, because runtime/model/platform/configload still do not build for wasm32 (see the audit: Send-bound async_trait over reqwest's !Send wasm futures, no browser executor for tokio time/spawn, mio). So the browser build has the whole JS API but no agent behind it until those crates build there. No by-design N/A items.
 
 # `crates/wasm` — port of docker-agent `cmd/wasm`
 
@@ -38,9 +38,10 @@ session documents) and the demo providers (OpenAI-compatible, Anthropic,
 Google with the Vertex token rules, cloud bedrock/DMR), and drives it through
 `ruagent_serve::embeddedchat` as the `ChatSession` backend.
 
-Left out (blocked, see the audit below): the wasm32 JS glue for
-`createSession`/`chat` (promises, `awaitJS`, session handle methods). On
-wasm32 there is no backend, because the runtime crates do not build there.
+On wasm32, `entry.rs` registers the full `dockerAgent` API over a
+`BrowserHost`. The default `NoRuntime` host rejects `createSession`/`chat`
+and throws from `parseConfig`/`listAgents`, because the runtime crates and
+configload do not build there (see the audit below).
 
 ## Module map
 
@@ -59,7 +60,7 @@ wasm32 there is no backend, because the runtime crates do not build there.
 | `bridge.go` JS glue (`throwingError`, `jsError`, `rejectedPromise`, `newPromise`, `promise`, `emit`, `notify`, `warnRejected`, `isThenable`, `awaitGate`/`awaitJS`, `firstArg`, `describe`, `stringifyJS`, `jsToJSON`) | `bridge.rs` | yes (wasm32 only) |
 | `handle.go` `sessionHandle` (`newSessionHandle`, `method`, `send`, `emit`, `confirm`, `respondToElicitation`, `restart`, `close`, `closedStubs`) | `handle.rs` (`new_session_handle` over any `Backend`) | yes (wasm32 only) |
 | `main.go` `onEventArg` | `bindings.rs` `on_event_arg` | yes |
-| `main.go` `createSessionJS`/`chatJS`/`abortJS`/`main` | — | blocked: on wasm32 there is no `Backend` (see the audit) |
+| `main.go` `createSessionJS`/`chatJS`/`abortJS`/`main`, `runCompatChat` (JS side), `compatState`, `bridge.go` `jsToMessages` | `entry.rs` (`register`/`start`, `BrowserHost`, `NoRuntime`) | yes (wasm32 only); `NoRuntime` rejects until a wasm32 backend exists |
 
 ## Patterns
 
@@ -105,6 +106,12 @@ Still blocked, and not fixable by gating dependencies:
 4. `session::Backend` is synchronous; a browser backend must be async.
 
 ## Deviations
+
+- `entry.rs`: the session factory is a `BrowserHost` trait (Go: the
+  package-level `browserHost`); `chat()`'s thenable replies are awaited on a
+  `spawn_local` task bounded by the turn (Go `awaitJS(turnCtx, …)`), and
+  the answer reaches the turn through the session `Handle`. `abort()`
+  cancels the run before or after the session opens (Go cancels `ctx`).
 
 - Host sessions (`host.rs`): the `Backend` is synchronous, so
   `EmbeddedBackend` drives the async embedded chat through a tokio

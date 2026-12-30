@@ -2,10 +2,9 @@
 //!
 //! Exposed: the event projector and the reply parsers, which hosts that
 //! run the agent loop elsewhere (e.g. the API server's SSE stream) use to
-//! drive the same UI. `parseConfig`/`listAgents`/`createSession`/`chat` are
-//! blocked: the crates they need do not build for wasm32 yet (see
-//! `docs/port/wasm.md`); the JS glue they use is in [`crate::bridge`] and
-//! [`crate::handle`].
+//! drive the same UI. `globalThis.dockerAgent` (`parseConfig`,
+//! `listAgents`, `createSession`, `chat`, `abort`) is registered by
+//! [`crate::entry`].
 
 use js_sys::Array;
 use wasm_bindgen::prelude::*;

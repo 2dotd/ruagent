@@ -19,7 +19,7 @@ use crate::answers::{parse_decision, parse_elicitation_answer};
 use crate::bridge::{first_arg, js_to_json, notify, promise, rejected_promise, to_js};
 use crate::session::{Backend, ChatSession, Handle, ERR_RUN_ACTIVE};
 
-type Method = Closure<dyn FnMut(Array) -> JsValue>;
+pub(crate) type Method = Closure<dyn FnMut(Array) -> JsValue>;
 
 thread_local! {
     /// Go `closedStubs`: a closed handle's methods, so late calls fail
@@ -83,6 +83,13 @@ pub fn new_session_handle<B: Backend + 'static>(
     h.obj.clone().into()
 }
 
+/// A JS function handing `f` every call argument as one array.
+pub(crate) fn variadic(f: &Method) -> JsValue {
+    VARIADIC
+        .with(|v| v.call1(&JsValue::UNDEFINED, f.as_ref()))
+        .unwrap_or(JsValue::UNDEFINED)
+}
+
 /// Go `method`: registers a JS function the handle releases on close.
 /// The closures hold the handle, a cycle `close` breaks.
 fn method<B: Backend + 'static>(
@@ -92,10 +99,7 @@ fn method<B: Backend + 'static>(
 ) {
     let this = Rc::clone(h);
     let closure: Method = Closure::new(move |args: Array| f(&this, args));
-    let func = VARIADIC.with(|v| v.call1(&JsValue::UNDEFINED, closure.as_ref()));
-    if let Ok(func) = func {
-        let _ = Reflect::set(&h.obj, &name.into(), &func);
-    }
+    let _ = Reflect::set(&h.obj, &name.into(), &variadic(&closure));
     if let Some(funcs) = h.funcs.borrow_mut().as_mut() {
         funcs.push((name, closure));
     }

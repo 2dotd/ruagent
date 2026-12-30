@@ -18,6 +18,9 @@
 //!   and [`toolsets`] (Go browser toolset registry, `ragCreator`): the
 //!   runtime-backed session, behind `native`.
 //! - [`bindings`]: the `wasm-bindgen` exports, wasm32 only.
+//! - [`entry`] (Go `main`, `createSessionJS`, `chatJS`, `abortJS`):
+//!   registers `globalThis.dockerAgent` over a [`entry::BrowserHost`],
+//!   wasm32 only.
 //! - [`bridge`] (Go `bridge.go` JS glue: promises, `emit`/`notify`,
 //!   `awaitJS`) and [`handle`] (Go `sessionHandle`), wasm32 only.
 //!
@@ -44,5 +47,7 @@ pub mod toolsets;
 pub mod bindings;
 #[cfg(target_arch = "wasm32")]
 pub mod bridge;
+#[cfg(target_arch = "wasm32")]
+pub mod entry;
 #[cfg(target_arch = "wasm32")]
 pub mod handle;
