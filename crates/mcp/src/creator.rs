@@ -15,7 +15,7 @@ use ruagent_tools::lifecycle::policy_from_config;
 use ruagent_tools::workingdir;
 
 use crate::gateway::{parse_server_ref, GatewayToolset, ServerSpecResolver};
-use crate::remote::expand_env_placeholders;
+use crate::remote::{expand_env_placeholders, RemoteMcpClient};
 use crate::tokenstore::oauth_token_store_from_context;
 use crate::toolset::{merge_child_env, Toolset};
 
@@ -172,6 +172,9 @@ pub async fn remote_tool_set_from_config(
         )),
     );
     ts.set_standalone_sse(toolset.remote.standalone_sse);
+    if let Some(client) = ts.client().as_any().downcast_ref::<RemoteMcpClient>() {
+        client.set_oauth_config(toolset.remote.oauth.clone());
+    }
     apply_experimental_settings(&ts, &userconfig::get());
     ts
 }

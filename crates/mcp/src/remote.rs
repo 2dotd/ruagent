@@ -15,17 +15,23 @@ use rmcp::model::{
 };
 use rmcp::transport::streamable_http_client::{
     SseError, StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
-    StreamableHttpPostResponse,
+    StreamableHttpPostResponse, StreamableHttpResponseLimits,
 };
 use rmcp::transport::StreamableHttpClientTransport;
+use ruagent_config::latest::RemoteOAuthConfig;
 use ruagent_core::Context;
 use ruagent_platform::environment::Provider;
+use ruagent_support::modelerrors::{parse_retry_after_header, StatusError};
 use ruagent_tools::capabilities::OAuthSuccessHandler;
 use ruagent_tools::elicitation::ElicitationHandler;
+use ruagent_tools::interactive::{AuthorizationRequiredError, OAuthDeclinedError};
 use ruagent_tools::lifecycle;
 use sse_stream::Sse;
 
 use crate::client::{McpClient, NotificationHandler};
+use crate::oauth::{OAuthTransport, RuntimeFlowDriver, UnauthorizedOutcome};
+use crate::oauth_http::{client_with_headers, OAuthHeaderResolver};
+use crate::oauthflow::OAuthToken;
 use crate::session_client::SessionClient;
 use crate::tokenstore::{new_keyring_token_store, OAuthTokenStore};
 
@@ -79,6 +85,8 @@ pub struct RemoteMcpClient {
     token_store: Option<Arc<dyn OAuthTokenStore>>,
     allow_private_ips: bool,
     opts: RwLock<RemoteOpts>,
+    /// Go `oauthConfig`: the toolset's `remote.oauth` settings.
+    oauth_config: RwLock<Option<RemoteOAuthConfig>>,
 }
 
 #[derive(Default)]
@@ -113,7 +121,72 @@ impl RemoteMcpClient {
             token_store,
             allow_private_ips,
             opts: RwLock::default(),
+            oauth_config: RwLock::new(None),
         }
+    }
+
+    /// Go `newRemoteClient`'s `oauthConfig` argument.
+    pub fn set_oauth_config(&self, config: Option<RemoteOAuthConfig>) {
+        *self.oauth_config.write().unwrap() = config;
+    }
+
+    pub fn oauth_config(&self) -> Option<RemoteOAuthConfig> {
+        self.oauth_config.read().unwrap().clone()
+    }
+
+    /// The OAuth half of Go `createHTTPClient`: the transport that attaches
+    /// bearer tokens and drives re-authorization, reporting elicitations and
+    /// OAuth successes through this client's session.
+    fn create_oauth_transport(&self, base: reqwest::Client) -> Arc<OAuthTransport> {
+        let session = self.session.clone();
+        let request_elicitation: ElicitationHandler = Arc::new(move |ctx, params| {
+            let session = session.clone();
+            Box::pin(async move { session.request_elicitation(&ctx, params).await })
+        });
+        let session = self.session.clone();
+        let on_oauth_success: Arc<dyn Fn(Context) + Send + Sync> =
+            Arc::new(move |ctx: Context| session.oauth_success(&ctx));
+        let headers = self.headers.clone();
+        let env = self.env.clone();
+        let resolve: OAuthHeaderResolver = Arc::new(move || {
+            let headers = headers.clone();
+            let env = env.clone();
+            Box::pin(async move {
+                let mut out = BTreeMap::new();
+                for (k, v) in headers {
+                    let v = match &env {
+                        Some(env) => {
+                            expand_env_placeholders(&Context::background(), &v, env.as_ref()).await
+                        }
+                        None => v,
+                    };
+                    out.insert(k, v);
+                }
+                out
+            })
+        });
+        let (managed, redirect_uri) = {
+            let opts = self.opts.read().unwrap();
+            (opts.managed, opts.unmanaged_redirect_uri.clone())
+        };
+        Arc::new(OAuthTransport::new(
+            base,
+            Some(request_elicitation),
+            Some(on_oauth_success),
+            self.token_store(),
+            self.url.clone(),
+            managed,
+            redirect_uri,
+            self.oauth_config(),
+            Some(client_with_headers(
+                &self.url,
+                &self.headers,
+                self.allow_private_ips,
+                resolve,
+            )),
+            None,
+            Arc::new(RuntimeFlowDriver),
+        ))
     }
 
     pub fn allow_private_ips(&self) -> bool {
@@ -211,13 +284,274 @@ impl RemoteMcpClient {
             r = session.connect(transport) => r,
             _ = ctx.cancelled() => Err(lifecycle::Error::canceled()),
         };
-        res.map_err(|e| {
-            if e.is(lifecycle::Sentinel::Canceled) {
-                e
+        res
+    }
+}
+
+/// Go `enrichConnectError` (remote.go:233): the connect failure with the
+/// transport's own diagnosis. A decline or deferred authorization becomes a
+/// clean sentinel callers can match; a captured server rejection is wrapped
+/// in a `StatusError` (with its Retry-After) carrying the server's message,
+/// since the transport error alone is only the status text.
+pub(crate) fn enrich_connect_error(err: lifecycle::Error, t: &OAuthTransport) -> lifecycle::Error {
+    if err.is(lifecycle::Sentinel::Canceled) {
+        return err;
+    }
+    // Order matters: a decline implies the interactive OAuth flow actually
+    // ran, so it wins over the deferred-authorization flag.
+    if t.oauth_declined() {
+        return lifecycle::Error::foreign(OAuthDeclinedError {
+            url: t.base_url().to_string(),
+        });
+    }
+    if t.authorization_required() {
+        return lifecycle::Error::foreign(AuthorizationRequiredError {
+            url: t.base_url().to_string(),
+        });
+    }
+    // Wrap on status alone: rate-limit / load-balancer 429s and 503s often
+    // carry an empty body, and the StatusError arms the toolset backoff.
+    let (status, msg, retry_after) = t.last_server_error_snapshot();
+    if status != 0 {
+        let enriched = ConnectError {
+            message: if msg.is_empty() {
+                format!("failed to connect to MCP server: {err}")
             } else {
-                lifecycle::Error::context("failed to connect to MCP server", e)
+                format!("failed to connect to MCP server: {err} (server responded {status}: {msg})")
+            },
+            cause: err,
+        };
+        let mut status_err = StatusError::new(status, enriched);
+        if !retry_after.is_empty() {
+            status_err = status_err.with_retry_after(parse_retry_after_header(&retry_after));
+        }
+        return lifecycle::Error::foreign(status_err);
+    }
+    lifecycle::Error::context("failed to connect to MCP server", err)
+}
+
+/// Go's `fmt.Errorf("failed to connect to MCP server: %w (…)", err)`.
+#[derive(Debug)]
+struct ConnectError {
+    message: String,
+    cause: lifecycle::Error,
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ConnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+/// Go's `http.Client{Transport: oauthTransport}` under the streamable-HTTP
+/// transport: rmcp builds the requests, so the OAuth transport's
+/// `roundTrip` runs around each one — attach the bearer token, and on a
+/// challenged 401 recover once (refresh or authorize) and replay. Server
+/// rejections are recorded for [`enrich_connect_error`].
+///
+/// Deviation: Go's transport reads each request's own context; rmcp gives
+/// the client none, so the connect context (minus its cancellation, which
+/// ends with the handshake) stands in for every request on the connection.
+#[derive(Clone)]
+struct OAuthStreamClient<C> {
+    inner: C,
+    oauth: Arc<OAuthTransport>,
+    ctx: Context,
+}
+
+impl<C> OAuthStreamClient<C> {
+    fn new(inner: C, oauth: Arc<OAuthTransport>, ctx: &Context) -> Self {
+        Self {
+            inner,
+            oauth,
+            ctx: ctx.without_cancel(),
+        }
+    }
+
+    async fn bearer(
+        &self,
+        uri: &str,
+        fallback: Option<String>,
+    ) -> (Option<OAuthToken>, Option<String>) {
+        let Ok(url) = reqwest::Url::parse(uri) else {
+            return (None, fallback);
+        };
+        match self.oauth.bearer_for(&self.ctx, &url).await {
+            Some(token) => {
+                let header = Some(token.access_token.clone());
+                (Some(token), header)
             }
-        })
+            None => (None, fallback),
+        }
+    }
+
+    /// Whether to replay after `err`, recording what `logErrorResponse`
+    /// would have.
+    async fn recover(
+        &self,
+        uri: &str,
+        attached: Option<&OAuthToken>,
+        err: &StreamableHttpError<reqwest::Error>,
+    ) -> Result<bool, StreamableHttpError<reqwest::Error>> {
+        match err {
+            StreamableHttpError::AuthRequired(auth) if !auth.www_authenticate_header.is_empty() => {
+                let Ok(url) = reqwest::Url::parse(uri) else {
+                    return Ok(false);
+                };
+                match self
+                    .oauth
+                    .handle_unauthorized(
+                        &self.ctx,
+                        &url,
+                        attached,
+                        &auth.www_authenticate_header,
+                        "",
+                    )
+                    .await
+                {
+                    Ok(UnauthorizedOutcome::Retry) => Ok(true),
+                    Ok(UnauthorizedOutcome::PassThrough) => Ok(false),
+                    Err(e) => Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+                        format!("{e:#}"),
+                    ))),
+                }
+            }
+            StreamableHttpError::HttpStatus(status) => {
+                self.oauth.record_server_error(
+                    status.status,
+                    Vec::new(),
+                    status.retry_after.clone().unwrap_or_default(),
+                );
+                Ok(false)
+            }
+            StreamableHttpError::UnexpectedServerResponse(msg) => {
+                // rmcp's "HTTP {status}: {body}" for non-JSON-RPC failures.
+                if let Some(rest) = msg.strip_prefix("HTTP ") {
+                    let code: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                    if let Ok(status) = code.parse::<u16>() {
+                        let body = rest.split_once(": ").map(|(_, b)| b).unwrap_or_default();
+                        self.oauth.record_server_error(
+                            status,
+                            body.as_bytes().to_vec(),
+                            String::new(),
+                        );
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+impl<C> StreamableHttpClient for OAuthStreamClient<C>
+where
+    C: StreamableHttpClient<Error = reqwest::Error> + Sync,
+{
+    type Error = reqwest::Error;
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        self.post_message_with_response_limits(
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
+            StreamableHttpResponseLimits::default(),
+        )
+        .await
+    }
+
+    async fn post_message_with_response_limits(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        limits: StreamableHttpResponseLimits,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let mut retried = false;
+        loop {
+            let (attached, auth) = self.bearer(&uri, auth_header.clone()).await;
+            let result = self
+                .inner
+                .post_message_with_response_limits(
+                    Arc::clone(&uri),
+                    message.clone(),
+                    session_id.clone(),
+                    auth,
+                    custom_headers.clone(),
+                    limits,
+                )
+                .await;
+            let Err(err) = result else {
+                return result;
+            };
+            if !retried && self.recover(&uri, attached.as_ref(), &err).await? {
+                retried = true;
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    async fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<(), StreamableHttpError<Self::Error>> {
+        let (_, auth) = self.bearer(&uri, auth_header).await;
+        self.inner
+            .delete_session(uri, session_id, auth, custom_headers)
+            .await
+    }
+
+    async fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
+        let mut retried = false;
+        loop {
+            let (attached, auth) = self.bearer(&uri, auth_header.clone()).await;
+            let result = self
+                .inner
+                .get_stream(
+                    Arc::clone(&uri),
+                    session_id.clone(),
+                    last_event_id.clone(),
+                    auth,
+                    custom_headers.clone(),
+                )
+                .await;
+            let Err(err) = result else {
+                return result;
+            };
+            if !retried && self.recover(&uri, attached.as_ref(), &err).await? {
+                retried = true;
+                continue;
+            }
+            return Err(err);
+        }
     }
 }
 
@@ -409,26 +743,37 @@ impl McpClient for RemoteMcpClient {
             custom.insert(name, value);
         }
         let http = self.create_http_client()?;
+        let oauth = self.create_oauth_transport(http.clone());
         let config =
             StreamableHttpClientTransportConfig::with_uri(self.url.as_str()).custom_headers(custom);
         // Env-backed `${env.X}` header templates are re-expanded per request
         // when an env provider is configured (Go per-request resolution).
-        match self.env.clone() {
+        let result = match self.env.clone() {
             Some(env) if !self.headers.is_empty() => {
+                let inner = PerRequestEnvClient {
+                    inner: http,
+                    templates: self.headers.clone(),
+                    env,
+                };
                 Self::connect(
                     &self.session,
                     ctx,
-                    PerRequestEnvClient {
-                        inner: http,
-                        templates: self.headers.clone(),
-                        env,
-                    },
+                    OAuthStreamClient::new(inner, Arc::clone(&oauth), ctx),
                     config,
                 )
                 .await
             }
-            _ => Self::connect(&self.session, ctx, http, config).await,
-        }
+            _ => {
+                Self::connect(
+                    &self.session,
+                    ctx,
+                    OAuthStreamClient::new(http, Arc::clone(&oauth), ctx),
+                    config,
+                )
+                .await
+            }
+        };
+        result.map_err(|e| enrich_connect_error(e, &oauth))
     }
 
     async fn list_tools(&self, ctx: &Context) -> lifecycle::Result<Vec<Tool>> {

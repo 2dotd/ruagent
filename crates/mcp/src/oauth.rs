@@ -835,6 +835,15 @@ struct TransportState {
     last_oauth_declined: bool,
 }
 
+/// What a 401 with a challenge leads to ([`OAuthTransport::handle_unauthorized`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnauthorizedOutcome {
+    /// Credentials were refreshed or obtained: replay the request once.
+    Retry,
+    /// The 401 stands (a bare rejection of a token believed valid).
+    PassThrough,
+}
+
 /// Go `oauthTransport` (oauth.go:469): an HTTP transport wrapper that
 /// attaches OAuth bearer tokens to MCP requests, silently refreshes
 /// expired tokens, and drives interactive re-authorization on 401s.
@@ -1516,105 +1525,32 @@ impl OAuthTransport {
                     .unwrap_or_default()
                     .to_string();
                 if !www_auth.is_empty() {
-                    // If a Bearer token was attached and the server is signalling
-                    // a credential rejection (RFC 6750 invalid_token or any 401
-                    // against a token we believed valid), attempt silent eviction
-                    // + refresh before falling back to interactive OAuth. This
-                    // handles the common "token was rotated/revoked server-side"
-                    // case without user interaction.
                     if let Some(attached) = attached_token {
                         let status = resp.status();
                         let headers = resp.headers().clone();
                         let body = resp.bytes().await.unwrap_or_default();
-                        let error_code = error_code_from_www_auth(&www_auth);
                         let server_msg = extract_server_message(&body);
-                        // Signal is: RFC 6750 error="invalid_token" in the
-                        // header, or "invalid_token" / "invalid token" in the
-                        // response body.
-                        let is_invalid_token = error_code.to_lowercase().contains("invalid_token")
-                            || server_msg.to_lowercase().contains("invalid_token")
-                            || server_msg.to_lowercase().contains("invalid token");
-                        if is_invalid_token {
-                            self.handle_server_rejected_token(ctx, &attached, &www_auth)
-                                .await?;
-                            // Token refreshed successfully; replay the request.
-                            is_retry = true;
-                            continue;
+                        match self
+                            .handle_unauthorized(
+                                ctx,
+                                req.url(),
+                                Some(&attached),
+                                &www_auth,
+                                &server_msg,
+                            )
+                            .await?
+                        {
+                            UnauthorizedOutcome::Retry => {
+                                is_retry = true;
+                                continue;
+                            }
+                            UnauthorizedOutcome::PassThrough => {
+                                return Ok(rebuild_response(status, headers, body.to_vec()));
+                            }
                         }
-                        // Token was attached but the server returned a bare 401
-                        // without invalid_token. This is an app-level
-                        // authorization failure (wrong permissions, revoked app
-                        // access, etc.) the transport cannot silently recover
-                        // from. Return the 401 as-is (body re-attached, as Go
-                        // does): no eviction, no /token call, stored credential
-                        // untouched.
-                        return Ok(rebuild_response(status, headers, body.to_vec()));
                     }
-
-                    // If the caller asked for non-interactive operation (e.g.
-                    // the runtime is populating sidebar tool counts during
-                    // startup), don't block on an OAuth elicitation that the TUI
-                    // is not yet ready to surface. Surface a recognisable error
-                    // instead so the toolset can be flagged "needs auth".
-                    if !interactive_prompts_allowed(ctx) {
-                        debug!(
-                            url = %sanitize_url_for_log(&self.base_url),
-                            "Skipping OAuth elicitation in non-interactive context"
-                        );
-                        self.state.lock().unwrap().last_auth_required = true;
-                        return Err(anyhow::Error::new(AuthorizationRequiredError {
-                            url: self.base_url.clone(),
-                        }));
-                    }
-
-                    let auth_server = format!(
-                        "{}://{}",
-                        req.url().scheme(),
-                        req.url().host_str().unwrap_or_default()
-                    );
-                    if let Err(e) = self.authorize_once(ctx, &auth_server, &www_auth).await {
-                        // requestElicitation surfaces a bare
-                        // AuthorizationRequiredError when the runtime hasn't
-                        // wired up the elicitation bridge yet — treat the
-                        // same as the explicit non-interactive path: flag the
-                        // toolset as needing auth and let it retry on the
-                        // next conversation turn with a properly-wired
-                        // bridge. (Go mutates the sentinel's URL to baseURL
-                        // when empty; the re-wrap below does the same.)
-                        if chain_has::<AuthorizationRequiredError>(&e) {
-                            let url = chain_find::<AuthorizationRequiredError>(&e)
-                                .filter(|h| !h.url.is_empty())
-                                .map(|h| h.url)
-                                .unwrap_or_else(|| self.base_url.clone());
-                            debug!(
-                                url = %sanitize_url_for_log(&self.base_url),
-                                "OAuth flow deferred: elicitation bridge not ready"
-                            );
-                            self.state.lock().unwrap().last_auth_required = true;
-                            return Err(anyhow::Error::new(AuthorizationRequiredError { url }));
-                        }
-                        // User-driven decline of the host's Authentication
-                        // Request dialog. Flag it explicitly so callers can
-                        // recover the sentinel through enrichConnectError.
-                        if chain_has::<OAuthDeclinedError>(&e) {
-                            let url = chain_find::<OAuthDeclinedError>(&e)
-                                .filter(|h| !h.url.is_empty())
-                                .map(|h| h.url)
-                                .unwrap_or_else(|| self.base_url.clone());
-                            debug!(
-                                url = %sanitize_url_for_log(&self.base_url),
-                                "OAuth flow declined by user"
-                            );
-                            self.state.lock().unwrap().last_oauth_declined = true;
-                            return Err(anyhow::Error::new(OAuthDeclinedError { url }));
-                        }
-                        // Go: fmt.Errorf("OAuth flow failed: %w", err) — the
-                        // wrapped error stays in the chain so lifecycle
-                        // cancellation sentinels survive this wrap.
-                        let msg = format!("OAuth flow failed: {e}");
-                        return Err(e.context(msg));
-                    }
-
+                    self.handle_unauthorized(ctx, req.url(), None, &www_auth, "")
+                        .await?;
                     is_retry = true;
                     continue;
                 }
@@ -1633,6 +1569,124 @@ impl OAuthTransport {
 
             return Ok(resp);
         }
+    }
+
+    /// The 401-with-challenge branch of Go `roundTrip` (oauth.go:735-824),
+    /// shared by [`OAuthTransport::round_trip`] and the streamable-HTTP
+    /// client wrapper (`remote::OAuthStreamClient`). `server_msg` is the
+    /// rejection body's message, when the caller has it.
+    pub(crate) async fn handle_unauthorized(
+        &self,
+        ctx: &Context,
+        url: &reqwest::Url,
+        attached: Option<&OAuthToken>,
+        www_auth: &str,
+        server_msg: &str,
+    ) -> Result<UnauthorizedOutcome> {
+        // If a Bearer token was attached and the server is signalling a
+        // credential rejection (RFC 6750 invalid_token), attempt silent
+        // eviction + refresh before falling back to interactive OAuth. This
+        // handles the common "token was rotated/revoked server-side" case
+        // without user interaction.
+        if let Some(attached) = attached {
+            let error_code = error_code_from_www_auth(www_auth);
+            // Signal is: RFC 6750 error="invalid_token" in the header, or
+            // "invalid_token" / "invalid token" in the response body.
+            let is_invalid_token = error_code.to_lowercase().contains("invalid_token")
+                || server_msg.to_lowercase().contains("invalid_token")
+                || server_msg.to_lowercase().contains("invalid token");
+            if is_invalid_token {
+                self.handle_server_rejected_token(ctx, attached, www_auth)
+                    .await?;
+                // Token refreshed successfully; replay the request.
+                return Ok(UnauthorizedOutcome::Retry);
+            }
+            // Token was attached but the server returned a bare 401 without
+            // invalid_token. This is an app-level authorization failure
+            // (wrong permissions, revoked app access, etc.) the transport
+            // cannot silently recover from: no eviction, no /token call,
+            // stored credential untouched.
+            return Ok(UnauthorizedOutcome::PassThrough);
+        }
+
+        // If the caller asked for non-interactive operation (e.g. the
+        // runtime is populating sidebar tool counts during startup), don't
+        // block on an OAuth elicitation that the TUI is not yet ready to
+        // surface. Surface a recognisable error instead so the toolset can
+        // be flagged "needs auth".
+        if !interactive_prompts_allowed(ctx) {
+            debug!(
+                url = %sanitize_url_for_log(&self.base_url),
+                "Skipping OAuth elicitation in non-interactive context"
+            );
+            self.state.lock().unwrap().last_auth_required = true;
+            return Err(anyhow::Error::new(AuthorizationRequiredError {
+                url: self.base_url.clone(),
+            }));
+        }
+
+        let auth_server = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
+        if let Err(e) = self.authorize_once(ctx, &auth_server, www_auth).await {
+            // requestElicitation surfaces a bare AuthorizationRequiredError
+            // when the runtime hasn't wired up the elicitation bridge yet —
+            // treat the same as the explicit non-interactive path: flag the
+            // toolset as needing auth and let it retry on the next
+            // conversation turn with a properly-wired bridge. (Go mutates the
+            // sentinel's URL to baseURL when empty; the re-wrap below does
+            // the same.)
+            if chain_has::<AuthorizationRequiredError>(&e) {
+                let url = chain_find::<AuthorizationRequiredError>(&e)
+                    .filter(|h| !h.url.is_empty())
+                    .map(|h| h.url)
+                    .unwrap_or_else(|| self.base_url.clone());
+                debug!(
+                    url = %sanitize_url_for_log(&self.base_url),
+                    "OAuth flow deferred: elicitation bridge not ready"
+                );
+                self.state.lock().unwrap().last_auth_required = true;
+                return Err(anyhow::Error::new(AuthorizationRequiredError { url }));
+            }
+            // User-driven decline of the host's Authentication Request
+            // dialog. Flag it explicitly so callers can recover the sentinel
+            // through enrichConnectError.
+            if chain_has::<OAuthDeclinedError>(&e) {
+                let url = chain_find::<OAuthDeclinedError>(&e)
+                    .filter(|h| !h.url.is_empty())
+                    .map(|h| h.url)
+                    .unwrap_or_else(|| self.base_url.clone());
+                debug!(
+                    url = %sanitize_url_for_log(&self.base_url),
+                    "OAuth flow declined by user"
+                );
+                self.state.lock().unwrap().last_oauth_declined = true;
+                return Err(anyhow::Error::new(OAuthDeclinedError { url }));
+            }
+            // Go: fmt.Errorf("OAuth flow failed: %w", err) — the wrapped
+            // error stays in the chain so lifecycle cancellation sentinels
+            // survive this wrap.
+            let msg = format!("OAuth flow failed: {e}");
+            return Err(e.context(msg));
+        }
+        Ok(UnauthorizedOutcome::Retry)
+    }
+
+    /// The bearer token Go `roundTrip` attaches (oauth.go:705-713): a valid
+    /// token, only for requests to the configured MCP origin.
+    pub(crate) async fn bearer_for(&self, ctx: &Context, url: &reqwest::Url) -> Option<OAuthToken> {
+        if upstream::same_origin(&self.base_url, url) {
+            self.get_valid_token(ctx).await
+        } else {
+            None
+        }
+    }
+
+    /// Records a server-side failure the way `logErrorResponse` does, for
+    /// callers that see the rejection without the raw response.
+    pub(crate) fn record_server_error(&self, status: u16, body: Vec<u8>, retry_after: String) {
+        let mut st = self.state.lock().unwrap();
+        st.last_err_status = status;
+        st.last_err_body = body;
+        st.last_err_retry_after = retry_after;
     }
 
     /// Go `handleServerRejectedToken` (oauth.go:586): called when the
