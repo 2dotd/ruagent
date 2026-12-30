@@ -1,13 +1,14 @@
 //! Port of `docker-agent/pkg/desktop`: Docker Desktop socket paths, the
 //! backend API client, the running/version/UUID probes, the Docker Hub token
 //! and account (secrets engine, Desktop, minted), and the secrets-engine
-//! client subset docker-agent uses. `socket` and the `transport` detection
-//! seam are below; the unix-socket proxy transport is still pending.
+//! client subset docker-agent uses, plus `socket` and `transport` (Desktop
+//! detection and the proxy transport).
 
 pub mod backend;
 mod http1;
 pub mod login;
 mod proto;
+mod proxy;
 pub mod secrets_client;
 pub mod secrets_engine;
 pub mod socket;

@@ -40,6 +40,15 @@ fs4 = { version = "0.13", features = ["sync"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 boa_engine = { version = "0.20", optional = true }
 opentelemetry = { version = "0.27", features = ["trace", "metrics", "logs"] }
+# desktop proxy transport (Go NewDesktopTransport): hyper over the proxy
+# socket; all already in the lockfile through reqwest.
+http = "1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 
 [features]
 default = ["js"]

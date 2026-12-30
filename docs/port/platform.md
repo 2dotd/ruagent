@@ -1,3 +1,5 @@
+LOGIC (kr-5 lanes: `pkg/desktop` + `socket` + `transport`, `pkg/telemetry/genai`): 154/157 Go funcs = 98.1%; not migrated: `applyExtraAttribute` (Go's optional `StreamAttributer`, no implementer), `resetDesktopDetectionForTest` (test-only), `connection_js.go` `dialBackend` (js build)
+
 # Port: `crates/platform` — ru-platform-b modules
 
 Owner: ru-platform-b. Covers the modules that were commented out in
@@ -19,7 +21,7 @@ module.
 | `pkg/hubauth` | `hubauth` | done (slices 1/2a/2b) — see [hubauth.md](hubauth.md) |
 | `pkg/telemetry` | `telemetry` | slices 1-3 done (`types.go`/`utils.go`/`context.go` + the `Record*` bookkeeping from `events.go`; slice 2: `client.go` → `client.rs`, `global.go` → `global.rs`; slice 3: `events.go` → `events.rs` (track machinery), `http.go` → `http.rs` (create/send)); `genai/` ported (kr-5, see `### telemetry/genai` below); deferred: `mcp/` — see the telemetry ledger below |
 | `pkg/js` command evaluator (`expand.go`, `braces.go`) | `js::Evaluator` | command-evaluation slice done for `runtime/jscommands`: `${...}` expressions, `args`, tool bindings, per-expression failure fallback |
-| `pkg/desktop` | `desktop` | ported (kr-5) except the unix-socket proxy transport — see `### desktop` below |
+| `pkg/desktop` | `desktop` | ported (kr-5) — see `### desktop` below |
 | `pkg/environment/expand.go` (+ `pkg/path` subset: `NormalizeEnvRefs`, `ExpandHomeDir`, `ValidatePathInDirectory`) | `environment::{expand, path_util}` | done; `normalize_env_refs`/`expand_home_dir` re-exported from `ruagent_support::path` (DEDUPE 2026-12-26) |
 | `pkg/evaluator` (`evaluator.go`, `terminal.go`, `usage.go`) | `evaluator` | done (core only; `pkg/evaluator/provider` NOT ported — see the evaluator ledger below) |
 
@@ -620,9 +622,15 @@ Deviations:
   deadline).
 - `paths()` stays empty instead of panicking when the home directory is
   unknown.
-- Pending: `NewDesktopTransport` (the PAC proxy through Desktop's
-  `httpproxy.sock` with direct fallback); a running Desktop still gets the
-  direct transport.
+- `NewDesktopTransport` → `desktop::proxy::FallbackTransport`: reqwest
+  cannot dial a proxy over a socket, so the hop is hyper over
+  `httpproxy.sock` (absolute-form for `http`, `CONNECT` + rustls/webpki
+  roots for `https`), responses streamed; an unreachable socket falls back
+  to direct for 30 s. Loopback hosts always go direct (coordinator
+  decision, Go `ProxyFromEnvironment` semantics; `DesktopAwareTransport`
+  enforces it too). Streaming request bodies go direct; the proxied
+  `reqwest::Response` carries no URL. `NewWithDirectTransport` →
+  `desktop::transport::new_with_direct_transport`.
 
 Tests (`desktop::tests`, 6, unix only): the backend client over a scripted
 unix-socket server (JSON, chunked bodies, error status text, missing

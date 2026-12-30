@@ -76,3 +76,13 @@ pub(crate) fn parent(ctx: &Context) -> opentelemetry::Context {
         .map(|p| p.0.clone())
         .unwrap_or_else(opentelemetry::Context::current)
 }
+
+/// Go `ErrorLogAttr`: the value to log for `err` — only its class when
+/// content capture is off (error text can quote the request).
+pub fn error_log_value(ctx: &Context, err: &(dyn std::error::Error + 'static)) -> String {
+    if content_capture_off(ctx) {
+        super::errors::classify_error(err)
+    } else {
+        err.to_string()
+    }
+}

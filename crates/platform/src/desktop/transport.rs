@@ -3,9 +3,8 @@
 //! [`crate::httpclient::desktop_transport`].
 //!
 //! Detection is Go's cached `desktop.IsDockerDesktopRunning` probe (1 min,
-//! refreshed in the background once stale). Pending: `NewDesktopTransport`
-//! (the unix-socket PAC proxy with direct fallback), so a running Desktop
-//! still gets the direct transport.
+//! refreshed in the background once stale). `NewDesktopTransport` is in
+//! [`super::proxy`].
 
 use std::future::Future;
 use std::pin::Pin;
@@ -62,10 +61,11 @@ pub async fn desktop_running(ctx: &Context) -> Result<bool, String> {
     Ok(detect().await)
 }
 
-/// Go `NewDesktopTransport`. Without the unix-socket proxy dialer this keeps
-/// `direct`, as Go does when the direct transport cannot be cloned.
+/// Go `NewDesktopTransport`: through Desktop's proxy socket, falling back
+/// to `direct` while the socket is unreachable. Loopback hosts always go
+/// direct.
 pub fn new_desktop_transport(direct: Arc<dyn RoundTripper>) -> Arc<dyn RoundTripper> {
-    direct
+    Arc::new(super::proxy::FallbackTransport::new(direct))
 }
 
 /// Go `SetDesktopRunningForTest`: overrides detection and returns a closure
@@ -77,5 +77,18 @@ pub fn set_desktop_running_for_test(detect: Detector) -> impl FnOnce() {
         .replace(detect);
     move || {
         *OVERRIDE.write().unwrap_or_else(|e| e.into_inner()) = previous;
+    }
+}
+
+/// Go `NewWithDirectTransport`: Desktop's proxy transport when Desktop is
+/// running, `direct` otherwise.
+pub async fn new_with_direct_transport(
+    ctx: &Context,
+    direct: Arc<dyn RoundTripper>,
+) -> Arc<dyn RoundTripper> {
+    if matches!(desktop_running(ctx).await, Ok(true)) {
+        new_desktop_transport(direct)
+    } else {
+        direct
     }
 }

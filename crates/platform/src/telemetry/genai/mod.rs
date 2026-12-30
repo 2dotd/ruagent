@@ -23,7 +23,7 @@ pub mod testing;
 pub use attrs::*;
 pub use content::{set_input_messages, set_output_messages, set_tool_definitions};
 pub use context::{
-    content_capture_off, conversation_id_from_context, is_content_capture_enabled,
+    content_capture_off, conversation_id_from_context, error_log_value, is_content_capture_enabled,
     with_conversation_id, without_content_capture, OtelParent, ENV_CAPTURE_MESSAGE_CONTENT,
 };
 pub use embedding::{start_embedding, EmbeddingRequest, EmbeddingSpan};
