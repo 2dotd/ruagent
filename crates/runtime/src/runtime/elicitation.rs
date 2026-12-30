@@ -22,9 +22,9 @@ use ruagent_core::elicitation::{ElicitParams, ElicitationAction, ElicitationResu
 use ruagent_core::{Context, Error, Result};
 use tokio::sync::{mpsc, oneshot};
 
+use super::ContextSinkHandler;
 use super::event::{AgentContext, Event};
 use super::local::LocalRuntime;
-use super::ContextSinkHandler;
 
 /// Go `errNoElicitationChannel`.
 pub const ERR_NO_ELICITATION_CHANNEL: &str = "no events channel available for elicitation";
@@ -97,7 +97,12 @@ impl ElicitationWaiter {
     fn try_resolve(&self, result: ElicitationResult) -> bool {
         if self
             .state
-            .compare_exchange(WAITER_PENDING, WAITER_RESOLVED, Ordering::SeqCst, Ordering::SeqCst)
+            .compare_exchange(
+                WAITER_PENDING,
+                WAITER_RESOLVED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
             .is_err()
         {
             return false;
@@ -111,7 +116,12 @@ impl ElicitationWaiter {
     /// Go `tryCancel`.
     fn try_cancel(&self) -> bool {
         self.state
-            .compare_exchange(WAITER_PENDING, WAITER_CANCELED, Ordering::SeqCst, Ordering::SeqCst)
+            .compare_exchange(
+                WAITER_PENDING,
+                WAITER_CANCELED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
             .is_ok()
     }
 }
@@ -125,7 +135,10 @@ pub(crate) struct ElicitationWaiters {
 impl ElicitationWaiters {
     /// Go `register`: registered before the request event is emitted so an
     /// immediate response is never lost.
-    pub fn register(&self, id: &str) -> (Arc<ElicitationWaiter>, oneshot::Receiver<ElicitationResult>) {
+    pub fn register(
+        &self,
+        id: &str,
+    ) -> (Arc<ElicitationWaiter>, oneshot::Receiver<ElicitationResult>) {
         let (wt, rx) = ElicitationWaiter::new();
         self.pending.lock().unwrap().insert(id.into(), wt.clone());
         (wt, rx)
@@ -175,7 +188,6 @@ impl ElicitationWaiters {
             wt.try_resolve(result.clone());
         }
     }
-
 }
 
 /// Go `elicitationDeclineNotes`: model-readable notes for auto-declined
@@ -295,7 +307,10 @@ impl LocalRuntime {
             st.waiters.resolve(id, result)
         };
         if !ok {
-            tracing::debug!(elicitation_id = id, "No matching elicitation request in progress");
+            tracing::debug!(
+                elicitation_id = id,
+                "No matching elicitation request in progress"
+            );
             return Err(Error::Other(anyhow::anyhow!(ERR_NO_SUCH_ELICITATION)));
         }
         Ok(())
@@ -303,10 +318,13 @@ impl LocalRuntime {
 
     /// Go `CancelElicitations`.
     pub(crate) fn cancel_elicitations_impl(&self) {
-        self.inner.elicitation.waiters.resolve_all(ElicitationResult {
-            action: ElicitationAction::Cancel,
-            ..Default::default()
-        });
+        self.inner
+            .elicitation
+            .waiters
+            .resolve_all(ElicitationResult {
+                action: ElicitationAction::Cancel,
+                ..Default::default()
+            });
     }
 
     /// Go `OnElicitationRequest`.
@@ -357,14 +375,20 @@ impl LocalRuntime {
         if self.inner.direct_elicitation.is_some() {
             return false;
         }
-        if !ruagent_tools::interactive::interactive_prompts_allowed(ctx) && !self.has_elicitation_sink() {
+        if !ruagent_tools::interactive::interactive_prompts_allowed(ctx)
+            && !self.has_elicitation_sink()
+        {
             return true;
         }
         is_background_agent(ctx) && self.inner.foreground_elicitation_only
     }
 
     /// Go `elicitationHandler`: the toolset-side hook.
-    pub(crate) async fn elicitation_handler(&self, ctx: &Context, req: ElicitParams) -> Result<ElicitationResult> {
+    pub(crate) async fn elicitation_handler(
+        &self,
+        ctx: &Context,
+        req: ElicitParams,
+    ) -> Result<ElicitationResult> {
         tracing::debug!(message = %req.message, "Elicitation request received from MCP server");
         self.request_elicitation(
             ctx,
@@ -402,10 +426,10 @@ impl LocalRuntime {
         }
         if self.background_elicitation_unanswerable(ctx) {
             tracing::warn!(message = %spec.message, "Declining elicitation: background session has no UI to answer it");
-            self.inner
-                .elicitation
-                .declines
-                .record(&spec.session_id, &background_elicitation_declined_note(&spec.message));
+            self.inner.elicitation.declines.record(
+                &spec.session_id,
+                &background_elicitation_declined_note(&spec.message),
+            );
             return Ok(decline);
         }
         self.ask_user(ctx, spec).await
@@ -451,7 +475,10 @@ impl LocalRuntime {
         // out-of-process consumers reading RunStream directly.
         self.emit_elicitation_request_context(ctx, ev.clone());
         if let Err(e) = st.bridge.send(ev) {
-            tracing::debug!(error = e, "Elicitation bridge send failed; relying on the registered sink");
+            tracing::debug!(
+                error = e,
+                "Elicitation bridge send failed; relying on the registered sink"
+            );
         }
 
         let mut rx = rx;
@@ -481,7 +508,9 @@ impl LocalRuntime {
 
     /// The request-scoped elicitation handler the run's toolsets use (Go
     /// `configureToolsetHandlers` wires `elicitationHandler`).
-    pub(crate) fn scoped_elicitation_handler(&self) -> ruagent_tools::elicitation::ElicitationHandler {
+    pub(crate) fn scoped_elicitation_handler(
+        &self,
+    ) -> ruagent_tools::elicitation::ElicitationHandler {
         if let Some(direct) = &self.inner.direct_elicitation {
             return direct.clone();
         }

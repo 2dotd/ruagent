@@ -12,9 +12,9 @@ use std::time::Duration;
 use ruagent_core::Context;
 use ruagent_tools::capabilities::{ChangeSubscriber, Unsubscribe};
 
+use super::ContextSinkHandler;
 use super::event::Event;
 use super::local::LocalRuntime;
-use super::ContextSinkHandler;
 
 /// Go `toolsChangedTimeout`.
 pub const TOOLS_CHANGED_TIMEOUT: Duration = Duration::from_secs(10);
@@ -86,16 +86,29 @@ impl LocalRuntime {
     /// Go `emitToolsChanged`: re-reads the current agent's tools and pushes
     /// a ToolsetInfo event.
     pub(crate) async fn emit_tools_changed(&self) {
-        let handler = self.inner.sinks.tools_changed.lock().unwrap().handler.clone();
+        let handler = self
+            .inner
+            .sinks
+            .tools_changed
+            .lock()
+            .unwrap()
+            .handler
+            .clone();
         let Some(handler) = handler else {
             return;
         };
         let ctx = Context::background();
         let a = self.current_agent();
-        let Ok(Ok(tools)) = tokio::time::timeout(TOOLS_CHANGED_TIMEOUT, a.started_tools(&ctx)).await else {
+        let Ok(Ok(tools)) =
+            tokio::time::timeout(TOOLS_CHANGED_TIMEOUT, a.started_tools(&ctx)).await
+        else {
             return;
         };
-        handler(Event::toolset_info(tools.len(), false, &self.current_name()));
+        handler(Event::toolset_info(
+            tools.len(),
+            false,
+            &self.current_name(),
+        ));
     }
 
     /// Go `OnBackgroundEvent`.
