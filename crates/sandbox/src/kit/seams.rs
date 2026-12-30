@@ -23,7 +23,36 @@ pub trait LocalSkills: Send + Sync {
     fn load_local(&self, ctx: &Context) -> Vec<Skill>;
 }
 
-/// Used until `pkg/skills` is ported: finds no local skills.
+/// Go `skills.Load(ctx, []string{"local"})` on the host: every local skill
+/// visible from `cwd` (home skill dirs, `.claude/skills`, project
+/// `.agents`/`.github` skills), later search paths winning.
+#[derive(Debug, Clone, Default)]
+pub struct HostLocalSkills {
+    cwd: String,
+}
+
+impl HostLocalSkills {
+    pub fn new(cwd: impl Into<String>) -> Self {
+        Self { cwd: cwd.into() }
+    }
+}
+
+impl LocalSkills for HostLocalSkills {
+    fn load_local(&self, _: &Context) -> Vec<Skill> {
+        let mut found = std::collections::BTreeMap::new();
+        ruagent_tools::skills::local::load_local_skills_from_dir_into(&mut found, &self.cwd);
+        found
+            .into_values()
+            .map(|s| Skill {
+                name: s.name,
+                base_dir: PathBuf::from(s.base_dir),
+            })
+            .collect()
+    }
+}
+
+/// The default when no loader is injected: finds no local skills (the CLI
+/// injects [`HostLocalSkills`]).
 #[derive(Debug, Default)]
 pub struct NoLocalSkills;
 
@@ -37,7 +66,12 @@ impl LocalSkills for NoLocalSkills {
 /// Go `toolinstall.ResolveHosts` / `toolinstall.FallbackHosts`.
 #[async_trait]
 pub trait ToolHostResolver: Send + Sync {
-    async fn resolve_hosts(&self, ctx: &Context, command: &str, version: &str) -> Result<Vec<String>, String>;
+    async fn resolve_hosts(
+        &self,
+        ctx: &Context,
+        command: &str,
+        version: &str,
+    ) -> Result<Vec<String>, String>;
     fn fallback_hosts(&self) -> Vec<String>;
 }
 
@@ -49,10 +83,17 @@ const GO_INSTALL_HOSTS: &[&str] = &[
     "dl.google.com",
     "storage.googleapis.com",
 ];
-const GITHUB_RELEASE_HOSTS: &[&str] = &["github.com", "objects.githubusercontent.com", "codeload.github.com"];
+const GITHUB_RELEASE_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "codeload.github.com",
+];
 
 fn merge_hosts(sets: &[&[&str]]) -> Vec<String> {
-    let mut out: Vec<String> = sets.iter().flat_map(|s| s.iter().map(|h| h.to_string())).collect();
+    let mut out: Vec<String> = sets
+        .iter()
+        .flat_map(|s| s.iter().map(|h| h.to_string()))
+        .collect();
     out.sort();
     out.dedup();
     out
@@ -65,7 +106,12 @@ pub struct RegistryToolHosts;
 
 #[async_trait]
 impl ToolHostResolver for RegistryToolHosts {
-    async fn resolve_hosts(&self, _: &Context, command: &str, version: &str) -> Result<Vec<String>, String> {
+    async fn resolve_hosts(
+        &self,
+        _: &Context,
+        command: &str,
+        version: &str,
+    ) -> Result<Vec<String>, String> {
         use ruagent_platform_ext::toolinstall::registry::shared_registry;
         let registry = shared_registry();
         let pkg = if version.is_empty() {

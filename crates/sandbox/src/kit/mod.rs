@@ -37,7 +37,7 @@ use crate::error::{Error, Result};
 use crate::paths::{absolute, eval_symlinks, is_local, is_within};
 use crate::source::{DefaultResolver, SourceResolver};
 use copy::{copy_file, copy_tree, is_under, open_dir, sanitise};
-pub use seams::{LocalSkills, NoLocalSkills, RegistryToolHosts, Skill, ToolHostResolver, KIT_SKILLS_SUBDIR};
+pub use seams::{HostLocalSkills, LocalSkills, NoLocalSkills, RegistryToolHosts, Skill, ToolHostResolver, KIT_SKILLS_SUBDIR};
 
 /// The on-disk name of the kit's table of contents.
 const MANIFEST_FILE: &str = "manifest.json";

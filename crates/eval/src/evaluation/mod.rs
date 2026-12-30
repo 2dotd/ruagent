@@ -49,7 +49,7 @@ pub use judge_factory::{JUDGE_TYPE_EVALUATOR, JUDGE_TYPE_LLM};
 pub use names::generate_run_name;
 pub use runtime_config::{
     AgentSource, ConfigLoader, EvaluatorFactory, EvaluatorOptions, FileConfigLoader, FileSource,
-    RuntimeConfig,
+    ProviderEvaluatorFactory, RuntimeConfig,
 };
 pub use save::{
     save, save_in, save_run_json, save_run_sessions, save_run_sessions_json, session_from_events,

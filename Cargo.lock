@@ -4338,6 +4338,7 @@ dependencies = [
  "ruagent-platform",
  "ruagent-platform-ext",
  "ruagent-support",
+ "ruagent-tools",
  "serde",
  "serde_json",
  "serde_yaml",

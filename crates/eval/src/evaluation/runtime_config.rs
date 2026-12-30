@@ -20,7 +20,8 @@ use ruagent_platform::environment::{OsEnvProvider, Provider as EnvProvider};
 
 use super::command::{CommandRunner, TokioCommandRunner};
 use super::error::{Error, Result};
-use super::judge_evaluator::Evaluator;
+use super::judge_evaluator::{Evaluator, EvaluatorResult};
+use ruagent_model::provider::options as model_options;
 
 /// Go `config.Source` (plus the optional `EncryptedConfigSource`).
 #[async_trait]
@@ -105,7 +106,10 @@ impl ConfigLoader for FileConfigLoader {
         flavors: &[String],
     ) -> Result<latest::Config> {
         if !flavors.is_empty() {
-            tracing::warn!(?flavors, "config flavors are not applied by the default loader");
+            tracing::warn!(
+                ?flavors,
+                "config flavors are not applied by the default loader"
+            );
         }
         let data = source.read(ctx).await?;
         let cfg = latest::parse(&data).map_err(|e| Error::msg(e.to_string()))?;
@@ -135,6 +139,53 @@ pub trait EvaluatorFactory: Send + Sync {
     ) -> Result<Arc<dyn Evaluator>>;
 }
 
+/// Go `evaluatorprovider.New`: the typesafe / OpenAI / Google evaluator
+/// clients of `ruagent-model`, which the CLI injects.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ProviderEvaluatorFactory;
+
+#[async_trait]
+impl EvaluatorFactory for ProviderEvaluatorFactory {
+    async fn new_evaluator(
+        &self,
+        ctx: &Context,
+        cfg: &EvaluatorConfig,
+        env: Arc<dyn EnvProvider>,
+        opts: &EvaluatorOptions,
+    ) -> Result<Arc<dyn Evaluator>> {
+        let opts = vec![
+            model_options::with_gateway(opts.gateway.clone()),
+            model_options::with_encrypted_config(opts.encrypted_config.clone()),
+        ];
+        let client = ruagent_model::evaluator::provider::new(ctx, cfg, Some(env), opts)
+            .await
+            .map_err(|e| Error::msg(e.to_string()))?;
+        Ok(Arc::new(PlatformEvaluator(client)))
+    }
+}
+
+/// Adapts a `ruagent-platform` evaluator to the judge's contract.
+struct PlatformEvaluator(Arc<dyn ruagent_platform::evaluator::Evaluator>);
+
+#[async_trait]
+impl Evaluator for PlatformEvaluator {
+    async fn evaluate(
+        &self,
+        ctx: &Context,
+        state: serde_json::Value,
+    ) -> Result<Option<EvaluatorResult>> {
+        let result = self
+            .0
+            .evaluate(ctx, state)
+            .await
+            .map_err(|e| Error::msg(e.to_string()))?;
+        Ok(Some(EvaluatorResult {
+            kind: result.r#type,
+            probability: result.probability,
+        }))
+    }
+}
+
 /// Go `config.RuntimeConfig` (fields read by the evaluation package).
 #[derive(Clone, Default)]
 pub struct RuntimeConfig {
@@ -160,7 +211,9 @@ impl RuntimeConfig {
 
     /// Go `ProviderRegistryOrDefault()`: the package default registry is empty.
     pub fn provider_registry_or_default(&self) -> Arc<Registry> {
-        self.provider_registry.clone().unwrap_or_else(Registry::empty)
+        self.provider_registry
+            .clone()
+            .unwrap_or_else(Registry::empty)
     }
 
     pub fn command_runner(&self) -> Arc<dyn CommandRunner> {
@@ -184,9 +237,7 @@ pub(crate) fn merge_global_providers(
     global: &BTreeMap<String, ProviderConfig>,
 ) {
     for (name, cfg) in global {
-        providers
-            .entry(name.clone())
-            .or_insert_with(|| cfg.clone());
+        providers.entry(name.clone()).or_insert_with(|| cfg.clone());
     }
 }
 

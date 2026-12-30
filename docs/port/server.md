@@ -1,4 +1,4 @@
-LOGIC: 339/344 Go funcs (pkg/server + pkg/runtime/remote + pkg/runtime/wire, 17 source files) = 98%. Not migrated: remote `trackOAuthElicitation` (no Event meta/oauthflow), `SessionStore.AddRoutingDecision` (no Store method), `pinFDOwnership` + `closeInheritedFile` (unix/windows; replaced by Rust fd ownership by design). Partial: `runtimeForSession` options (seam-limited, see §7).
+LOGIC: 339/344 Go funcs (pkg/server + pkg/runtime/remote + pkg/runtime/wire, 17 source files) = 98%. Not migrated (blocked on `crates/runtime`): remote `trackOAuthElicitation` (`Event::ElicitationRequest` has no `meta`), `SessionStore.AddRoutingDecision` (no Store method), `pinFDOwnership` + `closeInheritedFile` (unix/windows; replaced by Rust fd ownership by design). Partial: `runtimeForSession` options (seam-limited, see §7).
 
 # Port: `crates/server` (owner: ru-rag, taking over the `ru-server` brief)
 

@@ -1,4 +1,4 @@
-LOGIC: 208/211 Go funcs = 99% (unported: capturedFileChange, consumeJSONStringBudget — left out on purpose, see Migration status; modelAuthenticationError — switch failures surface as invalid params)
+LOGIC: 208/211 = 99% (unported: capturedFileChange, consumeJSONStringBudget — left out on purpose, see Migration status; modelAuthenticationError — switch failures surface as invalid params. By-design N/A: `elicitationWriter`/`elicitationReader`/`elicitationRequestID` stream rewriting, replaced by direct raw-JSON requests in `elicitation.rs`)
 
 ﻿# `crates/acp` (`ruagent-acp`)
 

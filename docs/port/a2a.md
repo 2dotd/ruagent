@@ -1,3 +1,4 @@
+LOGIC: 109/109 = 100% (pkg/a2a + a2astore + pushsender; by-design N/A: `lock_windows.go` tryLock/isLockHeld, `private_windows.go` ownerOnlyACL (unix-only port))
 # ruagent-a2a port
 
 Owner: `qw-d4`. Crate: `crates/a2a`.

@@ -1,3 +1,4 @@
+LOGIC: 89/89 = 100% (pkg/evaluation, 16 source files; the evaluator judge now runs on `ruagent-model`'s `evaluator/provider` through `ProviderEvaluatorFactory`, injected by the CLI. Remaining seams: config loading/flavors via `ConfigLoader`, SQLite persistence of eval fields)
 # ruagent-eval port (`pkg/evaluation` → `eval::evaluation`)
 
 Owner: `ru-eval`. Crate: `crates/eval` (`ruagent-eval`). Go reference: `docker-agent/pkg/evaluation` (3,669 LOC, 24 test files, 157 test funcs).
@@ -49,7 +50,7 @@ Deps (all at or below `runtime`): core, config, support, platform, model, runtim
 2. **SQLite store** (`save_run_sessions`): the runtime store persists the runtime session only. `input_id`, `evals`, `eval_result` and evaluation items are not stored yet; tests check SQLite copies only for what the store keeps.
 3. **`Result` → `CaseResult`** (Rust `Result` alias clash). JSON is unchanged.
 4. **Config loading:** `FileConfigLoader` reads the file and runs `ruagent_config::latest::parse` plus the "at least one agent must be configured" check. No version-upgrade chain, flavors or full validation until `crates/configload` exposes `config::load`. `merge_global_providers` does not drop invalid user providers (Go `ValidateProviderConfig`).
-5. **Evaluator:** `pkg/evaluator` and `evaluator/provider` are not ported. `Evaluator`/`EvaluatorResult`/`EvaluatorFactory` are the minimal contract. Without a factory, the evaluator judge fails with "creating evaluator judge: no evaluator provider is available". `RuntimeConfig.EvaluatorOptions` is not carried over (only gateway and encrypted config).
+5. **Evaluator:** `Evaluator`/`EvaluatorResult`/`EvaluatorFactory` are the minimal contract; `ProviderEvaluatorFactory` adapts `ruagent_model::evaluator::provider::new` (Go `evaluatorprovider.New`) and the CLI injects it, as it injects the provider registry. Without a factory, the evaluator judge fails with "creating evaluator judge: no evaluator provider is available". `RuntimeConfig.EvaluatorOptions` is not carried over (only gateway and encrypted config).
 6. **Telemetry:** `telemetry/genai.EmitEvaluationResult` → `tracing::info!(target: "gen_ai.evaluation.result", …)`.
 7. **Host version:** `ruagent_support` does not export its `version` module (not declared in `lib.rs`), so `agent_image.rs` reads the same `RUAGENT_VERSION` build-time env (`dev` → `docker/docker-agent:edge`).
 8. **Structured output tool name** is mirrored as `STRUCTURED_OUTPUT_TOOL_NAME` (`ruagent-tools` has no `builtin/structuredoutput`).

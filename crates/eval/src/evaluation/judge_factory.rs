@@ -76,6 +76,8 @@ pub(crate) async fn create_judge(
                 gateway: run_config.models_gateway.clone(),
                 encrypted_config: run_config.encrypted_config.clone(),
             };
+            // The CLI injects `ProviderEvaluatorFactory` (Go
+            // `evaluatorprovider.New`), as it injects the provider registry.
             let factory = run_config.evaluator_factory.clone().ok_or_else(|| {
                 Error::msg("no evaluator provider is available").wrap("creating evaluator judge")
             })?;
@@ -108,7 +110,9 @@ pub(crate) async fn create_judge_model(
             "invalid judge model format {judge_model:?}: expected 'provider/model'"
         ))
     })?;
-    let mut opts = vec![options::with_structured_output(Some(judge_response_schema()))];
+    let mut opts = vec![options::with_structured_output(Some(
+        judge_response_schema(),
+    ))];
     if !run_config.models_gateway.is_empty() {
         opts.push(options::with_gateway(run_config.models_gateway.clone()));
     }

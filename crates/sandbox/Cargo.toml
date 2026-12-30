@@ -12,6 +12,7 @@ ruagent-platform.workspace = true
 ruagent-platform-ext.workspace = true
 ruagent-support.workspace = true
 ruagent-hooks.workspace = true
+ruagent-tools.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

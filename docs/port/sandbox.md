@@ -1,3 +1,4 @@
+LOGIC: 81/81 = 100% (pkg/sandbox + pkg/sandbox/kit; local skills now staged through `HostLocalSkills` over `ruagent-tools::skills`, injected by the CLI. Remaining seams: `EnvVarGatherer`, `config/legacy`)
 # `crates/sandbox` (`ruagent-sandbox`)
 
 Owner: `ru-eval`. Ports docker-agent `pkg/sandbox` and `pkg/sandbox/kit`.
@@ -40,7 +41,7 @@ Owner: `ru-eval`. Ports docker-agent `pkg/sandbox` and `pkg/sandbox/kit`.
 6. `sources.Resolve` is the `SourceResolver` seam. `DefaultResolver` follows Go's order (alias → built-in → URL → local file → OCI). Built-in agent YAMLs are registered by the caller, and aliases come through `AliasLookup` because `ruagent-platform` does not export `userconfig` yet. OCI sources resolve (so `parent_dir()` is empty, as in Go) but fail to read until `config/ocisource` is ported.
 7. `EnvForSource`'s `gatherSourceEnvVars` (merging `RuntimeConfig` providers and hooks, `ValidateEvaluators`, `GatherEnvVarsForModels`/`RequiredEvaluatorEnvVars`/`GatherEnvVarsForTools`) is the `EnvVarGatherer` seam. Those helpers and `config.RuntimeConfig` live in configload and are not ported yet. The filtering of proxy-managed and empty variables is ported.
 8. `config.WithVersions(legacy.Register)` is not passed: `config/legacy` is not ported.
-9. `kit::Options` gains `resolver`, `skills` and `tool_hosts` seams. `pkg/skills` is not ported, so the default `NoLocalSkills` stages no skills. `RegistryToolHosts` ports `toolinstall/hosts.go` on top of `platform-ext`'s aqua registry and should move into `platform-ext::toolinstall` once that module exists.
+9. `kit::Options` gains `resolver`, `skills` and `tool_hosts` seams. The default `NoLocalSkills` stages no skills; the CLI injects `HostLocalSkills` (Go `skills.Load(ctx, ["local"])` over `ruagent-tools::skills::local`). `RegistryToolHosts` ports `toolinstall/hosts.go` on top of `platform-ext`'s aqua registry and should move into `platform-ext::toolinstall` once that module exists.
 10. `storedPathCase` is the identity: `dunce::canonicalize` already returns the stored casing on Windows and macOS.
 11. `kit::Result` is `kit::BuildResult` (clashes with `Result`). `print_summary` takes `&mut dyn Write`. Colors are on only when stdout is a terminal and `NO_COLOR` is unset (fatih/color rule).
 
