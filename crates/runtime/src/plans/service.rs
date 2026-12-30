@@ -8,15 +8,15 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ruagent_core::{Context, Error as CoreError};
 use ruagent_tools::builtin::plan::{
-    self as plan, CorruptPlanError, PlanNotFound, Storage, UpsertRequest, VersionConflictError,
-    MAX_PLAN_CONTENT_SIZE,
+    self as plan, CorruptPlanError, MAX_PLAN_CONTENT_SIZE, PlanNotFound, Storage, UpsertRequest,
+    VersionConflictError,
 };
 use ruagent_tools::errors::find_in;
 
 use super::errors::{PlansError, Result};
 use super::{
-    CreateRequest, DeleteRequest, ExportRequest, ExportResult, ListResult, Plan, Ref, Scope,
-    Service, SetStatusRequest, UpdateRequest, SCOPE_SHARED,
+    CreateRequest, DeleteRequest, ExportRequest, ExportResult, ListResult, Plan, Ref, SCOPE_SHARED,
+    Scope, Service, SetStatusRequest, UpdateRequest,
 };
 
 /// Go `NewService`. Pass `plan::shared_storage()` to operate on the same

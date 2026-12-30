@@ -594,7 +594,11 @@ impl<'a> Call<'a> {
     }
 
     /// Go `NewPostToolHooksInput`: the pre-tool input plus the result.
-    fn new_post_tool_hooks_input(&self, tc: &ToolCall, res: Option<&ToolCallResult>) -> hooks::Input {
+    fn new_post_tool_hooks_input(
+        &self,
+        tc: &ToolCall,
+        res: Option<&ToolCallResult>,
+    ) -> hooks::Input {
         let mut input = self.hooks_input_for(tc);
         if let Some(res) = res {
             input.tool_response = res.output.clone();

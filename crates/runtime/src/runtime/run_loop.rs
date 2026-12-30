@@ -875,8 +875,7 @@ impl LocalRuntime {
             }
             events.emit(info);
 
-            self.before_turn(ctx, sess, &a, context_limit, events)
-                .await;
+            self.before_turn(ctx, sess, &a, context_limit, events).await;
             if let Some((before, stop)) = self.drain_steered(ctx, sess, &a, ls, false, events).await
             {
                 if stop {
