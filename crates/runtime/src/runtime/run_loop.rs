@@ -699,7 +699,11 @@ impl LocalRuntime {
                 0,
             );
             let m = self.model_definition(ctx, &model_id).await;
-            let context_limit = m.as_ref().map_or(0, |m| m.context_limit);
+            // Go loop.go:694: the primary's window capped by a dedicated
+            // compaction model's.
+            let context_limit = self
+                .effective_context_limit(ctx, &a, m.as_ref().map_or(0, |m| m.context_limit))
+                .await;
             if let Event::AgentInfo {
                 session_id,
                 context_limit: cl,

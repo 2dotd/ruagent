@@ -89,8 +89,50 @@ impl IdleStreamRetryAllowance {
         }
     }
     fn eligible(&self, err: &Error, res: &StreamResult) -> bool {
-        self.remaining && is_stream_idle_error(err) && !res.response_started
+        self.remaining && is_retryable_idle_stream(err, res)
     }
+}
+
+/// Go `idleStreamRetryPolicy`: default-disabled; direct transfer_task
+/// children opt in.
+#[derive(Debug, Clone, Default)]
+pub struct IdleStreamRetryPolicy {
+    pub enabled: bool,
+    pub parent_session_id: String,
+}
+
+impl IdleStreamRetryPolicy {
+    /// Go `allowance`.
+    pub fn allowance(&self) -> IdleStreamRetryAllowance {
+        IdleStreamRetryAllowance {
+            remaining: self.enabled,
+            parent_session_id: self.parent_session_id.clone(),
+        }
+    }
+}
+
+/// Go `defaultIdleStreamRetryPolicy`.
+pub fn default_idle_stream_retry_policy() -> IdleStreamRetryPolicy {
+    IdleStreamRetryPolicy::default()
+}
+
+/// Go `isRetryableIdleStream`: idle before any response payload.
+pub fn is_retryable_idle_stream(err: &Error, res: &StreamResult) -> bool {
+    is_stream_idle_error(err) && !res.response_started
+}
+
+/// Go `logFallbackAttempt`.
+fn log_fallback_attempt(agent: &str, m: &ModelWithFallback, attempt: usize, max_retries: usize, err: &str) {
+    if m.is_fallback {
+        tracing::warn!(agent, model = %m.provider.id(), fallback_index = m.index, attempt = attempt + 1, max_retries = max_retries + 1, previous_error = %err, "Fallback model attempt");
+    } else {
+        tracing::warn!(agent, model = %m.provider.id(), error = %err, "Primary model failed, trying fallbacks");
+    }
+}
+
+/// Go `logRetryBackoff`.
+fn log_retry_backoff(agent: &str, model: &str, attempt: usize, delay: Duration) {
+    tracing::debug!(agent, model, attempt = attempt + 1, backoff = ?delay, "Backing off before retry");
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +158,7 @@ pub struct FallbackExecutor {
 }
 
 impl FallbackExecutor {
+    /// Go `newFallbackExecutor`: rate-limit retries off.
     pub fn new(now: Clock) -> Self {
         Self {
             retry_on_rate_limit: false,
@@ -259,14 +302,14 @@ impl FallbackExecutor {
                     } else {
                         pending_retry_after.min(modelerrors::MAX_RETRY_AFTER_WAIT)
                     };
-                    tracing::debug!(agent = a.name(), model = %m.provider.id(), attempt = attempt + 1, backoff = ?delay, "Backing off before retry");
+                    log_retry_backoff(a.name(), &m.provider.id().to_string(), attempt, delay);
                     if !modelerrors::sleep_with_context(ctx, delay).await {
                         return Err(Error::Cancelled);
                     }
                 }
                 if chain_idx > start && attempt == 0 {
                     let reason = last_err.as_ref().map(|e| e.to_string()).unwrap_or_default();
-                    tracing::warn!(agent = a.name(), model = %m.provider.id(), previous_error = %reason, "Fallback model attempt");
+                    log_fallback_attempt(a.name(), m, attempt, retries, &reason);
                     events.emit(Event::model_fallback(
                         a.name(),
                         &chain[chain_idx - 1].provider.id().to_string(),
@@ -345,11 +388,8 @@ impl FallbackExecutor {
                         return Ok((res, m.provider.clone()));
                     }
                     Err((_, e)) => {
-                        if matches!(e, Error::Cancelled) || ctx.is_cancelled() {
-                            return Err(Error::Cancelled);
-                        }
                         let (d, ra) = self
-                            .handle_model_error(
+                            .classify_attempt_error(
                                 ctx,
                                 &e,
                                 a,
@@ -358,13 +398,12 @@ impl FallbackExecutor {
                                 has_fallbacks,
                                 &mut primary_failed_non_retryable,
                             )
-                            .await;
+                            .await?;
                         last_err = Some(e);
                         pending_retry_after = ra;
                         match d {
-                            RetryDecision::Return => return Err(Error::Cancelled),
                             RetryDecision::Break => break,
-                            RetryDecision::Continue => {}
+                            RetryDecision::Continue | RetryDecision::Return => {}
                         }
                     }
                 }
@@ -385,6 +424,31 @@ impl FallbackExecutor {
             return Err(modelerrors::to_error(ContextOverflowError::wrap(wrapped)));
         }
         Err(wrapped)
+    }
+
+    /// Go `classifyAttemptError`: cancellation bubbles up; otherwise the
+    /// retry decision for this attempt (never `Return`).
+    #[allow(clippy::too_many_arguments)]
+    async fn classify_attempt_error(
+        &self,
+        ctx: &Context,
+        err: &Error,
+        a: &Agent,
+        m: &ModelWithFallback,
+        attempt: usize,
+        has_fallbacks: bool,
+        primary_failed_non_retryable: &mut bool,
+    ) -> Result<(RetryDecision, Duration)> {
+        if matches!(err, Error::Cancelled) || ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let (d, ra) = self
+            .handle_model_error(ctx, err, a, m, attempt, has_fallbacks, primary_failed_non_retryable)
+            .await;
+        if d == RetryDecision::Return {
+            return Err(Error::Cancelled);
+        }
+        Ok((d, ra))
     }
 
     fn announce(

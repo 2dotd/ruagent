@@ -9,6 +9,8 @@
 //! [`super::compactor::run_llm`] needs a summary sub-runtime (`RunAgent`)
 //! and provider cloning (see docs/port/runtime.md).
 
+use std::sync::Arc;
+
 use ruagent_core::chat::{Message as ChatMessage, Usage as ChatUsage};
 use ruagent_core::{Context, Error, Result};
 
@@ -56,7 +58,118 @@ pub fn join_prompts(a: &str, b: &str) -> String {
     }
 }
 
+/// Go `summaryUsage`: the zero value (hook summaries, no LLM call) maps to
+/// `None` so nothing pretends tokens were consumed.
+pub(crate) fn summary_usage(r: &CompactionResult) -> Option<ChatUsage> {
+    (r.usage != ChatUsage::default()).then(|| r.usage.clone())
+}
+
+/// Go `summaryFromHook`: a before_compaction hook's summary as a result the
+/// LLM path's apply step can use; no LLM ran, so cost stays zero.
+pub(crate) fn summary_from_hook(
+    sess: &Session,
+    a: &Agent,
+    pre: Option<&hooks::HookResult>,
+    context_limit: i64,
+) -> Option<CompactionResult> {
+    let pre = pre.filter(|r| !r.summary.is_empty())?;
+    tracing::debug!(session_id = %sess.id, agent = a.name(), summary_length = pre.summary.len(), "Using compaction summary from before_compaction hook");
+    Some(CompactionResult {
+        summary: pre.summary.clone(),
+        first_kept_entry: compactor::compute_first_kept_entry(sess, context_limit),
+        input_tokens: compaction::estimate_message_tokens(&ChatMessage {
+            role: ruagent_core::chat::MessageRole::Assistant,
+            content: pre.summary.clone(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+/// Go `compactionSummaryModel`: the dedicated compaction model, else the
+/// agent's own.
+pub(crate) fn compaction_summary_model(a: &Agent) -> Option<Arc<dyn ruagent_core::provider::Provider>> {
+    a.compaction_model().or_else(|| a.model())
+}
+
+/// Go `unknownContextWindowMessage`.
+pub(crate) fn unknown_context_window_message(a: &Agent) -> String {
+    const FIX: &str = "Define that model in the models section with context_window set to its context window (inline provider/model references cannot set context_window), or point compaction_model at a model with a known context window.";
+    match compaction_summary_model(a) {
+        None => format!("Session compaction failed: the summary model's context window is unknown. {FIX}"),
+        Some(m) if a.compaction_model().is_some() => format!(
+            "Session compaction failed: the compaction model {:?} has no known context window. {FIX}",
+            m.id().to_string()
+        ),
+        Some(m) => format!(
+            "Session compaction failed: model {:?} has no known context window, and it also runs the summary because no compaction_model is set. {FIX}",
+            m.id().to_string()
+        ),
+    }
+}
+
+/// Go `compactionCaps`: the compaction model's window caps the primary's.
+pub fn compaction_caps(primary_limit: i64, compaction_limit: i64) -> bool {
+    compaction_limit > 0 && compaction_limit < primary_limit
+}
+
 impl LocalRuntime {
+    /// Go `compactionContextLimit`: 0 when unresolvable (a hook may still
+    /// supply the summary).
+    pub(crate) async fn compaction_context_limit(&self, ctx: &Context, a: &Agent) -> i64 {
+        match self.compaction_context_limit_checked(ctx, a).await {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::debug!(error = %e, "Compaction context window unresolvable");
+                0
+            }
+        }
+    }
+
+    /// Go `compactionContextLimitChecked`. Deviation: providers expose no
+    /// clone-with-options, so the summary model's own ID is resolved.
+    pub(crate) async fn compaction_context_limit_checked(&self, ctx: &Context, a: &Agent) -> Result<i64> {
+        let Some(model) = compaction_summary_model(a) else {
+            return Ok(0);
+        };
+        Ok(self.context_limit(ctx, &model.id()).await)
+    }
+
+    /// Go `effectiveContextLimit`: the primary's window capped by a smaller
+    /// dedicated compaction model's; an unresolvable side falls back to the
+    /// other.
+    pub async fn effective_context_limit(&self, ctx: &Context, a: &Agent, primary_limit: i64) -> i64 {
+        if a.compaction_model().is_none() {
+            return primary_limit;
+        }
+        let compaction_limit = self.compaction_context_limit(ctx, a).await;
+        if compaction_limit <= 0 {
+            return primary_limit;
+        }
+        if primary_limit <= 0 {
+            return compaction_limit;
+        }
+        primary_limit.min(compaction_limit)
+    }
+
+    /// Go `compactionCapAttribution`: `(compaction model, primary limit,
+    /// compaction limit)`, empty without a dedicated compaction model.
+    pub async fn compaction_cap_attribution(
+        &self,
+        ctx: &Context,
+        a: &Agent,
+        model_id: &ruagent_core::provider::ModelId,
+    ) -> (String, i64, i64) {
+        let Some(cm) = a.compaction_model() else {
+            return (String::new(), 0, 0);
+        };
+        (
+            cm.id().to_string(),
+            self.context_limit(ctx, model_id).await,
+            self.compaction_context_limit(ctx, a).await,
+        )
+    }
+
     /// Go `sessionCompactionEnabled`.
     pub fn session_compaction_enabled(&self, a: &Agent) -> bool {
         self.inner.session_compaction && a.session_compaction()
@@ -195,29 +308,19 @@ impl LocalRuntime {
         before: Option<hooks::HookResult>,
         events: &EventSink,
     ) -> Result<Option<CompactionResult>> {
-        let model = a
-            .model()
+        let model = compaction_summary_model(a)
             .ok_or_else(|| Error::Other(anyhow::anyhow!("compactor: agent has no model")))?;
-        let limit = self.context_limit(ctx, &model.id()).await;
+        let limit = self.compaction_context_limit(ctx, a).await;
 
         // A before_compaction hook may supply the summary itself.
-        if let Some(r) = before.filter(|r| !r.summary.is_empty()) {
-            let first_kept_entry =
-                compactor::compute_first_kept_entry(&sess.read().unwrap(), limit);
-            let tokens = compaction::estimate_message_tokens(&ChatMessage::user(&r.summary));
-            return Ok(Some(CompactionResult {
-                summary: r.summary,
-                first_kept_entry,
-                input_tokens: tokens,
-                ..Default::default()
-            }));
+        if let Some(r) = summary_from_hook(&sess.read().unwrap(), a, before.as_ref(), limit) {
+            return Ok(Some(r));
         }
         if limit <= 0 {
-            events.emit(Event::warning(
-                &format!(
-                    "Session compaction skipped: the context window of model {} is unknown.",
-                    model.id()
-                ),
+            let sid = sess.read().unwrap().id.clone();
+            events.emit(Event::warning_for_session(
+                &sid,
+                &unknown_context_window_message(a),
                 a.name(),
             ));
             return Ok(None);
@@ -279,7 +382,7 @@ impl LocalRuntime {
         context_limit: i64,
         events: &EventSink,
     ) -> &'static str {
-        let usage = (r.usage != ChatUsage::default()).then(|| r.usage.clone());
+        let usage = summary_usage(&r);
         let item = Item {
             summary: r.summary.clone(),
             first_kept_entry: r.first_kept_entry,
