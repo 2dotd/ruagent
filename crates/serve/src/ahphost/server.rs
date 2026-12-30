@@ -2,8 +2,8 @@
 //! (trust, chats, files, terminals) over the agents backend and serves it
 //! over WebSocket until the context is cancelled.
 //!
-//! Deviation: the telemetry relay (`pkg/ahphost/telemetry`) is not ported,
-//! so no telemetry notifications are published.
+//! The telemetry relay (`pkg/ahphost/telemetry`) relays logs only; see
+//! `telemetry.rs` for its deviations.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -30,11 +30,15 @@ use super::files::Files;
 use super::protocol::conn::{Transport, TransportError};
 use super::protocol::jsonrpc::Error as RpcError;
 use super::protocol::server::Server;
+use super::telemetry;
 use super::terminals::{self, Terminals};
 use super::trust::Trust;
 use super::types::common::URI;
 use super::types::gen_commands::{HostEnvironment, Implementation};
 use super::wire;
+
+/// Go `telemetryInterval`: how often telemetry batches reach subscribers.
+const TELEMETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Go `ahphost.Options`.
 #[derive(Default)]
@@ -199,6 +203,9 @@ pub async fn run(
     )
     .await?;
     let server = new_server(backend, &working_dir);
+    let relay = telemetry::start(server.hub().clone(), TELEMETRY_INTERVAL)
+        .map_err(|e| anyhow::anyhow!("start telemetry relay: {e:?}"))?;
+    relay.register(&server);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let addr = listener.local_addr()?;
     let app = handler(server.clone(), shutdown_rx, &options.auth_token, addr);

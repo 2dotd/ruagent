@@ -1,3 +1,4 @@
+LOGIC: 233/235 = 99% (pkg/agui + pkg/jsonpatch, 13 source files; by-design N/A: `errFlusher` (echo/otelhttp writer unwrapping; axum surfaces write errors directly), `routeHandler`'s `otelhttp` wrapping (no OTel SDK). Partial: `handleRun`'s `WithResponseCacheBypass` and `sess.ContinuesTurn` (the Rust runtime/session have neither), `WithModelsDevFallback`/`WithTracer` (runtime defaults).)
 # Port ledger: `pkg/agui` → `crates/serve/src/agui`
 
 Port of docker-agent `pkg/agui` (the AG-UI protocol server) plus its
@@ -35,7 +36,7 @@ Port of docker-agent `pkg/agui` (the AG-UI protocol server) plus its
 | `elicitation` | `agui/elicitation.go` | **done at unit level** (11 tests; server sinks deferred) |
 | `translator` | `agui/translator.go` | **done** (13 tests: 12/12 `translator_test.go` + the terminal-events half of `TestTranslator_UsageOnTerminalEvents`; `validateSequence` deferred — no Rust SDK) |
 | `sse` | ag-ui Go SDK `pkg/encoding/sse/writer.go` | **done** (12 tests; docker-agent uses only `NewSSEWriter`/`WithLogger`/`WriteEvent`) |
-| `server` | `agui/server.go` | in progress — `sse` landed first |
+| `server` | `agui/server.go` | **done** — `handleRun`/`resolveSession` (stored-thread retries via `nextPrompt`/`freshMessages`/batches, `hideRejectedPrompts`, `movePromptToEnd`, `checkMedia`, frontend tools + tool results via `matchToolResults`/`storeAnswers`/`trackCalls`), `resumeRun` (`noPendingInterrupt`, `checkNoNewMessage`, grant persistence, state/context reset), abandoned interrupts (`writeAbandoned`), interrupt hold window, runtime transforms (pause gate, context, state) through `transforms::into_runtime`, CORS patterns + loopback Host guard |
 | `server/test_helpers` | `agui/helpers_test.go` | **ported, unregistered** — server-independent scripted provider, stream builders, wire/SSE helpers and renderer; waits for `server.rs` before a `mod` line |
 
 ## Test ledger

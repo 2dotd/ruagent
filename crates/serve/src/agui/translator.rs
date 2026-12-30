@@ -699,6 +699,32 @@ impl Translator {
         self.omitted_warnings += omitted;
     }
 
+    /// Go `warn`: a server notice, not bounded like the input's warnings.
+    pub(crate) fn add_warning(&mut self, message: &str) {
+        self.warn(message);
+    }
+
+    /// Go `trackCalls`' `wireIDs` half: IDs the thread already used, which a
+    /// call of this run must not take.
+    pub(crate) fn reserve_wire_ids(&mut self, ids: impl IntoIterator<Item = String>) {
+        self.wire_ids.extend(ids);
+    }
+
+    /// Go `invocation`: whether the runtime call is streamed and unanswered.
+    pub(crate) fn invocation_pending(&self, agent: &str, id: &str) -> bool {
+        self.tool_calls
+            .get(&ToolCallKey {
+                agent: agent.to_string(),
+                id: id.to_string(),
+            })
+            .is_some_and(|&idx| self.calls[idx].state != ToolCallState::Answered)
+    }
+
+    /// Go `finish`, for a run no runtime produces (`writeAbandoned`).
+    pub(crate) fn finish_run(&mut self) -> Vec<Event> {
+        self.finish()
+    }
+
     /// Go `end`: terminates a run whose event stream closed without a stop event.
     pub fn end(&mut self, canceled: bool) -> Vec<Event> {
         if self.done {

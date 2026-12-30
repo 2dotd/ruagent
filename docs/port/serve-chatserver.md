@@ -1,3 +1,4 @@
+LOGIC: 50/50 = 100% (pkg/chatserver)
 # ruagent-serve chatserver port
 
 Owner: `qw-f2`. Crate: `crates/serve` (module `crates/serve/src/chatserver/`).

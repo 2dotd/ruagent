@@ -1,3 +1,4 @@
+LOGIC: 15/15 = 100% (pkg/mcp)
 # Port: `crates/serve/src/mcp` — serve agents as an MCP server (owner: qw-f4)
 
 Ports docker-agent `pkg/mcp` (serve side: `server.go`, `attach.go` + tests) into

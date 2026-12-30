@@ -24,6 +24,8 @@ serde_json = { workspace = true, features = ["raw_value"] }
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+# ahphost/telemetry: the log relay layer (Go otelHandler).
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 regex = "1"
 axum = { version = "0.8", features = ["ws"] }
 url = "2"

@@ -1,3 +1,4 @@
+LOGIC: 18/18 = 100% (pkg/embeddedchat)
 # Port: `crates/serve/src/embeddedchat` — headless chat wrapper (owner: qw-f4)
 
 Ports docker-agent `pkg/embeddedchat` (`embeddedchat.go` + its three test

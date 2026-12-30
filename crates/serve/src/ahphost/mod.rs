@@ -11,5 +11,6 @@ pub mod types;
 pub mod wire;
 pub mod trust;
 pub mod files;
+pub mod telemetry;
 #[cfg(test)]
 mod ahptest;
