@@ -10,11 +10,8 @@
 //! (:574-591), sub-agents, handoffs, force_handoff, routing, permissions and
 //! the `LoadResult` assembly.
 //!
-//! The MCP-skills half of `agentToolOptions`
-//! (:942-951 — Go `pkg/skills/mcp.go` `MCPSkillProvider` has no ruagent
-//! counterpart: `ruagent-mcp` implements no skill discovery, so there is
-//! no provider to attach and `mcp:` skills are silently absent) is
-//! BLOCKED; see `docs/port/skills.md`.
+//! The MCP-skills half of `agentToolOptions` (:942-951) attaches every
+//! `McpSkillProvider` (`ruagent-mcp` toolsets) to the skills toolset.
 //! External agent references (OCI/URL in `sub_agents`/`handoffs`/
 //! `force_handoff`, Go `resolveAgentRefs`, see `external.rs`) are ported. Agents are
 //! immutable in Rust, so they are built children-first; a cycle through
@@ -43,6 +40,7 @@ use ruagent_platform::evaluator::Evaluator;
 use ruagent_runtime::agent::{Agent, AgentBuilder, Routing, WorkingDirFactory};
 use ruagent_runtime::team::Team;
 use ruagent_tools::builtin::skills::SkillsToolSet;
+use ruagent_tools::skills::mcp::McpSkillProvider;
 use ruagent_tools::permissions::Checker;
 use ruagent_tools::skills::load_with_warnings_from_dir;
 use ruagent_tools::startable::{StartableOpts, StartableToolSet};
@@ -549,11 +547,6 @@ impl AgentBase {
 /// registry in a [`DisposalRegistry`] so every created toolset keeps a
 /// canonical [`StartableToolSet`] owner for rollback and final cleanup, and
 /// on any error disposes the created tools (Go's defer, :891-895).
-///
-/// Deviation: Go's MCP-skills scan (`userconfig.Get().MCPSkillsEnabled()`,
-/// :942-951) is skipped — `ruagent-mcp` has no skill-provider API, so
-/// there is no provider to attach and `mcp:` skills are silently absent
-/// (see `docs/port/skills.md`).
 // 9 parameters mirror Go's `agentToolOptions` signature (teamloader.go:876),
 // the same documented-allow pattern `get_models_for_agent` uses.
 /// [`agent_tool_options`]'s inner result: created toolsets + warnings,
@@ -620,6 +613,7 @@ async fn agent_tool_options(
         // agent's configured sources plus inline definitions, then resolve
         // each fork skill's assistive toolsets from the top-level
         // `toolsets` section.
+        let mut skill_set: Option<Arc<SkillsToolSet>> = None;
         if SKILL_LOADING_ENABLED && agent_cfg.skills.enabled() {
             let mut skill_dir = run_config.working_dir.clone();
             if skill_dir.is_empty() {
@@ -667,17 +661,39 @@ async fn agent_tool_options(
                     );
                 }
                 warnings.extend(fork_warnings);
-                let skill_set = SkillsToolSet::new(loaded, run_config.working_dir.clone());
+                let set = SkillsToolSet::new(loaded, run_config.working_dir.clone());
                 if !fork_tool_sets.is_empty() {
-                    skill_set.set_fork_tool_sets(fork_tool_sets);
+                    set.set_fork_tool_sets(fork_tool_sets);
                 }
                 // Go appends the raw toolset and `WithToolSets` wraps every
                 // entry in a StartableToolSet; ruagent's builder does not
                 // wrap, so wrap here. The registry-created toolsets are
                 // already wrapped by the disposal registry.
-                agent_tools
-                    .push(StartableToolSet::new(skill_set, StartableOpts::default())
-                        as Arc<dyn ToolSet>);
+                agent_tools.push(StartableToolSet::new(set.clone(), StartableOpts::default())
+                    as Arc<dyn ToolSet>);
+                skill_set = Some(set);
+            }
+        }
+
+        // Go :942-951: MCP toolsets that serve skills feed the skills
+        // toolset, created empty when the agent declared none.
+        if SKILL_LOADING_ENABLED && ruagent_platform::userconfig::get().mcp_skills_enabled() {
+            let providers: Vec<Arc<dyn McpSkillProvider>> = agent_tools
+                .iter()
+                .flat_map(ruagent_tools::graph::find_all::<dyn McpSkillProvider>)
+                .collect();
+            if !providers.is_empty() {
+                let set = match skill_set {
+                    Some(set) => set,
+                    None => {
+                        let set = SkillsToolSet::new(Vec::new(), run_config.working_dir.clone());
+                        agent_tools
+                            .push(StartableToolSet::new(set.clone(), StartableOpts::default())
+                                as Arc<dyn ToolSet>);
+                        set
+                    }
+                };
+                set.set_mcp_providers(providers);
             }
         }
 
