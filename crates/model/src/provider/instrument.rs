@@ -58,6 +58,9 @@ impl Traced {
 
 #[async_trait]
 impl Provider for Traced {
+    fn base_config_any(&self) -> Option<&dyn std::any::Any> {
+        Some(ModelProvider::base_config(self))
+    }
     fn id(&self) -> ModelId {
         self.inner.id()
     }

@@ -178,6 +178,13 @@ pub trait ModelProvider: Provider + Any {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// Go `p.BaseConfig()` on a provider held as a core
+/// [`Provider`] (agents keep `Arc<dyn Provider>`): `None` for providers that
+/// are not model providers.
+pub fn base_config_of(p: &dyn Provider) -> Option<&Config> {
+    p.base_config_any()?.downcast_ref::<Config>()
+}
+
 /// Embedding result (`contracts.EmbeddingResult`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EmbeddingResult {

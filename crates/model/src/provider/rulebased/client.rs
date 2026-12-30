@@ -291,6 +291,9 @@ impl Client {
 
 #[async_trait::async_trait]
 impl Provider for Client {
+    fn base_config_any(&self) -> Option<&dyn std::any::Any> {
+        Some(ModelProvider::base_config(self))
+    }
     /// Go `Client.ID`: embedded `base.Config.ID` — provider-qualified,
     /// preferring the display model name.
     fn id(&self) -> ModelId {

@@ -720,6 +720,9 @@ pub(crate) fn request_log(ctx: &Context, req: &BuiltRequest, messages: &[Message
 
 #[async_trait]
 impl Provider for Client {
+    fn base_config_any(&self) -> Option<&dyn std::any::Any> {
+        Some(ModelProvider::base_config(self))
+    }
     fn id(&self) -> ModelId {
         self.cfg.id()
     }
