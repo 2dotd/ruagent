@@ -122,7 +122,7 @@ impl ModelSwitcher {
     /// Go `WithDeferredChatGPTAuth`: ChatGPT providers built by later
     /// switches sign in on first use instead of at construction, so a
     /// picker switch never blocks on a login prompt.
-    pub fn with_deferred_chatgpt_auth(&self) {
+    pub fn with_deferred_chat_gpt_auth(&self) {
         self.defer_chatgpt_auth
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }

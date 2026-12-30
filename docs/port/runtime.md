@@ -1,10 +1,17 @@
 # ruagent-runtime port
 
-LOGIC: 1455/1531 Go funcs = 95.0% (2027-01-04 h-runtime; `python3 crates/runtime/logic_metric.py [x [y]]`: a Go func of the owned packages, `pkg/runtime/remote` excluded, counts as migrated when its snake_case name appears in crates/runtime or tools/builtin/agent, or its Go name is cited in backticks on a Rust line that does not say it is left out/deferred/missing. `x` lists per-file gaps, `y` adds the missing names.)
+LOGIC: 1476/1531 Go funcs = 96.4% (2027-01-04 h-runtime, all remaining funcs blocked or N/A by design; `python3 crates/runtime/logic_metric.py [x [y]]`: a Go func of the owned packages, `pkg/runtime/remote` excluded, counts as migrated when its snake_case name appears in crates/runtime or tools/builtin/agent, or its Go name is cited in backticks on a Rust line that does not say it is left out/deferred/missing. `x` lists per-file gaps, `y` adds the missing names.)
 
-## Remaining Go funcs after 95.0% (2027-01-04, h-runtime): plan
+## Remaining Go funcs after 95.0% (2027-01-04, h-runtime): plan and outcome
 
-The 76 funcs `logic_metric.py x y` still lists, by what happens to them.
+The 76 funcs `logic_metric.py x y` listed at 95.0%, by what happens to them. Everything under "To migrate" is done (96.4%); only the blocked and N/A groups remain.
+
+Migrated (notes on deviations):
+- DMR/gateway discovery state lives in `modelcatalog::Discovery`, passed to `Catalog::available_models_with`, because the catalogue tests pin `Catalog`'s literal shape.
+- The dispatcher reads the call journal from `durable::run_record_from(ctx)`; nothing attaches a run record yet, so it stays dormant until the loop resumes durable runs. Session writes are async, so a result is recorded just before the journal notes it, not in one step.
+- Command tools (`session_agent_tools`) and standalone forks run with `SkillRuntime`; Rust command tools get no conversation todo lists.
+- `title_generator` answers for harness agents only (the contract test pins `None` for model agents); a driver that cannot complete fails each attempt instead of yielding no generator.
+- `configure_toolset_handlers` runs for every team agent at the start of each stream; the manual-compaction call is skipped (it only matters for native compaction).
 
 To migrate:
 - `modelcatalog/dmr_models.go`: `listDMRModels`, `buildDMRChoices`, `applyDMRMetadata`, `populateDMRChoices` (DMR lister injected on the `Catalog`).

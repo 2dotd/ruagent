@@ -43,6 +43,7 @@ pub mod run_loop;
 pub mod session_compaction;
 pub mod sessioncontext_handlers;
 pub mod side_query;
+pub(crate) mod skill_content;
 pub(crate) mod skill_fork_entry;
 pub(crate) mod skill_runner;
 pub mod startup_info;

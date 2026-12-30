@@ -1260,7 +1260,20 @@ impl Runtime for LocalRuntime {
         ctx: &Context,
         sess: &SharedSession,
     ) -> Option<Result<Vec<Tool>>> {
-        Some(self.request_agent(sess).tools(ctx).await)
+        // Go `SessionAgentTools`: the tools are bound to the request agent's
+        // skill-content policy. (Go also lends them the conversation's todo
+        // lists; Rust command tools run without them.)
+        let a = self.request_agent(sess);
+        let tools = match a.tools(ctx).await {
+            Ok(t) => t,
+            Err(e) => return Some(Err(e)),
+        };
+        let rt = super::skill_content::SkillRuntime {
+            hooks: self.inner.hooks.clone(),
+            session_id: sess.read().unwrap().id.clone(),
+            agent: a,
+        };
+        Some(Ok(super::skill_content::bind_skill_runtime(tools, rt)))
     }
 
     /// Go `LocalRuntime.CommandEvaluatorFactory`.
@@ -1474,6 +1487,18 @@ impl Runtime for LocalRuntime {
             .session_store
             .update_session_title(&id, title)
             .await
+    }
+
+    /// Go `TitleGenerator`, harness half: a harness agent's driver titles
+    /// the session. Deviation: model-backed agents keep the trait default
+    /// (`None`; the runtime contract pins it until title generation from
+    /// `Agent::title_models` is wired for local runtimes).
+    fn title_generator(&self, _ctx: &Context) -> Option<crate::sessiontitle::Generator> {
+        let a = self.current_agent();
+        if a.has_harness() {
+            return self.harness_title_generator(&a);
+        }
+        None
     }
 
     fn permissions_info(&self) -> Option<PermissionsInfo> {

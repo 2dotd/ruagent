@@ -617,6 +617,18 @@ impl LocalRuntime {
         factory(cfg)
     }
 
+    /// Go `harnessTitleGenerator`: a harness agent has no models; its driver
+    /// titles the session. Deviation: Go checks for `harness.Completer` up
+    /// front, Rust drivers report it per call (`complete` → `None`), so a
+    /// driver that cannot complete fails each title attempt instead.
+    pub(crate) fn harness_title_generator(
+        &self,
+        a: &Agent,
+    ) -> Option<crate::sessiontitle::Generator> {
+        let provider = self.new_harness_provider(a.harness().as_ref()).ok()?;
+        crate::sessiontitle::Generator::from_completers(vec![Arc::new(HarnessCompleter(provider))])
+    }
+
     /// Go `agentModelLabel`: the harness label or the agent's model ID.
     pub(crate) fn agent_model_label(&self, a: &Agent) -> String {
         if a.has_harness() {
@@ -1022,5 +1034,27 @@ impl LocalRuntime {
             .await;
         self.execute_stop_hooks(ctx, sess, a, &content).await;
         TURN_END_REASON_NORMAL
+    }
+}
+
+/// A harness driver as a title [`crate::sessiontitle::Completer`].
+struct HarnessCompleter(Arc<dyn HarnessProvider>);
+
+#[async_trait]
+impl crate::sessiontitle::Completer for HarnessCompleter {
+    fn name(&self) -> String {
+        self.0.name()
+    }
+
+    async fn complete(&self, ctx: &Context, system: &str, prompt: &str) -> Result<String> {
+        self.0
+            .complete(ctx, system, prompt)
+            .await
+            .unwrap_or_else(|| {
+                Err(ruagent_core::Error::Other(anyhow::anyhow!(
+                    "harness {} cannot complete prompts",
+                    self.0.name()
+                )))
+            })
     }
 }

@@ -7,8 +7,7 @@
 //! `skillRuntime` for skill-content hooks. Rust's `run_skill_fork` takes a
 //! non-optional `&dyn ToolRuntime`, so [`StandaloneSkillRuntime`] stands in:
 //! its `confirm_and_run` runs the (no-op) action directly, matching Go's
-//! skip. Skill-content hook checks are not ported (`check_skill_content`
-//! allows everything, like `NopRuntime`).
+//! skip, and its skill-content checks are the agent's `skillRuntime` ones.
 
 use async_trait::async_trait;
 use ruagent_core::tools::{ConfirmedExec, ConfirmedRun, ToolCallResult, ToolRuntime};
@@ -20,10 +19,18 @@ use super::local::LocalRuntime;
 use crate::session::SharedSession;
 
 /// Tool runtime for standalone fork launches (Go's nil `rt`).
-struct StandaloneSkillRuntime;
+struct StandaloneSkillRuntime(super::skill_content::SkillRuntime);
 
 #[async_trait]
 impl ToolRuntime for StandaloneSkillRuntime {
+    async fn check_skill_content(
+        &self,
+        ctx: &Context,
+        content: ruagent_core::tools::SkillContent,
+    ) -> Result<()> {
+        self.0.check_skill_content(ctx, content).await
+    }
+
     async fn confirm_and_run(
         &self,
         ctx: &Context,
@@ -45,7 +52,12 @@ impl LocalRuntime {
         events: &EventSink,
     ) -> Result<ToolCallResult> {
         let caller = self.resolve_session_agent(sess);
-        self.run_skill_fork(ctx, sess, args, events, &StandaloneSkillRuntime, &caller)
+        let rt = StandaloneSkillRuntime(super::skill_content::SkillRuntime {
+            hooks: self.inner.hooks.clone(),
+            agent: caller.clone(),
+            session_id: sess.read().unwrap().id.clone(),
+        });
+        self.run_skill_fork(ctx, sess, args, events, &rt, &caller)
             .await
     }
 }
@@ -56,8 +68,8 @@ impl LocalRuntime {
 mod tests {
     use std::sync::Arc;
 
-    use ruagent_core::tools::ToolSet;
     use ruagent_core::Context;
+    use ruagent_core::tools::ToolSet;
     use ruagent_tools::builtin::skills::{RunSkillArgs, SkillsToolSet};
     use ruagent_tools::skills::Skill;
 

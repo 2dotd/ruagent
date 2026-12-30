@@ -313,7 +313,7 @@ impl Dispatcher {
             let tc = tc.clone();
             async move {
                 let mut c = self.new_call(sess, tc, by_name, cause);
-                let out = c.process(batch).await;
+                let out = c.run(batch).await;
                 c.release_todo_order();
                 let set = if out.canceled {
                     Some(BatchCause::CanceledByUser)
@@ -445,6 +445,43 @@ pub(crate) struct Call<'a> {
     todo_hold: StdMutex<TodoHold>,
 
     pub(crate) cause: &'a StdMutex<Option<BatchCause>>,
+
+    /// Go `ranAs`: the call as its tool was given it, when a call cut off
+    /// mid-run is run again.
+    ran_as: Option<ToolCall>,
+    /// Go `hookFollows`: a post_tool_use hook follows the recorded result.
+    hook_follows: std::sync::atomic::AtomicBool,
+    /// Go `record`: results the journal notes with the call's outcome.
+    deferred: StdMutex<Vec<ChatMessage>>,
+    /// Go `journalErr`: the first time the journal lost track of the call.
+    journal_err: StdMutex<Option<String>>,
+}
+
+/// Go `sameInvocation`: whether two calls give a tool the same thing to
+/// do. Arguments compare as written: no reading of two texts as one value
+/// is safe here (numbers lose digits).
+fn same_invocation(a: &ToolCall, b: &ToolCall) -> bool {
+    a.function.name == b.function.name && a.function.arguments == b.function.arguments
+}
+
+/// Go `replaySafe`: running the tool again with the same arguments is
+/// harmless, as its idempotent annotation says. A delegating tool never is:
+/// what the other agent did is not on record.
+fn replay_safe(tool: &Tool) -> bool {
+    tool.annotations.idempotent_hint == Some(true) && !tool.delegation
+}
+
+/// Go `Dispatcher.Journal`: the run's call journal, when the run is durable.
+fn journal(ctx: &Context) -> Option<Arc<crate::runtime::durable::RunRecord>> {
+    crate::runtime::durable::run_record_from(ctx)
+}
+
+fn to_journal_outcome(o: &CallOutcome) -> crate::runtime::durable::CallOutcome {
+    crate::runtime::durable::CallOutcome {
+        canceled: o.canceled,
+        stop_run: o.stop_run,
+        stop_message: o.stop_message.clone(),
+    }
 }
 
 pub(crate) enum Exec {
@@ -483,7 +520,123 @@ impl<'a> Call<'a> {
             label: None,
             todo_hold: StdMutex::new(TodoHold::default()),
             cause,
+            ran_as: None,
+            hook_follows: std::sync::atomic::AtomicBool::new(false),
+            deferred: StdMutex::new(Vec::new()),
+            journal_err: StdMutex::new(None),
         }
+    }
+
+    /// Go `note`: remembers the first time the journal could not keep
+    /// track of the call.
+    fn note(&self, r: Result<()>) {
+        if let Err(e) = r {
+            self.journal_err
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| e.to_string());
+        }
+    }
+
+    /// Go `call.run`: [`Call::process`] under the run's call journal. A call
+    /// the journal saw finish keeps its outcome; one whose result is
+    /// recorded only gets its post_tool_use hook; one cut off mid-run runs
+    /// again only when that is safe, as it was given then.
+    pub(crate) async fn run(&mut self, ctx: &Context) -> CallOutcome {
+        use crate::runtime::durable::CallProgress;
+        let Some(j) = journal(ctx) else {
+            return self.process(ctx).await;
+        };
+        let kept = j.call(&self.tc.id);
+        let outcome = match kept.progress {
+            CallProgress::Finished => {
+                return CallOutcome {
+                    canceled: kept.outcome.canceled,
+                    stop_run: kept.outcome.stop_run,
+                    stop_message: kept.outcome.stop_message,
+                };
+            }
+            CallProgress::Recorded => {
+                // The batch was cut off once this result was in the
+                // session: only its hook, for the call as run, is left.
+                if let Some(call) = kept.call {
+                    self.tc = call;
+                }
+                let res = kept.result.unwrap_or_default();
+                let (stop_run, stop_message) = self.post_hook(ctx, &res).await;
+                CallOutcome {
+                    stop_run,
+                    stop_message,
+                    ..Default::default()
+                }
+            }
+            CallProgress::Started => {
+                if self.available && replay_safe(&self.tool) {
+                    self.ran_as = kept.call;
+                    self.process(ctx).await
+                } else {
+                    self.error_response(ctx, INTERRUPTED_RESULT).await;
+                    CallOutcome::default()
+                }
+            }
+            CallProgress::NotStarted => self.process(ctx).await,
+        };
+        // Deviation: session writes are async, so deferred results are
+        // recorded just before the journal notes the outcome, not in the
+        // same step.
+        let deferred = std::mem::take(&mut *self.deferred.lock().unwrap());
+        for msg in deferred {
+            self.add_message_now(ctx, msg).await;
+        }
+        let r = j
+            .call_finished(ctx, &self.tc.id, to_journal_outcome(&outcome), None)
+            .await;
+        self.note(r);
+        let lost = self.journal_err.lock().unwrap().clone();
+        if let Some(e) = lost {
+            if !ctx.is_cancelled() {
+                // The call's progress is not on record, so the run cannot
+                // vouch for it later.
+                return CallOutcome {
+                    stop_run: true,
+                    stop_message: format!(
+                        "The progress of tool call {:?} could not be recorded: {e}",
+                        self.tc.function.name
+                    ),
+                    ..Default::default()
+                };
+            }
+        }
+        outcome
+    }
+
+    /// Go `onlyAsBefore`: a call run again after it was cut off mid-run
+    /// goes through its hooks again, which may rewrite it differently; its
+    /// tool runs only when given what it was given the first time.
+    async fn only_as_before(&mut self, ctx: &Context) -> Option<CallOutcome> {
+        let ran_as = self.ran_as.as_ref()?;
+        if same_invocation(ran_as, &self.tc) {
+            return None;
+        }
+        self.error_response(ctx, INTERRUPTED_RESULT).await;
+        Some(CallOutcome::default())
+    }
+
+    /// Go `journalStart`: the tool runs only once the journal knows it is
+    /// about to; a cancelled run notes nothing more and runs nothing.
+    async fn journal_start(&self, ctx: &Context) -> Result<()> {
+        let Some(j) = journal(ctx) else {
+            return Ok(());
+        };
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if let Err(e) = j.call_started(ctx, &self.tc.id, &self.tc).await {
+            let msg = e.to_string();
+            self.note(Err(e));
+            return Err(Error::Other(anyhow::anyhow!("the tool was not run: {msg}")));
+        }
+        Ok(())
     }
 
     /// Go `holdTodoOrder`: keeps the batch's other calls off the todo lists
@@ -1298,7 +1451,8 @@ impl<'a> Call<'a> {
         }
 
         // ResumeRequest has no tool-call ID, so only one confirmation can be
-        // visible and waiting on the shared channel at a time.
+        // visible and waiting on the shared channel at a time (Go
+        // `confirmationMutex`: the resume channel's lock is the shared one).
         let mut rx = self.d.resume.lock().await;
         let (decision, settled) = self.decision_after_confirmation_wait(ctx).await;
         if ctx.is_cancelled() {
@@ -1501,6 +1655,9 @@ impl<'a> Call<'a> {
     // -- execution ------------------------------------------------------
 
     async fn run_tool(&mut self, ctx: &Context, exec: &Exec) -> CallOutcome {
+        if let Some(outcome) = self.only_as_before(ctx).await {
+            return outcome;
+        }
         match exec {
             Exec::Client => self.defer_to_client(),
             Exec::Runtime(_) => self.run_handler(ctx, exec).await,
@@ -1533,6 +1690,8 @@ impl<'a> Call<'a> {
 
     /// Go `runToolset`: the toolset handler, then post_tool_use.
     async fn run_toolset(&self, ctx: &Context, exec: &Exec) -> CallOutcome {
+        self.hook_follows
+            .store(self.d.hooks.is_some(), std::sync::atomic::Ordering::SeqCst);
         let (res, stop) = self.invoke(ctx, exec).await;
         if let Some(s) = stop {
             return CallOutcome {
@@ -1623,16 +1782,19 @@ impl<'a> Call<'a> {
         let rt = CallRuntime { c: self };
         // Go measures only runtime-managed handlers; toolset calls report 0.
         let started = std::time::Instant::now();
-        let res = match exec {
-            Exec::Runtime(h) => h.call(ctx, self.sess, &self.tc, &rt).await,
-            Exec::Toolset => match &self.tool.handler {
-                Some(h) => h.call(ctx, &self.tc, &rt).await,
-                None => Err(Error::Tool {
-                    name: self.tool.name.clone(),
-                    message: "no handler".into(),
-                }),
+        let res = match self.journal_start(ctx).await {
+            Err(e) => Err(e),
+            Ok(()) => match exec {
+                Exec::Runtime(h) => h.call(ctx, self.sess, &self.tc, &rt).await,
+                Exec::Toolset => match &self.tool.handler {
+                    Some(h) => h.call(ctx, &self.tc, &rt).await,
+                    None => Err(Error::Tool {
+                        name: self.tool.name.clone(),
+                        message: "no handler".into(),
+                    }),
+                },
+                Exec::Client => unreachable!("client calls are not invoked"),
             },
-            Exec::Client => unreachable!("client calls are not invoked"),
         };
         let duration = match exec {
             Exec::Runtime(_) => started.elapsed(),
@@ -1800,7 +1962,7 @@ impl<'a> Call<'a> {
             created_at: session::now_rfc3339(),
             ..Default::default()
         };
-        self.add_message(ctx, msg).await;
+        self.add_message(ctx, msg, Some(res)).await;
     }
 
     /// Go `postHook`: fires the post-tool-use hook. A terminating verdict is
@@ -1848,7 +2010,7 @@ impl<'a> Call<'a> {
             created_at: session::now_rfc3339(),
             ..Default::default()
         };
-        self.add_message(ctx, m).await;
+        self.add_message(ctx, m, None).await;
     }
 
     /// Go `startOutOfBand`.
@@ -1862,7 +2024,36 @@ impl<'a> Call<'a> {
             .emit_tool_call(self.tc.clone(), self.tool.clone(), self.agent());
     }
 
-    async fn add_message(&self, ctx: &Context, msg: ChatMessage) {
+    /// Go `addMessage`: puts the call's result in the session. `res` is
+    /// what the tool returned, for the hook that follows; `None` for a
+    /// result the dispatcher made up. Under a journal, a result a hook
+    /// follows is noted as recorded; any other waits for the outcome.
+    async fn add_message(&self, ctx: &Context, msg: ChatMessage, res: Option<&ToolCallResult>) {
+        let Some(j) = journal(ctx) else {
+            self.add_message_now(ctx, msg).await;
+            return;
+        };
+        let hook_follows = self.hook_follows.load(std::sync::atomic::Ordering::SeqCst);
+        match res {
+            Some(res) if hook_follows => {
+                self.add_message_now(ctx, msg).await;
+                // The hook is given the output, not the media with it.
+                let for_hook = ToolCallResult {
+                    output: res.output.clone(),
+                    is_error: res.is_error,
+                    meta: res.meta.clone(),
+                    ..Default::default()
+                };
+                let r = j
+                    .call_recorded(ctx, &self.tc.id, Some(for_hook), || {})
+                    .await;
+                self.note(r);
+            }
+            _ => self.deferred.lock().unwrap().push(msg),
+        }
+    }
+
+    async fn add_message_now(&self, ctx: &Context, msg: ChatMessage) {
         let m = session::Message::agent(self.agent(), msg);
         self.d
             .emitter
@@ -1896,6 +2087,44 @@ enum PermissionRequestHook {
 }
 
 /// Go `cmp.Or`.
+/// Go `toolexec.CheckSkillContent`: the skill_content_guard verdict on
+/// loaded skill content; no dispatcher means nothing to enforce.
+pub(crate) async fn check_skill_content(
+    ctx: &Context,
+    hooks: Option<&Arc<dyn HookDispatcher>>,
+    agent: &Agent,
+    session_id: &str,
+    content: ruagent_core::tools::SkillContent,
+) -> Result<()> {
+    if ctx.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let Some(hooks) = hooks else {
+        return Ok(());
+    };
+    let result = hooks
+        .dispatch(
+            ctx,
+            agent,
+            hooks::EVENT_SKILL_CONTENT_GUARD,
+            hooks::Input {
+                session_id: session_id.into(),
+                skill: Some(content),
+                ..Default::default()
+            },
+        )
+        .await;
+    if ctx.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    match result {
+        Some(r) if !r.allowed => Err(Error::Other(anyhow::anyhow!(
+            "skill content rejected by policy"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Go `commandGrantCoversCall` (shell_grant.go): whether a session allow
 /// grant also covers every command the shell call would run.
 fn command_grant_covers_call(
@@ -2120,31 +2349,8 @@ impl ToolRuntime for CallRuntime<'_> {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let Some(hooks) = &self.c.d.hooks else {
-            return Ok(());
-        };
         let sid = self.c.sess.read().unwrap().id.clone();
-        let result = hooks
-            .dispatch(
-                ctx,
-                &self.c.d.agent,
-                hooks::EVENT_SKILL_CONTENT_GUARD,
-                hooks::Input {
-                    session_id: sid,
-                    skill: Some(content),
-                    ..Default::default()
-                },
-            )
-            .await;
-        if ctx.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        match result {
-            Some(r) if !r.allowed => Err(Error::Other(anyhow::anyhow!(
-                "skill content rejected by policy"
-            ))),
-            _ => Ok(()),
-        }
+        check_skill_content(ctx, self.c.d.hooks.as_ref(), &self.c.d.agent, &sid, content).await
     }
     /// Go `callRuntime.RunTool`.
     async fn run_tool(&self, ctx: &Context, tc: ToolCall, tool: Tool) -> Result<ToolCallResult> {
