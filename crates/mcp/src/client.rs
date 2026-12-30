@@ -50,4 +50,10 @@ pub trait McpClient: Send + Sync + 'static {
     fn force_close(&self) {}
     /// Go type switches on `*stdioMCPClient` / `*remoteMCPClient`.
     fn as_any(&self) -> &dyn Any;
+    /// The embedded Go `sessionClient`, for the optional extensions Go
+    /// reaches by type assertion (`skillCapableClient`, `appClient`,
+    /// `eventTools`, `setExperimental*`).
+    fn session_client(&self) -> Option<&crate::session_client::SessionClient> {
+        None
+    }
 }

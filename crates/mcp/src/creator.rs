@@ -2,8 +2,7 @@
 //! from `pkg/tools/mcp/mcp.go` (registered as `creator.go`).
 //!
 //! Deviations: `ensureCommand` / `prependBinDirToEnv` (toolinstall
-//! auto-install) are not wired, so the command runs as configured; the
-//! experimental events/skills/tasks toggles are not ported.
+//! auto-install) are not wired, so the command runs as configured.
 
 use std::sync::Arc;
 
@@ -11,6 +10,7 @@ use ruagent_config::latest;
 use ruagent_core::tools::ToolSet;
 use ruagent_core::Context;
 use ruagent_platform::environment::{self, EnvListProvider, MultiProvider, Provider};
+use ruagent_platform::userconfig;
 use ruagent_tools::lifecycle::policy_from_config;
 use ruagent_tools::workingdir;
 
@@ -27,8 +27,30 @@ pub struct CreateOpts {
     pub gateway: Option<Arc<dyn ServerSpecResolver>>,
 }
 
-/// Go `CreateToolSet`.
+/// Go `CreateToolSet`: the created toolset picks up the user's
+/// experimental MCP events/skills/tasks settings.
 pub async fn create_tool_set(
+    ctx: &Context,
+    toolset: &latest::Toolset,
+    opts: &CreateOpts,
+) -> Result<Arc<dyn ToolSet>, String> {
+    let ts = create_unconfigured(ctx, toolset, opts).await?;
+    if let Some(t) = ruagent_tools::graph::as_::<Toolset>(&ts) {
+        apply_experimental_settings(&t, &userconfig::get());
+    }
+    Ok(ts)
+}
+
+/// The `SetExperimental*` calls of Go `CreateToolSet` /
+/// `NewRemoteToolsetFromConfig`.
+pub(crate) fn apply_experimental_settings(ts: &Toolset, s: &userconfig::Settings) {
+    ts.set_experimental_events(s.mcp_events_enabled());
+    ts.set_experimental_skills(s.mcp_skills_enabled());
+    ts.set_experimental_tasks(s.mcp_tasks_enabled());
+}
+
+/// Go `createToolSet`.
+async fn create_unconfigured(
     ctx: &Context,
     toolset: &latest::Toolset,
     opts: &CreateOpts,
@@ -150,6 +172,7 @@ pub async fn remote_tool_set_from_config(
         )),
     );
     ts.set_standalone_sse(toolset.remote.standalone_sse);
+    apply_experimental_settings(&ts, &userconfig::get());
     ts
 }
 

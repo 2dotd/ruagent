@@ -2,7 +2,7 @@
 //! exposed as a `ToolSet`, its connection driven by a lifecycle supervisor.
 
 use std::any::{Any, TypeId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -27,13 +27,16 @@ use ruagent_tools::lifecycle::{
 };
 use ruagent_tools::status::Statable;
 
+use crate::apps::{visible_to, AppPolicy};
 use crate::cancellable_parent::with_cancellable_parent;
 use crate::client::McpClient;
 use crate::content::process_mcp_content;
 use crate::prompts::PromptInfo;
 use crate::remote::{header_names, sanitize_remote_address, RemoteMcpClient};
 use crate::session_remote::SessionRemoteClient;
+use crate::skills_protocol::rpc_error_code;
 use crate::stdio::StdioMcpClient;
+use crate::tasks::is_task_execution_error;
 use crate::tokenstore::OAuthTokenStore;
 
 /// Go `sessionMissingRetryTimeout`: max wait for the supervisor to restart
@@ -47,12 +50,20 @@ struct CacheState {
     refresh_ctx: Option<Context>,
     cached_tools: Option<Vec<Tool>>,
     cached_prompts: Option<Vec<PromptInfo>>,
+    /// Go `appTools`: every listed server tool by name, model-hidden ones
+    /// included; only populated when MCP apps are enabled.
+    app_tools: Option<HashMap<String, rmcp::model::Tool>>,
     cache_gen: u64,
 }
 
+/// JSON-RPC `-32601`.
+const CODE_METHOD_NOT_FOUND: i32 = -32601;
+
 impl CacheState {
+    /// Go `invalidateCache`.
     fn invalidate(&mut self) {
         self.cached_tools = None;
+        self.app_tools = None;
         self.cached_prompts = None;
         self.cache_gen += 1;
     }
@@ -74,6 +85,8 @@ pub struct Toolset {
     /// constructor; drives the shutdown hook, refresh skip, retry skip and
     /// stop error passthrough.
     session_owned: bool,
+    /// Go `apps`.
+    apps: AppPolicy,
 }
 
 impl Toolset {
@@ -262,8 +275,46 @@ impl Toolset {
                 tools_changed: ChangeSubscribers::default(),
                 me: me.clone(),
                 session_owned,
+                apps: AppPolicy::default(),
             }
         })
+    }
+
+    /// The YAML name (empty when unnamed), without Go `Name`'s fallback.
+    pub(crate) fn toolset_name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn me(&self) -> &Weak<Toolset> {
+        &self.me
+    }
+
+    pub(crate) fn apps(&self) -> &AppPolicy {
+        &self.apps
+    }
+
+    /// The cached server tool `name` (`appTools[name]`).
+    pub(crate) fn app_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        self.st
+            .lock()
+            .unwrap()
+            .app_tools
+            .as_ref()
+            .and_then(|m| m.get(name).cloned())
+    }
+
+    /// Go `SetExperimentalEvents`: configure before the toolset starts.
+    pub fn set_experimental_events(&self, enabled: bool) {
+        if let Some(c) = self.client.session_client() {
+            c.set_experimental_events(enabled);
+        }
+    }
+
+    /// Go `SetExperimentalTasks`: configure before the toolset starts.
+    pub fn set_experimental_tasks(&self, enabled: bool) {
+        if let Some(c) = self.client.session_client() {
+            c.set_experimental_tasks(enabled);
+        }
     }
 
     pub fn client(&self) -> &Arc<dyn McpClient> {
@@ -369,14 +420,66 @@ impl Toolset {
             st.cache_gen
         };
         tracing::debug!(server = %self.log_id, "Listing MCP tools (cache miss)");
-        let listed = self.client.list_tools(ctx).await?;
-        let tools: Vec<Tool> = listed.iter().map(|t| self.definition(t)).collect();
+        let event_tools = self.event_tools();
+        let listed = match self.client.list_tools(ctx).await {
+            Ok(l) => l,
+            // A skills- or events-only server may not implement tools/list.
+            Err(e)
+                if (!event_tools.is_empty() || self.supports_mcp_skills())
+                    && rpc_error_code(&e) == Some(CODE_METHOD_NOT_FOUND) =>
+            {
+                Vec::new()
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut app_tools = self
+            .apps
+            .enabled
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .then(HashMap::new);
+        let mut tools: Vec<Tool> = Vec::with_capacity(listed.len() + event_tools.len());
+        for t in &listed {
+            if let Some(apps) = app_tools.as_mut() {
+                apps.insert(t.name.to_string(), t.clone());
+                if !visible_to(t, "model") {
+                    continue;
+                }
+            }
+            tools.push(self.definition(t));
+        }
+        tools.extend(event_tools);
         tracing::debug!(count = tools.len(), server = %self.log_id, "Listed MCP tools");
         let mut st = self.st.lock().unwrap();
-        if st.cache_gen == gen && !tools.is_empty() {
-            st.cached_tools = Some(tools.clone());
+        if st.cache_gen == gen {
+            if !tools.is_empty() {
+                st.cached_tools = Some(tools.clone());
+            }
+            st.app_tools = app_tools;
         }
         Ok(tools)
+    }
+
+    /// Go `eventTools` wrapped with the `call_timeout` budget.
+    fn event_tools(&self) -> Vec<Tool> {
+        let Some(c) = self.client.session_client() else {
+            return Vec::new();
+        };
+        let mut tools = c.event_tools(&self.name);
+        if !self.call_timeout.is_zero() {
+            for t in &mut tools {
+                if let Some(inner) = t.handler.take() {
+                    t.handler = Some(Arc::new(TimeoutHandler {
+                        inner,
+                        timeout: self.call_timeout,
+                    }));
+                }
+            }
+        }
+        tools
+    }
+
+    pub(crate) fn definition_of(&self, t: &rmcp::model::Tool) -> Tool {
+        self.definition(t)
     }
 
     fn definition(&self, t: &rmcp::model::Tool) -> Tool {
@@ -522,8 +625,12 @@ impl Toolset {
         match self.client.call_tool(call_ctx, params.clone()).await {
             // Go mcp.go:957 — owned sessions are explicitly replaced, never
             // reconnected behind a failed call.
+            // A created task is never re-issued: the call may not be idempotent.
             Err(e)
-                if is_connection_error(&e) && !call_ctx.is_cancelled() && !self.session_owned =>
+                if is_connection_error(&e)
+                    && !is_task_execution_error(&e)
+                    && !call_ctx.is_cancelled()
+                    && !self.session_owned =>
             {
                 tracing::warn!(tool = %call.function.name, server = %self.log_id, error = %e, "MCP call failed, forcing reconnect and retrying");
                 self.supervisor
@@ -834,6 +941,35 @@ impl Session for ClientSession {
 
 struct CallHandler(Weak<Toolset>);
 
+/// Bounds an event tool by the toolset's `call_timeout` (Go wraps each
+/// event tool handler in `Tools`).
+struct TimeoutHandler {
+    inner: Arc<dyn ToolHandler>,
+    timeout: Duration,
+}
+
+#[async_trait]
+impl ToolHandler for TimeoutHandler {
+    async fn call(
+        &self,
+        ctx: &Context,
+        call: &ToolCall,
+        rt: &dyn ToolRuntime,
+    ) -> Result<ToolCallResult> {
+        let call_ctx = ctx.child();
+        match tokio::time::timeout(self.timeout, self.inner.call(&call_ctx, call, rt)).await {
+            Ok(r) => r,
+            Err(_) => {
+                call_ctx.cancel.cancel();
+                if ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                Err(Error::CallTimeout(go_duration(self.timeout)))
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl ToolHandler for CallHandler {
     async fn call(
@@ -871,6 +1007,7 @@ impl ToolSet for Toolset {
             dyn OAuthCapable,
             dyn ChangeSubscriber,
             dyn Statable,
+            dyn ruagent_tools::skills::mcp::McpSkillProvider,
             Self
         )
     }

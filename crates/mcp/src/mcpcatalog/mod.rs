@@ -329,8 +329,9 @@ impl Toolset {
                     oauth_token_store_from_context(ctx),
                     None,
                 );
-                // Go's SetExperimentalEvents / SetExperimentalTasks are
-                // skipped: the Rust Toolset has no such setters.
+                let settings = ruagent_platform::userconfig::get();
+                inner.set_experimental_events(settings.mcp_events_enabled());
+                inner.set_experimental_tasks(settings.mcp_tasks_enabled());
 
                 // Re-attach the captured handlers so OAuth flows behave
                 // identically to a YAML-declared mcp.remote toolset.

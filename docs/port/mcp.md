@@ -1,3 +1,5 @@
+LOGIC: 389/390 applicable Go funcs = 99.7% (g-config audit 2027-01: every non-test func of `pkg/tools/mcp`, `mcp/oauthflow`, `mcp/keyringstore`, `builtin/mcpcatalog` checked against `crates/mcp`; experimental SEP-2640 skills (`skills`, `skills_manifest`, `skills_protocol`), SEP-2663 tasks (`tasks`), SEP-3415 events (`events`, incl. `watchEventConnection`) and MCP apps (`apps`) ported in this audit, plus the userconfig `SetExperimental*` wiring in `creator`/`mcpcatalog`). Not migrated: `remote.go` `enrichConnectError` (needs the pending `OAuthTransport` ↔ `RemoteMcpClient` wiring). Blocked: attaching the app source to `ToolCallResult.MCPApp` (core has no such field; `Toolset::app_source` exposes it). N/A by design, excluded (36): go-sdk transport interception that rmcp makes unnecessary because it decodes `CreateTaskResult` and delivers custom notifications and request ids itself — `tasks.go` token store + `taskTransport`/`taskConnection` (`storeCreatedTask`, `ownsToken`, `takeCreatedTask`, `inspectResponse`, `formatRawJSONID`, `deletePendingMethod`, `Connect`, `Write`, `Read`, `Close`), `events.go` `eventTransport`/`eventConnection` (`Connect`, `Read`, `Write`, `Close`, `prepareRequest`), all of `tasks_http.go` (8), `events_http.go` except `watchEventConnection` (6), `sse_body.go` (4), `registerSkillMethods` (rmcp custom requests need no registration); js-only `keyringstore/tokenstore_lock_js.go` (2).
+
 # ruagent-mcp port (owner: ru-mcp)
 
 Ports `pkg/tools/mcp` (client toolsets) and `pkg/tools/builtin/mcpcatalog`
@@ -33,7 +35,10 @@ client features; server feature only for in-process test servers).
 | `oauthflow/oauthflow.go` flows core (exchange/refresh/register/authorization-URL builders) | `mcp::oauthflow` | **done** (wave-1b-3) |
 | `pending_oauth.go`, `oauthflow/server.go` (loopback callback server + browser-opener seam) | `mcp::pending_oauth`, `mcp::oauthflow::server` | **done** (wave-1b-4) |
 | `oauth_login.go`, interactive flow drivers (`handleOAuthFlow`/managed/unmanaged) | `mcp::oauth_login`, `mcp::oauth` drivers | **done** (wave-1b-4 remainder; `keyringstore/` done — `docs/port/keyringstore.md`) |
-| `events*.go`, `tasks*.go`, `skills*.go`, `apps.go`, `sse_body.go` (experimental extensions) | — | deferred (off by default in Go) |
+| `skills.go`, `skills_manifest.go`, `skills_protocol.go` (SEP-2640) | `mcp::skills`, `mcp::skills_manifest`, `mcp::skills_protocol`; `Toolset` implements `ruagent_tools::skills::mcp::McpSkillProvider` (also via `provide`) | **done** (code only; Go tests not ported) |
+| `tasks.go` (SEP-2663) | `mcp::tasks` (`TaskClient::wait_for_task`, `TaskExecutionError` gates the reconnect retry) | **done** (code only); `tasks_http.go` + `taskConnection` N/A: rmcp returns `CallToolResponse::Task` |
+| `events.go`, `events_http.go` `watchEventConnection` (SEP-3415) | `mcp::events` (`mcp_events_{list,subscribe,unsubscribe}` tools, recall delivery) | **done** (code only); stdio/HTTP interception (`eventConnection`, `events_http.go`, `sse_body.go`) N/A: rmcp `on_custom_notification` |
+| `apps.go` (MCP apps) | `mcp::apps` (`enable_mcp_apps`, `set_app_filters`, model-hidden tools, `AppSource`) | **done** except `ToolCallResult.MCPApp` (core field missing) |
 | `session_remote.go`, `NewSessionToolsetCommand` (session-owned connections) | `mcp::session_remote`, `mcp::toolset::Toolset::new_session_remote` | **done** (session-remote: `sessionRemoteError` + `sessionRemoteHTTP` + body/wait, `SessionRemoteBackend` (rmcp `StreamableHttpClient`), `SessionRemoteClient`, `Toolset::new_session_remote`; `NewSessionToolsetCommand` (stdio session toolset) pending) |
 | legacy `sse` transport | — | deferred: rmcp 3 has no legacy SSE client |
 | `unix://` remote URLs | — | deferred |
@@ -106,6 +111,10 @@ client features; server feature only for in-process test servers).
 
 | Deviation | Reason |
 |---|---|
+| Experimental extensions connect with rmcp `ClientLifecycleMode::Auto` (`server/discover` first, 2026-07-28 preferred) only when events/skills/tasks is enabled; otherwise the legacy `initialize` handshake is kept | go-sdk v1.8 always probes `server/discover`; switching every connection would change negotiated behaviour that existing tests pin |
+| Skills/tasks/events calls go out as rmcp `CustomRequest`s and the typed reply is re-serialized into the Go wire structs | rmcp decodes replies into its own untagged `ServerResult`; the Go structs keep validation identical (`size` as i64, frontmatter as a map) |
+| Event notifications that arrive before the `events/stream` request id is recorded wait in a 64-entry backlog | Go records the id while writing the request; rmcp returns it only after sending |
+| MCP app connection identity is a per-connection generation number | Go compares `*ClientSession` pointers |
 | lifecycle `Error` is a cloneable chain type with `is(Sentinel)` instead of Go `error` + `errors.Is` | Rust has no `errors.Is` over arbitrary errors; supervisor must hand the same error to many waiters |
 | `State` is a newtype `State(i32)` with consts | Go tests format out-of-range values (`state(99)`, `state(-1)`) |
 | Go ctx deadlines → token cancellation; `Stop`/`Start` with a cancelled ctx return `Sentinel::Canceled` (never `DeadlineExceeded`) | `ruagent_core::Context` carries no deadline |
@@ -167,7 +176,7 @@ Legend: ✅ ported · 🔁 adapted · ⏳ pending (scope in progress) · ⏸ def
 | keyringstore/tokenstore_test.go (30) | `keyringstore::tests` (32: 30 ported + 2 security additions) | ✅/🔁 all accounted (qw-c3; per-test table in `docs/port/keyringstore.md`) |
 | oauthflow/server_test.go (13), pending_oauth_test.go (6) | see per-test table below | ✅/🔁 all 19 accounted (wave-1b-4) |
 | oauth_login_test.go (22), rest of oauthflow (oauth_login.go + flow drivers) | `oauth_login::tests::*` (22) + `oauth::transport_tests::*` (drivers) | ✅/🔁 all 22 accounted (wave-1b-4 remainder; see per-test table below) |
-| events*_test.go, tasks_test.go, skills_test.go, sse_body_test.go, standalone_sse_test.go | — | ⏸ experimental extensions |
+| events*_test.go, tasks_test.go, skills_test.go, sse_body_test.go, standalone_sse_test.go | — | ⏸ code ported (g-config audit), tests not written by direction; sse_body/events_http/tasks_http tests N/A (no interception layer) |
 | session_remote_test.go (10), session_stdio_test.go | see per-test table below | ✅/🔁 all 10 accounted (12 Rust in `session_remote::tests`, 2 Rust-only); session_stdio pending |
 
 #### remote_test.go (33 Go tests → 15 Rust: 14 in `remote::tests` + 1 in `creator::tests`)

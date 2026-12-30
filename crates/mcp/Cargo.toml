@@ -29,6 +29,9 @@ rmcp = { version = "3.17.0", default-features = false, features = [
 ] }
 base64 = "0.22"
 url = "2"
+# RFC 3339 task/event timestamps (Go time.Parse(time.RFC3339Nano)); same
+# version/features as ruagent-hooks.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Rebuilding a reqwest::Response after buffering an error body for logging
 # (From<http::Response<Body>> for Response); same major reqwest 0.13 uses.
 http = "1"

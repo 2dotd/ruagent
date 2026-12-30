@@ -1,10 +1,12 @@
 //! Port of docker-agent `pkg/tools/mcp` (MCP client toolsets) and
 //! `pkg/tools/builtin/mcpcatalog`. See `docs/port/mcp.md`.
 
+pub mod apps;
 pub mod cancellable_parent;
 pub mod client;
 pub mod content;
 pub mod creator;
+pub mod events;
 pub mod gateway;
 pub mod keyringstore;
 pub mod mcpcatalog;
@@ -17,7 +19,11 @@ pub mod prompts;
 pub mod remote;
 pub mod session_client;
 pub mod session_remote;
+pub mod skills;
+pub(crate) mod skills_manifest;
+pub(crate) mod skills_protocol;
 pub mod stdio;
+pub mod tasks;
 pub mod tokenstore;
 pub mod toolset;
 

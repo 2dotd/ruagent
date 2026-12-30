@@ -4,21 +4,22 @@
 //! elicitation requests to the handlers registered here.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientConfig,
-    ElicitRequestParams, ElicitResult, ElicitationAction as WireAction, ElicitationCapability,
-    FormElicitationCapability, GetPromptRequestParams, GetPromptResult, Implementation,
-    InitializeResult, InputRequest, InputRequests, InputResponses, Prompt, Tool,
-    UrlElicitationCapability, DEFAULT_MRTR_MAX_ROUNDS,
+    CustomNotification, ElicitRequestParams, ElicitResult, ElicitationAction as WireAction,
+    ElicitationCapability, FormElicitationCapability, GetPromptRequestParams, GetPromptResult,
+    Implementation, InitializeResult, InputRequest, InputRequests, InputResponses, Prompt,
+    ProtocolVersion, Tool, UrlElicitationCapability, DEFAULT_MRTR_MAX_ROUNDS,
 };
 use rmcp::service::{
-    ClientInitializeError, NotificationContext, RequestContext, RoleClient,
-    RunningServiceCancellationToken,
+    serve_client_with_lifecycle_and_ct, ClientInitializeError, ClientLifecycleMode,
+    NotificationContext, RequestContext, RoleClient, RunningServiceCancellationToken,
 };
 use rmcp::transport::IntoTransport;
-use rmcp::{ClientHandler, ErrorData, Peer, ServiceError, ServiceExt};
+use rmcp::{ClientHandler, ErrorData, Peer, ServiceError};
 use ruagent_core::Context;
 use ruagent_tools::capabilities::OAuthSuccessHandler;
 use ruagent_tools::elicitation::{
@@ -29,7 +30,12 @@ use ruagent_tools::interactive::AuthorizationRequiredError;
 use ruagent_tools::lifecycle::{self, classify, Sentinel};
 use tokio_util::sync::CancellationToken;
 
+use crate::apps::{McpAppUnavailable, APPS_EXTENSION, APP_MIME_TYPE};
 use crate::client::NotificationHandler;
+use crate::events::{is_event_notification, EventClient, EVENTS_EXTENSION};
+use crate::skills::SkillClient;
+use crate::skills_protocol::{parse_skills_extension, SkillRpc};
+use crate::tasks::{TaskClient, TaskData, TASKS_EXTENSION};
 
 /// Client identity advertised on `initialize` (Go `clientCapabilities`).
 pub fn client_config() -> ClientConfig {
@@ -67,6 +73,19 @@ struct Session {
     cancel: Mutex<Option<RunningServiceCancellationToken>>,
     done: CancellationToken,
     closed_by_us: std::sync::atomic::AtomicBool,
+    /// Identity of this connection (Go compares `*ClientSession` pointers).
+    generation: u64,
+    /// Go `setSessionWithTasks`: in-flight calls keep their connection's
+    /// task client across reconnects.
+    tasks: Option<Arc<TaskClient>>,
+}
+
+/// Go `experimentalEvents` / `experimentalSkills` / `experimentalTasks`.
+#[derive(Default, Clone, Copy)]
+struct Experimental {
+    events: bool,
+    skills: bool,
+    tasks: bool,
 }
 
 #[derive(Default)]
@@ -75,6 +94,14 @@ pub(crate) struct Shared {
     handlers: RwLock<Handlers>,
     session: Mutex<Option<Arc<Session>>>,
     inflight: Mutex<Inflight>,
+    experimental: RwLock<Experimental>,
+    /// Advertise the MCP apps extension (Go `ts.apps.enabled`).
+    apps: AtomicBool,
+    skills: Mutex<Option<Arc<SkillClient>>>,
+    events: Mutex<Option<Arc<EventClient>>>,
+    /// Go `nextEventID`: subscription ids stay unique across reconnects.
+    next_event_id: Arc<AtomicU64>,
+    next_generation: AtomicU64,
 }
 
 /// Go `sessionClient`.
@@ -88,7 +115,40 @@ struct Handler(Arc<Shared>);
 
 impl ClientHandler for Handler {
     fn get_info(&self) -> ClientConfig {
-        client_config()
+        let mut cfg = client_config();
+        let exp = *self.0.experimental.read().unwrap();
+        let mut ext = rmcp::model::ExtensionCapabilities::new();
+        if self.0.apps.load(Ordering::SeqCst) {
+            let mut apps = serde_json::Map::new();
+            apps.insert("mimeTypes".into(), serde_json::json!([APP_MIME_TYPE]));
+            ext.insert(APPS_EXTENSION.into(), apps);
+        }
+        if exp.events {
+            ext.insert(EVENTS_EXTENSION.into(), Default::default());
+        }
+        if exp.tasks {
+            ext.insert(TASKS_EXTENSION.into(), Default::default());
+        }
+        if !ext.is_empty() {
+            cfg.capabilities.extensions = Some(ext);
+        }
+        cfg
+    }
+
+    /// Go `eventConnection.Read`: diverts `notifications/events/*` to the
+    /// event client.
+    async fn on_custom_notification(
+        &self,
+        n: CustomNotification,
+        _: NotificationContext<RoleClient>,
+    ) {
+        if !is_event_notification(&n.method) {
+            return;
+        }
+        let events = self.0.events.lock().unwrap().clone();
+        if let Some(events) = events {
+            events.receive(&n.method, n.params.unwrap_or_default());
+        }
     }
 
     async fn create_elicitation(
@@ -125,7 +185,7 @@ impl ClientHandler for Handler {
 }
 
 /// Wire → core elicitation params (same JSON field names).
-fn elicit_params(req: &ElicitRequestParams) -> ElicitParams {
+pub(crate) fn elicit_params(req: &ElicitRequestParams) -> ElicitParams {
     let mut p: ElicitParams = serde_json::to_value(req)
         .ok()
         .and_then(|v| serde_json::from_value(v).ok())
@@ -217,10 +277,26 @@ impl SessionClient {
         T: IntoTransport<RoleClient, E, A>,
         E: std::error::Error + Send + Sync + 'static,
     {
-        let running = Handler(self.shared.clone())
-            .serve_with_ct(transport, ct)
-            .await
-            .map_err(init_error)?;
+        let exp = *self.shared.experimental.read().unwrap();
+        // go-sdk always tries SEP-2575 `server/discover` before `initialize`;
+        // only the experimental extensions need the 2026-07-28 protocol, so
+        // the probe runs only when one of them is enabled.
+        let lifecycle_mode = if exp.events || exp.skills || exp.tasks {
+            ClientLifecycleMode::Auto {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                legacy_version: None,
+            }
+        } else {
+            ClientLifecycleMode::Initialize
+        };
+        let running = serve_client_with_lifecycle_and_ct(
+            Handler(self.shared.clone()),
+            transport,
+            lifecycle_mode,
+            ct,
+        )
+        .await
+        .map_err(init_error)?;
         let info = running
             .peer_info()
             .ok_or_else(|| lifecycle::Error::msg("initialize returned no server info"))?;
@@ -230,15 +306,31 @@ impl SessionClient {
             result = result.with_server_info(s.clone());
         }
         result.instructions = info.instructions.clone();
+        // Go `enableSkills` / `newEventClient` / `newTaskClient`: fresh
+        // per-connection state for each opted-in extension.
+        if exp.skills {
+            *self.shared.skills.lock().unwrap() = Some(Arc::new(SkillClient::new()));
+        }
+        if exp.events {
+            let events = EventClient::new(self.shared.next_event_id.clone());
+            *self.shared.events.lock().unwrap() = Some(Arc::new(events));
+        }
         let session = Arc::new(Session {
             peer: running.peer().clone(),
             cancel: Mutex::new(Some(running.cancellation_token())),
             done: CancellationToken::new(),
             closed_by_us: Default::default(),
+            generation: self.shared.next_generation.fetch_add(1, Ordering::SeqCst) + 1,
+            tasks: exp.tasks.then(|| Arc::new(TaskClient::new())),
         });
         let done = session.done.clone();
+        // Go `watchEventConnection`: subscriptions end with their connection.
+        let events = self.events().filter(|_| exp.events);
         tokio::spawn(async move {
             let _ = running.waiting().await;
+            if let Some(events) = events {
+                events.close();
+            }
             done.cancel();
         });
         *self.shared.session.lock().unwrap() = Some(session);
@@ -280,6 +372,8 @@ impl SessionClient {
     }
 
     pub async fn close(&self) -> lifecycle::Result<()> {
+        self.close_events();
+        self.close_skills();
         if let Some(s) = self.session() {
             s.closed_by_us
                 .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -327,7 +421,22 @@ impl SessionClient {
         ctx: &Context,
         params: CallToolRequestParams,
     ) -> lifecycle::Result<CallToolResult> {
-        let s = self.session().ok_or_else(session_not_initialized)?;
+        self.call_on_session(ctx, None, params).await
+    }
+
+    /// Go `callOnSession`: with `expected`, the call is refused unless that
+    /// connection is still the current one (MCP apps pin their view to it).
+    pub(crate) async fn call_on_session(
+        &self,
+        ctx: &Context,
+        expected: Option<u64>,
+        params: CallToolRequestParams,
+    ) -> lifecycle::Result<CallToolResult> {
+        let s = self.session();
+        if expected.is_some() && s.as_ref().map(|s| s.generation) != expected {
+            return Err(lifecycle::Error::foreign(McpAppUnavailable));
+        }
+        let s = s.ok_or_else(session_not_initialized)?;
         let id = self.register_call_context(ctx);
         let res = tokio::select! {
             r = self.call_tool_rounds(&s, ctx, params) => r,
@@ -385,11 +494,19 @@ impl SessionClient {
                     params.input_responses = responses.filter(|r| !r.is_empty());
                     params.request_state = ir.request_state;
                 }
-                // SEP-2663 tasks are not driven here (matching rmcp's helper).
-                CallToolResponse::Task(_) => {
-                    return Err(lifecycle::Error::msg(
-                        "tool call materialized a task; the tasks extension is not supported",
-                    ));
+                // SEP-2663: only a connection that opted in drives the task.
+                CallToolResponse::Task(created) => {
+                    let Some(tasks) = s.tasks.clone() else {
+                        return Err(lifecycle::Error::msg(
+                            "tool call materialized a task; the tasks extension is not supported",
+                        ));
+                    };
+                    let initial = TaskData::from_create(&created);
+                    return tasks
+                        .wait_for_task(ctx, &s.peer, initial, |c, p| async move {
+                            self.invoke_elicitation_handler(&c, p).await
+                        })
+                        .await;
                 }
                 _ => {
                     return Err(lifecycle::Error::msg("unexpected tools/call response"));
@@ -549,6 +666,93 @@ impl SessionClient {
         let h = self.shared.handlers.read().unwrap().oauth_success.clone();
         if let Some(h) = h {
             h();
+        }
+    }
+}
+
+/// Experimental extensions (events, skills, tasks) and MCP apps.
+impl SessionClient {
+    /// Go `setExperimentalEvents`.
+    pub fn set_experimental_events(&self, enabled: bool) {
+        self.shared.experimental.write().unwrap().events = enabled;
+    }
+
+    /// Go `eventsEnabled`.
+    pub fn events_enabled(&self) -> bool {
+        self.shared.experimental.read().unwrap().events
+    }
+
+    /// Go `setExperimentalSkills`.
+    pub fn set_experimental_skills(&self, enabled: bool) {
+        self.shared.experimental.write().unwrap().skills = enabled;
+    }
+
+    /// Go `skillsEnabled`.
+    pub fn skills_enabled(&self) -> bool {
+        self.shared.experimental.read().unwrap().skills
+    }
+
+    /// Go `setExperimentalTasks`.
+    pub fn set_experimental_tasks(&self, enabled: bool) {
+        self.shared.experimental.write().unwrap().tasks = enabled;
+    }
+
+    /// Go `tasksEnabled`.
+    pub fn tasks_enabled(&self) -> bool {
+        self.shared.experimental.read().unwrap().tasks
+    }
+
+    /// Advertise the MCP apps extension on the next connection.
+    pub(crate) fn set_apps_enabled(&self, enabled: bool) {
+        self.shared.apps.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Go `getSession`: the current connection's peer.
+    pub(crate) fn peer(&self) -> Option<Peer<RoleClient>> {
+        self.session().map(|s| s.peer.clone())
+    }
+
+    /// The current connection's identity and peer.
+    pub(crate) fn session_handle(&self) -> Option<(u64, Peer<RoleClient>)> {
+        self.session().map(|s| (s.generation, s.peer.clone()))
+    }
+
+    pub(crate) fn events(&self) -> Option<Arc<EventClient>> {
+        self.shared.events.lock().unwrap().clone()
+    }
+
+    /// Go `closeEvents`.
+    pub(crate) fn close_events(&self) {
+        if let Some(e) = self.events() {
+            e.close();
+        }
+    }
+
+    /// Go `closeSkills`.
+    pub(crate) fn close_skills(&self) {
+        let sc = self.shared.skills.lock().unwrap().take();
+        if let Some(sc) = sc {
+            sc.reset();
+        }
+    }
+
+    /// Go `currentSkills`.
+    pub(crate) fn current_skills(&self) -> lifecycle::Result<(SkillRpc, Arc<SkillClient>)> {
+        let sc = self.shared.skills.lock().unwrap().clone();
+        match (self.peer(), sc) {
+            (Some(peer), Some(sc)) => Ok((SkillRpc { peer }, sc)),
+            _ => Err(lifecycle::Error::msg("MCP skills session not initialized")),
+        }
+    }
+
+    /// Go `supportsSkills`: `(supported, directoryRead)`.
+    pub(crate) fn supports_skills(&self) -> (bool, bool) {
+        if !self.skills_enabled() {
+            return (false, false);
+        }
+        match self.current_skills() {
+            Ok((rpc, _)) => parse_skills_extension(rpc.peer.peer_info().as_deref()),
+            Err(_) => (false, false),
         }
     }
 }

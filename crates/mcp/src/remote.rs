@@ -494,6 +494,10 @@ impl McpClient for RemoteMcpClient {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn session_client(&self) -> Option<&SessionClient> {
+        Some(&self.session)
+    }
 }
 
 #[cfg(test)]
