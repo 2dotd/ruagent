@@ -59,6 +59,28 @@ pub enum TurnControl {
     Exit,
 }
 
+impl LoopState {
+    /// Go `recordToolCalls`: counts a batch and reports a degenerate loop.
+    fn record_tool_calls(&mut self, calls: &[ToolCall], exempt: &[String]) -> bool {
+        self.loop_detector.record(calls, exempt)
+    }
+
+    /// Go `resetToolCallCount`.
+    fn reset_tool_call_count(&mut self) {
+        self.loop_detector.reset();
+    }
+}
+
+/// Go `lastSuccessfulToolCallID`: the newest non-error tool result (the
+/// load point for newly deferred tools).
+pub fn last_successful_tool_call_id(messages: &[ChatMessage]) -> &str {
+    messages
+        .iter()
+        .rev()
+        .find(|m| m.role == MessageRole::Tool && !m.is_error)
+        .map_or("", |m| m.tool_call_id.as_str())
+}
+
 /// Go `steerResult`.
 #[derive(Default)]
 struct SteerResult {
@@ -256,6 +278,7 @@ impl LocalRuntime {
         sess: SharedSession,
         idle_retry: Option<bool>,
     ) -> mpsc::UnboundedReceiver<Event> {
+        tracing::debug!(agent = %self.stream_start_agent_name(&sess), session_id = %Self::sid(&sess), "Starting runtime stream");
         let (sink, rx) = EventSink::channel();
         let rt = self.clone();
         let ctx = ctx.clone();
@@ -469,6 +492,39 @@ impl LocalRuntime {
             before,
             self.apply_steering(ctx, sess, a, ls, sr, events).await,
         ))
+    }
+
+    /// Go `streamStartAgentName`: routed root sessions restart at the entry
+    /// agent.
+    fn stream_start_agent_name(&self, sess: &SharedSession) -> String {
+        let (routed, unpinned) = {
+            let s = sess.read().unwrap();
+            (s.is_routed(), s.agent_name.is_empty())
+        };
+        if routed && unpinned {
+            return self.current_name();
+        }
+        self.session_agent_name(sess)
+    }
+
+    /// Go `continueSteered`: after drained steering, the routed conversation
+    /// restarts and compaction accounts for the added messages.
+    async fn continue_steered(
+        &self,
+        ctx: &Context,
+        t: &Turn<'_>,
+        ls: &mut LoopState,
+        blocked: bool,
+        message_count_before: usize,
+    ) -> (TurnControl, &'static str) {
+        if blocked {
+            return (TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED);
+        }
+        self.restart_routing(t.sess, &mut ls.route);
+        let added = added_context_tokens(&t.sess.read().unwrap(), message_count_before);
+        self.check_compaction(ctx, t.sess, &t.a, t.context_limit, added, t.events)
+            .await;
+        (TurnControl::Continue, TURN_END_REASON_STEERED)
     }
 
     /// Go `runStreamLoop`.
@@ -1334,7 +1390,7 @@ impl LocalRuntime {
             })
             .map(|c| c.id.clone())
             .collect();
-        if ls.loop_detector.record(&answer.calls, &exempt) {
+        if ls.record_tool_calls(&answer.calls, &exempt) {
             let tool = answer
                 .calls
                 .first()
@@ -1352,7 +1408,7 @@ impl LocalRuntime {
             self.emit_error(sess, ERROR_CODE_LOOP_DETECTED, &msg, events)
                 .await;
             self.notify_error(ctx, a, sess, &msg).await;
-            ls.loop_detector.reset();
+            ls.reset_tool_call_count();
             return Some((TurnControl::Exit, TURN_END_REASON_LOOP_DETECTED));
         }
         if stop_run {
@@ -1455,15 +1511,8 @@ impl LocalRuntime {
         }
 
         // Re-check the steer queue: closes the race with the mid-loop drain.
-        if let Some((_, stop)) = self.drain_steered(ctx, sess, a, ls, true, events).await {
-            if stop {
-                return (TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED);
-            }
-            self.restart_routing(sess, &mut ls.route);
-            let added = added_context_tokens(&sess.read().unwrap(), before);
-            self.check_compaction(ctx, sess, a, t.context_limit, added, events)
-                .await;
-            return (TurnControl::Continue, TURN_END_REASON_STEERED);
+        if let Some((_, blocked)) = self.drain_steered(ctx, sess, a, ls, true, events).await {
+            return self.continue_steered(ctx, t, ls, blocked, before).await;
         }
 
         if let Some(fu) = self.inner.follow_up_queue.dequeue(ctx) {
