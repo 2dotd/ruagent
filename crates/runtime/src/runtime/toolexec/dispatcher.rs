@@ -274,6 +274,19 @@ pub(crate) struct TodoHold {
 pub type PrepareConfirmation = Arc<dyn Fn(&mut mpsc::Receiver<ResumeRequest>) + Send + Sync>;
 
 /// Go `deferredToClient`.
+/// Go `splitClientCalls`: client-executed calls are deferred first, so the
+/// client sees them while server calls still run.
+fn split_client_calls<'a>(
+    calls: &'a [ToolCall],
+    by_name: &HashMap<&str, &Tool>,
+) -> (Vec<&'a ToolCall>, Vec<&'a ToolCall>) {
+    calls.iter().partition(|tc| {
+        by_name
+            .get(tc.function.name.as_str())
+            .is_some_and(|t| deferred_to_client(t))
+    })
+}
+
 pub fn deferred_to_client(t: &Tool) -> bool {
     t.client_executed && t.handler.is_none()
 }
@@ -294,25 +307,12 @@ impl Dispatcher {
         let cause = StdMutex::new(None);
 
         let run = |tc: &ToolCall| {
-            let tool = by_name.get(tc.function.name.as_str()).copied();
-            let tc = tc.clone();
-            let fallback = Tool {
-                name: tc.function.name.clone(),
-                ..Default::default()
-            };
-            let available = tool.is_some();
             let batch = &batch;
             let cause = &cause;
+            let by_name = &by_name;
+            let tc = tc.clone();
             async move {
-                let mut c = Call::new(
-                    self,
-                    sess,
-                    tc,
-                    tool.cloned().unwrap_or(fallback),
-                    available,
-                    false,
-                    cause,
-                );
+                let mut c = self.new_call(sess, tc, by_name, cause);
                 let out = c.process(batch).await;
                 c.release_todo_order();
                 let set = if out.canceled {
@@ -332,19 +332,35 @@ impl Dispatcher {
                 out
             }
         };
-        let is_client = |tc: &&ToolCall| {
-            by_name
-                .get(tc.function.name.as_str())
-                .is_some_and(|t| deferred_to_client(t))
-        };
-        let client: Vec<&ToolCall> = calls.iter().filter(|c| is_client(c)).collect();
-        let server: Vec<&ToolCall> = calls.iter().filter(|c| !is_client(c)).collect();
+        let (client, server) = split_client_calls(calls, &by_name);
         let mut outcomes = join_all(client.into_iter().map(&run)).await;
         outcomes.extend(join_all(server.into_iter().map(&run)).await);
         outcomes
             .into_iter()
             .find(|o| o.stop_run)
             .map_or((false, String::new()), |o| (true, o.stop_message))
+    }
+
+    /// Go `newCall`: a call to a tool the agent lacks keeps a name-only
+    /// stand-in and reports itself unavailable.
+    fn new_call<'a>(
+        &'a self,
+        sess: &'a SharedSession,
+        tc: ToolCall,
+        by_name: &HashMap<&str, &Tool>,
+        cause: &'a StdMutex<Option<BatchCause>>,
+    ) -> Call<'a> {
+        let (tool, available) = match by_name.get(tc.function.name.as_str()) {
+            Some(t) => ((*t).clone(), true),
+            None => (
+                Tool {
+                    name: tc.function.name.clone(),
+                    ..Default::default()
+                },
+                false,
+            ),
+        };
+        Call::new(self, sess, tc, tool, available, false, cause)
     }
 
     /// Go `RunOutOfBand`: the same approval and hook pipeline as a model
@@ -533,6 +549,8 @@ impl<'a> Call<'a> {
         args
     }
 
+    /// Go `permissionCheckers` (tool_dispatch.go): the session's own rules
+    /// first, then the team-tier checkers.
     fn checkers(&self) -> Vec<NamedChecker> {
         let mut out = Vec::new();
         if let Some(p) = self.sess.read().unwrap().permissions.clone() {
@@ -544,6 +562,16 @@ impl<'a> Call<'a> {
         }
         out.extend(self.d.permissions.iter().cloned());
         out
+    }
+
+    /// Go `approvalRequest`.
+    fn approval_request(&self, decision: PermissionDecision) -> ApprovalRequest<'_> {
+        ApprovalRequest {
+            session: self.sess,
+            tool: &self.tool,
+            call: &self.tc,
+            decision,
+        }
     }
 
     fn permission_decision(&mut self) -> PermissionDecision {
@@ -563,18 +591,7 @@ impl<'a> Call<'a> {
     async fn decision(&mut self, ctx: &Context) -> (PermissionDecision, bool) {
         let d = self.permission_decision();
         let d = match &self.d.approval {
-            Some(a) => {
-                a.decide(
-                    ctx,
-                    ApprovalRequest {
-                        session: self.sess,
-                        tool: &self.tool,
-                        call: &self.tc,
-                        decision: d,
-                    },
-                )
-                .await
-            }
+            Some(a) => a.decide(ctx, self.approval_request(d)).await,
             None => d,
         };
         (d, ctx.is_cancelled())
@@ -1215,17 +1232,7 @@ impl<'a> Call<'a> {
         // reaches here before the rules: they come with the request.
         if let Some(a) = self.d.approval.clone() {
             let d = self.permission_decision();
-            let answer = a
-                .answer(
-                    ctx,
-                    ApprovalRequest {
-                        session: self.sess,
-                        tool: &self.tool,
-                        call: &self.tc,
-                        decision: d,
-                    },
-                )
-                .await;
+            let answer = a.answer(ctx, self.approval_request(d)).await;
             if ctx.is_cancelled() {
                 return self.canceled(ctx).await;
             }
@@ -1485,41 +1492,50 @@ impl<'a> Call<'a> {
 
     async fn run_tool(&mut self, ctx: &Context, exec: &Exec) -> CallOutcome {
         match exec {
-            Exec::Client => {
-                self.d
-                    .emitter
-                    .emit_tool_call(self.tc.clone(), self.tool.clone(), self.agent());
-                CallOutcome::default()
-            }
-            // post_tool_use does not fire for runtime-managed handlers —
-            // they're internal plumbing, not user-configurable tools.
-            Exec::Runtime(_) => {
-                let (_, stop) = self.invoke(ctx, exec).await;
-                match stop {
-                    Some(s) => CallOutcome {
-                        stop_run: true,
-                        stop_message: s.message,
-                        ..Default::default()
-                    },
-                    None => CallOutcome::default(),
-                }
-            }
-            Exec::Toolset => {
-                let (res, stop) = self.invoke(ctx, exec).await;
-                if let Some(s) = stop {
-                    return CallOutcome {
-                        stop_run: true,
-                        stop_message: s.message,
-                        ..Default::default()
-                    };
-                }
-                let (stop, msg) = self.post_hook(ctx, &res).await;
-                CallOutcome {
-                    stop_run: stop,
-                    stop_message: msg,
-                    ..Default::default()
-                }
-            }
+            Exec::Client => self.defer_to_client(),
+            Exec::Runtime(_) => self.run_handler(ctx, exec).await,
+            Exec::Toolset => self.run_toolset(ctx, exec).await,
+        }
+    }
+
+    /// Go `deferToClient`: the client runs the call; announcing it is all
+    /// the runtime does.
+    fn defer_to_client(&self) -> CallOutcome {
+        self.d
+            .emitter
+            .emit_tool_call(self.tc.clone(), self.tool.clone(), self.agent());
+        CallOutcome::default()
+    }
+
+    /// Go `runHandler`: post_tool_use does not fire for runtime-managed
+    /// handlers, they are internal plumbing, not user-configurable tools.
+    async fn run_handler(&self, ctx: &Context, exec: &Exec) -> CallOutcome {
+        let (_, stop) = self.invoke(ctx, exec).await;
+        match stop {
+            Some(s) => CallOutcome {
+                stop_run: true,
+                stop_message: s.message,
+                ..Default::default()
+            },
+            None => CallOutcome::default(),
+        }
+    }
+
+    /// Go `runToolset`: the toolset handler, then post_tool_use.
+    async fn run_toolset(&self, ctx: &Context, exec: &Exec) -> CallOutcome {
+        let (res, stop) = self.invoke(ctx, exec).await;
+        if let Some(s) = stop {
+            return CallOutcome {
+                stop_run: true,
+                stop_message: s.message,
+                ..Default::default()
+            };
+        }
+        let (stop, msg) = self.post_hook(ctx, &res).await;
+        CallOutcome {
+            stop_run: stop,
+            stop_message: msg,
+            ..Default::default()
         }
     }
 
@@ -1595,6 +1611,8 @@ impl<'a> Call<'a> {
             .emitter
             .emit_tool_call(self.tc.clone(), self.tool.clone(), self.agent());
         let rt = CallRuntime { c: self };
+        // Go measures only runtime-managed handlers; toolset calls report 0.
+        let started = std::time::Instant::now();
         let res = match exec {
             Exec::Runtime(h) => h.call(ctx, self.sess, &self.tc, &rt).await,
             Exec::Toolset => match &self.tool.handler {
@@ -1606,6 +1624,20 @@ impl<'a> Call<'a> {
             },
             Exec::Client => unreachable!("client calls are not invoked"),
         };
+        let duration = match exec {
+            Exec::Runtime(_) => started.elapsed(),
+            _ => std::time::Duration::ZERO,
+        };
+        let call_err = res.as_ref().err().map(|e| anyhow::anyhow!("{e}"));
+        let sid = self.sess.read().unwrap().id.clone();
+        ruagent_platform::telemetry::context::record_tool_call(
+            ctx,
+            &self.tc.function.name,
+            &sid,
+            self.agent(),
+            duration,
+            call_err.as_ref(),
+        );
         let (mut res, stop) = match res {
             Ok(r) => (r, None),
             Err(e) => match stop_run_from(&e) {

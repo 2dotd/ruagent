@@ -87,11 +87,26 @@ pub fn compute_message_cost(usage: Option<&ChatUsage>, m: Option<&ModelDefinitio
     )
 }
 
-/// Go `runtime.Telemetry` (telemetry.go:22), narrowed to the one method the
-/// evaluator accounting uses. Deviation: the lifecycle methods (session
-/// start/end, error, tool call) are deferred with the rest of the runtime
-/// telemetry wiring; add them when their call sites port.
+/// Go `runtime.Telemetry` (telemetry.go:22). The lifecycle methods default
+/// to no-ops so recording test doubles only implement what they assert.
 pub trait Telemetry: Send + Sync {
+    /// Go `RecordSessionStart`: once at the top of a stream.
+    fn record_session_start(&self, _ctx: &Context, _agent_name: &str, _session_id: &str) {}
+    /// Go `RecordSessionEnd`: when the run loop exits.
+    fn record_session_end(&self, _ctx: &Context) {}
+    /// Go `RecordError`: a fatal run-loop or model error.
+    fn record_error(&self, _ctx: &Context, _message: &str) {}
+    /// Go `RecordToolCall`: after a tool invocation, whatever its outcome.
+    fn record_tool_call(
+        &self,
+        _ctx: &Context,
+        _tool_name: &str,
+        _session_id: &str,
+        _agent_name: &str,
+        _duration: std::time::Duration,
+        _err: Option<&anyhow::Error>,
+    ) {
+    }
     /// Go `RecordTokenUsage`: per-call tokens and cost, not cumulative
     /// session totals.
     fn record_token_usage(
@@ -110,6 +125,30 @@ pub trait Telemetry: Send + Sync {
 pub struct DefaultTelemetry;
 
 impl Telemetry for DefaultTelemetry {
+    /// Go passes `(agentName, sessionID)` positionally into the
+    /// `(sessionID, agentName)` helper; the client swaps them back.
+    fn record_session_start(&self, ctx: &Context, agent_name: &str, session_id: &str) {
+        ruagent_platform::telemetry::context::record_session_start(ctx, agent_name, session_id);
+    }
+    fn record_session_end(&self, ctx: &Context) {
+        ruagent_platform::telemetry::context::record_session_end(ctx);
+    }
+    fn record_error(&self, ctx: &Context, message: &str) {
+        ruagent_platform::telemetry::context::record_error(ctx, message);
+    }
+    fn record_tool_call(
+        &self,
+        ctx: &Context,
+        tool_name: &str,
+        session_id: &str,
+        agent_name: &str,
+        duration: std::time::Duration,
+        err: Option<&anyhow::Error>,
+    ) {
+        ruagent_platform::telemetry::context::record_tool_call(
+            ctx, tool_name, session_id, agent_name, duration, err,
+        );
+    }
     fn record_token_usage(
         &self,
         ctx: &Context,

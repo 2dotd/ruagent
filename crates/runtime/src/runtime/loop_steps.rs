@@ -191,6 +191,7 @@ impl LocalRuntime {
             return StreamErrorOutcome::Retry;
         }
         tracing::error!(agent = a.name(), error = %err, "All models failed");
+        self.inner.telemetry.record_error(ctx, &err.to_string());
         let msg = modelerrors::format_error(err);
         self.emit_error(sess, classify_error_code(err), &msg, events)
             .await;

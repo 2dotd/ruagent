@@ -340,6 +340,17 @@ pub(crate) fn submission_result(r: &Option<HookResult>) -> (bool, String, Vec<Ch
     }
 }
 
+/// Go `promptHookContext`: marks `ctx` when the hook input holds document
+/// text, so a model hook rendering it keeps it out of the provider's
+/// request log.
+pub fn prompt_hook_context(ctx: &Context, attached: bool) -> Context {
+    if attached {
+        ruagent_platform::attachment::with_plain_text(ctx)
+    } else {
+        ctx.clone()
+    }
+}
+
 /// Go `promptText`: the user text as the model reads it. A message with
 /// parts reaches the model through them only, inline text documents
 /// included; the flag reports document text.

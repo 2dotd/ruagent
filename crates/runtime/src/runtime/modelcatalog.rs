@@ -4,9 +4,10 @@
 //! choice filtering/deduplication, metadata application, and every
 //! `catalog_test.go` scenario.
 //!
-//! Deferred to their own source/test slices: `AvailableModels`, configured
-//! context-window inheritance, live gateway discovery, Docker Model Runner
-//! discovery, and the discovery caches. The platform models.dev record has no
+//! `AvailableModels` covers configured models (with context-window
+//! inheritance) and the models.dev catalogue. Deferred to their own slices:
+//! live gateway discovery, Docker Model Runner discovery, and the discovery
+//! caches. The platform models.dev record has no
 //! pricing fields yet, so metadata prices remain zero until that type grows
 //! them; `catalog_test.go` does not exercise pricing.
 
@@ -123,6 +124,8 @@ pub struct SessionModelsResponse {
 /// its tests. Discovery backends (gateway/DMR) remain separate slices.
 #[derive(Clone)]
 pub struct Config {
+    /// Go `AgentDefaultModels`: agent name → configured default model ref.
+    pub agent_default_models: BTreeMap<String, String>,
     pub models: BTreeMap<String, ModelConfig>,
     pub providers: BTreeMap<String, ProviderConfig>,
     pub models_gateway: String,
@@ -132,6 +135,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            agent_default_models: BTreeMap::new(),
             models: BTreeMap::new(),
             providers: BTreeMap::new(),
             models_gateway: String::new(),
@@ -358,13 +362,12 @@ impl Catalog {
             }
         }
 
-        for model in config.models.values() {
-            if latest::effective_provider_type(model, &config.providers) == "anthropic"
-                && latest::effective_auth(model, &config.providers).is_some()
-            {
-                available.insert("anthropic".to_string());
-                break;
-            }
+        if config
+            .models
+            .values()
+            .any(|m| model_has_anthropic_auth(m, &config.providers))
+        {
+            available.insert("anthropic".to_string());
         }
         available.insert("dmr".to_string());
         available.insert("ollama".to_string());
@@ -445,6 +448,96 @@ impl Catalog {
             apply_catalog_metadata(choice, &metadata);
         }
     }
+}
+
+impl Catalog {
+    /// Go `AvailableModels`: the configured models (the agent's default
+    /// marked), then models.dev entries filtered by available credentials.
+    /// Live gateway and Docker Model Runner discovery are not ported, so a
+    /// configured models gateway falls back to the catalogue like Go does
+    /// when the gateway exposes no `/v1/models`.
+    pub async fn available_models(&self, ctx: &Context, agent_name: &str) -> Vec<ModelChoice> {
+        let Some(config) = &self.config else {
+            tracing::debug!("Runtime available models skipped; model switching not configured");
+            return Vec::new();
+        };
+        let current_default = config
+            .agent_default_models
+            .get(agent_name)
+            .map(String::as_str)
+            .unwrap_or_default();
+        let mut choices = Vec::with_capacity(config.models.len());
+        for (name, cfg) in &config.models {
+            let mut choice = ModelChoice {
+                name: name.clone(),
+                r#ref: name.clone(),
+                provider: cfg.provider.clone(),
+                model: cfg.display_or_model().to_string(),
+                is_default: name == current_default,
+                ..Default::default()
+            };
+            if !cfg.provider.is_empty() && !cfg.model.is_empty() {
+                self.populate_catalog_metadata(ctx, &mut choice, &cfg.provider, &cfg.model)
+                    .await;
+            }
+            // A config-declared price table overrides the catalogue's.
+            if let Some(cost) = &cfg.cost {
+                choice.input_cost = cost.input;
+                choice.output_cost = cost.output;
+                choice.cache_read_cost = cost.cache_read;
+                choice.cache_write_cost = cost.cache_write;
+            }
+            self.apply_configured_context_window(&mut choice, cfg);
+            choices.push(choice);
+        }
+        choices.extend(self.build_catalog_choices(ctx).await);
+        choices
+    }
+
+    /// Go `applyConfiguredContextWindow`: a declared context window (or a
+    /// dmr `context_size`, inherited from the custom provider when the model
+    /// does not set it) wins over the catalogue's limit.
+    fn apply_configured_context_window(&self, choice: &mut ModelChoice, cfg: &ModelConfig) {
+        let Some(config) = &self.config else { return };
+        let mut resolved = cfg.clone();
+        resolved.provider =
+            ruagent_model::provider::defaults::resolve_type(cfg, Some(&config.providers));
+        if !resolved.provider_opts.contains_key("context_size") {
+            if let Some(size) = config
+                .providers
+                .get(&cfg.provider)
+                .and_then(|p| p.provider_opts.get("context_size"))
+            {
+                resolved
+                    .provider_opts
+                    .insert("context_size".into(), size.clone());
+            }
+        }
+        let n = resolved.effective_context_window();
+        if n > 0 {
+            choice.context_limit = n;
+        }
+    }
+}
+
+/// Go `configuredModelRefs`: configured names and their literal
+/// `provider/model` refs, which gateway and DMR discovery compare against.
+pub fn configured_model_refs(models: &BTreeMap<String, ModelConfig>) -> HashSet<String> {
+    let mut refs = HashSet::with_capacity(models.len() * 2);
+    for (name, cfg) in models {
+        refs.insert(name.clone());
+        if !cfg.provider.is_empty() && !cfg.model.is_empty() {
+            refs.insert(format!("{}/{}", cfg.provider, cfg.model));
+        }
+    }
+    refs
+}
+
+/// Go `modelHasAnthropicAuth`: the model (or its provider) is Anthropic and
+/// carries workload-identity auth.
+fn model_has_anthropic_auth(m: &ModelConfig, providers: &BTreeMap<String, ProviderConfig>) -> bool {
+    latest::effective_provider_type(m, providers) == "anthropic"
+        && latest::effective_auth(m, providers).is_some()
 }
 
 /// Go `applyCatalogMetadata`: a model without a price table leaves the

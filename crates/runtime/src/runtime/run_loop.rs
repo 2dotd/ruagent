@@ -352,6 +352,10 @@ impl LocalRuntime {
         };
         // Go getTools: the structured-output tool rides on the same error
         // path, so a reserved-name collision or bad schema fails the turn.
+        let r = r.inspect_err(|e| {
+            tracing::error!(agent = a.name(), error = %e, "Failed to get agent tools");
+            self.inner.telemetry.record_error(ctx, &e.to_string());
+        });
         let tools = filter_excluded_tools(r?, &excluded);
         let tools = self.skill_sub_session_tools(ctx, sess, a, tools).await;
         let tools = append_structured_output_tool(tools, sess, a)?;
@@ -413,15 +417,23 @@ impl LocalRuntime {
         let before = sess.read().unwrap().own_message_count();
         let n = steered.len();
         let mut contents = Vec::with_capacity(n);
+        let mut attached = false;
         for (i, mut sm) in steered.into_iter().enumerate() {
-            contents.push(hooks::prompt_text(&sm.content, &sm.multi_content).0);
+            let (text, has_document) = hooks::prompt_text(&sm.content, &sm.multi_content);
+            attached |= has_document;
+            contents.push(text);
             if i < n - 1 {
                 sm = append_newline_to_queued_message(sm);
             }
             self.add_user_message(sess, sm, events).await;
         }
         let (stop, stop_msg, context_msgs) = self
-            .execute_user_steering_messages_submit_hooks(ctx, sess, a, contents)
+            .execute_user_steering_messages_submit_hooks(
+                &hooks::prompt_hook_context(ctx, attached),
+                sess,
+                a,
+                contents,
+            )
             .await;
         SteerResult {
             drained: true,
@@ -568,6 +580,13 @@ impl LocalRuntime {
             finish_reason: None,
             idle_retry,
         };
+        // Go loop.go:216: seed the session ID at the run-loop boundary so
+        // gateway-bound calls can correlate back to this session.
+        let sid = Self::sid(sess);
+        let ctx = &ruagent_platform::httpclient::context_with_session_id(ctx, sid.clone());
+        self.inner
+            .telemetry
+            .record_session_start(ctx, &self.stream_start_agent_name(sess), &sid);
         self.run_stream_body(ctx, sess, &mut ls, events).await;
         self.finalize(ctx, sess, &stream_id, &ls, events).await;
     }
@@ -601,6 +620,7 @@ impl LocalRuntime {
             self.execute_on_user_input_hooks(ctx, &a, &sid, "stream stopped")
                 .await;
         }
+        self.inner.telemetry.record_session_end(ctx);
     }
 
     async fn run_stream_body(
@@ -690,10 +710,11 @@ impl LocalRuntime {
         events.emit(Event::toolset_info(tools.len(), false, a.name()));
 
         if let Some((_, m)) = &prompt {
-            let (prompt, _attached) =
+            let (prompt, attached) =
                 hooks::prompt_text(&m.message.content, &m.message.multi_content);
+            let hook_ctx = hooks::prompt_hook_context(ctx, attached);
             let (r, (stop, msg, context_msgs)) = self
-                .execute_user_prompt_submit_hooks(ctx, sess, &a, &prompt)
+                .execute_user_prompt_submit_hooks(&hook_ctx, sess, &a, &prompt)
                 .await;
             if stop {
                 tracing::warn!(agent = a.name(), session_id = %sid, reason = %msg, "user_prompt_submit hook signalled run termination");
@@ -1083,6 +1104,19 @@ impl LocalRuntime {
         }
         ls.overflow_compactions = 0;
         let cost = compute_message_cost(res.usage.as_ref(), m.as_ref());
+        if let Some(u) = &res.usage {
+            // Go loop.go:1156: the catalogue name, "unknown" when unpriced.
+            let model_name = m
+                .as_ref()
+                .map_or_else(|| "unknown".to_string(), |d| d.name.clone());
+            self.inner.telemetry.record_token_usage(
+                ctx,
+                &model_name,
+                u.prompt_tokens(),
+                u.output_tokens,
+                cost.unwrap_or(0.0),
+            );
+        }
 
         // Go loop.go:1172: fold this turn into the run budget from the same
         // computed value, so what the ceiling counts can never disagree with
@@ -1289,6 +1323,19 @@ impl LocalRuntime {
                 rt: self.clone(),
                 caller: caller.clone(),
                 events: events.clone(),
+            }),
+        );
+        // Go `registerDefaultTools`: the session_context handlers.
+        handlers.insert(
+            ruagent_tools::builtin::sessioncontext::TOOL_NAME_LIST_SESSIONS.into(),
+            Arc::new(super::sessioncontext_handlers::ListSessionsHandler {
+                store: store.clone(),
+            }),
+        );
+        handlers.insert(
+            ruagent_tools::builtin::sessioncontext::TOOL_NAME_READ_SESSION.into(),
+            Arc::new(super::sessioncontext_handlers::ReadSessionHandler {
+                store: store.clone(),
             }),
         );
         // Go processToolCalls: model_picker's change/revert handlers.
@@ -1519,10 +1566,15 @@ impl LocalRuntime {
         }
 
         if let Some(fu) = self.inner.follow_up_queue.dequeue(ctx) {
-            let text = fu.content.clone();
+            let (text, attached) = hooks::prompt_text(&fu.content, &fu.multi_content);
             self.add_user_message(sess, fu, events).await;
             let (stop, msg, context_msgs) = self
-                .execute_user_followup_submit_hooks(ctx, sess, a, &text)
+                .execute_user_followup_submit_hooks(
+                    &hooks::prompt_hook_context(ctx, attached),
+                    sess,
+                    a,
+                    &text,
+                )
                 .await;
             if stop {
                 self.emit_hook_driven_shutdown(ctx, a, sess, &msg, events)

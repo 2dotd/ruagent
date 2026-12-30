@@ -47,6 +47,11 @@ pub(crate) fn reminder_messages(reminders: i32) -> Vec<ChatMessage> {
     }]
 }
 
+/// Go `findToolByName`.
+fn find_tool_by_name<'a>(tools: &'a [Tool], name: &str) -> Option<&'a Tool> {
+    tools.iter().find(|t| t.name == name)
+}
+
 /// Go `structuredOutputEnabled`.
 pub(crate) fn structured_output_enabled(sess: &SharedSession, a: &Agent) -> bool {
     StructuredOutput::tool_mode(a.structured_output())
@@ -117,7 +122,7 @@ impl LocalRuntime {
         if output_calls.is_empty() {
             return passthrough;
         }
-        let Some(tool) = tools.iter().find(|t| t.name == TOOL_NAME).cloned() else {
+        let Some(tool) = find_tool_by_name(tools, TOOL_NAME).cloned() else {
             return passthrough;
         };
 
@@ -132,8 +137,7 @@ impl LocalRuntime {
                 "Structured output rejected: {TOOL_NAME} must be the only tool call in the response. Finish any other tool use first, then call {TOOL_NAME} alone with the final answer."
             );
             for tc in &output_calls {
-                let result = ToolCallResult::error(&reject);
-                self.record_structured_output_response(sess, a, tc, &tool, &result, events)
+                self.reject_structured_output_call(ctx, sess, a, tc, &tool, &reject, events)
                     .await;
             }
             return StructuredOutcome {
@@ -143,14 +147,8 @@ impl LocalRuntime {
         }
 
         let tc = &output_calls[0];
-        let result = match &tool.handler {
-            Some(h) => h
-                .call(ctx, tc, &NoopRuntime)
-                .await
-                .unwrap_or_else(|e| ToolCallResult::error(format!("Error calling tool: {e}"))),
-            None => ToolCallResult::error("Error calling tool: structured output handler missing"),
-        };
-        self.record_structured_output_response(sess, a, tc, &tool, &result, events)
+        let result = self
+            .run_structured_output_call(ctx, sess, a, tc, &tool, events)
             .await;
         if result.is_error {
             tracing::debug!(agent = a.name(), error = %result.output, "Structured output call failed validation; letting the model retry");
@@ -177,6 +175,89 @@ impl LocalRuntime {
             dispatch: Vec::new(),
             finalized: Some(result.output),
         }
+    }
+
+    /// Go `runStructuredOutputCall`: validates the final answer through the
+    /// tool's handler and records the response.
+    async fn run_structured_output_call(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        a: &Agent,
+        tc: &ToolCall,
+        tool: &Tool,
+        events: &EventSink,
+    ) -> ToolCallResult {
+        let result = self
+            .instrument_structured_output_call(ctx, sess, a, tc, async {
+                match &tool.handler {
+                    Some(h) => h.call(ctx, tc, &NoopRuntime).await,
+                    None => Err(ruagent_core::Error::Other(anyhow::anyhow!(
+                        "structured output handler missing"
+                    ))),
+                }
+            })
+            .await;
+        self.record_structured_output_response(sess, a, tc, tool, &result, events)
+            .await;
+        result
+    }
+
+    /// Go `rejectStructuredOutputCall`: answers a structured-output call with
+    /// `reject_msg` without running its handler.
+    #[allow(clippy::too_many_arguments)]
+    async fn reject_structured_output_call(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        a: &Agent,
+        tc: &ToolCall,
+        tool: &Tool,
+        reject_msg: &str,
+        events: &EventSink,
+    ) {
+        let result = self
+            .instrument_structured_output_call(ctx, sess, a, tc, async {
+                Ok(ToolCallResult::error(reject_msg))
+            })
+            .await;
+        self.record_structured_output_response(sess, a, tc, tool, &result, events)
+            .await;
+    }
+
+    /// Go `instrumentStructuredOutputCall`: runs `exec` and reports the call
+    /// to telemetry; a handler error becomes an error result. (No OTel span:
+    /// the runtime has no tracer.)
+    async fn instrument_structured_output_call(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        a: &Agent,
+        tc: &ToolCall,
+        exec: impl std::future::Future<Output = ruagent_core::Result<ToolCallResult>>,
+    ) -> ToolCallResult {
+        let started = (self.inner.now)();
+        let (result, call_err) = match exec.await {
+            Ok(r) => {
+                let err = r.is_error.then(|| anyhow::anyhow!("{}", r.output));
+                (r, err)
+            }
+            Err(e) => (
+                ToolCallResult::error(format!("Error calling tool: {e}")),
+                Some(anyhow::anyhow!("{e}")),
+            ),
+        };
+        let elapsed = ((self.inner.now)() - started).to_std().unwrap_or_default();
+        let sid = sess.read().unwrap().id.clone();
+        self.inner.telemetry.record_tool_call(
+            ctx,
+            &tc.function.name,
+            &sid,
+            a.name(),
+            elapsed,
+            call_err.as_ref(),
+        );
+        result
     }
 
     /// Go `recordStructuredOutputResponse`.
