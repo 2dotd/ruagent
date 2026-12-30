@@ -19,6 +19,7 @@
 pub mod branch;
 pub mod generated_media_manifest;
 pub mod instruction_context;
+pub mod migrations;
 pub mod routing_decision;
 pub mod safety;
 pub mod store;
