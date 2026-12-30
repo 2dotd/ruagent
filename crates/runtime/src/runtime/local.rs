@@ -1198,18 +1198,12 @@ impl Runtime for LocalRuntime {
         }
         let a = self.current_agent();
         let model_id = self.effective_model_id(&a);
-        let limit = match &model_id {
-            Some(id) => self.context_limit(ctx, id).await,
-            None => 0,
+        let Some(pending) = self.emit_agent_and_team_info(ctx, &a, events).await else {
+            return;
         };
-        events.emit(Event::agent_info(
-            a.name(),
-            &model_id.as_ref().map(|m| m.to_string()).unwrap_or_default(),
-            a.description(),
-            a.welcome_message(),
-            limit,
-        ));
-        self.emit_team_info(a.name(), events);
+        let limit = self
+            .context_limit_for_agent_model(ctx, &a, model_id.as_ref())
+            .await;
         let snap = sess.read().unwrap().clone();
         let (i, o) = snap.usage();
         if i > 0 || o > 0 {
@@ -1237,10 +1231,11 @@ impl Runtime for LocalRuntime {
         if ctx.is_cancelled() {
             return;
         }
-        events.emit(Event::toolset_info(0, true, a.name()));
-        let n = a.tools(ctx).await.map(|t| t.len()).unwrap_or(0);
-        events.emit(Event::toolset_info(n, false, a.name()));
+        // Go EmitStartupInfo: startup never prompts the user.
+        let quiet = ruagent_tools::interactive::without_interactive_prompts(ctx);
+        self.emit_tools_progressively(&quiet, &a, events).await;
         Self::emit_agent_warnings(&a, events);
+        self.refresh_pending_harnesses(ctx, pending, events).await;
     }
 
     fn emit_agent_info(&self, _ctx: &Context, events: &EventSink) {

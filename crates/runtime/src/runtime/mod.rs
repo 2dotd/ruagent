@@ -40,6 +40,7 @@ pub mod session_compaction;
 pub mod side_query;
 pub(crate) mod skill_fork_entry;
 pub(crate) mod skill_runner;
+pub mod startup_info;
 pub mod streaming;
 pub mod structured_output;
 pub mod toolexec;
