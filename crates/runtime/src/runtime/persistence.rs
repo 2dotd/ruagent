@@ -68,7 +68,12 @@ impl LocalRuntime {
     /// Go `storeSubSession`: a failed write marks the run record's
     /// transcript lost.
     pub async fn store_sub_session(&self, rec: Option<&RunRecord>, parent_id: &str, sub: &Session) {
-        if let Err(e) = self.inner.session_store.add_sub_session(parent_id, sub).await {
+        if let Err(e) = self
+            .inner
+            .session_store
+            .add_sub_session(parent_id, sub)
+            .await
+        {
             tracing::warn!(session_id = parent_id, error = %e, "Failed to persist sub-session");
             if let Some(rec) = rec {
                 rec.lose(&e.to_string());
@@ -78,8 +83,14 @@ impl LocalRuntime {
 
     /// Go `storeAnswer`: the final answer replaces its streamed draft row,
     /// else it is stored as a new message.
-    pub async fn store_answer(&self, sess: &SharedSession, draft: Option<&mut AnswerDraft>, msg: &session::Message) {
-        let Some(draft) = draft.filter(|d| d.row != 0 && d.message_id == msg.message.message_id) else {
+    pub async fn store_answer(
+        &self,
+        sess: &SharedSession,
+        draft: Option<&mut AnswerDraft>,
+        msg: &session::Message,
+    ) {
+        let Some(draft) = draft.filter(|d| d.row != 0 && d.message_id == msg.message.message_id)
+        else {
             self.store_message(sess, msg).await;
             return;
         };
@@ -90,7 +101,12 @@ impl LocalRuntime {
             return;
         }
         let sid = sess.read().unwrap().id.clone();
-        if let Err(e) = self.inner.session_store.update_message(&sid, row, msg).await {
+        if let Err(e) = self
+            .inner
+            .session_store
+            .update_message(&sid, row, msg)
+            .await
+        {
             tracing::warn!(session_id = %sid, error = %e, "Failed to persist message");
         }
     }
@@ -140,7 +156,9 @@ impl AnswerDraft {
         }
         let first_pending = self.pending_bytes == 0;
         self.pending_bytes += added;
-        if !self.checkpoint_failed && (self.row == 0 || self.pending_bytes >= ANSWER_CHECKPOINT_BYTES) {
+        if !self.checkpoint_failed
+            && (self.row == 0 || self.pending_bytes >= ANSWER_CHECKPOINT_BYTES)
+        {
             self.flush_checkpoint().await;
         } else if first_pending {
             self.deadline = Some(Instant::now() + ANSWER_CHECKPOINT_INTERVAL);
