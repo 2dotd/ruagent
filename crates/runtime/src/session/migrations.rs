@@ -9,13 +9,14 @@
 
 use chrono::{DateTime, Utc};
 use ruagent_core::{Error as CoreError, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
-use super::store::sql_err;
 use super::Item;
+use super::store::sql_err;
 
 /// Go `ErrNewerDatabase`.
-pub const ERR_NEWER_DATABASE: &str = "session database was created by a newer version of docker-agent";
+pub const ERR_NEWER_DATABASE: &str =
+    "session database was created by a newer version of docker-agent";
 
 /// Go `UpFunc`: runs after the SQL half is committed.
 pub type UpFunc = fn(&Connection) -> Result<()>;
@@ -79,7 +80,9 @@ impl<'a> MigrationManager<'a> {
         };
         let max_applied: i64 = self
             .db
-            .query_row("SELECT COALESCE(MAX(id), 0) FROM migrations", [], |r| r.get(0))
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM migrations", [], |r| {
+                r.get(0)
+            })
             .map_err(|e| wrap("failed to check applied migrations", e))?;
         if max_applied > max_known {
             return Err(CoreError::Other(anyhow::anyhow!(
@@ -95,9 +98,12 @@ please upgrade docker-agent to the latest version",
     /// Go `RunPendingMigrations`.
     pub fn run_pending_migrations(&self) -> Result<()> {
         for m in &self.migrations {
-            let applied = self
-                .is_migration_applied(&m.name)
-                .map_err(|e| wrap(&format!("failed to check if migration {} is applied", m.name), e))?;
+            let applied = self.is_migration_applied(&m.name).map_err(|e| {
+                wrap(
+                    &format!("failed to check if migration {} is applied", m.name),
+                    e,
+                )
+            })?;
             if !applied {
                 self.apply_migration(m)
                     .map_err(|e| wrap(&format!("failed to apply migration {}", m.name), e))?;
@@ -110,7 +116,11 @@ please upgrade docker-agent to the latest version",
     fn is_migration_applied(&self, name: &str) -> Result<bool> {
         let n: i64 = self
             .db
-            .query_row("SELECT COUNT(*) FROM migrations WHERE name = ?1", params![name], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM migrations WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
             .map_err(sql_err)?;
         Ok(n > 0)
     }
@@ -156,7 +166,12 @@ please upgrade docker-agent to the latest version",
             .map_err(sql_err)?;
         let rows = stmt
             .query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
             })
             .map_err(sql_err)?;
         let mut out = Vec::new();
@@ -206,12 +221,20 @@ pub fn migrate_messages_to_session_items(db: &Connection) -> Result<()> {
 }
 
 /// Go `migrateSessionMessages`.
-fn migrate_session_messages(db: &Connection, session_id: &str, messages_json: &str, parent_id: &str) -> Result<()> {
+fn migrate_session_messages(
+    db: &Connection,
+    session_id: &str,
+    messages_json: &str,
+    parent_id: &str,
+) -> Result<()> {
     let items: Vec<Item> =
         serde_json::from_str(messages_json).map_err(|e| wrap("unmarshaling messages", e))?;
     if !parent_id.is_empty() {
-        db.execute("UPDATE sessions SET parent_id = ?1 WHERE id = ?2", params![parent_id, session_id])
-            .map_err(|e| wrap("updating parent_id", e))?;
+        db.execute(
+            "UPDATE sessions SET parent_id = ?1 WHERE id = ?2",
+            params![parent_id, session_id],
+        )
+        .map_err(|e| wrap("updating parent_id", e))?;
     }
     for (position, item) in items.iter().enumerate() {
         migrate_item(db, session_id, position as i64, item)
@@ -237,16 +260,23 @@ fn migrate_item(db: &Connection, session_id: &str, position: i64, item: &Item) -
             sub.id.clone()
         };
         let exists = db
-            .query_row("SELECT 1 FROM sessions WHERE id = ?1", params![sub_id], |_| Ok(()))
+            .query_row(
+                "SELECT 1 FROM sessions WHERE id = ?1",
+                params![sub_id],
+                |_| Ok(()),
+            )
             .optional()
             .map_err(|e| wrap("checking sub-session existence", e))?
             .is_some();
         if exists {
-            db.execute("UPDATE sessions SET parent_id = ?1 WHERE id = ?2", params![session_id, sub_id])
-                .map_err(|e| wrap("updating sub-session parent_id", e))?;
+            db.execute(
+                "UPDATE sessions SET parent_id = ?1 WHERE id = ?2",
+                params![session_id, sub_id],
+            )
+            .map_err(|e| wrap("updating sub-session parent_id", e))?;
         } else {
-            let sub_json =
-                serde_json::to_string(&sub.messages).map_err(|e| wrap("marshaling sub-session messages", e))?;
+            let sub_json = serde_json::to_string(&sub.messages)
+                .map_err(|e| wrap("marshaling sub-session messages", e))?;
             db.execute(
                 "INSERT INTO sessions (id, messages, tools_approved, input_tokens, output_tokens, title, cost,
                  send_user_message, max_iterations, working_dir, created_at, starred, permissions,
