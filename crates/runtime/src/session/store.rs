@@ -1109,7 +1109,12 @@ pub(super) fn delete_session_tree_tx(conn: &Connection, id: &str) -> Result<()> 
     Ok(())
 }
 
-pub(super) fn add_item_tx(conn: &Connection, session_id: &str, position: i64, item: &Item) -> Result<()> {
+pub(super) fn add_item_tx(
+    conn: &Connection,
+    session_id: &str,
+    position: i64,
+    item: &Item,
+) -> Result<()> {
     if let Some(sub) = &item.sub_session {
         save_sub_session_tx(conn, session_id, sub)?;
         conn.execute(

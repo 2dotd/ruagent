@@ -17,9 +17,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use ruagent_core::chat::ArtifactRootKind;
 use ruagent_core::{Error as CoreError, Result};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 
-use super::store::{err_empty_id, sql_err, InMemorySessionStore, SqliteSessionStore};
+use super::store::{InMemorySessionStore, SqliteSessionStore, err_empty_id, sql_err};
 
 /// Go `ErrGeneratedFileNotFound`: the (session, path) pair was never
 /// recorded by materialization. Callers must treat it as "not a generated
@@ -126,7 +126,7 @@ pub trait GeneratedMediaManifest: Send + Sync {
 #[async_trait]
 pub trait GeneratedMediaBlobStore: Send + Sync {
     async fn add_generated_blob(&self, session_id: &str, rel_path: &str, data: &[u8])
-        -> Result<()>;
+    -> Result<()>;
     async fn lookup_generated_blob(&self, session_id: &str, rel_path: &str) -> Result<Vec<u8>>;
 }
 

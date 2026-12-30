@@ -4,11 +4,11 @@
 
 use async_trait::async_trait;
 use ruagent_core::Result;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::store::{
-    add_item_tx, delete_session_tree_tx, err_empty_id, err_not_found, is_not_found, sql_err,
-    upsert_meta, user_message_key, SqliteSessionStore, STORED_USER_MESSAGE,
+    STORED_USER_MESSAGE, SqliteSessionStore, add_item_tx, delete_session_tree_tx, err_empty_id,
+    err_not_found, is_not_found, sql_err, upsert_meta, user_message_key,
 };
 use super::{Item, Message, Session};
 
@@ -24,7 +24,12 @@ pub struct Run {
 /// Go `RunStore`.
 #[async_trait]
 pub trait RunStore: Send + Sync {
-    async fn begin_run(&self, sess: &Session, input: Option<&Message>, checkpoint: &[u8]) -> Result<()>;
+    async fn begin_run(
+        &self,
+        sess: &Session,
+        input: Option<&Message>,
+        checkpoint: &[u8],
+    ) -> Result<()>;
     async fn save_run(&self, session_id: &str, checkpoint: &[u8]) -> Result<()>;
     async fn resume_run(&self, session_id: &str) -> Result<Run>;
     async fn suspend_run(&self, session_id: &str) -> Result<()>;
@@ -57,7 +62,8 @@ fn close_ranks(conn: &Connection, session_id: &str, position: i64) -> Result<()>
         let rows = stmt
             .query_map(params![session_id, position], |r| r.get(0))
             .map_err(sql_err)?;
-        rows.collect::<std::result::Result<_, _>>().map_err(sql_err)?
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(sql_err)?
     };
     for (i, id) in ids.into_iter().enumerate() {
         conn.execute(
@@ -88,7 +94,12 @@ impl RunStore for SqliteSessionStore {
     /// Go `BeginRun`: stores the session and what the run starts from (the
     /// whole snapshot for an empty transcript, else the prompt once), then
     /// records the run at the transcript's length.
-    async fn begin_run(&self, sess: &Session, input: Option<&Message>, checkpoint: &[u8]) -> Result<()> {
+    async fn begin_run(
+        &self,
+        sess: &Session,
+        input: Option<&Message>,
+        checkpoint: &[u8],
+    ) -> Result<()> {
         if sess.id.is_empty() {
             return Err(err_empty_id());
         }
@@ -204,8 +215,11 @@ impl RunStore for SqliteSessionStore {
     /// Go `SuspendRun`: the next resume is not counted as a crash.
     async fn suspend_run(&self, session_id: &str) -> Result<()> {
         self.run(|c| {
-            c.execute("UPDATE session_runs SET suspended = 1 WHERE session_id = ?1", params![session_id])
-                .map_err(sql_err)?;
+            c.execute(
+                "UPDATE session_runs SET suspended = 1 WHERE session_id = ?1",
+                params![session_id],
+            )
+            .map_err(sql_err)?;
             Ok(())
         })
     }
@@ -213,8 +227,11 @@ impl RunStore for SqliteSessionStore {
     /// Go `EndRun`.
     async fn end_run(&self, session_id: &str) -> Result<()> {
         self.run(|c| {
-            c.execute("DELETE FROM session_runs WHERE session_id = ?1", params![session_id])
-                .map_err(sql_err)?;
+            c.execute(
+                "DELETE FROM session_runs WHERE session_id = ?1",
+                params![session_id],
+            )
+            .map_err(sql_err)?;
             Ok(())
         })
     }
