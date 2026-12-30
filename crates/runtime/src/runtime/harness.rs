@@ -628,7 +628,11 @@ impl LocalRuntime {
     }
 
     /// Go `harnessThinkingLevels`: through the driver's effort resolver.
-    pub async fn harness_thinking_levels(&self, ctx: &Context, cfg: Option<&HarnessConfig>) -> Result<EffortCapabilities> {
+    pub async fn harness_thinking_levels(
+        &self,
+        ctx: &Context,
+        cfg: Option<&HarnessConfig>,
+    ) -> Result<EffortCapabilities> {
         let kind = cfg.map(|c| c.r#type.clone()).unwrap_or_default();
         let unsupported = || {
             ruagent_core::Error::Other(anyhow::anyhow!(
@@ -647,14 +651,25 @@ impl LocalRuntime {
     }
 
     /// Go `harnessThinkingLabel`.
-    pub async fn harness_thinking_label(&self, ctx: &Context, cfg: Option<&HarnessConfig>) -> String {
+    pub async fn harness_thinking_label(
+        &self,
+        ctx: &Context,
+        cfg: Option<&HarnessConfig>,
+    ) -> String {
         self.harness_thinking_label_with_pending(ctx, cfg).await.0
     }
 
     /// Go `harnessThinkingLabelWithPending`: non-blocking discovery so
     /// display-only snapshots never wait on an external CLI.
-    pub async fn harness_thinking_label_with_pending(&self, ctx: &Context, cfg: Option<&HarnessConfig>) -> (String, bool) {
-        match self.harness_thinking_levels(&with_non_blocking_discovery(ctx), cfg).await {
+    pub async fn harness_thinking_label_with_pending(
+        &self,
+        ctx: &Context,
+        cfg: Option<&HarnessConfig>,
+    ) -> (String, bool) {
+        match self
+            .harness_thinking_levels(&with_non_blocking_discovery(ctx), cfg)
+            .await
+        {
             Err(e) if e.to_string() == ERR_DISCOVERY_PENDING => (String::new(), true),
             Err(_) => (String::new(), false),
             Ok(caps) => match caps.current {
@@ -671,12 +686,21 @@ impl LocalRuntime {
         &self,
         ctx: &Context,
         a: &Agent,
-        pick: impl FnOnce(&[ruagent_support::effort::Level], Option<ruagent_support::effort::Level>) -> Result<ruagent_support::effort::Level>,
+        pick: impl FnOnce(
+            &[ruagent_support::effort::Level],
+            Option<ruagent_support::effort::Level>,
+        ) -> Result<ruagent_support::effort::Level>,
     ) -> Result<ruagent_support::effort::Level> {
-        let caps = self.harness_thinking_levels(ctx, a.harness().as_ref()).await?;
+        let caps = self
+            .harness_thinking_levels(ctx, a.harness().as_ref())
+            .await?;
         let next = pick(&caps.levels, caps.current)?;
         a.set_harness_effort(next.as_str().into());
-        tracing::info!(agent = a.name(), level = next.as_str(), "Set agent thinking level");
+        tracing::info!(
+            agent = a.name(),
+            level = next.as_str(),
+            "Set agent thinking level"
+        );
         Ok(next)
     }
 

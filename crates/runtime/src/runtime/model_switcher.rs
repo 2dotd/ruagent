@@ -231,9 +231,10 @@ impl ModelSwitcher {
             self.expand_refs(model_ref)
                 .map_err(|e| err(format!("failed to create inline alloy model: {e}")))?
         } else {
-            vec![self
-                .named_or_inline(model_ref)
-                .map_err(|e| err(format!("failed to resolve model {model_ref:?}: {e}")))?]
+            vec![
+                self.named_or_inline(model_ref)
+                    .map_err(|e| err(format!("failed to resolve model {model_ref:?}: {e}")))?,
+            ]
         };
         self.install(ctx, agent_name, &agent, configs)
             .await
@@ -318,7 +319,10 @@ impl ModelSwitcher {
 
     /// Go `resolveThinkingLevelsForModels`: the primary model's supported
     /// levels and its current level.
-    pub fn resolve_thinking_levels_for_models(&self, configs: &[ModelConfig]) -> Result<(Vec<Level>, Level)> {
+    pub fn resolve_thinking_levels_for_models(
+        &self,
+        configs: &[ModelConfig],
+    ) -> Result<(Vec<Level>, Level)> {
         let base = configs
             .first()
             .ok_or_else(|| err("agent has no model configured"))?;
@@ -372,14 +376,22 @@ impl ModelSwitcher {
         self.install(ctx, agent_name, &agent, configs)
             .await
             .map_err(|e| err(format!("failed to apply thinking level: {e}")))?;
-        tracing::info!(agent = agent_name, level = level.as_str(), "Set agent thinking level");
+        tracing::info!(
+            agent = agent_name,
+            level = level.as_str(),
+            "Set agent thinking level"
+        );
         Ok(level)
     }
 }
 
 /// Go `levelNames`: levels as a comma-separated list for error messages.
 pub fn level_names(levels: &[Level]) -> String {
-    levels.iter().map(|l| l.as_str()).collect::<Vec<_>>().join(", ")
+    levels
+        .iter()
+        .map(|l| l.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Go `currentThinkingLevel`: unset, disabled, token-based or adaptive
