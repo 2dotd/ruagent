@@ -364,6 +364,9 @@ pub(crate) fn is_non_system_message(item: &Item) -> bool {
         .is_some_and(|m| m.message.role != MessageRole::System)
 }
 
+/// Go `OriginAGUI`: sessions created by the AG-UI server.
+pub const ORIGIN_AGUI: &str = "ag-ui";
+
 /// Go `acceptedPromptAttributePrefix`.
 pub const ACCEPTED_PROMPT_ATTRIBUTE_PREFIX: &str = "runtime.model_admitted_prompt.";
 

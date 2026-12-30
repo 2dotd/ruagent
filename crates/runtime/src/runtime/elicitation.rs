@@ -371,7 +371,7 @@ impl LocalRuntime {
     }
 
     /// Go `backgroundElicitationUnanswerable`.
-    fn background_elicitation_unanswerable(&self, ctx: &Context) -> bool {
+    pub(crate) fn background_elicitation_unanswerable(&self, ctx: &Context) -> bool {
         if self.inner.direct_elicitation.is_some() {
             return false;
         }

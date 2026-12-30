@@ -550,6 +550,19 @@ impl LocalRuntime {
 
         events.emit(Event::stream_started(&sid, a.name()));
 
+        // Go runStreamLoop: a harness agent hands the whole turn to its
+        // external driver.
+        if a.has_harness() {
+            // Go records prompt acceptance for AG-UI sessions only.
+            let agui = sess.read().unwrap().origin == crate::session::ORIGIN_AGUI;
+            let pending = prompt.as_ref().map(|(_, m)| m).filter(|_| agui);
+            ls.exit_reason = self
+                .run_harness_agent(ctx, sess, &a, pending, events)
+                .await
+                .into();
+            return;
+        }
+
         let threshold = match sess.read().unwrap().max_consecutive_tool_calls {
             n if n > 0 => n as usize,
             _ => DEFAULT_LOOP_THRESHOLD,

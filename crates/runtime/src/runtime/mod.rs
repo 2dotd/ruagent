@@ -14,6 +14,7 @@ pub mod evaluator_usage;
 pub mod event;
 pub mod eventmerge;
 pub mod fallback;
+pub mod harness;
 pub mod hooks;
 pub mod hooks_executor;
 pub mod inspection;

@@ -187,6 +187,9 @@ pub(crate) struct Inner {
     pub(crate) non_interactive: bool,
     /// Go `foregroundElicitationOnly` (`WithForegroundElicitationOnly`).
     pub(crate) foreground_elicitation_only: bool,
+    /// Go `harnessFactory` (`WithHarnessFactory`): `None` = the global
+    /// driver, `Some(None)` = harnesses disabled.
+    pub(crate) harness_factory: Option<Option<super::harness::HarnessFactory>>,
 }
 
 /// Go `LocalRuntime`'s budget slot pair (`budgetStarted`, `budget`).
@@ -232,10 +235,17 @@ pub struct LocalRuntimeBuilder {
     direct_elicitation: Option<ruagent_tools::elicitation::ElicitationHandler>,
     non_interactive: bool,
     foreground_elicitation_only: bool,
+    harness_factory: Option<Option<super::harness::HarnessFactory>>,
     model_resolver: Option<Arc<dyn ModelResolver>>,
 }
 
 impl LocalRuntimeBuilder {
+    /// Go `WithHarnessFactory`: this runtime's harness driver; `None`
+    /// disables harnesses even when a global driver is registered.
+    pub fn with_harness_factory(mut self, factory: Option<super::harness::HarnessFactory>) -> Self {
+        self.harness_factory = Some(factory);
+        self
+    }
     /// Go `WithNonInteractive`: headless (e.g. MCP serve) runtimes decline
     /// elicitations instead of waiting for a user.
     pub fn with_non_interactive(mut self, v: bool) -> Self {
@@ -514,6 +524,7 @@ impl LocalRuntimeBuilder {
                 sinks: Default::default(),
                 non_interactive: self.non_interactive,
                 foreground_elicitation_only: self.foreground_elicitation_only,
+                harness_factory: self.harness_factory,
             }),
         })
     }
@@ -553,6 +564,7 @@ impl LocalRuntime {
             model_resolver: None,
             non_interactive: false,
             foreground_elicitation_only: false,
+            harness_factory: None,
         }
     }
 
