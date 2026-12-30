@@ -16,9 +16,9 @@ use ruagent_model::config::environment;
 
 use super::chunked_embeddings::{new_vector_db, vector_params};
 use super::{
-    build_should_ignore, create_embedder, create_embedding_provider, get_param, get_param_ptr, merge_doc_paths,
-    parse_chunking_config, resolve_database_path, resolve_model_config, BuildContext, Config, EmbeddingInputBuilder,
-    EventSender, VectorStore, VectorStoreConfig,
+    build_should_ignore, create_embedder, create_embedding_provider, get_param, get_param_ptr,
+    merge_doc_paths, parse_chunking_config, resolve_database_path, resolve_model_config,
+    BuildContext, Config, EmbeddingInputBuilder, EventSender, VectorStore, VectorStoreConfig,
 };
 use crate::chunk::Chunk;
 use crate::errors::Result;
@@ -29,27 +29,43 @@ const MAX_EMBEDDING_INPUT_LENGTH: usize = 2000;
 
 /// Go `NewSemanticEmbeddingsFromConfig`. Prompt placeholders: `${path}`,
 /// `${basename}`, `${chunk_index}`, `${content}`, `${ast_context}`.
-pub async fn new_semantic_embeddings_from_config(ctx: &Context, cfg: &RAGStrategyConfig, build_ctx: &BuildContext, events: Option<EventSender>) -> Result<Config> {
+pub async fn new_semantic_embeddings_from_config(
+    ctx: &Context,
+    cfg: &RAGStrategyConfig,
+    build_ctx: &BuildContext,
+    events: Option<EventSender>,
+) -> Result<Config> {
     const NAME: &str = "semantic-embeddings";
     let embedding_model = get_param(&cfg.params, "embedding_model", String::new());
     if embedding_model.is_empty() {
-        return Err(anyhow!("'embedding_model' parameter required for {NAME} strategy"));
+        return Err(anyhow!(
+            "'embedding_model' parameter required for {NAME} strategy"
+        ));
     }
     let chat_model = get_param(&cfg.params, "chat_model", String::new());
     if chat_model.trim().is_empty() {
-        return Err(anyhow!("'chat_model' parameter required for {NAME} strategy"));
+        return Err(anyhow!(
+            "'chat_model' parameter required for {NAME} strategy"
+        ));
     }
     if get_param_ptr::<i64>(&cfg.params, "vector_dimensions").is_none() {
-        return Err(anyhow!("'vector_dimensions' parameter required for {NAME} strategy"));
+        return Err(anyhow!(
+            "'vector_dimensions' parameter required for {NAME} strategy"
+        ));
     }
     let emb = create_embedding_provider(ctx, &embedding_model, build_ctx).await?;
-    let chat_cfg = resolve_model_config(&chat_model, &build_ctx.models).map_err(|e| wrapf!(e, "invalid chat_model {chat_model:?}"))?;
+    let chat_cfg = resolve_model_config(&chat_model, &build_ctx.models)
+        .map_err(|e| wrapf!(e, "invalid chat_model {chat_model:?}"))?;
     let chat = build_ctx
         .new_provider(ctx, &chat_cfg)
         .await
         .map_err(|e| wrapf!(e, "failed to create chat model provider"))?;
     let mut chat_id = chat.id();
-    if chat_id.provider.is_empty() && chat_id.model.is_empty() && !chat_cfg.provider.is_empty() && !chat_cfg.model.is_empty() {
+    if chat_id.provider.is_empty()
+        && chat_id.model.is_empty()
+        && !chat_cfg.provider.is_empty()
+        && !chat_cfg.model.is_empty()
+    {
         chat_id = ModelId::new(&chat_cfg.provider, &chat_cfg.model);
     }
     let p = vector_params(cfg, NAME)?;
@@ -65,7 +81,8 @@ pub async fn new_semantic_embeddings_from_config(ctx: &Context, cfg: &RAGStrateg
         &format!("rag_{}_semantic_embeddings.db", build_ctx.rag_name),
     )
     .map_err(|e| wrapf!(e, "invalid database config"))?;
-    let db = new_vector_db(&db_path, p.dims, NAME, true).map_err(|e| wrapf!(e, "failed to create database"))?;
+    let db = new_vector_db(&db_path, p.dims, NAME, true)
+        .map_err(|e| wrapf!(e, "failed to create database"))?;
     let chunking = parse_chunking_config(cfg);
     let models_store = emb.models_store.clone();
     let store = Arc::new(VectorStore::new(VectorStoreConfig {
@@ -97,7 +114,11 @@ pub async fn new_semantic_embeddings_from_config(ctx: &Context, cfg: &RAGStrateg
         name: NAME.into(),
         strategy: store,
         docs,
-        limit: if cfg.limit == 0 { 5 } else { cfg.limit as usize },
+        limit: if cfg.limit == 0 {
+            5
+        } else {
+            cfg.limit as usize
+        },
         threshold: p.threshold,
         chunking,
     })
@@ -134,11 +155,21 @@ pub(crate) struct UsageTracker {
 
 impl UsageTracker {
     async fn track(&self, ctx: &Context, usage: &ChatUsage) {
-        let total = usage.input_tokens + usage.output_tokens + usage.reasoning_tokens + usage.cached_input_tokens + usage.cache_write_tokens;
+        let total = usage.input_tokens
+            + usage.output_tokens
+            + usage.reasoning_tokens
+            + usage.cached_input_tokens
+            + usage.cache_write_tokens;
         if total == 0 {
             return;
         }
-        let cost = calculate_semantic_usage_cost(&ctx.without_cancel(), self.models_store.as_deref(), &self.chat_id, usage).await;
+        let cost = calculate_semantic_usage_cost(
+            &ctx.without_cancel(),
+            self.models_store.as_deref(),
+            &self.chat_id,
+            usage,
+        )
+        .await;
         if let Some(s) = self.store.upgrade() {
             s.record_usage(total, cost);
         }
@@ -164,8 +195,17 @@ fn truncate_bytes(s: &str, max: usize) -> String {
 
 #[async_trait]
 impl EmbeddingInputBuilder for LlmSemanticEmbeddingBuilder {
-    async fn build_embedding_input(&self, ctx: &Context, source_path: &str, ch: &Chunk) -> Result<String> {
-        let ast = if self.ast_context { format_ast_context(&ch.metadata) } else { String::new() };
+    async fn build_embedding_input(
+        &self,
+        ctx: &Context,
+        source_path: &str,
+        ch: &Chunk,
+    ) -> Result<String> {
+        let ast = if self.ast_context {
+            format_ast_context(&ch.metadata)
+        } else {
+            String::new()
+        };
         let base = Path::new(source_path)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -191,7 +231,8 @@ impl EmbeddingInputBuilder for LlmSemanticEmbeddingBuilder {
         let mut sb = String::new();
         let mut usage = None;
         while let Some(resp) = stream.next().await {
-            let resp = resp.map_err(|e| wrapf!(e, "error receiving from semantic generation stream"))?;
+            let resp =
+                resp.map_err(|e| wrapf!(e, "error receiving from semantic generation stream"))?;
             if resp.usage.is_some() {
                 usage = resp.usage;
             }
@@ -204,7 +245,11 @@ impl EmbeddingInputBuilder for LlmSemanticEmbeddingBuilder {
             t.track(ctx, u).await;
         }
         if summary.is_empty() {
-            tracing::warn!(path = source_path, chunk_index = ch.index, "Semantic model returned empty summary; falling back to truncated chunk content");
+            tracing::warn!(
+                path = source_path,
+                chunk_index = ch.index,
+                "Semantic model returned empty summary; falling back to truncated chunk content"
+            );
             if ch.content.len() > MAX_EMBEDDING_INPUT_LENGTH {
                 return Ok(truncate_bytes(&ch.content, MAX_EMBEDDING_INPUT_LENGTH));
             }
@@ -212,7 +257,11 @@ impl EmbeddingInputBuilder for LlmSemanticEmbeddingBuilder {
         }
         let input = build_embedding_input_with_metadata(source_path, &ch.metadata, summary);
         if input.len() > MAX_EMBEDDING_INPUT_LENGTH {
-            tracing::warn!(path = source_path, chunk_index = ch.index, "Semantic embedding input exceeds model limits; truncating");
+            tracing::warn!(
+                path = source_path,
+                chunk_index = ch.index,
+                "Semantic embedding input exceeds model limits; truncating"
+            );
             return Ok(truncate_bytes(&input, MAX_EMBEDDING_INPUT_LENGTH));
         }
         Ok(input)
@@ -220,7 +269,11 @@ impl EmbeddingInputBuilder for LlmSemanticEmbeddingBuilder {
 }
 
 /// Go `buildEmbeddingInputWithMetadata`: identifiers verbatim, then summary.
-pub(crate) fn build_embedding_input_with_metadata(source_path: &str, md: &BTreeMap<String, String>, summary: &str) -> String {
+pub(crate) fn build_embedding_input_with_metadata(
+    source_path: &str,
+    md: &BTreeMap<String, String>,
+    summary: &str,
+) -> String {
     let get = |k: &str| md.get(k).map(String::as_str).unwrap_or_default();
     let mut s = format!("File: {source_path}\n");
     if !get("symbol_name").is_empty() {
@@ -314,7 +367,12 @@ fn humanize_metadata_key(key: &str) -> String {
 }
 
 /// Go `calculateSemanticUsageCost` (context tiers apply; DMR is free).
-pub(crate) async fn calculate_semantic_usage_cost(ctx: &Context, store: Option<&dyn ModelStore>, id: &ModelId, usage: &ChatUsage) -> f64 {
+pub(crate) async fn calculate_semantic_usage_cost(
+    ctx: &Context,
+    store: Option<&dyn ModelStore>,
+    id: &ModelId,
+    usage: &ChatUsage,
+) -> f64 {
     let Some(store) = store else { return 0.0 };
     if id.provider.is_empty() || id.model.is_empty() || id.provider == "dmr" {
         return 0.0;
@@ -398,20 +456,35 @@ mod tests {
         };
         let ctx = Context::background();
         let got = calculate_semantic_usage_cost(&ctx, Some(&store), &id, &usage).await;
-        assert!((got - (100_000.0 + 50_000.0 * 0.1 + 50_000.0 * 1.25 + 1_000.0 * 2.0) / 1e6).abs() < 1e-9);
+        assert!(
+            (got - (100_000.0 + 50_000.0 * 0.1 + 50_000.0 * 1.25 + 1_000.0 * 2.0) / 1e6).abs()
+                < 1e-9
+        );
         usage.cache_write_tokens += 1;
         let got = calculate_semantic_usage_cost(&ctx, Some(&store), &id, &usage).await;
-        assert!((got - (100_000.0 * 3.0 + 50_000.0 * 0.3 + 50_001.0 * 3.75 + 1_000.0 * 4.0) / 1e6).abs() < 1e-9);
+        assert!(
+            (got - (100_000.0 * 3.0 + 50_000.0 * 0.3 + 50_001.0 * 3.75 + 1_000.0 * 4.0) / 1e6)
+                .abs()
+                < 1e-9
+        );
         let dmr = ModelId::new("dmr", "x");
-        assert_eq!(calculate_semantic_usage_cost(&ctx, Some(&store), &dmr, &usage).await, 0.0);
+        assert_eq!(
+            calculate_semantic_usage_cost(&ctx, Some(&store), &dmr, &usage).await,
+            0.0
+        );
     }
 
     #[test]
     fn embedding_input_with_metadata() {
-        let md: BTreeMap<String, String> = [("symbol_name", "Parse"), ("symbol_kind", "function"), ("package", "config"), ("signature", "func Parse()")]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
+        let md: BTreeMap<String, String> = [
+            ("symbol_name", "Parse"),
+            ("symbol_kind", "function"),
+            ("package", "config"),
+            ("signature", "func Parse()"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
         assert_eq!(
             build_embedding_input_with_metadata("p.go", &md, "S."),
             "File: p.go\nFunction: Parse (function)\nPackage: config\nSignature: func Parse()\n\nS."

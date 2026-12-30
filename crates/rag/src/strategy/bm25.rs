@@ -15,8 +15,9 @@ use super::source::{collect_files, DocumentSource, FileSource, MemorySource};
 use super::vector_store::new_document_processor;
 use super::watch::{watch_file_changes, NotifyWatcher, WatchHooks};
 use super::{
-    build_should_ignore, emit_event, get_param, merge_doc_paths, parse_chunking_config, resolve_database_path,
-    BuildContext, ChunkingConfig, Config, DocumentIndexer, EventSender, ShouldIgnoreFn, Strategy,
+    build_should_ignore, emit_event, get_param, merge_doc_paths, parse_chunking_config,
+    resolve_database_path, BuildContext, ChunkingConfig, Config, DocumentIndexer, EventSender,
+    ShouldIgnoreFn, Strategy,
 };
 use crate::chunk::DocumentProcessor;
 use crate::database::{Document, FileMetadata, SearchResult};
@@ -26,37 +27,68 @@ use crate::types::{Event, EventType, Progress, Usage};
 use crate::wrapf;
 
 const STOPWORDS: &[&str] = &[
-    "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "of", "as", "by", "is", "was", "are",
-    "were", "be", "been",
+    "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "of", "as", "by", "is",
+    "was", "are", "were", "be", "been",
 ];
 
-const REPLACED: &[char] = &['.', ',', '!', '?', ';', ':', '(', ')', '[', ']', '{', '}', '"', '\'', '\n', '\t'];
+const REPLACED: &[char] = &[
+    '.', ',', '!', '?', ';', ':', '(', ')', '[', ']', '{', '}', '"', '\'', '\n', '\t',
+];
 
 /// Opens the platform BM25 store (sqlite natively, memory on wasm).
 fn new_bm25_db(db_path: &str, strategy_name: &str) -> Result<Arc<dyn Bm25Database>> {
     #[cfg(not(target_family = "wasm"))]
     {
-        Ok(Arc::new(super::bm25_database::SqliteBm25Db::open(db_path, strategy_name)?))
+        Ok(Arc::new(super::bm25_database::SqliteBm25Db::open(
+            db_path,
+            strategy_name,
+        )?))
     }
     #[cfg(target_family = "wasm")]
     {
-        tracing::info!(path = db_path, strategy = strategy_name, "BM25 database initialized in memory");
+        tracing::info!(
+            path = db_path,
+            strategy = strategy_name,
+            "BM25 database initialized in memory"
+        );
         Ok(Arc::new(super::memory_database::MemoryBm25Db::new()))
     }
 }
 
 /// Go `NewBM25FromConfig`.
-pub async fn new_bm25_from_config(_ctx: &Context, cfg: &RAGStrategyConfig, build_ctx: &BuildContext, events: Option<EventSender>) -> Result<Config> {
+pub async fn new_bm25_from_config(
+    _ctx: &Context,
+    cfg: &RAGStrategyConfig,
+    build_ctx: &BuildContext,
+    events: Option<EventSender>,
+) -> Result<Config> {
     let k1 = get_param(&cfg.params, "k1", 1.5);
     let b = get_param(&cfg.params, "b", 0.75);
     let threshold = get_param(&cfg.params, "threshold", 0.0);
     let docs = merge_doc_paths(&build_ctx.shared_docs, &cfg.docs, &build_ctx.parent_dir);
-    let db_path = resolve_database_path(&cfg.database, &build_ctx.parent_dir, &format!("rag_{}_bm25.db", build_ctx.rag_name))
-        .map_err(|e| wrapf!(e, "invalid database config"))?;
-    let db = new_bm25_db(&db_path, &cfg.r#type).map_err(|e| wrapf!(e, "failed to create database"))?;
-    let limit = if cfg.limit == 0 { 5 } else { cfg.limit as usize };
+    let db_path = resolve_database_path(
+        &cfg.database,
+        &build_ctx.parent_dir,
+        &format!("rag_{}_bm25.db", build_ctx.rag_name),
+    )
+    .map_err(|e| wrapf!(e, "invalid database config"))?;
+    let db =
+        new_bm25_db(&db_path, &cfg.r#type).map_err(|e| wrapf!(e, "failed to create database"))?;
+    let limit = if cfg.limit == 0 {
+        5
+    } else {
+        cfg.limit as usize
+    };
     let chunking = parse_chunking_config(cfg);
-    let strategy = Bm25Strategy::new("bm25", db, events, k1, b, chunking, build_should_ignore(build_ctx, &cfg.params));
+    let strategy = Bm25Strategy::new(
+        "bm25",
+        db,
+        events,
+        k1,
+        b,
+        chunking,
+        build_should_ignore(build_ctx, &cfg.params),
+    );
     Ok(Config {
         name: "bm25".into(),
         strategy: Arc::new(strategy),
@@ -158,9 +190,14 @@ impl Bm25Strategy {
             if term_df == 0 {
                 continue;
             }
-            let idf = ((doc_count as f64 - term_df as f64 + 0.5) / (term_df as f64 + 0.5) + 1.0).ln();
+            let idf =
+                ((doc_count as f64 - term_df as f64 + 0.5) / (term_df as f64 + 0.5) + 1.0).ln();
             let numerator = f * (self.k1 + 1.0);
-            let ratio = if avg_doc_length > 0.0 { doc_len / avg_doc_length } else { 1.0 };
+            let ratio = if avg_doc_length > 0.0 {
+                doc_len / avg_doc_length
+            } else {
+                1.0
+            };
             let denominator = f + self.k1 * (1.0 - self.b + self.b * ratio);
             score += idf * (numerator / denominator);
         }
@@ -171,8 +208,15 @@ impl Bm25Strategy {
     pub(crate) async fn calculate_avg_doc_length(&self, ctx: &Context) -> Result<()> {
         let docs = self.db.get_all_documents(ctx).await?;
         let total: usize = docs.iter().map(|d| self.tokenize(&d.content).len()).sum();
-        let avg = if docs.is_empty() { 0.0 } else { total as f64 / docs.len() as f64 };
-        *self.avg_doc_length.write().unwrap_or_else(|e| e.into_inner()) = avg;
+        let avg = if docs.is_empty() {
+            0.0
+        } else {
+            total as f64 / docs.len() as f64
+        };
+        *self
+            .avg_doc_length
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = avg;
         tracing::debug!(strategy = %self.name, avg_length = avg, doc_count = docs.len(), "Calculated average document length");
         Ok(())
     }
@@ -191,18 +235,24 @@ impl Bm25Strategy {
     }
 
     fn needs_indexing(&self, src: &dyn DocumentSource, path: &str) -> Result<bool> {
-        let current = src.hash(path).map_err(|e| wrapf!(e, "failed to hash file"))?;
+        let current = src
+            .hash(path)
+            .map_err(|e| wrapf!(e, "failed to hash file"))?;
         let h = self.file_hashes.lock().unwrap_or_else(|e| e.into_inner());
         Ok(h.get(path).is_none_or_ne(&current))
     }
 
     async fn index_file(&self, ctx: &Context, src: &dyn DocumentSource, path: &str) -> Result<()> {
-        let hash = src.hash(path).map_err(|e| wrapf!(e, "failed to hash file"))?;
+        let hash = src
+            .hash(path)
+            .map_err(|e| wrapf!(e, "failed to hash file"))?;
         self.db
             .delete_documents_by_path(ctx, path)
             .await
             .map_err(|e| wrapf!(e, "failed to delete old documents"))?;
-        let content = src.read(path).map_err(|e| wrapf!(e, "failed to process file"))?;
+        let content = src
+            .read(path)
+            .map_err(|e| wrapf!(e, "failed to process file"))?;
         let chunks = self
             .doc_processor
             .process(path, &content)
@@ -247,7 +297,11 @@ impl Bm25Strategy {
         Ok(())
     }
 
-    async fn cleanup_orphaned_documents(&self, ctx: &Context, seen: &HashSet<String>) -> Result<()> {
+    async fn cleanup_orphaned_documents(
+        &self,
+        ctx: &Context,
+        seen: &HashSet<String>,
+    ) -> Result<()> {
         let meta = self
             .db
             .get_all_file_metadata(ctx)
@@ -266,13 +320,21 @@ impl Bm25Strategy {
                 tracing::error!(path = %m.source_path, error = %e, "Failed to delete orphaned metadata");
                 continue;
             }
-            self.file_hashes.lock().unwrap_or_else(|e| e.into_inner()).remove(&m.source_path);
+            self.file_hashes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&m.source_path);
         }
         Ok(())
     }
 
     /// `doc_paths` is only logged; `src` decides what gets indexed.
-    async fn initialize_from(&self, ctx: &Context, src: &dyn DocumentSource, doc_paths: &[String]) -> Result<()> {
+    async fn initialize_from(
+        &self,
+        ctx: &Context,
+        src: &dyn DocumentSource,
+        doc_paths: &[String],
+    ) -> Result<()> {
         if let Err(e) = self.load_existing_hashes(ctx).await {
             tracing::warn!(strategy = %self.name, error = %e, "Failed to load existing file hashes");
         }
@@ -350,16 +412,24 @@ impl Bm25Strategy {
         Ok(())
     }
 
-    async fn add_path_to_watcher(&self, ctx: &Context, watcher: &NotifyWatcher, path: &str) -> Result<()> {
+    async fn add_path_to_watcher(
+        &self,
+        ctx: &Context,
+        watcher: &NotifyWatcher,
+        path: &str,
+    ) -> Result<()> {
         let abs = super::helpers::abs_path(path);
         let meta = match std::fs::metadata(&abs) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(wrapf!(e, "failed to stat path")),
         };
-        watcher.add(&abs).map_err(|e| wrapf!(e, "failed to add path to watcher"))?;
+        watcher
+            .add(&abs)
+            .map_err(|e| wrapf!(e, "failed to add path to watcher"))?;
         if meta.is_dir() {
-            let files = collect_files(ctx, &[abs], &self.should_ignore).map_err(|e| wrapf!(e, "failed to collect files"))?;
+            let files = collect_files(ctx, &[abs], &self.should_ignore)
+                .map_err(|e| wrapf!(e, "failed to collect files"))?;
             let mut visited = HashSet::new();
             for f in files {
                 if let Some(dir) = Path::new(&f).parent() {
@@ -441,13 +511,25 @@ impl WatchHooks for Bm25WatchHooks<'_> {
 
 #[async_trait]
 impl Strategy for Bm25Strategy {
-    async fn initialize(&self, ctx: &Context, doc_paths: &[String], chunking: &ChunkingConfig) -> Result<()> {
+    async fn initialize(
+        &self,
+        ctx: &Context,
+        doc_paths: &[String],
+        chunking: &ChunkingConfig,
+    ) -> Result<()> {
         tracing::info!(name = %self.name, doc_paths = ?doc_paths, chunk_size = chunking.size, chunk_overlap = chunking.overlap,
             "Starting BM25 strategy initialization");
-        self.initialize_from(ctx, &self.files(doc_paths), doc_paths).await
+        self.initialize_from(ctx, &self.files(doc_paths), doc_paths)
+            .await
     }
 
-    async fn query(&self, ctx: &Context, query: &str, num_results: usize, threshold: f64) -> Result<(Vec<SearchResult>, Usage)> {
+    async fn query(
+        &self,
+        ctx: &Context,
+        query: &str,
+        num_results: usize,
+        threshold: f64,
+    ) -> Result<(Vec<SearchResult>, Usage)> {
         let terms = self.tokenize(query);
         if terms.is_empty() {
             return Err(anyhow!("query contains no valid terms"));
@@ -480,7 +562,10 @@ impl Strategy for Bm25Strategy {
                 }
             }
         }
-        let avg = *self.avg_doc_length.read().unwrap_or_else(|e| e.into_inner());
+        let avg = *self
+            .avg_doc_length
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let mut scores: Vec<SearchResult> = Vec::new();
         for (i, d) in all.into_iter().enumerate() {
             let s = self.calculate_bm25_score(&terms, &tfs[i], lens[i], &df, tfs.len(), avg);
@@ -496,15 +581,24 @@ impl Strategy for Bm25Strategy {
         Ok((scores, Usage::default()))
     }
 
-    async fn check_and_reindex_changed_files(&self, ctx: &Context, doc_paths: &[String], _: &ChunkingConfig) -> Result<()> {
+    async fn check_and_reindex_changed_files(
+        &self,
+        ctx: &Context,
+        doc_paths: &[String],
+        _: &ChunkingConfig,
+    ) -> Result<()> {
         let src = self.files(doc_paths);
-        let files = src.list(ctx).map_err(|e| wrapf!(e, "failed to collect files"))?;
+        let files = src
+            .list(ctx)
+            .map_err(|e| wrapf!(e, "failed to collect files"))?;
         let mut seen = HashSet::new();
         for f in files {
             ctx_err(ctx)?;
             seen.insert(f.clone());
             match self.needs_indexing(&src, &f) {
-                Err(e) => tracing::error!(path = %f, error = %e, "Failed to check if file needs indexing"),
+                Err(e) => {
+                    tracing::error!(path = %f, error = %e, "Failed to check if file needs indexing")
+                }
                 Ok(true) => {
                     tracing::info!(path = %f, "File changed, re-indexing");
                     if let Err(e) = self.index_file(ctx, &src, &f).await {
@@ -523,7 +617,12 @@ impl Strategy for Bm25Strategy {
         Ok(())
     }
 
-    async fn watch_files(&self, ctx: &Context, doc_paths: &[String], _: &ChunkingConfig) -> Result<()> {
+    async fn watch_files(
+        &self,
+        ctx: &Context,
+        doc_paths: &[String],
+        _: &ChunkingConfig,
+    ) -> Result<()> {
         ctx_err(ctx)?;
         let (watcher, mut events, mut errors) = NotifyWatcher::new()?;
         tracing::info!(strategy = %self.name, paths = ?doc_paths, "File watcher started");
@@ -533,7 +632,16 @@ impl Strategy for Bm25Strategy {
             doc_paths,
         };
         // Go `watchLoop`, shared with the vector store.
-        watch_file_changes(ctx, &mut events, &mut errors, &self.name, doc_paths, self.should_ignore.as_ref(), &hooks).await
+        watch_file_changes(
+            ctx,
+            &mut events,
+            &mut errors,
+            &self.name,
+            doc_paths,
+            self.should_ignore.as_ref(),
+            &hooks,
+        )
+        .await
     }
 
     fn close(&self) -> Result<()> {
@@ -547,11 +655,17 @@ impl Strategy for Bm25Strategy {
 
 #[async_trait]
 impl DocumentIndexer for Bm25Strategy {
-    async fn initialize_documents(&self, ctx: &Context, docs: &BTreeMap<String, Vec<u8>>, chunking: &ChunkingConfig) -> Result<()> {
+    async fn initialize_documents(
+        &self,
+        ctx: &Context,
+        docs: &BTreeMap<String, Vec<u8>>,
+        chunking: &ChunkingConfig,
+    ) -> Result<()> {
         tracing::info!(name = %self.name, documents = docs.len(), chunk_size = chunking.size,
             "Starting BM25 strategy initialization from supplied documents");
         let keys: Vec<String> = docs.keys().cloned().collect();
-        self.initialize_from(ctx, &MemorySource(docs.clone()), &keys).await
+        self.initialize_from(ctx, &MemorySource(docs.clone()), &keys)
+            .await
     }
 }
 

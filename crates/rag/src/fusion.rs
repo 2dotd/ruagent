@@ -31,9 +31,13 @@ pub struct Config {
 /// Go `fusion.New`.
 pub fn new(config: &Config) -> Result<Box<dyn Fusion>> {
     match config.strategy.as_str() {
-        "rrf" | "reciprocal_rank_fusion" | "" => Ok(Box::new(ReciprocalRankFusion::new(
-            if config.k == 0 { 60 } else { config.k },
-        ))),
+        "rrf" | "reciprocal_rank_fusion" | "" => {
+            Ok(Box::new(ReciprocalRankFusion::new(if config.k == 0 {
+                60
+            } else {
+                config.k
+            })))
+        }
         "weighted" => {
             if config.weights.is_empty() {
                 return Err(anyhow!("weighted fusion requires strategy weights"));
@@ -113,7 +117,11 @@ impl ReciprocalRankFusion {
 
 impl Fusion for ReciprocalRankFusion {
     fn fuse(&self, results: &StrategyResults) -> Result<Vec<SearchResult>> {
-        tracing::debug!(num_strategies = results.len(), rrf_k = self.k, "[RRF Fusion] Starting fusion");
+        tracing::debug!(
+            num_strategies = results.len(),
+            rrf_k = self.k,
+            "[RRF Fusion] Starting fusion"
+        );
         if results.is_empty() {
             return Ok(Vec::new());
         }
@@ -224,15 +232,24 @@ mod tests {
     #[test]
     fn rrf_single_strategy_passthrough_and_empty() {
         let one = BTreeMap::from([("x".to_string(), vec![r("a", 0, 0.3)])]);
-        assert_eq!(ReciprocalRankFusion::new(0).fuse(&one).unwrap()[0].similarity, 0.3);
-        assert!(ReciprocalRankFusion::new(0).fuse(&BTreeMap::new()).unwrap().is_empty());
+        assert_eq!(
+            ReciprocalRankFusion::new(0).fuse(&one).unwrap()[0].similarity,
+            0.3
+        );
+        assert!(ReciprocalRankFusion::new(0)
+            .fuse(&BTreeMap::new())
+            .unwrap()
+            .is_empty());
         assert_eq!(ReciprocalRankFusion::new(0).k, 60);
     }
 
     #[test]
     fn max_fusion() {
         let out = MaxScoreFusion.fuse(&input()).unwrap();
-        let got: Vec<_> = out.iter().map(|r| (r.document.source_path.as_str(), r.similarity)).collect();
+        let got: Vec<_> = out
+            .iter()
+            .map(|r| (r.document.source_path.as_str(), r.similarity))
+            .collect();
         assert_eq!(got, vec![("a", 0.9), ("b", 0.8), ("c", 0.7)]);
     }
 
@@ -261,11 +278,17 @@ mod tests {
             strategy: "weighted".into(),
             ..Default::default()
         });
-        assert_eq!(e.err().unwrap().to_string(), "weighted fusion requires strategy weights");
+        assert_eq!(
+            e.err().unwrap().to_string(),
+            "weighted fusion requires strategy weights"
+        );
         let e = new(&Config {
             strategy: "nope".into(),
             ..Default::default()
         });
-        assert_eq!(e.err().unwrap().to_string(), "unknown fusion strategy: nope");
+        assert_eq!(
+            e.err().unwrap().to_string(),
+            "unknown fusion strategy: nope"
+        );
     }
 }

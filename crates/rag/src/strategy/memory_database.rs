@@ -92,10 +92,19 @@ impl Bm25Database for MemoryBm25Db {
 
     async fn get_all_documents(&self, ctx: &Context) -> Result<Vec<Document>> {
         ctx_err(ctx)?;
-        Ok(self.inner.read().unwrap_or_else(|e| e.into_inner()).docs.clone())
+        Ok(self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .docs
+            .clone())
     }
 
-    async fn get_file_metadata(&self, ctx: &Context, source_path: &str) -> Result<Option<FileMetadata>> {
+    async fn get_file_metadata(
+        &self,
+        ctx: &Context,
+        source_path: &str,
+    ) -> Result<Option<FileMetadata>> {
         ctx_err(ctx)?;
         Ok(self
             .inner
@@ -181,7 +190,11 @@ impl MemoryVectorDb {
 }
 
 /// Shared argument checks of both vector stores.
-pub(crate) fn check_replace_args(docs: &[Document], embeddings: &[Vec<f64>], inputs: &[String]) -> Result<()> {
+pub(crate) fn check_replace_args(
+    docs: &[Document],
+    embeddings: &[Vec<f64>],
+    inputs: &[String],
+) -> Result<()> {
     if docs.is_empty() {
         return Err(anyhow!("replace file documents: at least one document is required; use DeleteDocumentsByPath for an empty file"));
     }
@@ -201,7 +214,11 @@ pub(crate) fn check_embedding(e: &[f64], dims: usize) -> Result<()> {
         return Err(anyhow!("embedding is required for vector database"));
     }
     if e.len() != dims {
-        return Err(anyhow!("embedding dimension mismatch: got {}, expected {}", e.len(), dims));
+        return Err(anyhow!(
+            "embedding dimension mismatch: got {}, expected {}",
+            e.len(),
+            dims
+        ));
     }
     Ok(())
 }
@@ -225,7 +242,11 @@ impl VectorStoreDb for MemoryVectorDb {
                 index: doc.chunk_index,
                 content: doc.content,
                 embedding: emb,
-                embedding_input: if self.keep_embedding_input { input } else { String::new() },
+                embedding_input: if self.keep_embedding_input {
+                    input
+                } else {
+                    String::new()
+                },
             });
         }
         self.files.lock().unwrap_or_else(|e| e.into_inner()).insert(
@@ -239,7 +260,12 @@ impl VectorStoreDb for MemoryVectorDb {
         Ok(())
     }
 
-    async fn search_similar_vectors(&self, ctx: &Context, query: &[f64], limit: usize) -> Result<Vec<VectorSearchResultData>> {
+    async fn search_similar_vectors(
+        &self,
+        ctx: &Context,
+        query: &[f64],
+        limit: usize,
+    ) -> Result<Vec<VectorSearchResultData>> {
         ctx_err(ctx)?;
         let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
@@ -270,11 +296,18 @@ impl VectorStoreDb for MemoryVectorDb {
 
     async fn delete_documents_by_path(&self, ctx: &Context, source_path: &str) -> Result<()> {
         ctx_err(ctx)?;
-        self.files.lock().unwrap_or_else(|e| e.into_inner()).remove(source_path);
+        self.files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(source_path);
         Ok(())
     }
 
-    async fn get_file_metadata(&self, ctx: &Context, source_path: &str) -> Result<Option<FileMetadata>> {
+    async fn get_file_metadata(
+        &self,
+        ctx: &Context,
+        source_path: &str,
+    ) -> Result<Option<FileMetadata>> {
         ctx_err(ctx)?;
         let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
         Ok(files.get(source_path).map(|f| Self::meta(source_path, f)))

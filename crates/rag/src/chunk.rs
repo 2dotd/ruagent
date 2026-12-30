@@ -138,7 +138,9 @@ pub fn file_hash(path: &str) -> Result<String> {
     let mut h = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = f.read(&mut buf).map_err(|e| wrapf!(e, "failed to hash file"))?;
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| wrapf!(e, "failed to hash file"))?;
         if n == 0 {
             break;
         }

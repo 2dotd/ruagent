@@ -48,7 +48,12 @@ fn arc_addr<T: ?Sized>(a: &Arc<T>) -> usize {
 
 /// Go `sharedKeyFor`. Env and registry are identified by their `Arc`
 /// address (Go: interface identity; an unset env falls back to the OS env).
-pub fn shared_key_for(rag_name: &str, rag_cfg: &RAGConfig, parent_dir: &str, rc: &RuntimeConfig) -> Option<SharedKey> {
+pub fn shared_key_for(
+    rag_name: &str,
+    rag_cfg: &RAGConfig,
+    parent_dir: &str,
+    rc: &RuntimeConfig,
+) -> Option<SharedKey> {
     let mut dir = PathBuf::from(abs_path(parent_dir));
     if let Some(r) = eval_symlinks(&dir) {
         dir = r;
@@ -65,7 +70,11 @@ pub fn shared_key_for(rag_name: &str, rag_cfg: &RAGConfig, parent_dir: &str, rc:
     Some(SharedKey {
         config: fingerprint,
         env: rc.env_provider.as_ref().map(arc_addr).unwrap_or_default(),
-        registry: rc.provider_registry.as_ref().map(arc_addr).unwrap_or_default(),
+        registry: rc
+            .provider_registry
+            .as_ref()
+            .map(arc_addr)
+            .unwrap_or_default(),
     })
 }
 
@@ -200,7 +209,9 @@ impl SharedToolSet {
 
     /// The toolset actually initialized (an attached reference never indexed its own).
     pub(crate) fn target(&self) -> Arc<RagToolSet> {
-        self.current_entry().map(|e| e.ts.clone()).unwrap_or_else(|| self.own.clone())
+        self.current_entry()
+            .map(|e| e.ts.clone())
+            .unwrap_or_else(|| self.own.clone())
     }
 
     fn forward_from(&self, life: &mut Life, ts: &RagToolSet) {
@@ -274,7 +285,16 @@ impl ToolSet for SharedToolSet {
     }
 
     fn provide(self: Arc<Self>, cap: TypeId) -> Option<Box<dyn Any + Send + Sync>> {
-        ruagent_tools::provide_caps!(self, cap, dyn Startable, dyn Instructable, dyn Named, dyn EventForwarder, dyn EventSubscriber, Self)
+        ruagent_tools::provide_caps!(
+            self,
+            cap,
+            dyn Startable,
+            dyn Instructable,
+            dyn Named,
+            dyn EventForwarder,
+            dyn EventSubscriber,
+            Self
+        )
     }
 }
 

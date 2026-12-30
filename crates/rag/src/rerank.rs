@@ -17,7 +17,12 @@ use crate::wrapf;
 /// Go `Reranker`.
 #[async_trait]
 pub trait Reranker: Send + Sync {
-    async fn rerank(&self, ctx: &Context, query: &str, results: Vec<SearchResult>) -> Result<Vec<SearchResult>>;
+    async fn rerank(
+        &self,
+        ctx: &Context,
+        query: &str,
+        results: Vec<SearchResult>,
+    ) -> Result<Vec<SearchResult>>;
 }
 
 /// Go `rerank.Config`.
@@ -42,7 +47,9 @@ pub struct LlmReranker {
 impl LlmReranker {
     /// Go `NewLLMReranker`.
     pub fn new(config: Config) -> Result<Self> {
-        let model = config.model.ok_or_else(|| anyhow!("reranking model is required"))?;
+        let model = config
+            .model
+            .ok_or_else(|| anyhow!("reranking model is required"))?;
         tracing::debug!(model_id = %model.id(), top_k = config.top_k, threshold = config.threshold,
             "[Reranker] Creating LLM-based reranker");
         Ok(Self {
@@ -56,7 +63,12 @@ impl LlmReranker {
 
 #[async_trait]
 impl Reranker for LlmReranker {
-    async fn rerank(&self, ctx: &Context, query: &str, results: Vec<SearchResult>) -> Result<Vec<SearchResult>> {
+    async fn rerank(
+        &self,
+        ctx: &Context,
+        query: &str,
+        results: Vec<SearchResult>,
+    ) -> Result<Vec<SearchResult>> {
         if results.is_empty() {
             return Ok(results);
         }
@@ -77,7 +89,10 @@ impl Reranker for LlmReranker {
                 content: r.document.content.clone(),
                 source_path: r.document.source_path.clone(),
                 chunk_index: r.document.chunk_index,
-                metadata: BTreeMap::from([("created_at".to_string(), r.document.created_at.clone())]),
+                metadata: BTreeMap::from([(
+                    "created_at".to_string(),
+                    r.document.created_at.clone(),
+                )]),
             })
             .collect();
         let scores = rp
@@ -85,7 +100,11 @@ impl Reranker for LlmReranker {
             .await
             .map_err(|e| wrapf!(e, "reranking failed"))?;
         if scores.len() != n {
-            tracing::error!(expected = n, received = scores.len(), "[Reranker] Score count mismatch");
+            tracing::error!(
+                expected = n,
+                received = scores.len(),
+                "[Reranker] Score count mismatch"
+            );
             return Err(anyhow!(
                 "reranking returned {} scores but expected {}",
                 scores.len(),
@@ -93,8 +112,13 @@ impl Reranker for LlmReranker {
             ));
         }
         let (min_score, max_score, avg_score) = calculate_score_stats(&scores);
-        tracing::debug!(num_scores = scores.len(), min_score, max_score, avg_score,
-            "[Reranker] Received reranking scores");
+        tracing::debug!(
+            num_scores = scores.len(),
+            min_score,
+            max_score,
+            avg_score,
+            "[Reranker] Received reranking scores"
+        );
         let input_count = results.len();
         let mut out = Vec::with_capacity(results.len());
         let mut rest = results;
@@ -108,9 +132,17 @@ impl Reranker for LlmReranker {
         }
         out.extend(tail);
         out.sort_by(|a, b| desc(a.similarity, b.similarity));
-        let (final_min_score, final_max_score, final_avg_score) = calculate_score_stats(&extract_scores(&out));
-        tracing::debug!(input_count, reranked_count = n, output_count = out.len(), final_min_score,
-            final_max_score, final_avg_score, "[Reranker] Reranking complete");
+        let (final_min_score, final_max_score, final_avg_score) =
+            calculate_score_stats(&extract_scores(&out));
+        tracing::debug!(
+            input_count,
+            reranked_count = n,
+            output_count = out.len(),
+            final_min_score,
+            final_max_score,
+            final_avg_score,
+            "[Reranker] Reranking complete"
+        );
         Ok(out)
     }
 }
@@ -122,7 +154,9 @@ fn calculate_score_stats(scores: &[f64]) -> (f64, f64, f64) {
     };
     let (min, max, sum) = scores
         .iter()
-        .fold((first, first, 0.0), |(lo, hi, sum), &s| (lo.min(s), hi.max(s), sum + s));
+        .fold((first, first, 0.0), |(lo, hi, sum), &s| {
+            (lo.min(s), hi.max(s), sum + s)
+        });
     (min, max, sum / scores.len() as f64)
 }
 
@@ -153,16 +187,29 @@ mod tests {
         fn as_reranking(&self) -> Option<&dyn RerankingProvider> {
             Some(self)
         }
-        async fn create_chat_completion_stream(&self, _: &Context, _: &[Message], _: &[Tool]) -> ruagent_core::Result<MessageStream> {
+        async fn create_chat_completion_stream(
+            &self,
+            _: &Context,
+            _: &[Message],
+            _: &[Tool],
+        ) -> ruagent_core::Result<MessageStream> {
             Ok(Box::pin(futures::stream::empty()))
         }
     }
 
     #[async_trait]
     impl RerankingProvider for FakeReranker {
-        async fn rerank(&self, _: &Context, _: &str, docs: &[Document], criteria: &str) -> ruagent_core::Result<Vec<f64>> {
+        async fn rerank(
+            &self,
+            _: &Context,
+            _: &str,
+            docs: &[Document],
+            criteria: &str,
+        ) -> ruagent_core::Result<Vec<f64>> {
             *self.criteria.lock().unwrap() = criteria.into();
-            Ok((0..docs.len()).map(|i| self.scores.get(i).copied().unwrap_or(0.0)).collect())
+            Ok((0..docs.len())
+                .map(|i| self.scores.get(i).copied().unwrap_or(0.0))
+                .collect())
         }
     }
 
@@ -172,7 +219,12 @@ mod tests {
         fn id(&self) -> ModelId {
             ModelId::new("test", "fake-no-rerank")
         }
-        async fn create_chat_completion_stream(&self, _: &Context, _: &[Message], _: &[Tool]) -> ruagent_core::Result<MessageStream> {
+        async fn create_chat_completion_stream(
+            &self,
+            _: &Context,
+            _: &[Message],
+            _: &[Tool],
+        ) -> ruagent_core::Result<MessageStream> {
             Ok(Box::pin(futures::stream::empty()))
         }
     }
@@ -212,8 +264,14 @@ mod tests {
             criteria: String::new(),
         })
         .unwrap();
-        let got = r.rerank(&Context::background(), "query", results).await.unwrap();
-        let paths: Vec<_> = got.iter().map(|r| r.document.source_path.as_str()).collect();
+        let got = r
+            .rerank(&Context::background(), "query", results)
+            .await
+            .unwrap();
+        let paths: Vec<_> = got
+            .iter()
+            .map(|r| r.document.source_path.as_str())
+            .collect();
         assert_eq!(paths, ["c.txt", "a.txt", "e.txt", "d.txt"]);
         let sims: Vec<_> = got.iter().map(|r| r.similarity).collect();
         assert_eq!(sims, [0.9, 0.6, 0.5, 0.4]);
@@ -229,7 +287,11 @@ mod tests {
             criteria: String::new(),
         })
         .unwrap();
-        assert!(r.rerank(&Context::background(), "q", vec![]).await.unwrap().is_empty());
+        assert!(r
+            .rerank(&Context::background(), "q", vec![])
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     // TestDMRReranker_Rerank_ModelWithoutRerankingSupport
@@ -246,7 +308,10 @@ mod tests {
             .rerank(&Context::background(), "q", vec![res("a.txt", "", 0.1)])
             .await
             .unwrap_err();
-        assert_eq!(err.to_string(), "model test/fake-no-rerank does not support reranking operation");
+        assert_eq!(
+            err.to_string(),
+            "model test/fake-no-rerank does not support reranking operation"
+        );
     }
 
     // TestDMRReranker_Rerank_WithCriteria
@@ -265,7 +330,10 @@ mod tests {
             .rerank(
                 &Context::background(),
                 "test query",
-                vec![res("a.txt", "content a", 0.5), res("b.txt", "content b", 0.6)],
+                vec![
+                    res("a.txt", "content a", 0.5),
+                    res("b.txt", "content b", 0.6),
+                ],
             )
             .await
             .unwrap();

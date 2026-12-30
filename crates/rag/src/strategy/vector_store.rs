@@ -11,7 +11,9 @@ use futures::StreamExt;
 use ruagent_core::provider::ModelId;
 use ruagent_core::Context;
 
-use super::indexing_errors::{classify_model_call_error, is_gate_arming_transient_error, is_indexing_aborted};
+use super::indexing_errors::{
+    classify_model_call_error, is_gate_arming_transient_error, is_indexing_aborted,
+};
 use super::source::{collect_files, DocumentSource, FileSource, MemorySource};
 use super::watch::{watch_file_changes, NotifyWatcher, WatchHooks};
 use super::{emit_event, ChunkingConfig, DocumentIndexer, EventSender, ShouldIgnoreFn, Strategy};
@@ -37,10 +39,19 @@ pub trait VectorStoreDb: Send + Sync {
         embeddings: Vec<Vec<f64>>,
         embedding_inputs: Vec<String>,
     ) -> Result<()>;
-    async fn search_similar_vectors(&self, ctx: &Context, query: &[f64], limit: usize) -> Result<Vec<VectorSearchResultData>>;
+    async fn search_similar_vectors(
+        &self,
+        ctx: &Context,
+        query: &[f64],
+        limit: usize,
+    ) -> Result<Vec<VectorSearchResultData>>;
     /// Removes the file metadata and all its chunks.
     async fn delete_documents_by_path(&self, ctx: &Context, source_path: &str) -> Result<()>;
-    async fn get_file_metadata(&self, ctx: &Context, source_path: &str) -> Result<Option<FileMetadata>>;
+    async fn get_file_metadata(
+        &self,
+        ctx: &Context,
+        source_path: &str,
+    ) -> Result<Option<FileMetadata>>;
     async fn get_all_file_metadata(&self, ctx: &Context) -> Result<Vec<FileMetadata>>;
     fn close(&self) -> Result<()>;
 }
@@ -57,7 +68,12 @@ pub struct VectorSearchResultData {
 /// Go `EmbeddingInputBuilder`: the text sent to the embedding model for a chunk.
 #[async_trait]
 pub trait EmbeddingInputBuilder: Send + Sync {
-    async fn build_embedding_input(&self, ctx: &Context, source_path: &str, ch: &Chunk) -> Result<String>;
+    async fn build_embedding_input(
+        &self,
+        ctx: &Context,
+        source_path: &str,
+        ch: &Chunk,
+    ) -> Result<String>;
 }
 
 /// Raw chunk content (chunked-embeddings).
@@ -106,9 +122,17 @@ pub struct VectorStore {
 
 pub(crate) fn new_document_processor(c: &ChunkingConfig) -> Box<dyn DocumentProcessor> {
     if c.code_aware {
-        Box::new(treesitter::new_document_processor(c.size, c.overlap, c.respect_word_boundaries))
+        Box::new(treesitter::new_document_processor(
+            c.size,
+            c.overlap,
+            c.respect_word_boundaries,
+        ))
     } else {
-        Box::new(TextDocumentProcessor::new(c.size, c.overlap, c.respect_word_boundaries))
+        Box::new(TextDocumentProcessor::new(
+            c.size,
+            c.overlap,
+            c.respect_word_boundaries,
+        ))
     }
 }
 
@@ -142,7 +166,11 @@ impl VectorStore {
 
     /// Bare store for unit tests of the input builder / cleanup paths.
     #[cfg(test)]
-    pub(crate) fn bare(db: Arc<dyn VectorStoreDb>, embedding_concurrency: usize, builder: Arc<dyn EmbeddingInputBuilder>) -> Self {
+    pub(crate) fn bare(
+        db: Arc<dyn VectorStoreDb>,
+        embedding_concurrency: usize,
+        builder: Arc<dyn EmbeddingInputBuilder>,
+    ) -> Self {
         Self {
             name: String::new(),
             db,
@@ -163,17 +191,24 @@ impl VectorStore {
 
     /// `None` resets to raw chunk content.
     pub fn set_embedding_input_builder(&self, builder: Option<Arc<dyn EmbeddingInputBuilder>>) {
-        *self.embedding_input_builder.write().unwrap_or_else(|e| e.into_inner()) =
+        *self
+            .embedding_input_builder
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) =
             builder.unwrap_or_else(|| Arc::new(DefaultEmbeddingInputBuilder));
     }
 
     fn embedder(&self) -> Result<&Embedder> {
-        self.embedder.as_ref().ok_or_else(|| anyhow!("vector store has no embedder"))
+        self.embedder
+            .as_ref()
+            .ok_or_else(|| anyhow!("vector store has no embedder"))
     }
 
     /// Go `calculateCost`: models.dev input price per 1M tokens (DMR is free).
     async fn calculate_cost(&self, ctx: &Context, tokens: i64) -> f64 {
-        let Some(store) = &self.models_store else { return 0.0 };
+        let Some(store) = &self.models_store else {
+            return 0.0;
+        };
         if self.model_id.provider == "dmr" {
             return 0.0;
         }
@@ -222,7 +257,12 @@ impl VectorStore {
         emit_event(&self.events, e, &self.name);
     }
 
-    pub(crate) async fn initialize_from(&self, ctx: &Context, src: &dyn DocumentSource, doc_paths: &[String]) -> Result<()> {
+    pub(crate) async fn initialize_from(
+        &self,
+        ctx: &Context,
+        src: &dyn DocumentSource,
+        doc_paths: &[String],
+    ) -> Result<()> {
         if let Err(e) = self.load_existing_hashes(ctx).await {
             tracing::warn!(strategy = %self.name, error = %e, "Failed to load existing file hashes");
         }
@@ -257,7 +297,9 @@ impl VectorStore {
             match self.needs_indexing(ctx, src, f).await {
                 Ok(true) => to_index.push(f.clone()),
                 Ok(false) => {}
-                Err(e) => tracing::error!(path = %f, error = %e, "Failed to check if file needs indexing"),
+                Err(e) => {
+                    tracing::error!(path = %f, error = %e, "Failed to check if file needs indexing")
+                }
             }
         }
         if to_index.is_empty() {
@@ -286,7 +328,10 @@ impl VectorStore {
                         }
                         tracing::error!(path = %path, error = %e, "Failed to index file");
                         if is_gate_arming_transient_error(&e) {
-                            first_gate_err.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+                            first_gate_err
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_or_insert(e);
                         }
                         return Ok(());
                     }
@@ -323,7 +368,11 @@ impl VectorStore {
         // Every attempted file failing with a gate-arming status means the
         // provider is down: surface it so the start backoff gate engages.
         if indexed == 0 {
-            if let Some(e) = first_gate_err.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some(e) = first_gate_err
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
                 let e = wrapf!(e, "indexing failed for all {total} file(s)");
                 self.emit(Event {
                     r#type: EventType::ERROR,
@@ -360,8 +409,15 @@ impl VectorStore {
         Ok(())
     }
 
-    pub(crate) async fn needs_indexing(&self, ctx: &Context, src: &dyn DocumentSource, path: &str) -> Result<bool> {
-        let current = src.hash(path).map_err(|e| wrapf!(e, "failed to hash file"))?;
+    pub(crate) async fn needs_indexing(
+        &self,
+        ctx: &Context,
+        src: &dyn DocumentSource,
+        path: &str,
+    ) -> Result<bool> {
+        let current = src
+            .hash(path)
+            .map_err(|e| wrapf!(e, "failed to hash file"))?;
         let stored = self
             .file_hashes
             .lock()
@@ -389,9 +445,18 @@ impl VectorStore {
         Ok(true)
     }
 
-    pub(crate) async fn index_file(&self, ctx: &Context, src: &dyn DocumentSource, path: &str) -> Result<()> {
-        let file_hash = src.hash(path).map_err(|e| wrapf!(e, "failed to hash file"))?;
-        let content = src.read(path).map_err(|e| wrapf!(e, "failed to process file"))?;
+    pub(crate) async fn index_file(
+        &self,
+        ctx: &Context,
+        src: &dyn DocumentSource,
+        path: &str,
+    ) -> Result<()> {
+        let file_hash = src
+            .hash(path)
+            .map_err(|e| wrapf!(e, "failed to hash file"))?;
+        let content = src
+            .read(path)
+            .map_err(|e| wrapf!(e, "failed to process file"))?;
         let chunks = self
             .doc_processor
             .process(path, &content)
@@ -409,7 +474,10 @@ impl VectorStore {
                 .delete_documents_by_path(ctx, path)
                 .await
                 .map_err(|e| wrapf!(e, "failed to delete old documents"))?;
-            self.file_hashes.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+            self.file_hashes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(path);
             return Ok(());
         }
         let inputs = self
@@ -419,7 +487,12 @@ impl VectorStore {
         let (res, tokens) = self.embedder()?.embed_batch(ctx, &inputs).await;
         let cost = self.calculate_cost(ctx, tokens).await;
         self.record_usage(tokens, cost);
-        let embeddings = res.map_err(|e| wrapf!(classify_model_call_error(e), "failed to generate embeddings"))?;
+        let embeddings = res.map_err(|e| {
+            wrapf!(
+                classify_model_call_error(e),
+                "failed to generate embeddings"
+            )
+        })?;
         if embeddings.len() != valid.len() {
             return Err(anyhow!(
                 "embedding count mismatch: got {} embeddings for {} chunks",
@@ -455,14 +528,24 @@ impl VectorStore {
         Ok(())
     }
 
-    async fn build_one(&self, ctx: &Context, builder: &dyn EmbeddingInputBuilder, path: &str, ch: &Chunk) -> Result<String> {
+    async fn build_one(
+        &self,
+        ctx: &Context,
+        builder: &dyn EmbeddingInputBuilder,
+        path: &str,
+        ch: &Chunk,
+    ) -> Result<String> {
         let res = builder.build_embedding_input(ctx, path, ch).await;
         let (text, err) = match res {
             Ok(t) => (t, None),
             Err(e) => {
                 let e = classify_model_call_error(e);
                 if is_indexing_aborted(&e) {
-                    return Err(wrapf!(e, "failed to build embedding input for chunk {} of {path}", ch.index));
+                    return Err(wrapf!(
+                        e,
+                        "failed to build embedding input for chunk {} of {path}",
+                        ch.index
+                    ));
                 }
                 (String::new(), Some(e))
             }
@@ -477,8 +560,17 @@ impl VectorStore {
 
     /// Go `buildEmbeddingInputs`: parallel when `embedding_concurrency > 1`;
     /// cancellation joins builders already running before returning.
-    pub(crate) async fn build_embedding_inputs(&self, ctx: &Context, path: &str, chunks: &[Chunk]) -> Result<Vec<String>> {
-        let builder = self.embedding_input_builder.read().unwrap_or_else(|e| e.into_inner()).clone();
+    pub(crate) async fn build_embedding_inputs(
+        &self,
+        ctx: &Context,
+        path: &str,
+        chunks: &[Chunk],
+    ) -> Result<Vec<String>> {
+        let builder = self
+            .embedding_input_builder
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if self.embedding_concurrency <= 1 {
             let mut out = Vec::with_capacity(chunks.len());
             for ch in chunks {
@@ -497,7 +589,10 @@ impl VectorStore {
                 let builder = builder.clone();
                 async move {
                     ctx_err(gctx)?;
-                    Ok::<_, anyhow::Error>((i, self.build_one(gctx, builder.as_ref(), path, ch).await?))
+                    Ok::<_, anyhow::Error>((
+                        i,
+                        self.build_one(gctx, builder.as_ref(), path, ch).await?,
+                    ))
                 }
             })
             .buffer_unordered(self.embedding_concurrency);
@@ -517,7 +612,11 @@ impl VectorStore {
         Ok(out)
     }
 
-    pub(crate) async fn cleanup_orphaned_documents(&self, ctx: &Context, seen: &HashSet<String>) -> Result<()> {
+    pub(crate) async fn cleanup_orphaned_documents(
+        &self,
+        ctx: &Context,
+        seen: &HashSet<String>,
+    ) -> Result<()> {
         let meta = self
             .db
             .get_all_file_metadata(ctx)
@@ -534,7 +633,10 @@ impl VectorStore {
                 tracing::error!(path = %m.source_path, error = %e, "Failed to delete orphaned documents");
                 continue;
             }
-            self.file_hashes.lock().unwrap_or_else(|e| e.into_inner()).remove(&m.source_path);
+            self.file_hashes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&m.source_path);
             deleted += 1;
         }
         if deleted > 0 {
@@ -543,8 +645,13 @@ impl VectorStore {
         Ok(())
     }
 
-    async fn cleanup_orphaned_documents_from_disk(&self, ctx: &Context, doc_paths: &[String]) -> Result<()> {
-        let files = collect_files(ctx, doc_paths, &self.should_ignore).map_err(|e| wrapf!(e, "failed to collect files"))?;
+    async fn cleanup_orphaned_documents_from_disk(
+        &self,
+        ctx: &Context,
+        doc_paths: &[String],
+    ) -> Result<()> {
+        let files = collect_files(ctx, doc_paths, &self.should_ignore)
+            .map_err(|e| wrapf!(e, "failed to collect files"))?;
         let seen: HashSet<String> = files.into_iter().collect();
         self.cleanup_orphaned_documents(ctx, &seen).await
     }
@@ -573,7 +680,9 @@ impl VectorStore {
             match self.needs_indexing(ctx, &src, &file).await {
                 Ok(true) => to_reindex.push(file),
                 Ok(false) => {}
-                Err(e) => tracing::debug!(path = %file, error = %e, "File no longer exists or inaccessible"),
+                Err(e) => {
+                    tracing::debug!(path = %file, error = %e, "File no longer exists or inaccessible")
+                }
             }
         }
         if to_reindex.is_empty() {
@@ -592,7 +701,10 @@ impl VectorStore {
             self.emit(Event {
                 r#type: EventType::INDEXING_PROGRESS,
                 message: format!("Re-indexing: {}", base_name(file)),
-                progress: Some(Progress { current: i + 1, total: n }),
+                progress: Some(Progress {
+                    current: i + 1,
+                    total: n,
+                }),
                 ..Default::default()
             });
             if let Err(e) = self.index_file(ctx, &src, file).await {
@@ -609,7 +721,10 @@ impl VectorStore {
                 }
             }
         }
-        if let Err(e) = self.cleanup_orphaned_documents_from_disk(ctx, doc_paths).await {
+        if let Err(e) = self
+            .cleanup_orphaned_documents_from_disk(ctx, doc_paths)
+            .await
+        {
             tracing::error!(error = %e, "Failed to cleanup orphaned documents");
         }
         self.emit(Event {
@@ -619,7 +734,12 @@ impl VectorStore {
         });
     }
 
-    async fn add_path_to_watcher(&self, ctx: &Context, watcher: &NotifyWatcher, path: &str) -> Result<()> {
+    async fn add_path_to_watcher(
+        &self,
+        ctx: &Context,
+        watcher: &NotifyWatcher,
+        path: &str,
+    ) -> Result<()> {
         let files = collect_files(ctx, &[path.to_string()], &self.should_ignore)
             .map_err(|e| wrapf!(e, "failed to collect files for watching"))?;
         let mut watched = HashSet::new();
@@ -631,7 +751,9 @@ impl VectorStore {
                         Ok(()) => {
                             watched.insert(dir);
                         }
-                        Err(e) => tracing::warn!(dir = %dir, error = %e, "Failed to watch directory"),
+                        Err(e) => {
+                            tracing::warn!(dir = %dir, error = %e, "Failed to watch directory")
+                        }
                     }
                 }
             }
@@ -665,7 +787,9 @@ struct VectorWatchHooks<'a> {
 #[async_trait]
 impl WatchHooks for VectorWatchHooks<'_> {
     async fn add_path(&self, ctx: &Context, path: &str) -> Result<()> {
-        self.store.add_path_to_watcher(ctx, &self.watcher, path).await
+        self.store
+            .add_path_to_watcher(ctx, &self.watcher, path)
+            .await
     }
     async fn process(&self, ctx: &Context, files: Vec<String>) {
         self.store.process_changes(ctx, self.doc_paths, files).await
@@ -683,13 +807,25 @@ impl WatchHooks for VectorWatchHooks<'_> {
 
 #[async_trait]
 impl Strategy for VectorStore {
-    async fn initialize(&self, ctx: &Context, doc_paths: &[String], chunking: &ChunkingConfig) -> Result<()> {
+    async fn initialize(
+        &self,
+        ctx: &Context,
+        doc_paths: &[String],
+        chunking: &ChunkingConfig,
+    ) -> Result<()> {
         tracing::info!(name = %self.name, doc_paths = ?doc_paths, chunk_size = chunking.size, chunk_overlap = chunking.overlap,
             code_aware = chunking.code_aware, "Starting vector store initialization");
-        self.initialize_from(ctx, &self.files(doc_paths), doc_paths).await
+        self.initialize_from(ctx, &self.files(doc_paths), doc_paths)
+            .await
     }
 
-    async fn query(&self, ctx: &Context, query: &str, num_results: usize, threshold: f64) -> Result<(Vec<SearchResult>, Usage)> {
+    async fn query(
+        &self,
+        ctx: &Context,
+        query: &str,
+        num_results: usize,
+        threshold: f64,
+    ) -> Result<(Vec<SearchResult>, Usage)> {
         let res = self.embedder()?.embed(ctx, query).await;
         let tokens = res.as_ref().map(|r| r.1).unwrap_or(0);
         let usage = Usage {
@@ -714,9 +850,16 @@ impl Strategy for VectorStore {
         Ok((out, usage))
     }
 
-    async fn check_and_reindex_changed_files(&self, ctx: &Context, doc_paths: &[String], _: &ChunkingConfig) -> Result<()> {
+    async fn check_and_reindex_changed_files(
+        &self,
+        ctx: &Context,
+        doc_paths: &[String],
+        _: &ChunkingConfig,
+    ) -> Result<()> {
         let src = self.files(doc_paths);
-        let files = src.list(ctx).map_err(|e| wrapf!(e, "failed to collect files"))?;
+        let files = src
+            .list(ctx)
+            .map_err(|e| wrapf!(e, "failed to collect files"))?;
         let mut seen = HashSet::new();
         for f in files {
             ctx_err(ctx)?;
@@ -743,7 +886,12 @@ impl Strategy for VectorStore {
         Ok(())
     }
 
-    async fn watch_files(&self, ctx: &Context, doc_paths: &[String], _: &ChunkingConfig) -> Result<()> {
+    async fn watch_files(
+        &self,
+        ctx: &Context,
+        doc_paths: &[String],
+        _: &ChunkingConfig,
+    ) -> Result<()> {
         ctx_err(ctx)?;
         let (watcher, mut events, mut errors) = NotifyWatcher::new()?;
         tracing::info!(strategy = %self.name, paths = ?doc_paths, "File watcher started");
@@ -753,7 +901,16 @@ impl Strategy for VectorStore {
             doc_paths,
         };
         // Go `watchLoop`.
-        watch_file_changes(ctx, &mut events, &mut errors, &self.name, doc_paths, self.should_ignore.as_ref(), &hooks).await
+        watch_file_changes(
+            ctx,
+            &mut events,
+            &mut errors,
+            &self.name,
+            doc_paths,
+            self.should_ignore.as_ref(),
+            &hooks,
+        )
+        .await
     }
 
     fn close(&self) -> Result<()> {
@@ -767,13 +924,18 @@ impl Strategy for VectorStore {
 
 #[async_trait]
 impl DocumentIndexer for VectorStore {
-    async fn initialize_documents(&self, ctx: &Context, docs: &BTreeMap<String, Vec<u8>>, _: &ChunkingConfig) -> Result<()> {
+    async fn initialize_documents(
+        &self,
+        ctx: &Context,
+        docs: &BTreeMap<String, Vec<u8>>,
+        _: &ChunkingConfig,
+    ) -> Result<()> {
         tracing::info!(name = %self.name, documents = docs.len(), "Starting vector store initialization from supplied documents");
         let keys: Vec<String> = docs.keys().cloned().collect();
-        self.initialize_from(ctx, &MemorySource(docs.clone()), &keys).await
+        self.initialize_from(ctx, &MemorySource(docs.clone()), &keys)
+            .await
     }
 }
-
 
 #[cfg(test)]
 mod tests;

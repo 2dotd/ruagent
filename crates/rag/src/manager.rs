@@ -85,7 +85,11 @@ pub struct Manager {
 
 impl Manager {
     /// Go `rag.New`.
-    pub fn new(name: &str, config: Config, strategy_events: Option<mpsc::Receiver<Event>>) -> Result<Self> {
+    pub fn new(
+        name: &str,
+        config: Config,
+        strategy_events: Option<mpsc::Receiver<Event>>,
+    ) -> Result<Self> {
         if config.strategy_configs.is_empty() {
             return Err(anyhow!("at least one strategy required"));
         }
@@ -111,7 +115,11 @@ impl Manager {
         } else {
             None
         };
-        let reranker = config.results.reranking_config.as_ref().map(|r| r.reranker.clone());
+        let reranker = config
+            .results
+            .reranking_config
+            .as_ref()
+            .map(|r| r.reranker.clone());
         Ok(Self {
             name: name.into(),
             config,
@@ -186,7 +194,15 @@ impl Manager {
         let (tx, mut rx) = mpsc::channel(self.strategies.len());
         for (name, s) in &self.strategies {
             let cfg = &self.strategy_configs[name];
-            let (s, ctx, tx, name, q, limit, threshold) = (s.clone(), ctx.clone(), tx.clone(), name.clone(), query.to_string(), cfg.limit, cfg.threshold);
+            let (s, ctx, tx, name, q, limit, threshold) = (
+                s.clone(),
+                ctx.clone(),
+                tx.clone(),
+                name.clone(),
+                query.to_string(),
+                cfg.limit,
+                cfg.threshold,
+            );
             tokio::spawn(async move {
                 let r = s.query(&ctx, &q, limit, threshold).await;
                 let _ = tx.send((name, r)).await;
@@ -210,15 +226,21 @@ impl Manager {
                 }
             }
         }
-        let fusion = self
-            .fusion
-            .as_ref()
-            .ok_or_else(|| anyhow!("fusion strategy is nil but multiple strategies are configured (this is a bug)"))?;
-        let fused = fusion.fuse(&results).map_err(|e| wrapf!(e, "failed to fuse results"))?;
+        let fusion = self.fusion.as_ref().ok_or_else(|| {
+            anyhow!("fusion strategy is nil but multiple strategies are configured (this is a bug)")
+        })?;
+        let fused = fusion
+            .fuse(&results)
+            .map_err(|e| wrapf!(e, "failed to fuse results"))?;
         Ok((self.post_process(ctx, query, fused).await, usage))
     }
 
-    async fn post_process(&self, ctx: &Context, query: &str, results: Vec<SearchResult>) -> Vec<SearchResult> {
+    async fn post_process(
+        &self,
+        ctx: &Context,
+        query: &str,
+        results: Vec<SearchResult>,
+    ) -> Vec<SearchResult> {
         let mut results = self.rerank(ctx, query, results).await;
         let limit = self.config.results.limit;
         if limit > 0 && results.len() > limit {
@@ -235,8 +257,15 @@ impl Manager {
 
     /// Falls back to the original results on failure; a non-retryable model
     /// error disables reranking for the manager's lifetime (docker-agent#3082).
-    async fn rerank(&self, ctx: &Context, query: &str, results: Vec<SearchResult>) -> Vec<SearchResult> {
-        let Some(r) = &self.reranker else { return results };
+    async fn rerank(
+        &self,
+        ctx: &Context,
+        query: &str,
+        results: Vec<SearchResult>,
+    ) -> Vec<SearchResult> {
+        let Some(r) = &self.reranker else {
+            return results;
+        };
         if self.rerank_disabled.load(Ordering::SeqCst) || results.is_empty() {
             return results;
         }
@@ -357,7 +386,9 @@ impl Manager {
 
     fn read_file(&self, path: &str) -> Result<String> {
         if let Some(docs) = &self.config.documents {
-            let c = docs.get(path).ok_or_else(|| anyhow!("document {path:?} was not supplied"))?;
+            let c = docs
+                .get(path)
+                .ok_or_else(|| anyhow!("document {path:?} was not supplied"))?;
             return Ok(String::from_utf8_lossy(c).into_owned());
         }
         let data = std::fs::read(path).map_err(|e| wrapf!(e, "failed to read file {path}"))?;

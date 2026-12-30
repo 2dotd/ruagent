@@ -143,7 +143,9 @@ impl RagToolSet {
     /// detached from the caller's cancellation (only Stop and the indexing
     /// timeout end them) but keep its values.
     pub async fn do_start(&self, ctx: &Context) -> Result<()> {
-        let Some(m) = self.manager.clone() else { return Ok(()) };
+        let Some(m) = self.manager.clone() else {
+            return Ok(());
+        };
         let watch_ctx = ctx.without_cancel();
         let forwarder = m.take_events().map(|rx| {
             let (subs, wctx) = (self.subscribers.clone(), watch_ctx.clone());
@@ -173,7 +175,11 @@ impl RagToolSet {
                     self.tool_name
                 ));
             }
-            return Err(crate::wrapf!(e, "failed to initialize RAG manager {:?}", self.tool_name));
+            return Err(crate::wrapf!(
+                e,
+                "failed to initialize RAG manager {:?}",
+                self.tool_name
+            ));
         }
         let name = self.tool_name.clone();
         let watcher = tokio::spawn(async move {
@@ -209,7 +215,9 @@ impl RagToolSet {
 
     /// Go `Stop`: joins the watcher before closing the manager.
     pub async fn do_stop(&self) -> Result<()> {
-        let Some(m) = &self.manager else { return Ok(()) };
+        let Some(m) = &self.manager else {
+            return Ok(());
+        };
         self.join().await;
         m.close()
     }
@@ -228,19 +236,38 @@ impl RagToolSet {
     }
 
     /// Go `handleQueryRAG`.
-    pub(crate) async fn handle_query_rag(manager: Option<&Arc<dyn Backend>>, tool_name: &str, ctx: &Context, query: &str) -> ruagent_core::Result<ToolCallResult> {
+    pub(crate) async fn handle_query_rag(
+        manager: Option<&Arc<dyn Backend>>,
+        tool_name: &str,
+        ctx: &Context,
+        query: &str,
+    ) -> ruagent_core::Result<ToolCallResult> {
         if query.is_empty() {
-            return Err(ruagent_core::Error::Other(anyhow::anyhow!("query cannot be empty")));
+            return Err(ruagent_core::Error::Other(anyhow::anyhow!(
+                "query cannot be empty"
+            )));
         }
-        let m = manager.ok_or_else(|| ruagent_core::Error::Other(anyhow::anyhow!("RAG query failed: no manager")))?;
+        let m = manager.ok_or_else(|| {
+            ruagent_core::Error::Other(anyhow::anyhow!("RAG query failed: no manager"))
+        })?;
         let (results, usage) = m
             .query(ctx, query)
             .await
             .map_err(|e| into_core(crate::wrapf!(e, "RAG query failed")))?;
         if usage.total_tokens > 0 || usage.cost > 0.0 {
             // Strategies without a model ID (e.g. BM25) report under the tool name.
-            let model = if usage.model_id.is_empty() { tool_name } else { usage.model_id.as_str() };
-            ruagent_platform::telemetry::record_token_usage(ctx, model, usage.total_tokens, 0, usage.cost);
+            let model = if usage.model_id.is_empty() {
+                tool_name
+            } else {
+                usage.model_id.as_str()
+            };
+            ruagent_platform::telemetry::record_token_usage(
+                ctx,
+                model,
+                usage.total_tokens,
+                0,
+                usage.cost,
+            );
         }
         let mut out: Vec<QueryResult> = results
             .into_iter()
@@ -257,7 +284,11 @@ impl RagToolSet {
     }
 
     pub(crate) fn tool_list(&self) -> Vec<Tool> {
-        let mut description = self.manager.as_ref().map(|m| m.description()).unwrap_or_default();
+        let mut description = self
+            .manager
+            .as_ref()
+            .map(|m| m.description())
+            .unwrap_or_default();
         if description.is_empty() {
             description = format!(
                 "Search project documents from {} to find relevant code or documentation. Provide a natural language query describing what you need. Returns the most relevant document chunks with file paths.",
@@ -269,7 +300,9 @@ impl RagToolSet {
         let tool_name = self.tool_name.clone();
         let handler = new_handler(params.clone(), move |ctx: Context, args: QueryArgs| {
             let (manager, tool_name) = (manager.clone(), tool_name.clone());
-            async move { RagToolSet::handle_query_rag(manager.as_ref(), &tool_name, &ctx, &args.query).await }
+            async move {
+                RagToolSet::handle_query_rag(manager.as_ref(), &tool_name, &ctx, &args.query).await
+            }
         });
         vec![Tool {
             name: self.tool_name.clone(),
@@ -314,7 +347,11 @@ fn output_schema() -> Value {
     })
 }
 
-async fn forward_events(ctx: Context, mut rx: mpsc::Receiver<Event>, subs: Arc<Subscribers<Event>>) -> Option<mpsc::Receiver<Event>> {
+async fn forward_events(
+    ctx: Context,
+    mut rx: mpsc::Receiver<Event>,
+    subs: Arc<Subscribers<Event>>,
+) -> Option<mpsc::Receiver<Event>> {
     loop {
         tokio::select! {
             _ = ctx.cancelled() => return Some(rx),
@@ -333,7 +370,16 @@ impl ToolSet for RagToolSet {
     }
 
     fn provide(self: Arc<Self>, cap: TypeId) -> Option<Box<dyn Any + Send + Sync>> {
-        ruagent_tools::provide_caps!(self, cap, dyn Startable, dyn Instructable, dyn Named, dyn EventForwarder, dyn EventSubscriber, Self)
+        ruagent_tools::provide_caps!(
+            self,
+            cap,
+            dyn Startable,
+            dyn Instructable,
+            dyn Named,
+            dyn EventForwarder,
+            dyn EventSubscriber,
+            Self
+        )
     }
 }
 
