@@ -20,11 +20,9 @@ use ruagent_core::tools::{
 };
 use ruagent_core::Context;
 use ruagent_hooks::{EventType, Executor, HookResult, Input as HookInput, Registry};
-use ruagent_model::provider::providers::new_default_registry;
 use ruagent_runtime::team::Team;
 use ruagent_teamloader::load::load_with_config;
-use ruagent_teamloader::loader::{LoadOptions, LoadResult};
-use ruagent_teamloader::toolsets::new_default_toolset_registry;
+use ruagent_teamloader::loader::LoadResult;
 use ruagent_tools::builtin::skills::SkillsToolSet;
 use serde::Serialize;
 
@@ -65,12 +63,8 @@ async fn load_team_with_config(
     if rc.env_provider_for_tests.is_some() {
         run_config.env_provider_override = Some(env_provider(rc)?);
     }
-    let mut opts = LoadOptions::new()
-        .with_provider_registry(Some(new_default_registry()))
-        .with_config_versions(Some(ruagent_config::legacy::register))
-        .with_toolset_registry(new_default_toolset_registry())
-        .with_deferred_tools(ruagent_teamloader::loader::default_deferred_factory())
-        .with_model_overrides(model_overrides);
+    // Go debug.go:150 `append(loaderdefaults.Opts(), opts...)`.
+    let mut opts = ruagent_teamloader::defaults::opts().with_model_overrides(model_overrides);
     if !run_config.config.working_dir.is_empty() {
         opts = opts.with_working_dir(run_config.config.working_dir.clone());
     }

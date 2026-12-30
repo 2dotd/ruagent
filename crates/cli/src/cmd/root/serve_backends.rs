@@ -27,13 +27,7 @@ use crate::error::{CliError, Result};
 
 /// Go `loaderdefaults.Opts()`.
 pub(super) fn default_load_options() -> LoadOptions {
-    LoadOptions::new()
-        .with_provider_registry(Some(
-            ruagent_model::provider::providers::new_default_registry(),
-        ))
-        .with_config_versions(Some(ruagent_config::legacy::register))
-        .with_toolset_registry(ruagent_teamloader::toolsets::new_default_toolset_registry())
-        .with_deferred_tools(ruagent_teamloader::loader::default_deferred_factory())
+    ruagent_teamloader::defaults::opts()
 }
 
 /// Go `teamloader.Load(ctx, src, cfg, loaderdefaults.Opts()...)` behind the

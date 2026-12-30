@@ -23,17 +23,14 @@ use ruagent_config::latest::{ModelConfig, ProviderConfig};
 use ruagent_configload::config::sources::{resolve, ResolveOptions};
 use ruagent_configload::config::{RunConfig as LoaderConfig, RuntimeConfig as LoaderRuntimeConfig};
 use ruagent_core::Context;
-use ruagent_model::provider::providers::new_default_registry;
 use ruagent_runtime::agent::Agent;
 use ruagent_runtime::runtime::payload::CreateSessionRequest;
-use ruagent_runtime::runtime::{Event, LocalRuntime, Runtime};
+use ruagent_runtime::runtime::{Event, LocalRuntime, LocalRuntimeBuilder, Runtime};
 use ruagent_runtime::session::store::{is_not_found, SqliteSessionStore, Store};
 use ruagent_runtime::session::{SafetyPolicy, Session};
 use ruagent_runtime::team::Team;
 use ruagent_sandbox::Options as SandboxOptions;
 use ruagent_teamloader::load::load_with_config;
-use ruagent_teamloader::loader::LoadOptions;
-use ruagent_teamloader::toolsets::new_default_toolset_registry;
 
 use super::flags::{first_arg, session_db_path, RuntimeConfig};
 use super::run::{parse_on_event_flags, runtime_opts, RunCmd, RunExecFlags};
@@ -256,6 +253,9 @@ impl RunCmd {
         // load the team with the worktree as its working directory.
         let model_overrides = flags.model_overrides.clone();
         let prompt_files = f.prompt_file.clone();
+        // The rest of the LoadResult feeds Go bootstrap.RuntimeOpts.
+        let loaded_slot: Arc<std::sync::Mutex<Option<ruagent_teamloader::loader::LoadResult>>> =
+            Arc::default();
         let (team, wd, created_worktree) = load_team_in_worktree(
             &gctx,
             &wt_flags,
@@ -267,21 +267,10 @@ impl RunCmd {
                 let model_overrides = model_overrides.clone();
                 let prompt_files = prompt_files.clone();
                 let source = source.clone();
+                let loaded_slot = loaded_slot.clone();
                 Box::pin(async move {
-                    let mut opts = LoadOptions::new()
-                        .with_provider_registry(Some(new_default_registry()))
-                        // Go loaderdefaults.LoaderOpts(): WithConfigVersions(legacy.Register)
-                        .with_config_versions(Some(ruagent_config::legacy::register))
-                        // Go run.go:1000 builds on loaderdefaults.Opts(), which
-                        // registers the full default toolset registry
-                        // (toolsets.NewDefaultToolsetRegistry()); the ruagent
-                        // port registers the builtins with real implementations
-                        // (docs/port/teamloader.md).
-                        .with_toolset_registry(new_default_toolset_registry())
-                        // Go loaderdefaults: WithDeferredTools(deferred.New).
-                        .with_deferred_tools(
-                            ruagent_teamloader::loader::default_deferred_factory(),
-                        )
+                    // Go run.go:1000 `append(loaderdefaults.Opts(), ...)`.
+                    let mut opts = ruagent_teamloader::defaults::opts()
                         .with_model_overrides(model_overrides.clone())
                         .with_prompt_files(prompt_files.clone());
                     // The worktree (if any) rewrote run_config.working_dir;
@@ -293,7 +282,9 @@ impl RunCmd {
                     let loaded = load_with_config(ctx, &source, run_config, opts)
                         .await
                         .map_err(|e| CliError::Runtime(format!("{e:#}")))?;
-                    Ok(loaded.team)
+                    let team = loaded.team.clone();
+                    *loaded_slot.lock().unwrap() = Some(loaded);
+                    Ok(team)
                 })
             },
         )
@@ -369,8 +360,16 @@ impl RunCmd {
         // Go payload.go SafetyExplicit (json:"-", so it stays CLI-side):
         // resuming a stored session only honours explicitly passed flags.
         let safety_explicit = !flags.explicit_cli_safety().is_legacy();
+        let loaded = loaded_slot.lock().unwrap().take();
         let (rt, sess) =
-            create_local_runtime_and_session(&team, &req, store, safety_explicit).await?;
+            create_local_runtime_and_session_with(&team, &req, store, safety_explicit, |builder| {
+                match &loaded {
+                    // Go run.go createLocalRuntimeAndSession: bootstrap.RuntimeOpts.
+                    Some(loaded) => ruagent_teamloader::bootstrap::runtime_opts(loaded, builder),
+                    None => builder,
+                }
+            })
+            .await?;
         let rt = Arc::new(rt);
 
         // Go handleExecMode (run.go:1145): a read-only session needs the TUI
@@ -502,11 +501,24 @@ impl RunCmd {
 /// `safety_explicit` carries Go's `CreateSessionRequest.SafetyExplicit`
 /// (json:"-", so the runtime payload omits it): only an explicit CLI
 /// --safety/--yolo may override a resumed session's stored mode.
+#[cfg(test)]
 pub(super) async fn create_local_runtime_and_session(
     team: &Team,
     req: &CreateSessionRequest,
     store: Arc<dyn Store>,
     safety_explicit: bool,
+) -> Result<(LocalRuntime, Session)> {
+    create_local_runtime_and_session_with(team, req, store, safety_explicit, |b| b).await
+}
+
+/// [`create_local_runtime_and_session`] with extra runtime options (Go: the
+/// `bootstrap.RuntimeOpts` appended to the runtime opts).
+pub(super) async fn create_local_runtime_and_session_with(
+    team: &Team,
+    req: &CreateSessionRequest,
+    store: Arc<dyn Store>,
+    safety_explicit: bool,
+    configure: impl FnOnce(LocalRuntimeBuilder) -> LocalRuntimeBuilder,
 ) -> Result<(LocalRuntime, Session)> {
     // Go t.AgentOrDefault(req.AgentName).
     let agt = if req.agent_name.is_empty() {
@@ -536,10 +548,15 @@ pub(super) async fn create_local_runtime_and_session(
         ),
     );
 
-    let rt = runtime_opts(team, store.clone(), agt.name(), &req.working_dir)
-        .with_hooks(hooks)
-        .build()
-        .map_err(|e| CliError::Runtime(format!("creating runtime: {e}")))?;
+    let rt = configure(runtime_opts(
+        team,
+        store.clone(),
+        agt.name(),
+        &req.working_dir,
+    ))
+    .with_hooks(hooks)
+    .build()
+    .map_err(|e| CliError::Runtime(format!("creating runtime: {e}")))?;
 
     let sess = if !req.resume_session_id.is_empty() {
         // Resolve relative session references (e.g., "-1" for the last
@@ -774,7 +791,10 @@ fn is_relative_session_ref(ref_: &str) -> bool {
 /// session reference to an actual session ID. Relative refs ("-1" = last
 /// session) resolve against the store's summaries; anything else passes
 /// through unchanged.
-pub(super) async fn resolve_session_id(store: &dyn Store, ref_: &str) -> std::result::Result<String, String> {
+pub(super) async fn resolve_session_id(
+    store: &dyn Store,
+    ref_: &str,
+) -> std::result::Result<String, String> {
     let Some(offset) = parse_relative_session_ref(ref_) else {
         return Ok(ref_.to_string());
     };
