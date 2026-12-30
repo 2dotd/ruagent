@@ -1,8 +1,24 @@
 # ruagent-runtime port
 
-LOGIC: 1157/1531 Go funcs = 75.6% (2027-01-02 kr-2; `python3 crates/runtime/logic_metric.py [x [y]]`: a Go func of the owned packages, `pkg/runtime/remote` excluded, counts as migrated when its snake_case name appears in crates/runtime or tools/builtin/agent, or its Go name is cited in backticks on a Rust line that does not say it is left out/deferred/missing. `x` lists per-file gaps, `y` adds the missing names.)
+LOGIC: 1277/1531 Go funcs = 83.4% (2027-01-02 kr-2; `python3 crates/runtime/logic_metric.py [x [y]]`: a Go func of the owned packages, `pkg/runtime/remote` excluded, counts as migrated when its snake_case name appears in crates/runtime or tools/builtin/agent, or its Go name is cited in backticks on a Rust line that does not say it is left out/deferred/missing. `x` lists per-file gaps, `y` adds the missing names.)
 
-## Handoff (2026-12-30, kr-1 → next runtime session)
+## Handoff (2027-01-02, kr-2 → next runtime session)
+
+Rule change (coordinator): migrate src logic only, write NO new tests, never delete tests; gate = check + clippy -D warnings + existing tests of touched crates.
+
+Done this session (on main, no new tests): session prompt identity (`with_prompt_id`, `mark_prompt_accepted`, `prompt_item`), routing setters, `apply_compaction` cost sync, evaluation usage history, session options (`with_delegation_lineage`, `with_excluded_tools`, …); event constructors + `Event::get_session_id`; hooks.go `execute*Hooks` helpers (all lifecycle call sites go through them, legacy instruction messages, `cache_stable_prompts` builder flag, on_session_resume); resume validation; elicitation bridge (`runtime::elicitation`: waiter registry, sink, decline notes, bridge on the run stream; `resume_elicitation`/`cancel_elicitations` now real); tools-changed + background-event sinks (`runtime::toolset_events`); harness agents (`runtime::harness`, driver seam `HarnessProvider`/`HarnessFactory`, `with_harness_factory`, `register_harness`); `add_run_prompt` + `resolve_session_id`; `session::migrations` (manager + legacy messages migration, not wired into `SqliteSessionStore`); thinking-level resolve/apply + harness effort; fallback helpers; compaction-model context limits (`effective_context_limit` now feeds the per-turn limit); `runtime::model_picker` (change/revert handlers, `set_agent_model_ref` via `ModelResolver`); continuation.go steering split.
+
+Gate script used: commit → rustfmt only files touched since origin/main (revert collateral) → rebase → clippy → `cargo test -p ruagent-runtime` → push.
+
+Next items (by metric gap, `python3 crates/runtime/logic_metric.py x y`):
+1. `durable.go` (23) + `session/run.go` (9) + toolexec journal: durable runs.
+2. `runtime.go` remainder (15): tool list/start timeouts, `AgentToolsetStatuses`, `discoverMCPPrompts`, `agentDetailsFromTeamWithPending`, `agentThinkingLabel`.
+3. `tool_dispatch.go` (10) and toolexec `dispatcher.go` (12): client-tool deferral, replay safety.
+4. `live_sessions.go` (9), `persistence.go` (9: answer drafts/checkpointing), `loop.go` (8).
+5. `mcp_apps.go`, `background_runtime.go`, `native_compaction.go`, `startup_info.go`, `tool_catalog.go`, `modelcatalog/dmr_models.go`.
+
+
+### Previous handoff (2026-12-30, kr-1 → next runtime session)
 
 Done this session (all on main, each with 1–3 key-path tests): Agent toolset lifecycle + pkg/agent tests; session race/usage history, todo-list store; modelcatalog + contract; toolexec ResolveModelOverride, permissions/loop tests, todo result ordering; per-batch todo lists / think scratchpad / recall (`runtime::conversation_state`); before_llm_call transform chain (`runtime::transforms`); tool-mode structured output; `run_skill` forks; response cache; hook routing + force_handoff (`runtime::routing`); prompt_file_guard; before_llm_call message rewrites (redact_secrets fix); skill_content_guard + subagent_stop; `ModelResolver` seam (per-tool and skill `model:`; ACP's `ModelSwitcher` implements it).
 
