@@ -22,7 +22,6 @@ use ruagent_tui::types::ToolStatus;
 
 use crate::elicitation::{handle_authorization, ElicitationQueue, ElicitationRequest};
 use crate::leantui::format_window_title;
-use ruagent_tui::components::completion::Item as CompletionItem;
 use crate::side_query::SideQueryDone;
 use crate::ui::image::InlineImage;
 use crate::ui::render::{render_notice_lines, render_user_lines};
@@ -33,7 +32,10 @@ use crate::ui::tool::{ensure_tool_definition, render_tool_output, ToolView};
 use crate::ui::toolstate::ToolResult;
 use crate::ui::transcript::PendingUserMessage;
 use crate::ui::usage::UsageTracker;
-use crate::usage::{apply_usage_snapshot, set_token_usage, track_stream_started, track_stream_stopped};
+use crate::usage::{
+    apply_usage_snapshot, set_token_usage, track_stream_started, track_stream_stopped,
+};
+use ruagent_tui::components::completion::Item as CompletionItem;
 
 /// Wrapper around internal and runtime events carrying generation + validity
 /// guards (`leanEvent`).
@@ -238,12 +240,7 @@ impl EventState {
     }
 
     /// Applies a raw `runtime::Event`.
-    pub fn handle_runtime_event(
-        &mut self,
-        _ctx: &Context,
-        ev: Event,
-        hooks: &mut EventHooks<'_>,
-    ) {
+    pub fn handle_runtime_event(&mut self, _ctx: &Context, ev: Event, hooks: &mut EventHooks<'_>) {
         if let Some(check) = hooks.is_current_operation {
             if !check(&ev) {
                 return;
@@ -292,9 +289,7 @@ impl EventState {
                 self.content_identity.finish(&sid);
             }
             Event::StreamStopped {
-                session_id,
-                reason,
-                ..
+                session_id, reason, ..
             } => {
                 let sid = self.content_session(&session_id).to_string();
                 self.content_identity.finish(&sid);
@@ -328,7 +323,9 @@ impl EventState {
             } => {
                 let sid = self.content_session(&session_id).to_string();
                 let id = self.content_identity.resolve(&sid, &message_id);
-                self.screen.transcript.append_reasoning_content(id, &content);
+                self.screen
+                    .transcript
+                    .append_reasoning_content(id, &content);
             }
             Event::AgentChoice {
                 content,
@@ -338,7 +335,9 @@ impl EventState {
             } => {
                 let sid = self.content_session(&session_id).to_string();
                 let id = self.content_identity.resolve(&sid, &message_id);
-                self.screen.transcript.append_assistant_content(id, &content);
+                self.screen
+                    .transcript
+                    .append_assistant_content(id, &content);
             }
             Event::MessageAdded {
                 session_id,
@@ -352,9 +351,7 @@ impl EventState {
                     return;
                 }
                 let sid = self.content_session(&session_id).to_string();
-                let identity = self
-                    .content_identity
-                    .resolve(&sid, &msg.message.message_id);
+                let identity = self.content_identity.resolve(&sid, &msg.message.message_id);
                 let visible = visible_assistant_content(&msg.message.content);
                 self.screen
                     .transcript
@@ -418,8 +415,11 @@ impl EventState {
                 response,
                 result,
             } => {
-                let images: Vec<InlineImage> = Vec::new();
-                let _ = self.render_images;
+                let images: Vec<InlineImage> = if self.render_images {
+                    ruagent_tui::image::from_tool_result(result.as_ref())
+                } else {
+                    Vec::new()
+                };
                 let ss: Arc<dyn SessionStateReader> = self.session_state.clone();
                 self.screen.transcript.finish_tool(
                     &tool_call_id,
@@ -832,19 +832,17 @@ fn to_session_event(ev: &Event) -> Option<SessionEvent> {
         Event::ElicitationClosed { elicitation_id, .. } => Some(SessionEvent::ElicitationClosed {
             elicitation_id: elicitation_id.clone(),
         }),
-        Event::ToolCallConfirmation { tool_call, .. } => {
-            Some(SessionEvent::ToolCallConfirmation {
-                tool_call_id: tool_call.id.clone(),
+        Event::ToolCallConfirmation { tool_call, .. } => Some(SessionEvent::ToolCallConfirmation {
+            tool_call_id: tool_call.id.clone(),
+        }),
+        Event::MaxIterationsReached { .. } => Some(SessionEvent::MaxIterationsReached),
+        Event::ElicitationRequest { elicitation_id, .. } => {
+            Some(SessionEvent::ElicitationRequest {
+                session_id: String::new(),
+                elicitation_id: elicitation_id.clone(),
+                meta: Default::default(),
             })
         }
-        Event::MaxIterationsReached { .. } => Some(SessionEvent::MaxIterationsReached),
-        Event::ElicitationRequest {
-            elicitation_id, ..
-        } => Some(SessionEvent::ElicitationRequest {
-            session_id: String::new(),
-            elicitation_id: elicitation_id.clone(),
-            meta: Default::default(),
-        }),
         Event::ToolCall { tool_call, .. } => Some(SessionEvent::ToolCall {
             tool_call_id: tool_call.id.clone(),
         }),
@@ -960,9 +958,10 @@ mod tests {
         let mut state = bare_state();
         state.busy = true;
         let ss: Arc<dyn SessionStateReader> = state.session_state.clone();
-        let (lines, cl, cc) = state
-            .screen
-            .frame(80, 10, Duration::ZERO, true, Some(ss.clone()), &[]);
+        let (lines, cl, cc) =
+            state
+                .screen
+                .frame(80, 10, Duration::ZERO, true, Some(ss.clone()), &[]);
         r.frame(lines, cl, cc);
 
         state.screen.transcript.append_assistant("");
@@ -982,10 +981,9 @@ mod tests {
 
         state.screen.transcript.flush_pending();
         assert_eq!(state.screen.transcript.block_count(), 1);
-        let (lines, cl, cc) =
-            state
-                .screen
-                .frame(80, 10, Duration::ZERO, true, Some(ss), &[]);
+        let (lines, cl, cc) = state
+            .screen
+            .frame(80, 10, Duration::ZERO, true, Some(ss), &[]);
         r.frame(lines, cl, cc);
     }
 
@@ -1236,8 +1234,7 @@ mod tests {
             message: Message {
                 role: MessageRole::Assistant,
                 message_id: "answer".to_string(),
-                content: r#"safe prefix<tool_call>{"arguments":"PRIVATE-TOOL-ARGUMENT"#
-                    .to_string(),
+                content: r#"safe prefix<tool_call>{"arguments":"PRIVATE-TOOL-ARGUMENT"#.to_string(),
                 ..Default::default()
             },
             implicit: false,
@@ -1863,7 +1860,9 @@ mod tests {
         assert_eq!(state.status.tokens, 1_000);
         assert!((state.status.cost - 0.15).abs() < 0.0001);
         assert!(state.status.cost_known);
-        assert!(render_status(&state.status, 80).join("\n").contains("$0.15"));
+        assert!(render_status(&state.status, 80)
+            .join("\n")
+            .contains("$0.15"));
 
         run_ev(
             &mut state,

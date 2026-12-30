@@ -27,9 +27,9 @@ use crate::settings::SendMode;
 use crate::ui::commands::{Command, CommandKind};
 use crate::ui::keys::{Key, KeyType};
 use crate::ui::render::{render_notice_lines, render_reasoning_lines, render_user_lines};
+use crate::ui::style::{st_bold, st_error, st_muted, st_warning};
 use crate::ui::toolstate::ToolResult;
 use crate::ui::transcript::{PendingUserKind, PendingUserMessage};
-use crate::ui::style::{st_bold, st_error, st_muted, st_warning};
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,12 +399,7 @@ impl Model {
     }
 
     /// Dispatches a slash command (`handleSlash`).
-    pub(crate) fn handle_slash(
-        &mut self,
-        ctx: &Context,
-        text: &str,
-        _mode: BusySubmitMode,
-    ) -> bool {
+    pub(crate) fn handle_slash(&mut self, ctx: &Context, text: &str, mode: BusySubmitMode) -> bool {
         let (name, rest) = split_command(text);
         match name {
             "exit" | "quit" => {
@@ -468,11 +463,35 @@ impl Model {
                 true
             }
             "login" | "logout" => self.handle_lean_unsupported_auth_slash(text),
-            _ => {
-                // TODO(app): wire `skill_command_fork`, `lookup_command`, and
-                // `resolve_skill_command` once `ruagent_app::App` exposes them.
-                false
+            _ => self.handle_custom_slash(ctx, text, mode),
+        }
+    }
+
+    /// Tail of `handleSlash`: fork skills, agent commands, then inline skills.
+    fn handle_custom_slash(&mut self, ctx: &Context, text: &str, mode: BusySubmitMode) -> bool {
+        let Some(app) = self.app.as_ref().cloned() else {
+            return false;
+        };
+        if let Some((skill_name, task)) = app.skill_command_fork(text) {
+            self.add_user_echo(text);
+            self.start_skill_fork(ctx, &skill_name, &task);
+            return true;
+        }
+        if app.lookup_command(ctx, text).is_some() {
+            let resolved = app.resolve_input(ctx, text);
+            self.dispatch_user_message(ctx, text, &resolved, mode);
+            return true;
+        }
+        match app.resolve_skill_command(ctx, text) {
+            Err(err) => {
+                self.add_notice("", &err.to_string(), st_muted());
+                true
             }
+            Ok(resolved) if !resolved.is_empty() => {
+                self.dispatch_user_message(ctx, text, &resolved, mode);
+                true
+            }
+            Ok(_) => false,
         }
     }
 
@@ -569,7 +588,11 @@ impl Model {
         }
 
         if cmds.is_empty() {
-            self.add_notice("", "No previous sessions found in this directory", st_muted());
+            self.add_notice(
+                "",
+                "No previous sessions found in this directory",
+                st_muted(),
+            );
             return;
         }
 
@@ -702,10 +725,8 @@ impl Model {
                             is_error: result.is_error,
                             ..Default::default()
                         };
-                        let state = Some(
-                            self.ev.session_state.clone()
-                                as Arc<dyn ruagent_tui::service::SessionStateReader>,
-                        );
+                        let state = Some(self.ev.session_state.clone()
+                            as Arc<dyn ruagent_tui::service::SessionStateReader>);
                         self.screen.transcript.finish_tool(
                             &tool_call.id,
                             ToolResult {
@@ -757,7 +778,11 @@ impl Model {
             return;
         }
 
-        let target = if model_ref == "default" { "" } else { model_ref };
+        let target = if model_ref == "default" {
+            ""
+        } else {
+            model_ref
+        };
         if let Err(err) = app.set_current_agent_model(ctx, target) {
             self.add_notice("✗ ", &format!("Failed to change model: {err}"), st_error());
             return;
@@ -987,9 +1012,18 @@ impl Model {
         }
     }
 
-    pub(crate) fn start_compact(&mut self, _ctx: &Context, _prompt: &str) {
-        // TODO(app): wire `app.compact_session` once `ruagent_app::App` exposes it.
-        self.add_notice("", "/compact is not available yet", st_muted());
+    pub(crate) fn start_compact(&mut self, ctx: &Context, prompt: &str) {
+        let run_ctx = self.begin_run(ctx);
+        if let Some(app) = self.app.as_ref() {
+            app.compact_session(&run_ctx, prompt);
+        }
+    }
+
+    pub(crate) fn start_skill_fork(&mut self, ctx: &Context, name: &str, task: &str) {
+        let run_ctx = self.begin_run(ctx);
+        if let Some(app) = self.app.as_ref() {
+            app.run_skill_fork(&run_ctx, name, task, &[]);
+        }
     }
 
     pub(crate) fn refresh_commands(&mut self, ctx: &Context) {
@@ -997,6 +1031,27 @@ impl Model {
         for cmd in builtin_commands() {
             if !self.disabled_commands.contains(&cmd.name) {
                 cmds.push(cmd);
+            }
+        }
+        if let Some(app) = self.app.as_ref() {
+            for (name, c) in app.current_agent_commands(ctx).0 {
+                if self.disabled_commands.contains(&name) {
+                    continue;
+                }
+                cmds.push(Command::new(
+                    &name,
+                    &c.display_text(),
+                    "",
+                    CommandKind::Agent,
+                ));
+            }
+            for sk in app.current_agent_skills() {
+                cmds.push(Command::new(
+                    &sk.name,
+                    &sk.description,
+                    "",
+                    CommandKind::Agent,
+                ));
             }
         }
         self.screen.autocomplete.set_commands(cmds);
@@ -1272,11 +1327,11 @@ mod tests {
     use ruagent_core::context::Context;
     use ruagent_core::tools::{FunctionCall, Tool, ToolCall};
     use ruagent_core::{Error, Result};
+    use ruagent_runtime::runtime::modelcatalog::ModelChoice;
     use ruagent_runtime::runtime::{
         CurrentAgentInfo, ElicitationAction, Event, EventSink, QueuedMessage, ResumeRequest,
         Runtime, ERR_UNSUPPORTED,
     };
-    use ruagent_runtime::runtime::modelcatalog::ModelChoice;
     use ruagent_runtime::session::store::{InMemorySessionStore, Store};
     use ruagent_runtime::session::{Message as SessionMessage, Session, SharedSession};
     use ruagent_support::effort::Level;
@@ -1330,7 +1385,9 @@ mod tests {
     impl CycleThinkingRuntime {
         fn make_err(&self) -> Option<Error> {
             match self.err_kind? {
-                MockErr::DiscoveryPending => Some(Error::Other(anyhow::anyhow!("discovery pending"))),
+                MockErr::DiscoveryPending => {
+                    Some(Error::Other(anyhow::anyhow!("discovery pending")))
+                }
                 MockErr::Unsupported => Some(Error::Other(anyhow::anyhow!("{ERR_UNSUPPORTED}"))),
             }
         }
@@ -1636,7 +1693,12 @@ mod tests {
             let mut m = bare_model(80);
             let ctx = Context::background();
             let sess = Session::new().shared();
-            m.app = Some(App::new(&ctx, rt.clone(), Arc::clone(&sess), [Opt::ReadOnly]));
+            m.app = Some(App::new(
+                &ctx,
+                rt.clone(),
+                Arc::clone(&sess),
+                [Opt::ReadOnly],
+            ));
             let first_opt = Some(first.to_string());
             m.dispatch_startup_messages(
                 &ctx,
@@ -1660,9 +1722,17 @@ mod tests {
         let rt = Arc::new(CycleThinkingRuntime::default());
         let mut m = bare_model(80);
         let ctx = Context::background();
-        m.app = Some(App::new(&ctx, rt.clone(), Session::new().shared(), [Opt::ReadOnly]));
+        m.app = Some(App::new(
+            &ctx,
+            rt.clone(),
+            Session::new().shared(),
+            [Opt::ReadOnly],
+        ));
 
-        m.submit_editor(&ctx, &format!("!printf bang > \"{}\"", output_path.display()));
+        m.submit_editor(
+            &ctx,
+            &format!("!printf bang > \"{}\"", output_path.display()),
+        );
 
         assert!(!output_path.exists());
         assert_eq!(rt.run_calls.load(Ordering::SeqCst), 0);
@@ -1842,7 +1912,9 @@ mod tests {
         ));
 
         assert!(m.handle_slash(&ctx, "/sessions", BusySubmitMode::Steer));
-        assert!(transcript_text(&mut m, 80).contains("No previous sessions found in this directory"));
+        assert!(
+            transcript_text(&mut m, 80).contains("No previous sessions found in this directory")
+        );
         assert!(!m.screen.autocomplete.active);
     }
 
@@ -2036,9 +2108,12 @@ mod tests {
             tool: "shell".to_string(),
             view: crate::ui::tool::ToolView::default(),
         });
-        m.screen
-            .autocomplete
-            .set_commands(vec![Command::new("help", "", "", CommandKind::Builtin)]);
+        m.screen.autocomplete.set_commands(vec![Command::new(
+            "help",
+            "",
+            "",
+            CommandKind::Builtin,
+        )]);
         m.screen.autocomplete.sync("/h");
 
         m.handle_key(
@@ -2061,9 +2136,12 @@ mod tests {
     #[test]
     fn escape_while_idle_dismisses_autocomplete() {
         let mut m = bare_model(24);
-        m.screen
-            .autocomplete
-            .set_commands(vec![Command::new("help", "", "", CommandKind::Builtin)]);
+        m.screen.autocomplete.set_commands(vec![Command::new(
+            "help",
+            "",
+            "",
+            CommandKind::Builtin,
+        )]);
         m.screen.editor.set_text("/h");
         assert!(m.screen.autocomplete.sync("/h"));
 
@@ -2162,7 +2240,12 @@ mod tests {
         m.busy = true;
 
         let recall_ctx = ruagent_runtime::runtime::message_queue::with_recall(&ctx, true);
-        m.dispatch_user_message(&recall_ctx, "job finished", "job finished", BusySubmitMode::Steer);
+        m.dispatch_user_message(
+            &recall_ctx,
+            "job finished",
+            "job finished",
+            BusySubmitMode::Steer,
+        );
         m.dispatch_user_message(
             &recall_ctx,
             "job queued",
@@ -2453,7 +2536,13 @@ mod tests {
                 },
             );
             assert!(m.screen.autocomplete.active);
-            m.handle_key(&ctx, Key { typ: key, runes: vec![] });
+            m.handle_key(
+                &ctx,
+                Key {
+                    typ: key,
+                    runes: vec![],
+                },
+            );
             if key == KeyType::Tab {
                 assert_eq!(
                     m.screen.editor.text(),
@@ -2467,10 +2556,7 @@ mod tests {
                     },
                 );
             }
-            assert_eq!(
-                *rt.model_ref.lock().unwrap(),
-                "anthropic/claude-sonnet-4-6"
-            );
+            assert_eq!(*rt.model_ref.lock().unwrap(), "anthropic/claude-sonnet-4-6");
         }
     }
 
@@ -2839,7 +2925,10 @@ mod confirm_tests {
                     valid: None,
                 },
             );
-            assert!(m.ev.screen.confirm.is_some(), "key {ch}: confirm prompt must open");
+            assert!(
+                m.ev.screen.confirm.is_some(),
+                "key {ch}: confirm prompt must open"
+            );
 
             m.handle_key(
                 &ctx,
@@ -2848,7 +2937,10 @@ mod confirm_tests {
                     runes: vec![ch],
                 },
             );
-            assert!(m.ev.screen.confirm.is_none(), "key {ch}: confirm prompt must close");
+            assert!(
+                m.ev.screen.confirm.is_none(),
+                "key {ch}: confirm prompt must close"
+            );
             assert_eq!(*rt.resumed.lock().unwrap(), vec![want], "key {ch}");
         }
     }

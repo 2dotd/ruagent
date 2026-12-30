@@ -1,3 +1,7 @@
+LOGIC: 30/30 = 100.0%
+
+Counting rule (scope `pkg/leantui/**`, 32 non-test `.go` files): N/A by design: `doc.go`, `ui/doc.go` (package docs only). All 30 logic files have Rust counterparts; the `TODO(app)` seams in `update.rs` (skill fork, agent commands, inline skills, `/compact`) and tool-result inline images in `events.rs` are now wired.
+
 # `pkg/leantui` + `pkg/leantui/ui` → `crates/leantui` (`ruagent-leantui`)
 
 Owner: `qw-g1` (Team G). Coordinator-approved scope (Option A, 2026-12-25,
@@ -308,8 +312,8 @@ All root `pkg/leantui/*.go` modules are ported (`banner.rs`, `commands.rs`,
 
 Remaining items / minor gaps:
 - `ui/terminal_unix_test.go` (`TestTerminalSizeReadsCurrentDimensions`): skipped per no-real-TTY rule.
-- `update.rs` `TODO(app)` seams: `skill_command_fork`, `lookup_command`, `resolve_skill_command`, and `compact_session` await `ruagent_app::App` exposing those methods.
-- `events.rs` `ToolCallResponse` inline image extraction awaits `ruagent_tui::image::from_tool_result` (currently returns empty `Vec`).
+- `update.rs` slash tail (`SkillCommandFork` → `LookupCommand` → `ResolveSkillCommand`), `startCompact`, `startSkillFork` and agent commands/skills in `refreshCommands`: wired to `ruagent_app::App`.
+- `events.rs` `ToolCallResponse` inline images: wired to `ruagent_tui::image::from_tool_result`.
 - `leantui.rs` `run` event loop: wired in `main` (`agy-ctl`); `resize_unix_test.go` (1 PTY test) skipped per no-real-TTY rule.
 
 ## Validation status

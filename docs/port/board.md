@@ -1,3 +1,7 @@
+LOGIC: 16/16 = 100.0%
+
+Counting rule (scope `pkg/board/**`, 16 non-test `.go` files): every file has a Rust counterpart (`lock_windows.go`/`tmux_windows.go` no-ops map to the `cfg(not(unix))` branches in `lock.rs`/`tmux.rs`). No N/A items.
+
 # ruagent-board port (owner: qw-g2, Team G)
 
 Ports `pkg/board` — the Kanban board engine that orchestrates coding agents —
