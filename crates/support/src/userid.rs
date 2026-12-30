@@ -152,6 +152,7 @@ fn save(file: &Path, id: &str) -> io::Result<()> {
 /// Creates `dir` (and parents) with 0700 permissions when newly created;
 /// pre-existing directories are left untouched (Go `os.MkdirAll` semantics).
 fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let existed = dir.is_dir();
     fs::create_dir_all(dir)?;
     #[cfg(unix)]

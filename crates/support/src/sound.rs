@@ -60,6 +60,10 @@ fn play_sound(event: Event) -> io::Result<()> {
 /// Executes a command for fire-and-forget audio playback. The process is
 /// short-lived and not tied to caller cancellation (Go: `exec.CommandContext`
 /// with a `context.WithoutCancel` ctx).
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    allow(dead_code)
+)]
 fn run_detached(name: &str, args: &[&str]) -> io::Result<()> {
     // Go's nil Stdin/Stdout/Stderr connect to /dev/null (os/exec), and Run()
     // waits for the process, returning *ExitError on nonzero exit.
