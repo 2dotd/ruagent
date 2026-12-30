@@ -1,3 +1,5 @@
+LOGIC: 25.5/26 Go source files = 98% (pkg/teamloader 12, teamloader/toolsets 2, teamloader/defaults 1, servesafety 1, bootstrap 1, creator 1, embeddedchat 2 + internal/serveteam 1 (ported in ruagent-serve), codingharness 5; partial files count half: `teamloader.go` — MCP-skills half of `agentToolOptions` (:942-951) BLOCKED, `ruagent-mcp` has no skill-provider API). No by-design N/A items.
+
 # ruagent-teamloader
 
 Ports docker-agent `pkg/teamloader` (team loader) plus `bootstrap`, `creator`,
@@ -693,3 +695,22 @@ tools 818, runtime 541, model 472, cli 421+50 e2e all pass; clippy clean
   tasks creator test; the slice-5 ledger's 304 predated the rebase onto
   main), clippy clean `--all-targets -- -D warnings`.
 
+
+
+## g-cli audit (file-by-file, code-first)
+
+| Go file | Rust | State |
+|---|---|---|
+| `teamloader/{cache,diff,expander,filter,instructions,model_override,readonly,registry,skill_loading,skill_loading_small,strict}.go` | `src/{cache,diff,expander,filter,instructions,model_override,readonly,registry,skill_loading,loader}.rs` | ported |
+| `teamloader/teamloader.go` | `src/{loader,load,external}.rs` | ported except the blocked MCP-skills half (above); the `transfertask`/`handoff` appends (deviation 6) have landed in `get_tools_for_agent` |
+| `teamloader/toolsets/catalog.go`, `toolsets.go` | `src/toolsets/{catalog,creators}.rs` | ported: all 30 Go types have creators. `default_toolset_creators` holds 29 (the registry test pins `mcp` as absent there); `mcp` (`mcp_creator`, `docker:` refs resolved through `ruagent_platform_ext::gateway`) joins in `defaults::default_toolset_registry`. Added this audit: `background_jobs`, `datetime`, `git`, `lsp`, `open_url` (env expander adapter), `rag` (`ruagent_rag::tools::creator` over `RuntimeConfig::from_configload`), `session_context`, `mcp` |
+| `teamloader/defaults/defaults.go` | `src/defaults.rs` | ported: `opts()` (registers `jscommands` + `codingharness::factory`), `loader_opts()`, `apply_loader_opts()`; config versions, full toolset registry, provider registry, `sources::resolve` source resolver, JS expander (`ruagent_platform::js::Expander`), code mode, TOON (invalid pattern → warn + unwrapped, Go panics), deferred tools. Used by cli `run`/`debug`/serve backends and `creator::load` |
+| `servesafety/safety.go` | `src/servesafety.rs` | ported |
+| `bootstrap/bootstrap.go` | `src/bootstrap.rs` | ported: `runtime_opts` (run-wide + named budgets) used by cli `run`; `model_switcher_config`/`model_switcher` for callers that own a `ModelSwitcher` (the runtime builder has no `WithModelSwitcherConfig`/`WithModelsDevFallback` option — deviation) |
+| `creator/agent.go` | `src/creator.rs` | ported (now on `defaults::opts()`) |
+| `embeddedchat/*`, `internal/serveteam/load.go` | `ruagent-serve` (`embeddedchat`, `mcp::serveteam`) | ported there |
+| `codingharness/provider.go`, `register.go` | `src/codingharness/mod.rs` | ported: `new_provider`, `factory`, adapter with effort discovery |
+| `codingharness/claudecli.go` | `src/codingharness/mod.rs` (`claude_complete`, `claude_final_result`, `claude_complete_args`) + `ruagent-cli` doctor/setup (probe, `RunClaudeLogin`) | ported |
+| `codingharness/claudepermissions.go` | `src/codingharness/claudepermissions.rs` | ported: loopback MCP server (axum, bearer token in a 0600 config in a 0700 dir), `--mcp-config`/`--permission-prompt-tool` flags after the binary. Deviation: hand-rolled JSON-RPC handler (`initialize`, `ping`, `tools/list`, `tools/call`, notifications → 202) instead of the MCP SDK's stateless streamable-HTTP handler |
+| `codingharness/claudequestions.go` | `src/codingharness/claudequestions.rs` | ported |
+| upstream `github.com/rumpl/harness` (dependency of codingharness) | `src/codingharness/{base,claudecode,codex,pi,commandcode,opencode,antigravity}.rs` | ported (argv runner with process-group kill, 16 MiB lines, 2 s drain budget; stream validators; opencode HTTP/SSE runner; antigravity `agy models` catalog cache with TTLs and non-blocking discovery). Deviations: only the shell-free argv path (`PrintArgs`/`ResumeArgs`), fresh parser per run, `NumTurns`/`DurationMS` dropped by the runtime's usage type, command-code args not HTML-escaped |
