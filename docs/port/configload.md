@@ -1,3 +1,5 @@
+LOGIC: 201/201 Go funcs = 100% (g-config audit 2027-01: every non-test func of `pkg/config` root, `config/sources`, `config/ocisource`, `pkg/oci` checked against `crates/configload`; small helpers are inlined: `newModelEnvVars` → `ModelEnvVars::default`, `sortedKeys` → `BTreeSet`, `lookupKey` → `Mapping::get`, `cloneBool` → `Option<bool>` copy, `singleSource`/`fileExists`/`dirExists` → `single`/`Path::is_dir`, `hasLocalArtifact` → inline metadata probe in `read_uncached`, `warnMaxTokensEntry` → `max_tokens_entry`, `gatherEnvVarsFor{Model,CompactionModel}` → `gather_env_vars_for_models_impl`). N/A by design, excluded: `removed_field_hint.go` `collectFieldNames`/`yamlFieldName` (Go reflection over the schema structs; replaced by the generated `config::field_names` table).
+
 # ruagent-configload
 
 Ports docker-agent `pkg/config` (root), `pkg/config/sources`, `pkg/config/ocisource` and `pkg/oci`.

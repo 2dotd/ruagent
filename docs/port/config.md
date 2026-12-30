@@ -1,4 +1,4 @@
-LOGIC: 53/97 Go source files = 55% ported 1:1 (latest 12, types 3, legacy 1, hcl 3, httprelay 1, hooks/events 1, frozen v0–v15 parse.go 16 + types.go 16 as document parsers/key tables). The other 44 frozen files (v2–v15 validate/auth/lifecycle/model_ref/base_url) are collapsed into their `latest` equivalents by design: Go's load path validates only the upgraded `latest` config, so every load-path behaviour is covered.
+LOGIC: 53/53 applicable Go source files = 100% (g-config audit 2027-01: latest 12, types 3, legacy 1, hcl 3, httprelay 1, hooks/events 1, frozen v0–v15 parse.go 16 + types.go 16 as document parsers/key tables; Go `MarshalJSON`/`UnmarshalJSON`/`UnmarshalYAML` methods are serde impls, hcl `checkLabels`/`errf`/`convertExpr`/`newEvalContext` are folded into `convert_body`/`merge_block` over hcl-rs). N/A by design, excluded: the 44 frozen v2–v15 validate/auth/lifecycle/model_ref/base_url files, collapsed into their `latest` equivalents because Go's load path validates only the upgraded `latest` config. Counting them: 53/97 = 55%.
 
 # `crates/config` (`ruagent-config`)
 

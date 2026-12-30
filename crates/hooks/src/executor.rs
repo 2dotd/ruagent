@@ -8,6 +8,7 @@ use anyhow::bail;
 use regex::Regex;
 use ruagent_config::hook_events::Rewrite;
 use ruagent_core::context::Context;
+use ruagent_platform::telemetry::genai;
 use serde_json::{Map, Value};
 use tracing::Instrument;
 
@@ -125,10 +126,31 @@ impl Executor {
             cagent.hook.count = hooks.len(),
             cagent.agent.name = input.agent_name.as_str(),
             gen_ai.conversation.id = input.session_id.as_str(),
+            gen_ai.tool.name = tracing::field::Empty,
             cagent.hook.allowed = tracing::field::Empty,
             cagent.hook.exit_code = tracing::field::Empty,
             cagent.hook.decision = tracing::field::Empty,
+            cagent.hook.decision_reason = tracing::field::Empty,
+            cagent.hook.permission_allowed = tracing::field::Empty,
+            cagent.hook.modified_input = tracing::field::Empty,
+            cagent.hook.summary_provided = tracing::field::Empty,
+            cagent.hook.transition_agent = tracing::field::Empty,
+            cagent.hook.message = tracing::field::Empty,
+            cagent.hook.additional_context = tracing::field::Empty,
+            cagent.hook.system_message = tracing::field::Empty,
+            cagent.hook.summary = tracing::field::Empty,
         );
+        if !input.tool_name.is_empty() {
+            span.record("gen_ai.tool.name", input.tool_name.as_str());
+        }
+        // A model hook's prompt can quote a hidden tool input.
+        let hidden_ctx;
+        let ctx = if input.tool_input_hidden {
+            hidden_ctx = genai::without_content_capture(ctx);
+            &hidden_ctx
+        } else {
+            ctx
+        };
         let public_event = if *event == EventType::PRE_TOOL_USE_PRE_YOLO {
             EventType::PRE_TOOL_USE
         } else {
@@ -163,10 +185,13 @@ impl Executor {
                 let hidden = input.tool_input_hidden;
                 async {
                     if contract.sequential() {
-                        self.run_pipeline(ctx, event, &hooks, input.clone(), json).await
+                        self.run_pipeline(ctx, event, &hooks, input.clone(), json)
+                            .await
                     } else {
                         let runs = futures::future::join_all(
-                            hooks.iter().map(|h| self.run_hook(ctx, event, h, &json, hidden)),
+                            hooks
+                                .iter()
+                                .map(|h| self.run_hook(ctx, event, h, &json, hidden)),
                         )
                         .await;
                         aggregate(&runs, event)
@@ -176,11 +201,7 @@ impl Executor {
                 .await
             }
         };
-        span.record("cagent.hook.allowed", final_result.allowed);
-        span.record("cagent.hook.exit_code", final_result.exit_code);
-        if !final_result.decision.is_empty() {
-            span.record("cagent.hook.decision", final_result.decision.as_str());
-        }
+        annotate_hook_span(&span, event, &final_result, input.tool_input_hidden);
         Ok(final_result)
     }
 
@@ -222,7 +243,14 @@ impl Executor {
                 .run_hook(ctx, event, hook, &json, input.tool_input_hidden)
                 .await;
             let hso = match (&r.err, r.res.exit_code, &r.res.output) {
-                (None, 0, Some(Output { hook_specific_output: Some(hso), .. })) => hso,
+                (
+                    None,
+                    0,
+                    Some(Output {
+                        hook_specific_output: Some(hso),
+                        ..
+                    }),
+                ) => hso,
                 _ => {
                     runs.push(r);
                     continue;
@@ -286,7 +314,13 @@ impl Executor {
         r
     }
 
-    async fn run_hook_inner(&self, ctx: &Context, event: &EventType, hook: &Hook, input: &[u8]) -> HookRun {
+    async fn run_hook_inner(
+        &self,
+        ctx: &Context,
+        event: &EventType,
+        hook: &Hook,
+        input: &[u8],
+    ) -> HookRun {
         let content_guard = is_content_guard(event);
         // Control output selects the next agent, so it is never parsed permissively.
         let strict = hook.strict_output || event_contract(event).control;
@@ -418,7 +452,11 @@ fn compile_matchers(configs: &[MatcherConfig]) -> Vec<CompiledMatcher> {
 }
 
 /// Go `rewrittenInput`: applies an accepted rewrite, `None` when unchanged.
-pub(crate) fn rewritten_input(input: &Input, event: &EventType, out: &HookSpecificOutput) -> Option<Input> {
+pub(crate) fn rewritten_input(
+    input: &Input,
+    event: &EventType,
+    out: &HookSpecificOutput,
+) -> Option<Input> {
     let mut next = input.clone();
     match event_contract(event).rewrite {
         Rewrite::ToolInput => {
@@ -544,7 +582,10 @@ pub(crate) fn aggregate(results: &[HookRun], event: &EventType) -> HookResult {
                 contract.name
             ));
         }
-        if contract.decision && !pd.is_empty() && decision_weight(pd) > decision_weight(&fin.decision) {
+        if contract.decision
+            && !pd.is_empty()
+            && decision_weight(pd) > decision_weight(&fin.decision)
+        {
             fin.decision = pd.clone();
             fin.decision_reason = hso.permission_decision_reason.clone();
         }
@@ -616,7 +657,8 @@ pub(crate) fn aggregate(results: &[HookRun], event: &EventType) -> HookResult {
             contexts.push(hso.additional_context.clone());
         }
         if contract.instructions {
-            fin.instruction_context.extend(hso.instruction_context.iter().cloned());
+            fin.instruction_context
+                .extend(hso.instruction_context.iter().cloned());
         }
     }
 
@@ -634,6 +676,44 @@ fn hook_failure_message(event: &str, err: &str) -> String {
 }
 
 /// Go `decisionWeight`: Deny > Ask > Allow > "".
+/// Go `annotateHookSpan`: verdict fields are unconditional; free text that
+/// may carry PII or LLM output needs the content-capture opt-in and is never
+/// recorded for a hidden tool input, which it may quote.
+fn annotate_hook_span(span: &tracing::Span, event: &EventType, r: &HookResult, input_hidden: bool) {
+    span.record("cagent.hook.allowed", r.allowed);
+    span.record("cagent.hook.exit_code", r.exit_code);
+    if !r.decision.is_empty() {
+        span.record("cagent.hook.decision", r.decision.as_str());
+    }
+    if !r.decision_reason.is_empty() && !input_hidden {
+        span.record("cagent.hook.decision_reason", r.decision_reason.as_str());
+    }
+    if event_contract(event).permission_approval {
+        span.record("cagent.hook.permission_allowed", r.permission_allowed);
+    }
+    if r.modified_input.is_some() {
+        span.record("cagent.hook.modified_input", true);
+    }
+    if !r.summary.is_empty() {
+        span.record("cagent.hook.summary_provided", true);
+    }
+    if let Some(t) = &r.transition {
+        span.record("cagent.hook.transition_agent", t.agent.as_str());
+    }
+    if genai::is_content_capture_enabled() && !input_hidden {
+        for (k, v) in [
+            ("cagent.hook.message", &r.message),
+            ("cagent.hook.additional_context", &r.additional_context),
+            ("cagent.hook.system_message", &r.system_message),
+            ("cagent.hook.summary", &r.summary),
+        ] {
+            if !v.is_empty() {
+                span.record(k, v.as_str());
+            }
+        }
+    }
+}
+
 fn decision_weight(d: &Decision) -> u8 {
     if *d == Decision::DENY {
         3

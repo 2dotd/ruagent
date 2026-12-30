@@ -32,7 +32,8 @@ pub trait SnapshotRepo: Send + Sync {
 /// `ErrNotGitRepository`.
 #[async_trait]
 pub trait SnapshotManager: Send + Sync {
-    async fn open(&self, ctx: &Context, dir: &str) -> anyhow::Result<Option<Arc<dyn SnapshotRepo>>>;
+    async fn open(&self, ctx: &Context, dir: &str)
+        -> anyhow::Result<Option<Arc<dyn SnapshotRepo>>>;
 }
 
 /// Go `SnapshotInfo`.
@@ -46,9 +47,20 @@ pub struct SnapshotInfo {
 pub trait SnapshotController: AutoInjector {
     fn enabled(&self) -> bool;
     /// `(files restored, something to undo)`.
-    async fn undo_last(&self, ctx: &Context, session_id: &str, cwd: &str) -> anyhow::Result<(usize, bool)>;
+    async fn undo_last(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        cwd: &str,
+    ) -> anyhow::Result<(usize, bool)>;
     fn list(&self, session_id: &str) -> Vec<SnapshotInfo>;
-    async fn reset(&self, ctx: &Context, session_id: &str, cwd: &str, keep: usize) -> anyhow::Result<(usize, bool)>;
+    async fn reset(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        cwd: &str,
+        keep: usize,
+    ) -> anyhow::Result<(usize, bool)>;
 }
 
 #[derive(Clone)]
@@ -116,16 +128,29 @@ impl SnapshotBuiltin {
             } else if input.tool_use_id.is_empty() {
                 String::new()
             } else {
-                self.with(id, |s| s.tools.remove(&input.tool_use_id)).unwrap_or_default()
+                self.with(id, |s| s.tools.remove(&input.tool_use_id))
+                    .unwrap_or_default()
             };
             if hash.is_empty() {
                 return Ok(None);
             }
             if let Some((hash, patch, after)) = patch_from(ctx, repo, cwd, hash).await {
                 if !patch.files.is_empty() {
-                    tracing::debug!(session_id = id, hash = %patch.hash, after = %after, files = patch.files.len(), "snapshot captured changes");
+                    // Go `logPatch`.
+                    let (scope, label) = if *e == EventType::TURN_END {
+                        ("turn", input.reason.as_str())
+                    } else {
+                        ("tool", input.tool_name.as_str())
+                    };
+                    tracing::debug!(scope, session_id = id, label, hash = %patch.hash, after = %after, files = patch.files.len(), "snapshot captured changes");
                 }
-                self.push_checkpoint(id, Checkpoint { hash, files: patch.files });
+                self.push_checkpoint(
+                    id,
+                    Checkpoint {
+                        hash,
+                        files: patch.files,
+                    },
+                );
             }
         } else if *e == EventType::SESSION_END {
             if let Err(err) = repo.cleanup(ctx).await {
@@ -180,11 +205,22 @@ impl SnapshotController for SnapshotBuiltin {
         self.enabled
     }
 
-    async fn undo_last(&self, ctx: &Context, session_id: &str, cwd: &str) -> anyhow::Result<(usize, bool)> {
+    async fn undo_last(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        cwd: &str,
+    ) -> anyhow::Result<(usize, bool)> {
         if session_id.is_empty() || cwd.is_empty() {
             return Ok((0, false));
         }
-        let Some(c) = self.sessions.lock().unwrap().get_mut(session_id).and_then(|s| s.history.pop()) else {
+        let Some(c) = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(session_id)
+            .and_then(|s| s.history.pop())
+        else {
             return Ok((0, false));
         };
         if c.files.is_empty() {
@@ -194,7 +230,14 @@ impl SnapshotController for SnapshotBuiltin {
             return Err(anyhow::anyhow!("not a git repository"));
         };
         let n = c.files.len();
-        repo.revert(ctx, &[SnapshotPatch { hash: c.hash, files: c.files }]).await?;
+        repo.revert(
+            ctx,
+            &[SnapshotPatch {
+                hash: c.hash,
+                files: c.files,
+            }],
+        )
+        .await?;
         Ok((n, true))
     }
 
@@ -203,12 +246,25 @@ impl SnapshotController for SnapshotBuiltin {
             .lock()
             .unwrap()
             .get(session_id)
-            .map(|s| s.history.iter().map(|c| SnapshotInfo { files: c.files.len() }).collect())
+            .map(|s| {
+                s.history
+                    .iter()
+                    .map(|c| SnapshotInfo {
+                        files: c.files.len(),
+                    })
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     /// Reverts every checkpoint with index >= keep; keep >= len is a no-op.
-    async fn reset(&self, ctx: &Context, session_id: &str, cwd: &str, keep: usize) -> anyhow::Result<(usize, bool)> {
+    async fn reset(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        cwd: &str,
+        keep: usize,
+    ) -> anyhow::Result<(usize, bool)> {
         if session_id.is_empty() || cwd.is_empty() {
             return Ok((0, false));
         }
@@ -229,7 +285,10 @@ impl SnapshotController for SnapshotBuiltin {
         let n = seen.len();
         let patches: Vec<SnapshotPatch> = tail
             .iter()
-            .map(|c| SnapshotPatch { hash: c.hash.clone(), files: c.files.clone() })
+            .map(|c| SnapshotPatch {
+                hash: c.hash.clone(),
+                files: c.files.clone(),
+            })
             .collect();
         repo.revert(ctx, &patches).await?;
         Ok((n, true))
@@ -241,7 +300,11 @@ struct ShadowRepo(snapshot::Repo);
 
 #[async_trait]
 impl SnapshotManager for ShadowGit {
-    async fn open(&self, ctx: &Context, dir: &str) -> anyhow::Result<Option<Arc<dyn SnapshotRepo>>> {
+    async fn open(
+        &self,
+        ctx: &Context,
+        dir: &str,
+    ) -> anyhow::Result<Option<Arc<dyn SnapshotRepo>>> {
         match self.0.open(ctx, dir).await {
             Ok(r) => Ok(Some(Arc::new(ShadowRepo(r)))),
             Err(snapshot::Error::NotGitRepository) => Ok(None),
@@ -269,7 +332,10 @@ impl SnapshotRepo for ShadowRepo {
 /// Go `RegisterSnapshot`: installs the builtin over the shadow-git manager
 /// in the data directory and returns its controller. `enabled` only
 /// controls auto-injection; YAML entries always resolve.
-pub fn register_snapshot(r: &Registry, enabled: bool) -> anyhow::Result<Arc<dyn SnapshotController>> {
+pub fn register_snapshot(
+    r: &Registry,
+    enabled: bool,
+) -> anyhow::Result<Arc<dyn SnapshotController>> {
     register_snapshot_with(r, enabled, shadow_git_manager(""))
 }
 

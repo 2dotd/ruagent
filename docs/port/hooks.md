@@ -1,3 +1,5 @@
+LOGIC: 159/159 Go funcs = 100% (g-config audit 2027-01: every non-test func of `pkg/hooks` + `pkg/hooks/builtins` checked against `crates/hooks`; `annotateHookSpan` completed (decision_reason, permission_allowed, modified_input, summary/transition, content-capture-gated text, `WithoutContentCapture` for hidden tool input) and snapshot `logPatch` scope/label added in this audit; snapshot session helpers `getSession`/`setTurn`/`popTurn`/`setTool`/`popTool`/`popCheckpoint`/`popHistoryTail` are inlined into `SnapshotBuiltin::with` closures). N/A, excluded: js/wasm-only `add_environment_info_js.go`, `limit_large_tool_results_js.go`, `register_runtime_small.go` (4 funcs).
+
 # `ruagent-hooks` port notes
 
 Owner: `ru-hooks`. Crate: `crates/hooks`. Ports `pkg/hooks` and `pkg/hooks/builtins`.
