@@ -199,40 +199,10 @@ impl Generator {
         prompt: &[Message],
     ) -> Result<(String, String)> {
         if let Some(m) = self.models.get(idx) {
-            let id = m.id().to_string();
-            let wrap = |e: Error| Error::Other(anyhow::anyhow!("model {id:?}: {e}"));
-            let mut stream = m
-                .create_chat_completion_stream(ctx, prompt, &[])
-                .await
-                .map_err(wrap)?;
-            let mut raw = String::new();
-            while let Some(r) = stream.next().await {
-                let r = r.map_err(wrap)?;
-                if let Some(c) = r.choices.first() {
-                    raw.push_str(&c.delta.content);
-                }
-            }
-            let t = sanitize_title(&raw);
-            if t.is_empty() {
-                return Err(Error::Other(anyhow::anyhow!(
-                    "empty title output from model {id:?}"
-                )));
-            }
-            return Ok((t, id));
+            return Ok((generate_once(ctx, m, prompt).await?, m.id().to_string()));
         }
         let c = &self.completers[idx - self.models.len()];
-        let name = c.name();
-        let raw = c
-            .complete(ctx, SYSTEM_PROMPT, &prompt[1].content)
-            .await
-            .map_err(|e| Error::Other(anyhow::anyhow!("completer {name:?}: {e}")))?;
-        let t = sanitize_title(&raw);
-        if t.is_empty() {
-            return Err(Error::Other(anyhow::anyhow!(
-                "empty title output from completer {name:?}"
-            )));
-        }
-        Ok((t, name))
+        Ok((complete_once(ctx, c.as_ref(), &prompt[1].content).await?, c.name()))
     }
 
     /// Go `Refine`: `(title, changed)`.
@@ -283,15 +253,69 @@ impl Generator {
     }
 }
 
+/// Go `completeOnce`: one completer attempt, sanitised.
+async fn complete_once(ctx: &Context, c: &dyn Completer, prompt: &str) -> Result<String> {
+    let name = c.name();
+    let raw = c
+        .complete(ctx, SYSTEM_PROMPT, prompt)
+        .await
+        .map_err(|e| Error::Other(anyhow::anyhow!("completer {name:?}: {e}")))?;
+    let t = sanitize_title(&raw);
+    if t.is_empty() {
+        return Err(Error::Other(anyhow::anyhow!(
+            "empty title output from completer {name:?}"
+        )));
+    }
+    Ok(t)
+}
+
+/// Go `generateOnce`: one model attempt, sanitised. Deviation: providers
+/// cannot be cloned with title-specific options, so the model runs as is.
+async fn generate_once(ctx: &Context, m: &Arc<dyn Provider>, prompt: &[Message]) -> Result<String> {
+    let id = m.id().to_string();
+    let wrap = |e: Error| Error::Other(anyhow::anyhow!("model {id:?}: {e}"));
+    let stream = m
+        .create_chat_completion_stream(ctx, prompt, &[])
+        .await
+        .map_err(wrap)?;
+    let raw = drain_stream(stream).await.map_err(wrap)?;
+    let t = sanitize_title(&raw);
+    if t.is_empty() {
+        return Err(Error::Other(anyhow::anyhow!(
+            "empty title output from model {id:?}"
+        )));
+    }
+    Ok(t)
+}
+
+/// Go `drainStream`: the concatenated delta content.
+async fn drain_stream(
+    mut stream: ruagent_core::provider::MessageStream,
+) -> Result<String> {
+    let mut raw = String::new();
+    while let Some(r) = stream.next().await {
+        if let Some(c) = r?.choices.first() {
+            raw.push_str(&c.delta.content);
+        }
+    }
+    Ok(raw)
+}
+
+/// Go `buildPrompt`.
 fn build_prompt(msgs: &[String]) -> Vec<Message> {
+    vec![
+        Message::system(SYSTEM_PROMPT),
+        Message::user(build_user_prompt(msgs)),
+    ]
+}
+
+/// Go `buildUserPrompt`: the numbered user messages in the title request.
+fn build_user_prompt(msgs: &[String]) -> String {
     let mut f = String::new();
     for (i, m) in msgs.iter().enumerate() {
         f.push_str(&format!("{}. {m}\n", i + 1));
     }
-    vec![
-        Message::system(SYSTEM_PROMPT),
-        Message::user(format!("{USER_PROMPT_PREFIX}{f}\n\n")),
-    ]
+    format!("{USER_PROMPT_PREFIX}{f}\n\n")
 }
 
 fn build_refine_prompt(current: &str, original: &str, recent: &[Message]) -> Vec<Message> {
