@@ -21,6 +21,7 @@ pub mod generated_media_manifest;
 pub mod instruction_context;
 pub mod migrations;
 pub mod routing_decision;
+pub mod run;
 pub mod safety;
 pub mod store;
 pub mod think_scratchpad;

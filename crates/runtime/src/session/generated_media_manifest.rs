@@ -363,7 +363,7 @@ impl GeneratedMediaManifest for SqliteSessionStore {
             rel_path: rel_path.to_string(),
             root: normalize_generated_file_root(&root),
             mime_type,
-            // Go parseCreatedAt: unparsable timestamps read back as zero.
+            // Go `parseCreatedAt`: unparsable timestamps read back as zero.
             created_at: DateTime::parse_from_rfc3339(&created_at)
                 .map(|t| t.with_timezone(&Utc))
                 .unwrap_or_default(),

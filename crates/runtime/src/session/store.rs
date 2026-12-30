@@ -220,6 +220,7 @@ pub struct InMemorySessionStore {
 }
 
 impl InMemorySessionStore {
+    /// Go `NewInMemorySessionStore`.
     pub fn new() -> Self {
         Self::default()
     }
@@ -469,8 +470,9 @@ impl Store for InMemorySessionStore {
         if sess.id.is_empty() {
             return Err(err_empty_id());
         }
-        // Go: a missing row is upserted; an existing row keeps its origin and
-        // takes the canonical compaction cost (total + summary item).
+        // Go `compactionSessionSnapshot`: a missing row is upserted; an
+        // existing row keeps its origin and takes the canonical compaction
+        // cost (total + summary item).
         let resulting = sess.total_cost() + item.cost;
         let mut g = self.sessions.lock().unwrap();
         match g.get_mut(&sess.id) {
@@ -642,6 +644,14 @@ CREATE TABLE IF NOT EXISTS todo_lists (
     PRIMARY KEY (session_id, agent_name, toolset_key)
 );
 CREATE INDEX IF NOT EXISTS idx_todo_lists_root ON todo_lists(root_id);
+-- Go migration 032: durable run records.
+CREATE TABLE IF NOT EXISTS session_runs (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    checkpoint TEXT NOT NULL,
+    items INTEGER NOT NULL,
+    suspended BOOLEAN NOT NULL DEFAULT 0,
+    crashes INTEGER NOT NULL DEFAULT 0
+);
 "#;
 
 /// Go `SQLiteSessionStore`.
@@ -666,6 +676,8 @@ impl SqliteSessionStore {
         Self::from_connection(Connection::open_in_memory().map_err(sql_err)?)
     }
 
+    /// Go `NewSQLiteSessionStoreFromDB` + `setupAndMigrate`: the current
+    /// schema plus the in-place column migrations.
     pub fn from_connection(conn: Connection) -> Result<Self> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")
             .map_err(sql_err)?;
@@ -753,26 +765,26 @@ fn migrate_title_and_model_state(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn upsert_meta(conn: &Connection, s: &Session, parent: Option<&str>) -> Result<()> {
+pub(super) fn upsert_meta(conn: &Connection, s: &Session, parent: Option<&str>) -> Result<()> {
     let attrs = serde_json::to_string(&s.attributes)?;
     let overrides = serde_json::to_string(&s.agent_model_overrides)?;
     let custom = serde_json::to_string(&s.custom_models_used)?;
-    // Go sessionPersistedFieldsOf: nil permissions persist as ''.
+    // Go `sessionPersistedFieldsOf`: nil permissions persist as ''.
     let permissions = match &s.permissions {
         Some(p) => serde_json::to_string(p)?,
         None => String::new(),
     };
-    // Go sessionPersistedFieldsOf: a nil instruction context persists as ''.
+    // Go `sessionPersistedFieldsOf`: a nil instruction context persists as ''.
     let instruction_context = match &s.instruction_context {
         Some(state) => serde_json::to_string(state)?,
         None => String::new(),
     };
-    // Go addSessionTx persists Session.ParentID; add_sub_session passes the
+    // Go `addSessionTx` persists Session.ParentID; add_sub_session passes the
     // parent row explicitly.
     let parent_id = parent
         .map(String::from)
         .or_else(|| (!s.parent_id.is_empty()).then(|| s.parent_id.clone()));
-    // Go updateSessionTx: a concurrent or stale writer can never revert a
+    // Go `updateSessionTx`: a concurrent or stale writer can never revert a
     // manual title or a newer version; ownership and counters are monotonic.
     conn.execute(
         "INSERT INTO sessions (id, origin, title, title_source, title_version, title_auto_attempts, title_refined,
@@ -862,7 +874,7 @@ type ItemColumns<'a> = (
 type ItemRow = (i64, String, String, Option<String>, bool, Option<String>);
 
 /// Go `storedUserMessage`.
-const STORED_USER_MESSAGE: &str = "SELECT id FROM session_items
+pub(super) const STORED_USER_MESSAGE: &str = "SELECT id FROM session_items
     WHERE session_id = ?1 AND item_type = 'message' AND NOT COALESCE(implicit, 0)
     AND json_extract(message_json, '$.role') = 'user'
     AND (id = ?2 OR NULLIF(json_extract(message_json, '$.message_id'), '') = ?3)
@@ -1045,7 +1057,59 @@ fn validate_sub_session_items(conn: &Connection, sub: &Session) -> Result<()> {
 /// through [`save_sub_session_tx`] (the same validation flow); everything
 /// else lands at the explicit position, because the item table was just
 /// cleared and Go numbers items by snapshot index.
-fn add_item_tx(conn: &Connection, session_id: &str, position: i64, item: &Item) -> Result<()> {
+/// Go `deleteSessionTreeTx`: deletes `id` and its sub-session subtree inside
+/// the caller's transaction; not-found when `id` has no row.
+pub(super) fn delete_session_tree_tx(conn: &Connection, id: &str) -> Result<()> {
+    for table in ["generated_media_blobs", "generated_media_manifest"] {
+        conn.execute(
+            &format!(
+                "WITH RECURSIVE subtree(id) AS (
+                     SELECT id FROM sessions WHERE id = ?1
+                   UNION
+                     SELECT sessions.id FROM sessions
+                     JOIN subtree ON sessions.parent_id = subtree.id
+                 )
+                 DELETE FROM {table} WHERE session_id IN (SELECT id FROM subtree)"
+            ),
+            params![id],
+        )
+        .map_err(sql_err)?;
+    }
+    for table in ["think_scratchpad", "todo_lists"] {
+        conn.execute(
+            &format!(
+                "WITH RECURSIVE subtree(id) AS (
+                     SELECT id FROM sessions WHERE id = ?1
+                   UNION
+                     SELECT sessions.id FROM sessions
+                     JOIN subtree ON sessions.parent_id = subtree.id
+                 )
+                 DELETE FROM {table}
+                 WHERE session_id IN (SELECT id FROM subtree) OR root_id IN (SELECT id FROM subtree)"
+            ),
+            params![id],
+        )
+        .map_err(sql_err)?;
+    }
+    let n = conn
+        .execute(
+            "WITH RECURSIVE subtree(id) AS (
+                 SELECT id FROM sessions WHERE id = ?1
+               UNION
+                 SELECT sessions.id FROM sessions
+                 JOIN subtree ON sessions.parent_id = subtree.id
+             )
+             DELETE FROM sessions WHERE id IN (SELECT id FROM subtree)",
+            params![id],
+        )
+        .map_err(sql_err)?;
+    if n == 0 {
+        return Err(err_not_found(id));
+    }
+    Ok(())
+}
+
+pub(super) fn add_item_tx(conn: &Connection, session_id: &str, position: i64, item: &Item) -> Result<()> {
     if let Some(sub) = &item.sub_session {
         save_sub_session_tx(conn, session_id, sub)?;
         conn.execute(
@@ -1088,7 +1152,7 @@ fn save_sub_session_tx(conn: &Connection, parent_id: &str, sub: &Session) -> Res
     snapshot.parent_id = parent_id.to_string();
     match stored {
         None => {
-            // Go addSessionTx inserts the session row; the item loop below
+            // Go `addSessionTx` inserts the session row; the item loop below
             // carries the history.
             upsert_meta(conn, &snapshot, None)?;
         }
@@ -1108,7 +1172,7 @@ fn save_sub_session_tx(conn: &Connection, parent_id: &str, sub: &Session) -> Res
                 )));
             }
             validate_sub_session_items(conn, &snapshot)?;
-            // Go updateSessionTx is an origin-guarded upsert; the explicit
+            // Go `updateSessionTx` is an origin-guarded upsert; the explicit
             // checks above already enforce origin and parent, and the
             // store's single connection serialises writers, so the plain
             // upsert suffices here.
@@ -1139,6 +1203,7 @@ fn decode_attributes(
     }
 }
 
+/// Go `loadSessionRow` + `scanSession`: the session row, then its items.
 fn load_session(conn: &Connection, id: &str) -> Result<Session> {
     let row = conn
         .query_row(
@@ -1369,7 +1434,7 @@ impl Store for SqliteSessionStore {
                     id,
                     title,
                     // A corrupt timestamp reads as the zero time, like Go's
-                    // tolerant parseCreatedAt (store.go:774-781).
+                    // tolerant `parseCreatedAt` (store.go:774-781).
                     created_at: DateTime::parse_from_rfc3339(&created_at)
                         .map(|d| d.with_timezone(&Utc))
                         .unwrap_or_default(),
@@ -1388,7 +1453,7 @@ impl Store for SqliteSessionStore {
             return Err(err_empty_id());
         }
         self.run(|c| {
-            // Go deleteSessionTreeTx (store.go:1183-1225): one transaction
+            // Go `deleteSessionTreeTx` (store.go:1183-1225): one transaction
             // deletes the recursive parent_id subtree. Go leans on the
             // sessions.parent_id FK (ON DELETE CASCADE) for descendant rows;
             // this schema has no such FK, so the CTE deletes them explicitly.
@@ -1399,58 +1464,13 @@ impl Store for SqliteSessionStore {
             // subtree (their root_id FK does not cascade when foreign keys
             // are off).
             let tx = c.transaction().map_err(sql_err)?;
-            for table in ["generated_media_blobs", "generated_media_manifest"] {
-                tx.execute(
-                    &format!(
-                        "WITH RECURSIVE subtree(id) AS (
-                             SELECT id FROM sessions WHERE id = ?1
-                           UNION
-                             SELECT sessions.id FROM sessions
-                             JOIN subtree ON sessions.parent_id = subtree.id
-                         )
-                         DELETE FROM {table} WHERE session_id IN (SELECT id FROM subtree)"
-                    ),
-                    params![id],
-                )
-                .map_err(sql_err)?;
-            }
-            for table in ["think_scratchpad", "todo_lists"] {
-                tx.execute(
-                    &format!(
-                        "WITH RECURSIVE subtree(id) AS (
-                             SELECT id FROM sessions WHERE id = ?1
-                           UNION
-                             SELECT sessions.id FROM sessions
-                             JOIN subtree ON sessions.parent_id = subtree.id
-                         )
-                         DELETE FROM {table}
-                         WHERE session_id IN (SELECT id FROM subtree) OR root_id IN (SELECT id FROM subtree)"
-                    ),
-                    params![id],
-                )
-                .map_err(sql_err)?;
-            }
-            let n = tx
-                .execute(
-                    "WITH RECURSIVE subtree(id) AS (
-                         SELECT id FROM sessions WHERE id = ?1
-                       UNION
-                         SELECT sessions.id FROM sessions
-                         JOIN subtree ON sessions.parent_id = subtree.id
-                     )
-                     DELETE FROM sessions WHERE id IN (SELECT id FROM subtree)",
-                    params![id],
-                )
-                .map_err(sql_err)?;
-            if n == 0 {
-                return Err(err_not_found(id));
-            }
+            delete_session_tree_tx(&tx, id)?;
             tx.commit().map_err(sql_err)
         })
     }
     async fn update_session(&self, s: &Session) -> Result<()> {
         self.run(|c| {
-            // Go updateSessionTx: reclassifying a persisted session is an
+            // Go `updateSessionTx`: reclassifying a persisted session is an
             // origin mismatch, never a silent overwrite.
             let stored: Option<String> = c
                 .query_row(
