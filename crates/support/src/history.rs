@@ -38,7 +38,9 @@ impl History {
         let dir = if base_dir.is_empty() {
             paths::get_data_dir()
         } else {
-            Path::new(base_dir).join(".cagent")
+            // Go history.go:44 disables the cop too: an explicit base dir keeps
+            // the caller-supplied root layout.
+            Path::new(base_dir).join(".cagent") // lint:allow(Lint/StatePathViaPathsPackage)
         };
         let h = Self {
             messages: Vec::new(),
