@@ -5,6 +5,7 @@ use std::path::Path;
 use ruagent_core::context::Context;
 
 use crate::support::glob::path_match;
+#[cfg(not(target_family = "wasm"))]
 use crate::support::shellpath::detect_shell;
 
 /// Go `PostEditConfig`.
@@ -16,7 +17,20 @@ pub struct PostEditConfig {
     pub cmd: String,
 }
 
+/// Go `runPostEditCommands` (`postedit_js.go`): a no-op under js/wasm,
+/// which has no `os/exec`.
+#[cfg(target_family = "wasm")]
+pub async fn run(
+    _ctx: &Context,
+    _working_dir: &Path,
+    _cmds: &[PostEditConfig],
+    _file: &Path,
+) -> Result<(), String> {
+    Ok(())
+}
+
 /// Go `runPostEditCommands`.
+#[cfg(not(target_family = "wasm"))]
 pub async fn run(
     ctx: &Context,
     working_dir: &Path,
@@ -73,6 +87,7 @@ pub async fn run(
     Ok(())
 }
 
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 fn match_post_edit(pattern: &str, rel: &str, file: &Path) -> bool {
     let pattern = pattern.replace('\\', "/");
     let base = file

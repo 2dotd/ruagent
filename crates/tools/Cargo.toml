@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Go build tag `docker_agent_wasm_small`: the size-budgeted browser build
+# (only takes effect on wasm targets).
+wasm_small = []
+
 [dependencies]
 ruagent-core.workspace = true
 ruagent-config.workspace = true
@@ -75,6 +80,16 @@ iana-time-zone = "0.1"
 [target.'cfg(unix)'.dependencies]
 # O_NONBLOCK for plan::open_content_file (already in the lockfile via ruagent-cli).
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# processgroup job objects (Go golang.org/x/sys/windows); 0.59 is already in
+# the lockfile (offline-safe).
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+# datetime: browser time zone (Go syscall/js in local_js.go); already in the
+# lockfile via ruagent-wasm.
+js-sys = "0.3"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

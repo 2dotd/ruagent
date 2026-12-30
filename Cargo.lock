@@ -4532,6 +4532,7 @@ dependencies = [
  "ignore",
  "ipnet",
  "jiff",
+ "js-sys",
  "jsonschema",
  "libc",
  "markup5ever_rcdom",
@@ -4561,6 +4562,7 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
+ "windows-sys 0.59.0",
  "wiremock",
 ]
 

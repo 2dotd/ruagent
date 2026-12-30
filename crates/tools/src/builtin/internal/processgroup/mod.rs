@@ -1,20 +1,21 @@
 //! Port of `docker-agent/pkg/tools/builtin/internal/processgroup`
-//! (`group.go`, `group_unix.go`, `group_windows.go`): manages subprocesses
-//! for the shell and background job tools.
+//! (`group.go`, `group_unix.go`, `group_windows.go`, `group_js.go`): manages
+//! subprocesses for the shell and background job tools.
 //!
 //! Deviations from Go:
-//! - signals are sent by shelling out to `kill`/`taskkill` (as the shell and
-//!   background job ports already do) instead of raw syscalls, so the crate
-//!   needs no `libc`/`windows-sys` dependency
-//! - Windows job objects are not ported: [`Group::release`] and
-//!   [`Group::close`] are no-ops and termination uses `taskkill /T /F`, so the
-//!   two Windows-only Go tests have no counterpart
+//! - Unix signals are sent by shelling out to `kill` (as the shell and
+//!   background job ports already do) instead of raw syscalls
+//! - Windows termination closes the job object, then runs `taskkill /T /F`
+//!   instead of Go `proc.Kill`, so a child without a job still loses its tree
 
 #[cfg(unix)]
 #[path = "group_unix.rs"]
 mod platform;
 #[cfg(windows)]
 #[path = "group_windows.rs"]
+mod platform;
+#[cfg(target_family = "wasm")]
+#[path = "group_js.rs"]
 mod platform;
 
 pub use platform::{configure, terminate, Group};

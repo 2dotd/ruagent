@@ -21,6 +21,7 @@ use ruagent_core::Result;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
 
+use crate::builtin::internal::processgroup;
 use crate::capabilities::{Elicitable, Instructable, Startable};
 use crate::elicitation::ElicitationHandler;
 use crate::handler::new_runtime_handler;
@@ -216,11 +217,14 @@ impl ShellToolSet {
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        #[cfg(unix)]
-        cmd.process_group(0);
+        processgroup::configure(&mut cmd);
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => return format!("Error starting command: {e}"),
+        };
+        let group = match processgroup::attach(&mut child).await {
+            Ok(g) => g,
+            Err(e) => return format!("Error creating process group: {e}"),
         };
         let pid = child.id();
         let out = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -267,6 +271,8 @@ impl ShellToolSet {
         let status = match status {
             Some(s) => s.ok(),
             None => {
+                // Closing the Windows job kills every member (Go `Terminate`).
+                group.close();
                 terminate_group(pid);
                 #[cfg(windows)]
                 let _ = child.start_kill();
@@ -279,6 +285,8 @@ impl ShellToolSet {
                 }
             }
         };
+        // Go `defer pg.Release()`: detached descendants outlive a normal exit.
+        group.release();
         // Pipes inherited by a backgrounded grandchild must not hold the call.
         for r in readers {
             if tokio::time::timeout(WAIT_DELAY_AFTER_SHELL_EXIT, r).await.is_err() {

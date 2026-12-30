@@ -5,8 +5,6 @@
 //! - `todo/types` lives in `ruagent_core::tools::todo` so the runtime can
 //!   offer `ConversationLists` through `ToolRuntime::todo_lists`; `Todo`,
 //!   `List` and `ConversationLists` are re-exported here.
-//! - `ConversationListsEnabled` (false only in Go's small browser build) has
-//!   no Rust counterpart: conversation lists are always compiled in.
 //! - `annotateTodoSpan` (OTel span attributes) has no Rust tracing
 //!   counterpart in the tools crate.
 //! - Go's `WithStorage(nil)` panics; a Rust `Arc` cannot be null, so the
@@ -188,6 +186,13 @@ pub struct ListTodosOutput {
     pub reminder: String,
 }
 
+/// Go `ConversationListsEnabled` (`conversation_lists.go`,
+/// `conversation_lists_small.go`): false only in the small browser build, to
+/// fit its size budget; a browser session builds its own toolsets, so their
+/// lists are its own.
+pub const CONVERSATION_LISTS_ENABLED: bool =
+    !cfg!(all(target_family = "wasm", feature = "wasm_small"));
+
 /// Conversation-list owner key: one per toolset, nonzero size so distinct
 /// toolsets have distinct addresses (Go keys on the `*ToolSet`).
 pub struct ListOwner {
@@ -215,7 +220,7 @@ impl TodoHandler {
     /// Go `conversationLists`: the conversation's lists when the runtime
     /// keeps them for this toolset.
     fn conversation_lists<'a>(&self, rt: &'a dyn ToolRuntime) -> Option<&'a dyn ConversationLists> {
-        if self.own_storage || !rt.supports(Capability::TodoLists) {
+        if !CONVERSATION_LISTS_ENABLED || self.own_storage || !rt.supports(Capability::TodoLists) {
             return None;
         }
         rt.todo_lists()

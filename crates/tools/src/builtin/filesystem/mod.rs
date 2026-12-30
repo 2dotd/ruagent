@@ -871,7 +871,7 @@ impl FilesystemToolSet {
         self.batch(
             &a.paths,
             "removed",
-            |r| self.guard(r).and_then(|_| std::fs::remove_dir(r)),
+            |r| self.guard(r).and_then(|_| rmdir(r)),
             "Error removing directory",
         )
     }
@@ -1172,6 +1172,21 @@ impl CoreToolSet for FilesystemToolSet {
     fn provide(self: Arc<Self>, cap: TypeId) -> Option<Box<dyn Any + Send + Sync>> {
         crate::provide_caps!(self, cap, dyn Instructable, dyn Closer, Self)
     }
+}
+
+/// Go `rmdir` (`rmdir_unix.go`, `rmdir_windows.go`): a single
+/// rmdir/RemoveDirectory syscall, so a non-directory fails without a
+/// stat-then-remove race.
+#[cfg(not(target_family = "wasm"))]
+fn rmdir(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_dir(path)
+}
+
+/// Go `rmdir_js.go`: `os.Remove`, which unlinks a file and falls back to
+/// removing an empty directory.
+#[cfg(target_family = "wasm")]
+fn rmdir(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))
 }
 
 #[cfg(test)]

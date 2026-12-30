@@ -3,8 +3,8 @@
 //!
 //! Deviations from Go:
 //! - process-group termination shells out to `kill`/`taskkill` instead of
-//!   syscalls (like the shell tool port); the Windows job-object lifecycle
-//!   of `internal/processgroup` is not ported
+//!   syscalls (like the shell tool port); on Windows the job object of
+//!   `internal/processgroup` is closed first, as Go `Terminate` does
 //! - the job keeps a shared runtime handle ([`ToolRuntime::shared`]) for the
 //!   recall sent after the handler returned: a borrowed `&dyn ToolRuntime`
 //!   cannot outlive the call the way Go's `tools.Runtime` interface value does
@@ -35,6 +35,7 @@ use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
+use crate::builtin::internal::processgroup;
 use crate::capabilities::{Instructable, Startable};
 use crate::handler::{new_handler, new_runtime_handler};
 use crate::support::shellpath::detect_shell;
@@ -94,6 +95,8 @@ pub(crate) struct BackgroundJob {
     exit_signalled: CancellationToken,
     stop_requested: AtomicBool,
     stop_mu: tokio::sync::Mutex<()>,
+    /// Go `processGroup`.
+    group: processgroup::Group,
     /// Go `rt`: the runtime recalled when the job finishes (recall jobs only).
     rt: Option<Arc<dyn ToolRuntime>>,
 }
@@ -116,8 +119,16 @@ impl BackgroundJob {
             exit_signalled: CancellationToken::new(),
             stop_requested: AtomicBool::new(false),
             stop_mu: tokio::sync::Mutex::new(()),
+            // A unit struct only off Windows.
+            #[allow(clippy::default_constructed_unit_structs)]
+            group: processgroup::Group::default(),
             rt,
         }
+    }
+
+    fn with_group(mut self, group: processgroup::Group) -> Self {
+        self.group = group;
+        self
     }
 
     /// Go `limitedWriter.Write`: keeps at most [`MAX_BACKGROUND_JOB_OUTPUT_BYTES`].
@@ -298,9 +309,8 @@ async fn stop_background_job(
     let _serial = job.stop_mu.lock().await;
     let status = job.status.load(Ordering::SeqCst);
     if status != STATUS_RUNNING {
-        // Go also lets a finished job with live descendants in its Windows
-        // job through (`Group.Close()`); that lifecycle is not ported.
-        if shutdown {
+        // A finished shell can still have live descendants in its Windows job.
+        if job.group.close() || shutdown {
             return Ok(());
         }
         return Err(format!(
@@ -313,6 +323,7 @@ async fn stop_background_job(
     // Go stores stopRequested after the SIGTERM; a fast-exiting process can
     // then be reaped first and reported as failed. Set it before signalling.
     job.stop_requested.store(true, Ordering::SeqCst);
+    job.group.close();
     if let Err(e) = terminate_group(job.pid, false).await {
         if job.status.load(Ordering::SeqCst) == STATUS_RUNNING {
             job.stop_requested.store(false, Ordering::SeqCst);
@@ -579,9 +590,8 @@ impl BackgroundJobsToolSet {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        #[cfg(unix)]
-        cmd.process_group(0);
-        let child = match cmd.spawn() {
+        processgroup::configure(&mut cmd);
+        let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(e) => {
                 return Ok(ToolCallResult::error(format!(
@@ -589,13 +599,19 @@ impl BackgroundJobsToolSet {
                 )))
             }
         };
+        let group = match processgroup::attach(&mut child).await {
+            Ok(group) => group,
+            Err(e) => {
+                return Ok(ToolCallResult::error(format!(
+                    "Error creating process group: {e}"
+                )))
+            }
+        };
 
-        let job = Arc::new(BackgroundJob::new(
-            job_id.clone(),
-            params.cmd.clone(),
-            child.id(),
-            recall_rt,
-        ));
+        let job = Arc::new(
+            BackgroundJob::new(job_id.clone(), params.cmd.clone(), child.id(), recall_rt)
+                .with_group(group),
+        );
         self.jobs.lock().unwrap().push(job.clone());
         // Background jobs intentionally outlive the request context.
         tokio::spawn(monitor_job(job, child, ctx.without_cancel()));

@@ -128,7 +128,53 @@ fn load_location(name: &str) -> std::result::Result<TimeZone, String> {
     TimeZone::get(name).map_err(|_| format!("unknown time zone {name}"))
 }
 
+/// Go `localTime` (`local_js.go`): the browser's IANA zone, else the
+/// `Date` offset at `now` (a fixed zone, as Go's WASM `time.Local` is).
+#[cfg(target_family = "wasm")]
+fn local_time(now: Timestamp) -> ZonedDateTime {
+    if let Some(tz) = browser_location() {
+        return now.to_zoned_datetime(tz);
+    }
+    let date = js_sys::Date::new(&js_sys::wasm_bindgen::JsValue::from_f64(
+        now.as_millisecond() as f64,
+    ));
+    let offset_minutes = date.get_timezone_offset() as i32;
+    let offset = Offset::from_seconds(-offset_minutes * 60).unwrap_or(Offset::UTC);
+    now.to_zoned_datetime(TimeZone::fixed(offset))
+}
+
+/// Go `browserLocation`: `Intl` may be missing or throw in restricted hosts,
+/// so every step goes through `Reflect` and yields `None` on failure.
+#[cfg(target_family = "wasm")]
+fn browser_location() -> Option<TimeZone> {
+    use js_sys::wasm_bindgen::{JsCast as _, JsValue};
+    use js_sys::{Array, Function, Reflect};
+
+    let intl = Reflect::get(&js_sys::global(), &JsValue::from_str("Intl")).ok()?;
+    if !intl.is_object() {
+        return None;
+    }
+    let ctor = Reflect::get(&intl, &JsValue::from_str("DateTimeFormat"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    let format = Reflect::apply(&ctor, &intl, &Array::new()).ok()?;
+    let resolved = Reflect::get(&format, &JsValue::from_str("resolvedOptions"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    let options = Reflect::apply(&resolved, &format, &Array::new()).ok()?;
+    let zone = Reflect::get(&options, &JsValue::from_str("timeZone"))
+        .ok()?
+        .as_string()?;
+    if zone.is_empty() || zone == "Local" {
+        return None;
+    }
+    load_location(&zone).ok()
+}
+
 /// Go `localTime` (`local_native.go`): the host's local zone.
+#[cfg(not(target_family = "wasm"))]
 fn local_time(now: Timestamp) -> ZonedDateTime {
     if let Ok(name) = iana_time_zone::get_timezone() {
         if let Ok(tz) = TimeZone::get(&name) {
