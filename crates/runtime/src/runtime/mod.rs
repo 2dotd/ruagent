@@ -9,6 +9,7 @@ pub mod compactor;
 pub mod context_breakdown;
 pub(crate) mod conversation_state;
 pub mod cooldown_manager;
+pub mod durable;
 pub mod elicitation;
 pub mod evaluator_usage;
 pub mod event;
