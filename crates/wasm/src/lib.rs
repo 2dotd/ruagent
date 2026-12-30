@@ -18,6 +18,8 @@
 //!   and [`toolsets`] (Go browser toolset registry, `ragCreator`): the
 //!   runtime-backed session, behind `native`.
 //! - [`bindings`]: the `wasm-bindgen` exports, wasm32 only.
+//! - [`bridge`] (Go `bridge.go` JS glue: promises, `emit`/`notify`,
+//!   `awaitJS`) and [`handle`] (Go `sessionHandle`), wasm32 only.
 //!
 //! Both portable modules work on `serde_json::Value`, so they build for
 //! `wasm32-unknown-unknown` without the runtime crates.
@@ -40,3 +42,7 @@ pub mod toolsets;
 
 #[cfg(target_arch = "wasm32")]
 pub mod bindings;
+#[cfg(target_arch = "wasm32")]
+pub mod bridge;
+#[cfg(target_arch = "wasm32")]
+pub mod handle;

@@ -1,4 +1,4 @@
-LOGIC: 63/89 Go funcs = 71% (13/15 Go source files fully: events, session, runtime, toolsets, providers, vertex, cloud, cloud_off, rag, rag_off, small, small_off, small_tags; bridge 6/19, handle 3/11, main 5/10). The runtime-backed session (openSession/newSession/lifetimeContext, browser toolset and provider registries, cloud/Vertex/DMR, ragCreator, profile tables, jsToMessages, runCompatChat) now runs on the host (`native`) over ruagent-serve embeddedchat. Blocked (26): the wasm32 JS glue — bridge.go throwingError/jsError/rejectedPromise/newPromise/promise/emit/notify/isThenable/awaitJS/firstArg/describe/stringifyJS/jsToJSON, handle.go sessionHandle wrappers (newSessionHandle, method, send, emit, confirm, respondToElicitation, restart, close), main.go main/onEventArg/createSessionJS/abortJS/chatJS — they only serve createSession/chat, which need the runtime crates to build for wasm32 (workspace tokio = full → mio, rusqlite, notify). No by-design N/A items.
+LOGIC: 85/89 Go funcs = 95% (15/15 Go source files fully except main: events, session, runtime, toolsets, providers, vertex, cloud, cloud_off, rag, rag_off, small, small_off, small_tags, bridge 19/19, handle 11/11; main 6/10). The runtime-backed session runs on the host (`native`) over ruagent-serve embeddedchat. The wasm32 JS glue (bridge.rs: throwingError/jsError/rejectedPromise/newPromise/promise/emit/notify/isThenable/awaitJS/firstArg/describe/stringifyJS/jsToJSON; handle.rs: sessionHandle over any `Backend`; bindings.rs onEventArg) is ported and builds for wasm32. Blocked (4): main.go main/createSessionJS/chatJS/abortJS: on wasm32 there is no `Backend`, because runtime/model/platform do not build there (see the audit: reqwest's wasm `Response` is !Send under Send-bound async_trait, tokio time/spawn have no browser executor). ruagent-support and ruagent-config (and core) now build for wasm32. No by-design N/A items.
 
 # `crates/wasm` — port of docker-agent `cmd/wasm`
 
@@ -56,7 +56,10 @@ wasm32 there is no backend, because the runtime crates do not build there.
 | `session.go` `openSession`, `runtime.go` `host`/`newSession`/`lifetimeContext`, `small*.go` `browserFeatures`/`configVersions`/`modelsStore`/`profileLoadOpts`, `bridge.go` `jsToMessages`, `main.go` `runCompatChat` (with the session), `httpclient` `parseEgressProxyURL` | `host.rs` (`Host`, `EmbeddedBackend`, `run_compat_chat`, `messages_from_json`) | no (native) |
 | `toolsets.go` `browserToolsets`/`browserToolsetCreators`/`browserMemory`/`mcpCreator`, `small_off.go` `registerOpenAPI`/`openapiCreator`, `rag.go` `registerRAG`/`ragCreator` | `toolsets.rs` | no (native) |
 | `providers.go`, `vertex.go`, `cloud.go`, `cloud_off.go`, `small*.go` `registerProviders` | `providers.rs` (`demo_providers(profile, cloud)`) | no (native) |
-| `bridge.go` JS promise glue (`awaitJS`, `promise`, `notify`, `emit`, …), `handle.go` JS method wrappers, `main.go` `createSessionJS`/`chatJS`/`abortJS`/`main` | — | blocked: on wasm32 there is no `Backend` (the runtime crates do not build there: workspace `tokio = full` → mio, `rusqlite`, `notify`) |
+| `bridge.go` JS glue (`throwingError`, `jsError`, `rejectedPromise`, `newPromise`, `promise`, `emit`, `notify`, `warnRejected`, `isThenable`, `awaitGate`/`awaitJS`, `firstArg`, `describe`, `stringifyJS`, `jsToJSON`) | `bridge.rs` | yes (wasm32 only) |
+| `handle.go` `sessionHandle` (`newSessionHandle`, `method`, `send`, `emit`, `confirm`, `respondToElicitation`, `restart`, `close`, `closedStubs`) | `handle.rs` (`new_session_handle` over any `Backend`) | yes (wasm32 only) |
+| `main.go` `onEventArg` | `bindings.rs` `on_event_arg` | yes |
+| `main.go` `createSessionJS`/`chatJS`/`abortJS`/`main` | — | blocked: on wasm32 there is no `Backend` (see the audit) |
 
 ## Patterns
 
@@ -72,28 +75,34 @@ wasm32 there is no backend, because the runtime crates do not build there.
 - Go build tags (`docker_agent_wasm_small`, `docker_agent_wasm_rag`) →
   Cargo features; only `native` exists so far.
 
-## wasm32 audit (why the session API is blocked)
+## wasm32 audit (why createSession/chat are blocked)
 
-`cargo check -p ruagent-config --target wasm32-unknown-unknown` fails, so
-everything above `support` does too:
+Done (target-gated, native resolution unchanged): `ruagent-support`
+(`rusqlite`, `notify`, `libc`, workspace `tokio` moved to
+`cfg(not(target_arch = "wasm32"))`; wasm32 gets `tokio`
+sync/macros/io-util/rt/time and `getrandom/js`; `gitbranch`, `sqliteutil`,
+`profiling`, `programresume` are host-only) and `ruagent-config`
+(`httprelay` is host-only). With them `ruagent-core` builds too.
+Deviation from the suggested opt-out `native` feature: target cfg needs no
+feature plumbing through every inter-crate edge and no root `Cargo.toml`
+change, and the restriction is the platform, not a choice.
 
-1. `ruagent-support` → `rand` → `getrandom 0.2` without the `js` feature.
-   Fixable with a wasm-target `getrandom = { features = ["js"] }` dep.
-2. Workspace `tokio = { features = ["full"] }` pulls `mio` with `net`, which
-   has no `wasm32-unknown-unknown` backend (hard `compile_error!`). Every
-   crate inherits the workspace tokio, so this needs a root-level change
-   (tokio features per crate, `rt`/`sync`/`macros`/`time` only on wasm).
-3. `ruagent-support` links `rusqlite` (`bundled` C SQLite), `notify`,
-   `ignore`, `libc` unconditionally; these need `cfg(not(target_arch =
-   "wasm32"))` gating or a feature, in the support crate.
-4. Runtime/tools/model use `reqwest` (works on wasm via fetch, but with a
-   different feature set), process spawning and the filesystem.
+Still blocked, and not fixable by gating dependencies:
 
-Items 2–4 are not additive one-line changes in other crates (they change
-every crate's dependency set), so per the coordinator policy they are
-**blocked** and ledgered here instead of attempted. Proposal for the
-coordinator: make `tokio` features per crate, then put sqlite/notify/fs
-watchers in `ruagent-support` behind a default `native` feature.
+1. reqwest's wasm `Response`/futures hold `web_sys` values and are
+   `!Send`; `platform::httpclient` (`Middleware`, `BoxFuture`), every model
+   provider and the core `Provider`/`ToolSet` traits are Send-bound
+   `async_trait`s (~600 sites in core/platform/model/tools/mcp/runtime/
+   teamloader/serve). Needs `?Send` variants on wasm32 or a Send wrapper
+   around the HTTP layer, in crates owned by other lanes.
+2. tokio time panics on wasm32-unknown-unknown (`Instant::now`) and
+   `tokio::spawn` needs a runtime the browser does not have (~280 spawns,
+   ~450 timer sites); needs an executor/timer abstraction
+   (`wasm-bindgen-futures`, JS timers).
+3. C dependencies without a wasm clang here: `ring` (rustls, mcp),
+   bundled SQLite (runtime), `tree-sitter` (rag); plus `fs4`, `cap-std`,
+   hyper servers (`serve`/`server`/`mcp`), `tokio::process`/`net`/`fs`.
+4. `session::Backend` is synchronous; a browser backend must be async.
 
 ## Deviations
 
@@ -123,7 +132,19 @@ watchers in `ruagent-support` behind a default `native` feature.
 
 - The Go wasm binary embeds the whole runtime (`createSession`, `chat`);
   the Rust wasm build exports only the portable projector and reply
-  parsers until the audit items above land.
+  parsers until the audit items above land. The JS glue those calls need
+  (`bridge.rs`, `handle.rs`) is in place over the `Backend` trait.
+- `handle.rs`: the browser runs one thread, so `confirm` and
+  `respondToElicitation` apply the answer before returning an already
+  settled promise (Go settles them on a goroutine while the turn waits);
+  `send` reserves the turn (`ChatSession::reserve`) before the promise
+  and runs it in a microtask (`run_reserved`).
+- `awaitJS` takes a cancellation future in place of Go's `ctx`; a
+  cancelled wait returns `context canceled`. Logging (`slog.Warn`) goes to
+  `console.warn`.
+- The exported projector and reply parsers now read JS values through
+  `jsToJSON` (Go's `JSON.stringify` round trip) instead of
+  `serde-wasm-bindgen`, and return plain values.
 - `parseConfig`/`listAgents` work on the host (`native` feature) with the
   same output shape and error prefixes; they are not exported to JS yet.
 - Rust `Event::ElicitationRequest` has no `meta` field (Go has one); the

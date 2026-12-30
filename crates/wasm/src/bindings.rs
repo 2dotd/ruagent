@@ -4,22 +4,24 @@
 //! run the agent loop elsewhere (e.g. the API server's SSE stream) use to
 //! drive the same UI. `parseConfig`/`listAgents`/`createSession`/`chat` are
 //! blocked: the crates they need do not build for wasm32 yet (see
-//! `docs/port/wasm.md`).
+//! `docs/port/wasm.md`); the JS glue they use is in [`crate::bridge`] and
+//! [`crate::handle`].
 
+use js_sys::Array;
 use wasm_bindgen::prelude::*;
 
 use crate::answers::{parse_decision, parse_elicitation_answer};
+use crate::bridge::{js_to_json, to_js};
 use crate::events::{Input, Projector};
 
-fn to_js(v: &serde_json::Value) -> Result<JsValue, JsValue> {
-    v.serialize(&serde_wasm_bindgen::Serializer::json_compatible())
-        .map_err(|e| JsValue::from_str(&e.to_string()))
-}
-
-use serde::Serialize as _;
-
-fn from_js(v: JsValue) -> serde_json::Value {
-    serde_wasm_bindgen::from_value(v).unwrap_or(serde_json::Value::Null)
+/// Go `onEventArg`: the `onEvent` callback of `createSession`/`chat`.
+pub fn on_event_arg(args: &Array) -> JsValue {
+    let f = args.get(1);
+    if f.is_function() {
+        f
+    } else {
+        JsValue::UNDEFINED
+    }
 }
 
 /// Go `eventProjector`, one per session.
@@ -35,22 +37,22 @@ impl JsProjector {
     }
 
     /// Projects one runtime event (wire JSON) into zero or more page events.
-    pub fn project(&mut self, event: JsValue) -> Result<JsValue, JsValue> {
-        let out = self.0.project(&Input::Runtime(from_js(event)));
+    pub fn project(&mut self, event: JsValue) -> JsValue {
+        let out = self.0.project(&Input::Runtime(js_to_json(&event)));
         to_js(&serde_json::Value::Array(out))
     }
 }
 
 /// Go `parseDecision`: `{decision, toolName, reason}`.
 #[wasm_bindgen(js_name = parseDecision)]
-pub fn js_parse_decision(reply: JsValue) -> Result<JsValue, JsValue> {
-    let d = parse_decision(&from_js(reply));
+pub fn js_parse_decision(reply: JsValue) -> JsValue {
+    let d = parse_decision(&js_to_json(&reply));
     to_js(&serde_json::json!({"decision": d.decision, "toolName": d.tool_name, "reason": d.reason}))
 }
 
 /// Go `parseElicitationAnswer`: `{id, action, content}`.
 #[wasm_bindgen(js_name = parseElicitationAnswer)]
-pub fn js_parse_elicitation_answer(reply: JsValue) -> Result<JsValue, JsValue> {
-    let a = parse_elicitation_answer(&from_js(reply));
+pub fn js_parse_elicitation_answer(reply: JsValue) -> JsValue {
+    let a = parse_elicitation_answer(&js_to_json(&reply));
     to_js(&serde_json::json!({"id": a.id, "action": a.action, "content": a.content}))
 }

@@ -4604,6 +4604,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
+ "js-sys",
  "pretty_assertions",
  "regex",
  "ruagent-config",
@@ -4625,6 +4626,8 @@ dependencies = [
  "tokio",
  "url",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

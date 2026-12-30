@@ -240,8 +240,23 @@ impl<B: Backend> ChatSession<B> {
 
     /// Go `send`: runs one turn, emitting every projected event, and returns
     /// `{message, usage?}`. Usage is summed from the per-call usage events.
-    pub fn send(&mut self, prompt: &str, mut emit: impl FnMut(&Value)) -> Result<Value, String> {
+    pub fn send(&mut self, prompt: &str, emit: impl FnMut(&Value)) -> Result<Value, String> {
         self.start()?;
+        self.run_reserved(prompt, emit)
+    }
+
+    /// Go `start` on its own, so the JS handle can reserve the turn before
+    /// handing back the promise that runs it ([`Self::run_reserved`]).
+    pub fn reserve(&self) -> Result<(), String> {
+        self.start()
+    }
+
+    /// Go `run`: the turn [`Self::reserve`] booked.
+    pub fn run_reserved(
+        &mut self,
+        prompt: &str,
+        mut emit: impl FnMut(&Value),
+    ) -> Result<Value, String> {
         let result = self.run(prompt, &mut emit);
         let mut s = self.handle.state.lock().unwrap();
         s.active = false;
