@@ -1128,8 +1128,14 @@ impl LocalRuntime {
         );
         // Go processToolCalls: model_picker's change/revert handlers.
         for (name, revert) in [
-            (ruagent_tools::builtin::modelpicker::TOOL_NAME_CHANGE_MODEL, false),
-            (ruagent_tools::builtin::modelpicker::TOOL_NAME_REVERT_MODEL, true),
+            (
+                ruagent_tools::builtin::modelpicker::TOOL_NAME_CHANGE_MODEL,
+                false,
+            ),
+            (
+                ruagent_tools::builtin::modelpicker::TOOL_NAME_REVERT_MODEL,
+                true,
+            ),
         ] {
             handlers.insert(
                 name.into(),

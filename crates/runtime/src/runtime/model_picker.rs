@@ -42,9 +42,14 @@ impl RuntimeToolHandler for ModelPickerHandler {
         _rt: &dyn ToolRuntime,
     ) -> Result<ToolCallResult> {
         if self.revert {
-            return self.rt.handle_revert_model(ctx, sess, &self.caller, &self.events).await;
+            return self
+                .rt
+                .handle_revert_model(ctx, sess, &self.caller, &self.events)
+                .await;
         }
-        self.rt.handle_change_model(ctx, sess, &self.caller, tc, &self.events).await
+        self.rt
+            .handle_change_model(ctx, sess, &self.caller, tc, &self.events)
+            .await
     }
 }
 
@@ -65,7 +70,9 @@ impl LocalRuntime {
             return Ok(ToolCallResult::error("model parameter is required"));
         }
         let Some(mpt) = find_model_picker_tool(a) else {
-            return Ok(ToolCallResult::error("model_picker is not configured for this agent"));
+            return Ok(ToolCallResult::error(
+                "model_picker is not configured for this agent",
+            ));
         };
         let allowed = mpt.allowed_models();
         if !allowed.contains(&params.model) {
@@ -75,7 +82,8 @@ impl LocalRuntime {
                 allowed.join(", ")
             )));
         }
-        self.set_model_and_emit_info(ctx, sess, a, &params.model, events).await
+        self.set_model_and_emit_info(ctx, sess, a, &params.model, events)
+            .await
     }
 
     /// Go `handleRevertModel`.
@@ -106,18 +114,37 @@ impl LocalRuntime {
             .effective_model_id(a)
             .map(|m| m.to_string())
             .unwrap_or_default();
-        events.emit(Event::agent_info(a.name(), &model, a.description(), a.welcome_message(), 0));
+        events.emit(Event::agent_info(
+            a.name(),
+            &model,
+            a.description(),
+            a.welcome_message(),
+            0,
+        ));
         if model_ref.is_empty() {
             tracing::info!(agent = a.name(), "Model reverted via model_picker tool");
-            return Ok(ToolCallResult::success("Model reverted to the agent's default model"));
+            return Ok(ToolCallResult::success(
+                "Model reverted to the agent's default model",
+            ));
         }
-        tracing::info!(agent = a.name(), model = model_ref, "Model changed via model_picker tool");
-        Ok(ToolCallResult::success(format!("Model changed to {model_ref}")))
+        tracing::info!(
+            agent = a.name(),
+            model = model_ref,
+            "Model changed via model_picker tool"
+        );
+        Ok(ToolCallResult::success(format!(
+            "Model changed to {model_ref}"
+        )))
     }
 
     /// Go `SetAgentModel`: "" clears the override; a reference resolves
     /// through the model resolver.
-    pub(crate) async fn set_agent_model_ref(&self, ctx: &Context, agent_name: &str, model_ref: &str) -> Result<()> {
+    pub(crate) async fn set_agent_model_ref(
+        &self,
+        ctx: &Context,
+        agent_name: &str,
+        model_ref: &str,
+    ) -> Result<()> {
         let a = self.team().agent(agent_name)?;
         if model_ref.is_empty() {
             a.set_model_override(Vec::new());
