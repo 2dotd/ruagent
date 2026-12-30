@@ -525,6 +525,11 @@ pub struct Session {
     /// exact); extra toolsets are always kept.
     #[serde(skip)]
     pub allowed_tools: Vec<String>,
+    /// Go `ContinuesTurn` (`json:"-"`, session.go:470-473): a run that
+    /// continues the last turn without new user input (an AG-UI run that
+    /// only answers client-executed tool calls).
+    #[serde(skip)]
+    pub continues_turn: bool,
     /// Go `routed` (unexported): the conversation is hook-routed; agents
     /// switch per session, never through the runtime's current agent.
     #[serde(skip)]
@@ -638,6 +643,7 @@ impl Session {
             disable_structured_output: false,
             extra_tool_sets: ExtraToolSets::default(),
             allowed_tools: Vec::new(),
+            continues_turn: false,
             routed: false,
             route_agent: String::new(),
             routing_decisions: Vec::new(),
