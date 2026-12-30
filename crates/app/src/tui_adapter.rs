@@ -397,4 +397,81 @@ impl TuiApp for AppTuiAdapter {
     fn startup_input(&self) -> (Option<String>, String, Vec<String>) {
         self.0.startup_input()
     }
+
+    fn send_first_message(&self) -> Option<tea::Cmd> {
+        self.0.send_first_message()
+    }
+
+    fn resume(&self, req: ruagent_runtime::runtime::resume::ResumeRequest) {
+        self.0.resume(req);
+    }
+
+    fn track_current_agent_model(&self, model: &str) {
+        self.0.track_current_agent_model(model);
+    }
+
+    fn export_html(&self, ctx: &Context, filename: &str) -> Result<String, String> {
+        self.0.export_html(ctx, filename).map_err(|e| e.to_string())
+    }
+
+    fn compact_live_session(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        additional_prompt: &str,
+    ) -> Result<(), String> {
+        self.0
+            .compact_live_session(ctx, session_id, additional_prompt)
+            .map_err(|e| e.to_string())
+    }
+
+    fn undo_last_snapshot(&self, ctx: &Context) -> Result<usize, ruagent_tui::tui::AppError> {
+        self.0
+            .undo_last_snapshot(ctx)
+            .map(|r| r.restored_files)
+            .map_err(snapshot_error)
+    }
+
+    fn list_snapshots(&self) -> Vec<i32> {
+        self.0
+            .list_snapshots()
+            .into_iter()
+            .map(|n| n as i32)
+            .collect()
+    }
+
+    fn reset_snapshot(
+        &self,
+        ctx: &Context,
+        keep: i32,
+    ) -> Result<usize, ruagent_tui::tui::AppError> {
+        self.0
+            .reset_snapshot(ctx, keep.max(0) as usize)
+            .map(|r| r.restored_files)
+            .map_err(snapshot_error)
+    }
+
+    fn drop_attached_file(&self, ctx: &Context, path: &str) -> Result<String, String> {
+        self.0
+            .drop_attached_file(ctx, path)
+            .map_err(|e| e.to_string())
+    }
+
+    fn permissions_info(&self) -> Option<ruagent_runtime::runtime::PermissionsInfo> {
+        self.0.permissions_info()
+    }
+
+    fn refresh_models_catalog(&self, ctx: &Context) -> Result<(), ruagent_tui::tui::AppError> {
+        self.0
+            .refresh_models_catalog(ctx)
+            .map_err(|e| ruagent_tui::tui::AppError::Other(e.to_string()))
+    }
+}
+
+/// Maps the app's snapshot sentinel onto the TUI's typed error.
+fn snapshot_error(err: anyhow::Error) -> ruagent_tui::tui::AppError {
+    if err.to_string() == crate::undo::ERR_NOTHING_TO_UNDO {
+        return ruagent_tui::tui::AppError::NothingToUndo;
+    }
+    ruagent_tui::tui::AppError::Other(err.to_string())
 }
