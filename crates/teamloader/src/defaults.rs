@@ -4,9 +4,9 @@
 //! their own [`LoadOptions`] instead.
 //!
 //! Deviations:
-//! - Go `WithExpander(js.NewJsExpander)`: the JavaScript expander is not
-//!   ported (`ruagent_platform::js` only has the command evaluator), so the
-//!   engine-less [`EnvExpander`] resolves `${env.NAME}` references.
+//! - Go `WithExpander(js.NewJsExpander)` → [`ruagent_platform::js::Expander`]
+//!   behind the async [`Expander`] trait (its env reads are synchronous,
+//!   as in Go).
 //! - Go `toon.Wrap` panics on an invalid pattern (`regexp.MustCompile`);
 //!   here the invalid spec is logged and the toolset is left unwrapped.
 //! - Go `Opts` also calls `runtime.RegisterHarness(codingharness.Factory)`;
@@ -20,7 +20,13 @@ use ruagent_core::Error;
 use ruagent_model::provider::providers::new_default_registry;
 use ruagent_platform::environment::Provider;
 
-use crate::expander::{EnvExpander, Expander};
+use std::collections::HashMap;
+
+use async_trait::async_trait;
+use ruagent_config::types::Commands;
+use ruagent_core::Context;
+
+use crate::expander::Expander;
 use crate::loader::{
     default_deferred_factory, CodeModeWrap, ExpanderFactory, LoadOptions, SourceResolver, ToonWrap,
 };
@@ -49,7 +55,7 @@ pub fn apply_loader_opts(opts: LoadOptions) -> LoadOptions {
         .with_toolset_registry(default_toolset_registry())
         .with_provider_registry(Some(new_default_registry()))
         .with_source_resolver(external_agent_resolver())
-        .with_expander(env_expander_factory())
+        .with_expander(js_expander_factory())
         .with_code_mode(code_mode_wrap())
         .with_toon(toon_wrap())
         .with_deferred_tools(default_deferred_factory())
@@ -72,8 +78,24 @@ pub fn external_agent_resolver() -> SourceResolver {
     })
 }
 
-fn env_expander_factory() -> ExpanderFactory {
-    Arc::new(|env| Box::new(EnvExpander::new(env)) as Box<dyn Expander>)
+/// Go `js.NewJsExpander`.
+fn js_expander_factory() -> ExpanderFactory {
+    Arc::new(|env| {
+        Box::new(JsExpander(ruagent_platform::js::Expander::new(env))) as Box<dyn Expander>
+    })
+}
+
+struct JsExpander(ruagent_platform::js::Expander);
+
+#[async_trait]
+impl Expander for JsExpander {
+    async fn expand(&self, ctx: &Context, text: &str, values: &HashMap<String, String>) -> String {
+        self.0.expand(ctx, text, values)
+    }
+
+    async fn expand_commands(&self, ctx: &Context, cmds: Commands) -> Commands {
+        self.0.expand_commands(ctx, cmds)
+    }
 }
 
 /// Go `codemode.Wrap`.
