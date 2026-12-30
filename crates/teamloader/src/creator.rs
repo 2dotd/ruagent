@@ -2,31 +2,22 @@
 //! generates new agent configurations interactively.
 //!
 //! Deviations from Go:
-//! - Go's `Load` composes `loaderdefaults.Opts()`, which registers the full
-//!   default toolset registry (~30 types), the legacy config versions, a JS
-//!   instruction expander, code-mode/toon wrapping and deferred tools. The
-//!   ruagent toolset catalog is docs-only so far (see
-//!   `docs/port/teamloader.md`), so the registry carries just the two
-//!   toolsets the generated YAML declares (`shell`, `filesystem`); the
-//!   remaining defaults stay at [`LoadOptions::new()`]'s (env expander, no
-//!   source resolver, no code mode/toon/deferred). Legacy config versions
-//!   are registered as in Go.
+//! - Go's `Load` composes `loaderdefaults.Opts()`; this uses
+//!   [`crate::defaults::opts`] (see its module docs for the JS-expander
+//!   deviation).
 //! - `build_instructions` is async: Go's `config.AvailableProviders` is
 //!   sync, the Rust port resolves credentials through an async env provider.
 
 use anyhow::{Context as _, Result};
 use ruagent_config::latest::parse_model_ref;
-use ruagent_config::legacy;
 use ruagent_configload::config::{
     available_providers, default_models, new_bytes_source, preferred_max_tokens, RuntimeConfig,
 };
 use ruagent_core::Context;
-use ruagent_model::provider::providers::new_default_registry;
 use serde_yaml::{Mapping, Value};
 
 use crate::load::load_with_config;
-use crate::loader::{LoadOptions, LoadResult};
-use crate::toolsets::new_default_toolset_registry;
+use crate::loader::LoadResult;
 
 /// Go `agentBuilderInstructions` (`go:embed instructions.txt`).
 const AGENT_BUILDER_INSTRUCTIONS: &str = include_str!("creator/instructions.txt");
@@ -59,10 +50,8 @@ pub async fn load(
     let config_yaml =
         build_creator_config_yaml(&instructions).context("building creator config")?;
 
-    let opts = LoadOptions::new()
-        .with_toolset_registry(new_default_toolset_registry())
-        .with_provider_registry(Some(new_default_registry()))
-        .with_config_versions(Some(legacy::register))
+    // Go agent.go:51 `append(loaderdefaults.Opts(), WithModelOverrides(...))`.
+    let opts = crate::defaults::opts()
         // Go passes the override list even when the flag is empty; empty
         // strings are no-ops in `apply_model_overrides`.
         .with_model_overrides(vec![model_name_override.to_string()]);

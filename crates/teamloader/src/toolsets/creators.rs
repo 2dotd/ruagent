@@ -25,20 +25,28 @@ use async_trait::async_trait;
 use ruagent_core::context::Context;
 use ruagent_core::tools::ToolSet;
 use ruagent_core::Error;
+use ruagent_mcp::creator::CreateOpts as McpCreateOpts;
+use ruagent_mcp::gateway::{RemoteSpec, Secret as McpSecret, ServerSpec, ServerSpecResolver};
 use ruagent_tools::a2a::{A2aToolset, HeaderExpander as A2aHeaderExpander};
 use ruagent_tools::builtin::agent::AgentToolSet;
 use ruagent_tools::builtin::api::{ApiExpander, ApiToolSet};
+use ruagent_tools::builtin::backgroundjobs::BackgroundJobsToolSet;
 use ruagent_tools::builtin::calculator::CalculatorToolSet;
+use ruagent_tools::builtin::datetime::DatetimeToolSet;
 use ruagent_tools::builtin::environment::EnvironmentToolSet;
 use ruagent_tools::builtin::fetch::{FetchToolSet, HeaderExpander as FetchHeaderExpander};
 use ruagent_tools::builtin::file::FileToolSet;
 use ruagent_tools::builtin::filesystem::FilesystemToolSet;
+use ruagent_tools::builtin::git::GitToolSet;
+use ruagent_tools::builtin::lsp::LspToolSet;
 use ruagent_tools::builtin::memory;
 use ruagent_tools::builtin::modelpicker::ModelPickerToolSet;
 use ruagent_tools::builtin::openapi::{HeaderExpander, OpenApiToolSet};
+use ruagent_tools::builtin::openurl::{OpenUrlToolSet, UrlExpander};
 use ruagent_tools::builtin::plan;
 use ruagent_tools::builtin::random::RandomToolSet;
 use ruagent_tools::builtin::scheduler::SchedulerToolSet;
+use ruagent_tools::builtin::sessioncontext::SessionContextToolSet;
 use ruagent_tools::builtin::shell::{ScriptToolSet, ShellToolSet};
 use ruagent_tools::builtin::tasks::TasksToolSet;
 use ruagent_tools::builtin::think::ThinkToolSet;
@@ -476,6 +484,158 @@ pub fn mcp_catalog_creator() -> ToolsetCreator {
     })
 }
 
+/// Go `teamloader.Creator(datetime.CreateToolSet)`: reads nothing from the
+/// declaration or runtime config.
+pub fn datetime_creator() -> ToolsetCreator {
+    creator(|| async { DatetimeToolSet::create().map(|ts| ts as Arc<dyn ToolSet>) })
+}
+
+/// Go `teamloader.Creator(sessioncontext.CreateToolSet)`: the tools carry
+/// runtime-handler names the dispatcher owns.
+pub fn session_context_creator() -> ToolsetCreator {
+    creator(|| async { SessionContextToolSet::create().map(|ts| ts as Arc<dyn ToolSet>) })
+}
+
+/// Go `git.Creator` (builtin/git/creator.go:15): rooted at the runtime
+/// config's working dir, else the process working dir.
+pub fn git_creator() -> ToolsetCreator {
+    Arc::new(|_ctx, _toolset, _parent_dir, run_config, _agent_name| {
+        let working_dir = run_config.working_dir.clone();
+        Box::pin(async move {
+            GitToolSet::create(&working_dir)
+                .map(|ts| ts as Arc<dyn ToolSet>)
+                .map_err(|e| Error::Other(anyhow::anyhow!(e)))
+        })
+    })
+}
+
+/// Go `openurl.CreateToolSet` builds a `js.NewJsExpander(envProvider)`; the
+/// JavaScript engine is not ported, so the engine-less [`EnvExpander`] is
+/// adapted like the fetch/webhook creators do.
+struct OpenUrlExpander(EnvExpander);
+
+#[async_trait]
+impl UrlExpander for OpenUrlExpander {
+    async fn expand(&self, ctx: &Context, text: &str, values: &HashMap<String, String>) -> String {
+        self.0.expand(ctx, text, values).await
+    }
+}
+
+/// Go `openurl.Creator` (builtin/openurl/creator.go:15).
+pub fn open_url_creator() -> ToolsetCreator {
+    Arc::new(|_ctx, toolset, _parent_dir, run_config, _agent_name| {
+        let toolset = toolset.clone();
+        let env = run_config.env_provider();
+        Box::pin(async move {
+            let expander: Arc<dyn UrlExpander> = Arc::new(OpenUrlExpander(EnvExpander::new(env)));
+            OpenUrlToolSet::create(&toolset, Some(expander))
+                .map(|ts| ts as Arc<dyn ToolSet>)
+                .map_err(|e| Error::Other(anyhow::anyhow!(e)))
+        })
+    })
+}
+
+/// Go `backgroundjobs.Creator`: host env plus the expanded toolset env,
+/// rooted at the runtime config's working dir; `recall` opts in.
+pub fn background_jobs_creator() -> ToolsetCreator {
+    Arc::new(|ctx, toolset, _parent_dir, run_config, _agent_name| {
+        let ctx = ctx.clone();
+        let toolset = toolset.clone();
+        let working_dir = run_config.working_dir.clone();
+        let env = run_config.env_provider();
+        Box::pin(async move {
+            BackgroundJobsToolSet::create(&ctx, &toolset, &working_dir, env.as_ref())
+                .await
+                .map(|ts| ts as Arc<dyn ToolSet>)
+                .map_err(|e| Error::Other(anyhow::anyhow!(e)))
+        })
+    })
+}
+
+/// Go `lsp.Creator` (builtin/lsp/creator.go:15): resolves (and if needed
+/// installs) the server command, layers env and checks the working dir.
+pub fn lsp_creator() -> ToolsetCreator {
+    Arc::new(|ctx, toolset, _parent_dir, run_config, _agent_name| {
+        let ctx = ctx.clone();
+        let toolset = toolset.clone();
+        let working_dir = run_config.working_dir.clone();
+        let env = run_config.env_provider();
+        Box::pin(async move {
+            LspToolSet::create(&ctx, &toolset, &working_dir, env.as_ref())
+                .await
+                .map(|ts| ts as Arc<dyn ToolSet>)
+                .map_err(|e| Error::Other(anyhow::anyhow!(e)))
+        })
+    })
+}
+
+/// Go `rag.Creator` (builtin/rag/creator.go): the RAG crate takes its own
+/// view of the runtime config, built from the loader's.
+pub fn rag_creator() -> ToolsetCreator {
+    Arc::new(|ctx, toolset, parent_dir, run_config, agent_name| {
+        let ctx = ctx.clone();
+        let toolset = toolset.clone();
+        let parent_dir = parent_dir.to_string();
+        let agent_name = agent_name.to_string();
+        let rag_config = Arc::new(ruagent_rag::seams::RuntimeConfig::from_configload(
+            run_config,
+        ));
+        Box::pin(async move {
+            ruagent_rag::tools::creator(&ctx, &toolset, &parent_dir, &rag_config, &agent_name).await
+        })
+    })
+}
+
+/// Bridges `ruagent-platform-ext`'s Docker MCP catalog (Go `gateway.ServerSpec`)
+/// to the MCP creator's resolver seam.
+struct CatalogSpecResolver;
+
+#[async_trait]
+impl ServerSpecResolver for CatalogSpecResolver {
+    async fn server_spec(&self, ctx: &Context, name: &str) -> ruagent_core::Result<ServerSpec> {
+        let server = ruagent_platform_ext::gateway::server_spec(ctx, name)
+            .await
+            .map_err(|e| Error::Other(anyhow::anyhow!(e)))?;
+        Ok(ServerSpec {
+            kind: server.kind,
+            remote: RemoteSpec {
+                url: server.remote.url,
+                transport_type: server.remote.transport_type,
+            },
+            secrets: server
+                .secrets
+                .into_iter()
+                .map(|s| McpSecret {
+                    name: s.name,
+                    env: s.env,
+                    example: s.example,
+                })
+                .collect(),
+        })
+    }
+}
+
+/// Go `mcp.Creator` (tools/mcp/creator.go:15): stdio, remote and `docker:`
+/// catalog refs, with the runtime config's working dir and env provider.
+/// Not part of [`default_toolset_creators`] (see the module docs); the full
+/// Go registry is [`crate::defaults::default_toolset_registry`].
+pub fn mcp_creator() -> ToolsetCreator {
+    Arc::new(|ctx, toolset, _parent_dir, run_config, _agent_name| {
+        let ctx = ctx.clone();
+        let toolset = toolset.clone();
+        let opts = McpCreateOpts {
+            working_dir: run_config.working_dir.clone(),
+            env: run_config.env_provider(),
+            gateway: Some(Arc::new(CatalogSpecResolver) as Arc<dyn ServerSpecResolver>),
+        };
+        Box::pin(async move {
+            ruagent_mcp::creator::create_tool_set(&ctx, &toolset, &opts)
+                .await
+                .map_err(|e| Error::Other(anyhow::anyhow!(e)))
+        })
+    })
+}
+
 /// Go `DefaultToolsetCreators`: maps every built-in toolset type to its
 /// creator. Callers may copy and trim it before building a registry. See the
 /// module docs for the staged subset.
@@ -486,22 +646,29 @@ pub fn default_toolset_creators() -> HashMap<String, ToolsetCreator> {
         ("api".to_string(), api_creator()),
         // Go `teamloader.Creator(agenttool.CreateToolSet)`.
         ("background_agents".to_string(), background_agents_creator()),
+        ("background_jobs".to_string(), background_jobs_creator()),
         ("calculator".to_string(), calculator_creator()),
+        ("datetime".to_string(), datetime_creator()),
         ("environment".to_string(), environment_creator()),
         // Go `teamloader.Creator(fetch.CreateToolSet)`.
         ("fetch".to_string(), fetch_creator()),
         ("file".to_string(), file_creator()),
         ("filesystem".to_string(), filesystem_creator()),
+        ("git".to_string(), git_creator()),
+        ("lsp".to_string(), lsp_creator()),
         // Go `teamloader.CreatorFromToolset(mcpcatalog.CreateToolSet)`.
         ("mcp_catalog".to_string(), mcp_catalog_creator()),
         ("memory".to_string(), memory_creator()),
+        ("open_url".to_string(), open_url_creator()),
         // Go `openapi.Creator` (toolsets.go:65).
         ("openapi".to_string(), openapi_creator()),
         ("plan".to_string(), plan_creator()),
+        ("rag".to_string(), rag_creator()),
         ("random".to_string(), random_creator()),
         ("script".to_string(), script_creator()),
         ("shell".to_string(), shell_creator()),
         ("scheduler".to_string(), scheduler_creator()),
+        ("session_context".to_string(), session_context_creator()),
         // Go `teamloader.Creator(tasks.Creator)`.
         ("tasks".to_string(), tasks_creator()),
         // Go `teamloader.Creator(userprompt.CreateToolSet)`: the elicitation

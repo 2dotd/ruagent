@@ -775,10 +775,6 @@ pub trait AppFilters: Send + Sync {
 ///
 /// Returns the toolsets plus per-toolset creation warnings — a toolset whose
 /// creator fails is skipped and the load continues (Go :975-980).
-///
-/// Deviation: Go appends `transfertask.New()` / `handoff.New()` for agents
-/// with `sub_agents` / `handoffs` (:1043-1048); the ruagent-tools modules for
-/// those are name-constants only, so the two appends are omitted for now.
 pub(crate) async fn get_tools_for_agent(
     ctx: &Context,
     agent: &AgentConfig,

@@ -20,6 +20,11 @@ ruagent-tools.workspace = true
 # `docker:` gateway resolver).
 ruagent-mcp.workspace = true
 ruagent-platform.workspace = true
+# Production: `docker:` MCP refs resolve through the gateway catalog
+# (Go mcp.CreateToolSet -> gateway.ServerSpec).
+ruagent-platform-ext.workspace = true
+# Production: the `rag` toolset creator (Go toolsets.go `rag.Creator`).
+ruagent-rag = { path = "../rag" }
 ruagent-support.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
@@ -32,9 +37,11 @@ serde_yaml.workspace = true
 tracing.workspace = true
 regex = "1.11"
 sha2 = "0.10"
-# `time` only: the 5s disposal budget in disposeCreatedTools (Go
+# `time`: the 5s disposal budget in disposeCreatedTools (Go
 # context.WithTimeout). Dev builds additionally get `test-util`.
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "process", "io-util", "macros"] }
+# codingharness: kill the harness CLI process group on cancel.
+libc = "0.2"
 
 [dev-dependencies]
 pretty_assertions.workspace = true

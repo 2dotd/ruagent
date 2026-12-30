@@ -22,8 +22,11 @@
 //! port ledger are closed. See `docs/port/cli.md` for the built-in
 //! toolset catalog already ported here.
 
+pub mod bootstrap;
 pub mod cache;
+pub mod codingharness;
 pub mod creator;
+pub mod defaults;
 pub mod diff;
 pub mod expander;
 mod external;
