@@ -1126,6 +1126,21 @@ impl LocalRuntime {
                 events: events.clone(),
             }),
         );
+        // Go processToolCalls: model_picker's change/revert handlers.
+        for (name, revert) in [
+            (ruagent_tools::builtin::modelpicker::TOOL_NAME_CHANGE_MODEL, false),
+            (ruagent_tools::builtin::modelpicker::TOOL_NAME_REVERT_MODEL, true),
+        ] {
+            handlers.insert(
+                name.into(),
+                Arc::new(super::model_picker::ModelPickerHandler {
+                    rt: self.clone(),
+                    caller: caller.clone(),
+                    events: events.clone(),
+                    revert,
+                }),
+            );
+        }
         let d = Dispatcher {
             agent: caller.clone(),
             emitter: Arc::new(SinkEmitter {

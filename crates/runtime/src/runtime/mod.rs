@@ -26,6 +26,7 @@ pub mod mcp;
 pub mod message_queue;
 pub mod model_resolver;
 pub mod model_switcher;
+pub mod model_picker;
 pub mod modelcatalog;
 pub mod payload;
 pub mod pricing;
