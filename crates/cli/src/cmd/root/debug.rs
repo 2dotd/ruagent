@@ -233,10 +233,14 @@ impl DebugCmd {
                     model,
                 )
             }
-            DebugSubcommand::Auth { .. } => Err(CliError::not_implemented(
-                "debug auth",
-                "Docker Desktop auth is a later wave",
-            )),
+            DebugSubcommand::Auth { json } => {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()?;
+                let out = ctx.out();
+                rt.block_on(super::debug_auth::run(&context, out, json))
+                    .map_err(CliError::Runtime)
+            }
             DebugSubcommand::Oauth { command } => match command {
                 OauthSubcommand::List { json } => super::debug_oauth::run_list(ctx.out(), json),
                 OauthSubcommand::Remove { resource_url } => {

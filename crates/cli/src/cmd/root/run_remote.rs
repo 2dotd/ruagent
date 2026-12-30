@@ -197,6 +197,9 @@ impl RunCmd {
                 &sess_wd,
                 messages,
                 &mut reader,
+                // The remote server owns model traffic; --record's local
+                // proxy never runs here.
+                None,
             )
             .await
         } else {

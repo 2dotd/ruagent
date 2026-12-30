@@ -27,6 +27,7 @@ pub mod models;
 pub mod new;
 pub mod plans;
 pub mod record;
+mod record_tui;
 pub mod resume_preflight;
 pub mod run;
 #[cfg(test)]

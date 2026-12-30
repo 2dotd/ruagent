@@ -1,9 +1,9 @@
-//! Port of `cmd/root/debug_auth.go`: JWT parsing and rendering for
-//! `debug auth`.
+//! Port of `cmd/root/debug_auth.go`: `debug auth` prints the Docker token
+//! (`ruagent_platform::desktop`) with its parsed JWT claims.
 //!
-//! Deviation: the command itself stays unimplemented until `pkg/desktop`
-//! (token sources, user info, secrets engine) is ported; the secrets-engine
-//! SDK's `ConnectError` is modelled by [`SecretsEngineError`].
+//! The secrets-engine SDK's `ConnectError` is modelled by
+//! [`SecretsEngineError`], converted from the platform's `EngineError`.
+//! Deviation: no telemetry `TrackCommand` (telemetry is not wired in cli).
 
 use std::io::Write;
 
@@ -52,6 +52,7 @@ pub enum ConnectReason {
     Unknown,
     NotRunning,
     PermissionDenied,
+    Timeout,
 }
 
 impl ConnectReason {
@@ -60,6 +61,7 @@ impl ConnectReason {
             Self::Unknown => "unknown",
             Self::NotRunning => "not running",
             Self::PermissionDenied => "permission denied",
+            Self::Timeout => "timeout",
         }
     }
 }
@@ -83,6 +85,71 @@ impl SecretsEngineError {
             Self::Connect { message, .. } | Self::Other(message) => message,
         }
     }
+}
+
+impl From<&ruagent_platform::desktop::secrets_client::EngineError> for SecretsEngineError {
+    fn from(e: &ruagent_platform::desktop::secrets_client::EngineError) -> Self {
+        use ruagent_platform::desktop::secrets_client::{ConnectReason as R, EngineError};
+        match e {
+            EngineError::Connect(c) => Self::Connect {
+                message: c.to_string(),
+                reason: match c.reason {
+                    R::NotRunning => ConnectReason::NotRunning,
+                    R::PermissionDenied => ConnectReason::PermissionDenied,
+                    R::Timeout => ConnectReason::Timeout,
+                    R::Unknown => ConnectReason::Unknown,
+                },
+                socket: c.socket_path.clone(),
+                hint: c.hint(),
+            },
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
+
+/// Go `noTokenInfo`.
+#[derive(Debug, Serialize)]
+struct NoTokenInfo {
+    error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secrets_engine: Option<SecretsEngineInfo>,
+}
+
+/// Go `newDebugAuthCmd` RunE.
+pub async fn run(ctx: &ruagent_core::Context, w: &mut dyn Write, json: bool) -> Result<(), String> {
+    use ruagent_platform::desktop;
+
+    let (token, source) = desktop::login::get_token_with_source(ctx).await;
+    let engine_err = desktop::secrets_engine_error().map(|e| SecretsEngineError::from(&e));
+    let engine = new_secrets_engine_info(engine_err.as_ref(), !token.is_empty());
+    let io = |e: std::io::Error| e.to_string();
+    if token.is_empty() {
+        if json {
+            let out = NoTokenInfo {
+                error: "no token found (is Docker Desktop running, or are you logged in with `docker login`?)".into(),
+                secrets_engine: engine,
+            };
+            let s = serde_json::to_string(&out).map_err(|e| e.to_string())?;
+            return writeln!(w, "{s}").map_err(io);
+        }
+        writeln!(
+            w,
+            "No token found. Is Docker Desktop running, or are you logged in with `docker login`?"
+        )
+        .map_err(io)?;
+        return print_secrets_engine_text(w, engine.as_ref()).map_err(io);
+    }
+    let mut info = parse_auth_info(&token).map_err(|e| format!("failed to parse JWT: {e}"))?;
+    info.source = source.as_str().to_string();
+    info.secrets_engine = engine;
+    let user = desktop::login::get_user_info(ctx).await;
+    info.username = user.username;
+    info.email = user.email;
+    if json {
+        let s = serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?;
+        return writeln!(w, "{s}").map_err(io);
+    }
+    print_auth_info_text(w, &info).map_err(io)
 }
 
 /// Go `parseAuthInfo`: claims of an unverified JWT.

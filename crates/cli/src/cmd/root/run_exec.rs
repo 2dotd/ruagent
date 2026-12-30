@@ -193,7 +193,7 @@ impl RunCmd {
         }
         let gateway = (gateway != rc.models_gateway).then_some(gateway);
         let res = self
-            .exec_backend(ctx, rc, flags, agent_file, messages, gateway)
+            .exec_backend(ctx, rc, flags, agent_file, messages, gateway, &cassette)
             .await;
         if let Some(proxy) = &record {
             if let Err(e) = proxy.cleanup().await {
@@ -218,6 +218,7 @@ impl RunCmd {
         agent_file: &str,
         messages: &[String],
         gateway_override: Option<String>,
+        cassette_path: &str,
     ) -> Result<()> {
         let f = &self.flags;
         let gctx = ctx.context.clone();
@@ -429,6 +430,11 @@ impl RunCmd {
             )
             .await
         } else if use_tui {
+            // Go run.go:662: --record wraps the TUI in the test recorder.
+            let record = (!cassette_path.is_empty()).then(|| super::record_tui::RecordTui {
+                cassette_path: cassette_path.to_string(),
+                agent_file: agent_file.to_string(),
+            });
             run_full_tui(
                 &gctx,
                 f,
@@ -437,6 +443,7 @@ impl RunCmd {
                 &sess_wd,
                 messages,
                 &mut reader,
+                record.as_ref(),
             )
             .await
         } else {
@@ -733,6 +740,7 @@ pub(super) async fn run_full_tui(
     sess_working_dir: &str,
     messages: &[String],
     stdin: &mut impl Read,
+    record: Option<&super::record_tui::RecordTui>,
 ) -> std::result::Result<(), RunError> {
     let mut opts = Vec::new();
     if let Some(gen) = rt.title_generator(ctx) {
@@ -760,15 +768,34 @@ pub(super) async fn run_full_tui(
 
     let settings = ruagent_platform::userconfig::get();
     let show_banner = settings.get_show_banner();
-    let tui_opts = vec![
+    let mut tui_opts = vec![
         ruagent_tui::tui::with_app_name(f.app_name.clone()),
         ruagent_tui::tui::with_disabled_commands(f.disable_commands.clone()),
         ruagent_tui::tui::with_show_banner_opt(show_banner),
     ];
+    // Go run.go:645.
+    if record.is_some() || !f.fake.is_empty() {
+        tui_opts.push(ruagent_tui::tui::with_cassette_mode());
+    }
 
-    ruagent_tui::tui::run(ctx, None, tui_app, wd, None, tui_opts)
-        .await
-        .map_err(|e| RunError::Runtime(format!("{e:#}")))
+    let Some(record) = record else {
+        return ruagent_tui::tui::run(ctx, None, tui_app, wd, None, tui_opts)
+            .await
+            .map_err(|e| RunError::Runtime(format!("{e:#}")));
+    };
+    let mut rec = ruagent_tui::tui::run_wrapped(
+        ctx,
+        None,
+        tui_app,
+        wd,
+        None,
+        tui_opts,
+        super::record_tui::wrap,
+    )
+    .await
+    .map_err(|e| RunError::Runtime(format!("{e:#}")))?;
+    super::record_tui::finish(&mut std::io::stdout(), &mut rec, record);
+    Ok(())
 }
 
 /// Go `session.parseRelativeSessionRef` (pkg/session/store.go:44-58):
