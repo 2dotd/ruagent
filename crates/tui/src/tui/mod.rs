@@ -11,6 +11,7 @@ pub mod model;
 mod notification_avoidance;
 mod notification_clipboard;
 mod routing;
+mod run_wrapped;
 mod scrollbar_pointer;
 mod settings;
 mod sidebar_resize;
@@ -21,6 +22,7 @@ mod tests;
 mod theme;
 
 pub use app::TuiApp;
+pub use run_wrapped::run_wrapped;
 pub use model::{
     new, run, with_app_name, with_banner_snow_opt, with_cassette_mode, with_default_working_dir,
     with_disabled_commands, with_explicit_session, with_hide_sidebar_opt, with_image_writer,
