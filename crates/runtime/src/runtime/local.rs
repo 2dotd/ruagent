@@ -130,7 +130,8 @@ impl Telemetry for DefaultTelemetry {
 
 pub(crate) struct Inner {
     pub(crate) team: Team,
-    pub(crate) current_agent: RwLock<String>,
+    /// Go `agents` (`agentRouter`).
+    pub(crate) current_agent: super::agent_router::AgentRouter,
     pub(crate) resume: Arc<ResumeChannel>,
     pub(crate) session_store: Arc<dyn Store>,
     pub(crate) model_store: Option<Arc<dyn ModelStore>>,
@@ -531,7 +532,7 @@ impl LocalRuntimeBuilder {
         Ok(LocalRuntime {
             inner: Arc::new(Inner {
                 team: self.team,
-                current_agent: RwLock::new(name),
+                current_agent: super::agent_router::AgentRouter::new(name),
                 resume: Arc::new(ResumeChannel::default()),
                 session_store: self
                     .session_store
@@ -642,7 +643,7 @@ impl LocalRuntime {
     }
 
     pub(crate) fn current_name(&self) -> String {
-        self.inner.current_agent.read().unwrap().clone()
+        self.inner.current_agent.name()
     }
 
     /// Go `CurrentAgent`.
@@ -675,7 +676,7 @@ impl LocalRuntime {
     }
 
     pub(crate) fn set_current(&self, name: &str) {
-        *self.inner.current_agent.write().unwrap() = name.into();
+        self.inner.current_agent.set(name);
     }
 
     pub(crate) fn now_rfc3339(&self) -> String {
@@ -1154,9 +1155,11 @@ impl Runtime for LocalRuntime {
         self.current_name()
     }
 
+    /// Go `SetCurrentAgent` → `agentRouter.SetValidated`.
     fn set_current_agent(&self, _ctx: &Context, agent_name: &str) -> Result<()> {
         self.inner.team.agent(agent_name)?;
         self.set_current(agent_name);
+        tracing::debug!(agent = agent_name, "Switched current agent");
         Ok(())
     }
 
