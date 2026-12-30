@@ -26,6 +26,7 @@ use ruagent_runtime::runtime::{
     ElicitationAction, Event, QueueStatus, QueuedMessage, ResumeRequest, ResumeType,
 };
 use ruagent_runtime::session::{Item, Message, SafetyPolicy, Session, SharedSession, TitleSource};
+use ruagent_runtime::sessiontitle::Generator;
 use ruagent_runtime::team::Team;
 use serde_json::{json, Map, Value};
 use tokio::sync::oneshot;
@@ -40,7 +41,7 @@ use crate::api::{
     TitleSource as ApiTitleSource,
 };
 use crate::idempotency::{IdempotencyCache, DEFAULT_IDEMPOTENCY_CAPACITY};
-use crate::seams::ServerRuntime;
+use crate::seams::{LoadedTeam, RuntimeOptions, ServerRuntime};
 
 fn session_error(kind: SessionError) -> Error {
     Error::Other(kind.into())
@@ -83,6 +84,8 @@ fn queued(msg: &ApiMessage) -> QueuedMessage {
 struct BuiltRuntime {
     runtime: Arc<dyn ServerRuntime>,
     team: Option<Arc<Team>>,
+    /// Go `runtimeForSession`'s `*sessiontitle.Generator`.
+    title_gen: Option<Generator>,
 }
 
 impl SessionManager {
@@ -158,9 +161,12 @@ impl SessionManager {
                     Some(cancel.clone()),
                     Some(sess),
                 );
-                Arc::get_mut(&mut rs)
-                    .expect("freshly built entry is uniquely owned")
-                    .mcp_apps = apps;
+                {
+                    let entry =
+                        Arc::get_mut(&mut rs).expect("freshly built entry is uniquely owned");
+                    entry.mcp_apps = apps;
+                    entry.title_gen = built.title_gen;
+                }
                 self.runtime_sessions
                     .store(session_id.to_string(), Arc::clone(&rs));
                 self.register_recall_handler(session_id, &rs.runtime);
@@ -381,9 +387,16 @@ impl SessionManager {
                 (!working_dir.is_empty()).then_some(working_dir.as_str()),
             )
             .await?;
-        let team = loaded.team;
+        let LoadedTeam {
+            team,
+            model_switcher,
+            budget,
+            budgets,
+            agent_budgets,
+        } = loaded;
 
         let agt = team.agent_or_default(current_agent)?;
+        let current_agent = agt.name().to_string();
         write(sess, |s| {
             s.max_iterations = agt.max_iterations();
             s.max_consecutive_tool_calls = agt.max_consecutive_tool_calls();
@@ -401,7 +414,31 @@ impl SessionManager {
             .new_runtime
             .clone()
             .unwrap_or_else(|| Arc::new(crate::seams::UnwiredRuntimeFactory));
-        let run = factory.new_runtime(ctx, team.clone())?;
+        let model_switcher = model_switcher.map(|mut cfg| {
+            cfg.models_gateway = self.run_config.models_gateway.clone();
+            cfg.env_provider = self.run_config.env_provider();
+            cfg
+        });
+        // Reuse the models.dev store the team loader already warmed.
+        let models_dev_store = match self.run_config.models_dev_store() {
+            Ok(store) => Some(store),
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to obtain shared models.dev store; runtime will use its own");
+                None
+            }
+        };
+        let opts = RuntimeOptions {
+            current_agent,
+            managed_oauth: false,
+            unmanaged_oauth_redirect_uri: self.run_config.mcp_oauth_redirect_uri.clone(),
+            session_store: Arc::clone(&self.session_store),
+            model_switcher,
+            models_dev_store,
+            budget,
+            budgets,
+            agent_budgets,
+        };
+        let run = factory.new_runtime_with(ctx, team.clone(), opts)?;
 
         let sink_id = read(sess, |s| s.id.clone());
         run.on_elicitation_request(Some(self.session_elicitation_sink(&sink_id)));
@@ -410,11 +447,15 @@ impl SessionManager {
         let (overrides, _) = read(sess, |s| s.model_state_snapshot());
         apply_stored_overrides(ctx, &sink_id, run.as_ref(), &overrides);
 
+        // `None` when the agent has no title candidate: no title generation.
+        let title_gen = Generator::new(agt.title_models());
+
         self.apply_author_safety_default(ctx, sess, &author_default)
             .await;
         Ok(BuiltRuntime {
             runtime: run,
             team: Some(Arc::new(team)),
+            title_gen,
         })
     }
 

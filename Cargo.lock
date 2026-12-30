@@ -4426,6 +4426,8 @@ dependencies = [
  "ruagent-config",
  "ruagent-configload",
  "ruagent-core",
+ "ruagent-mcp",
+ "ruagent-platform",
  "ruagent-runtime",
  "ruagent-support",
  "ruagent-tools",

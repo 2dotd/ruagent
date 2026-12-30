@@ -33,6 +33,14 @@ use crate::api::{Message, SessionSnapshotResponse, UpdateSessionTitleResponse};
 /// `resume_elicitation`).
 #[async_trait]
 pub trait Backend: Send + Sync {
+    /// The `meta`/`session_id` of a decoded `elicitation_request` event,
+    /// which the Rust event type does not carry (Go reads
+    /// `ElicitationRequestEvent.Meta`). Taken once; backends that never see
+    /// wire JSON have none.
+    fn elicitation_meta(&self, _elicitation_id: &str) -> Option<super::client::ElicitationMeta> {
+        None
+    }
+
     /// Go `Backend.GetAgent`: retrieves an agent configuration by ID.
     async fn get_agent(&self, ctx: &Context, id: &str) -> Result<Config>;
 

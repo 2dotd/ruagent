@@ -7,11 +7,10 @@
 //!   assertions become required [`Backend`] methods (see
 //!   [`Backend::get_session_snapshot`]); the "backend without cursor
 //!   support" degradation path is unreachable.
-//! - OAuth elicitation handling (`handleOAuthElicitation`, the pending
-//!   tracking map, `oauthMu` serialization, the explicit-ID ambiguity
-//!   check) is not ported: Rust `Event::ElicitationRequest` carries no
-//!   `meta`/`session_id` and there is no `oauthflow` port.
-//!   `resume_elicitation` delegates straight to the backend.
+//! - OAuth elicitation tracking reads the request's `meta`/`session_id`
+//!   through [`Backend::elicitation_meta`]: the Rust
+//!   `Event::ElicitationRequest` carries neither, so the HTTP client keeps
+//!   them from the wire JSON.
 //! - `pendingSessionMessages` skips superseded stream-retry attempts in Go
 //!   (`session.StreamRetryHistory.Skip`); the Rust chat message has no
 //!   `retry_of`, so every user/assistant row is submitted (same shape as
@@ -370,6 +369,17 @@ impl RemoteMessageHistory {
 struct RuntimeState {
     session_id: String,
     submitted: HashMap<String, usize>,
+    /// Go `pendingOAuthElicitations`, keyed by elicitation ID.
+    pending_oauth: HashMap<String, PendingOAuth>,
+}
+
+/// Go's tracked `*ElicitationRequestEvent` of an `oauth_flow` request: the
+/// fields `handleOAuthElicitation` and the recovery sweep read.
+#[derive(Debug, Clone)]
+struct PendingOAuth {
+    elicitation_id: String,
+    session_id: String,
+    meta: Map<String, Value>,
 }
 
 /// Go's `backgroundMu`-guarded trio: handler, subscription, closed.
@@ -400,6 +410,10 @@ struct Inner {
     reconcile: RwLock<()>,
     background_init: tokio::sync::Mutex<()>,
     background: Mutex<BackgroundState>,
+    /// Go `oauthMu`: serializes elicitation responses, including the
+    /// browser flow, so concurrent accepts cannot authorize one request
+    /// twice.
+    oauth: tokio::sync::Mutex<()>,
 }
 
 /// Go `Runtime`: implements [`ruagent_runtime::runtime::Runtime`] using a
@@ -422,6 +436,7 @@ impl RemoteRuntime {
                 state: Mutex::new(RuntimeState {
                     session_id: String::new(),
                     submitted: HashMap::new(),
+                    pending_oauth: HashMap::new(),
                 }),
                 pending_model_override: Mutex::new(String::new()),
                 resolved_default: Mutex::new(String::new()),
@@ -433,6 +448,7 @@ impl RemoteRuntime {
                     subscription: None,
                     closed: false,
                 }),
+                oauth: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -536,6 +552,297 @@ impl Inner {
 
     fn active_session_id(&self) -> String {
         self.state.lock().unwrap().session_id.clone()
+    }
+
+    /// Go `trackOAuthElicitation`: keeps `oauth_flow` requests so their
+    /// accept runs the browser flow here.
+    fn track_oauth_elicitation(&self, event: &Event) {
+        let Event::ElicitationRequest { elicitation_id, .. } = event else {
+            return;
+        };
+        if elicitation_id.is_empty() {
+            return;
+        }
+        let Some(wire) = self.client.elicitation_meta(elicitation_id) else {
+            return;
+        };
+        if wire.meta.get("docker-agent/type").and_then(Value::as_str) != Some("oauth_flow") {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        if !state.pending_oauth.contains_key(elicitation_id)
+            && state.pending_oauth.len() < REMOTE_HISTORY_MAX_ELICITATIONS
+        {
+            state.pending_oauth.insert(
+                elicitation_id.clone(),
+                PendingOAuth {
+                    elicitation_id: elicitation_id.clone(),
+                    session_id: wire.session_id,
+                    meta: wire.meta,
+                },
+            );
+        }
+    }
+
+    /// Go `ResumeElicitation`: answers a request, running OAuth only for its
+    /// explicit ID.
+    async fn resume_elicitation(
+        &self,
+        ctx: &Context,
+        action: ElicitationAction,
+        content: Map<String, Value>,
+        elicitation_id: Option<&str>,
+    ) -> Result<()> {
+        let _serialized = self.oauth.lock().await;
+        let id = elicitation_id.unwrap_or_default();
+        let (session_id, pending, ambiguous) = {
+            let state = self.state.lock().unwrap();
+            (
+                state.session_id.clone(),
+                state.pending_oauth.get(id).cloned(),
+                id.is_empty() && !state.pending_oauth.is_empty(),
+            )
+        };
+        if ambiguous {
+            return Err(anyhow!(
+                "OAuth elicitation requires an explicit elicitation ID"
+            ));
+        }
+        if let Some(pending) = pending {
+            let result = if action == ElicitationAction::Accept {
+                // handle_oauth_elicitation sends the token response itself.
+                Some(
+                    self.handle_oauth_elicitation(ctx, &session_id, &pending)
+                        .await,
+                )
+            } else {
+                None
+            };
+            self.state.lock().unwrap().pending_oauth.remove(id);
+            if let Some(result) = result {
+                return result;
+            }
+        }
+        self.client
+            .resume_elicitation(ctx, &session_id, action, content, elicitation_id)
+            .await
+    }
+
+    /// Declines the request after a failed OAuth step (Go ignores the
+    /// decline's own error).
+    async fn decline_oauth(&self, ctx: &Context, session_id: &str, req: &PendingOAuth) {
+        let _ = self
+            .client
+            .resume_elicitation(
+                ctx,
+                session_id,
+                ElicitationAction::Decline,
+                Map::new(),
+                Some(&req.elicitation_id),
+            )
+            .await;
+    }
+
+    /// Go `handleOAuthElicitation`: runs the authorization-code flow in the
+    /// local browser and sends the token to the server.
+    async fn handle_oauth_elicitation(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        req: &PendingOAuth,
+    ) -> Result<()> {
+        use ruagent_mcp::oauthflow::{self, server as callback};
+
+        debug!(server_url = ?req.meta.get("docker-agent/server_url"), "Handling OAuth elicitation request");
+
+        let Some(server_url) = req
+            .meta
+            .get("docker-agent/server_url")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            let err = anyhow!("server_url missing from elicitation metadata");
+            error!(error = %err, "Failed to extract server_url");
+            self.decline_oauth(ctx, session_id, req).await;
+            return Err(err);
+        };
+        let Some(Value::Object(auth_server_metadata)) = req.meta.get("auth_server_metadata") else {
+            let err = anyhow!("auth_server_metadata missing from elicitation metadata");
+            error!(error = %err, "Failed to extract auth_server_metadata");
+            self.decline_oauth(ctx, session_id, req).await;
+            return Err(err);
+        };
+        let auth_metadata: oauthflow::AuthorizationServerMetadata =
+            match serde_json::from_value(Value::Object(auth_server_metadata.clone())) {
+                Ok(m) => m,
+                Err(e) => {
+                    error!(error = %e, "Failed to unmarshal auth_server_metadata");
+                    self.decline_oauth(ctx, session_id, req).await;
+                    return Err(anyhow!("failed to unmarshal auth_server_metadata: {e}"));
+                }
+            };
+
+        let resource_indicator = req
+            .meta
+            .get("resource_metadata")
+            .and_then(|m| m.get("resource"))
+            .and_then(Value::as_str)
+            .filter(|r| !r.is_empty())
+            .map(str::to_string)
+            .unwrap_or(server_url);
+
+        debug!(issuer = %auth_metadata.issuer, "Authorization server metadata extracted");
+
+        let oauth_ctx = ctx.child();
+        let deadline = {
+            let token = oauth_ctx.cancel.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5 * 60)) => token.cancel(),
+                    _ = token.cancelled() => {}
+                }
+            })
+        };
+
+        /// What the prepare step resolves for the token exchange.
+        #[derive(Default)]
+        struct Prepared {
+            redirect_uri: String,
+            client_id: String,
+            client_secret: String,
+            auth_method: String,
+            verifier: String,
+            state: String,
+            done: bool,
+        }
+        let prepared = Arc::new(Mutex::new(Prepared::default()));
+        let prepare: callback::PrepareAuthorization = {
+            let prepared = Arc::clone(&prepared);
+            let auth_metadata = auth_metadata.clone();
+            let resource_indicator = resource_indicator.clone();
+            Arc::new(move |_ctx: Context, address: callback::CallbackAddress| {
+                let prepared = Arc::clone(&prepared);
+                let auth_metadata = auth_metadata.clone();
+                let resource_indicator = resource_indicator.clone();
+                Box::pin(async move {
+                    let redirect_uri = address.redirect_uri();
+                    if auth_metadata.registration_endpoint.is_empty() {
+                        let err = anyhow!(
+                            "authorization server does not support dynamic client registration"
+                        );
+                        error!(error = %err, "Client registration not supported");
+                        return Err(err);
+                    }
+                    debug!("Attempting dynamic client registration");
+                    let (client_id, client_secret, auth_method) =
+                        oauthflow::register_client(&auth_metadata, &redirect_uri, &[])
+                            .await
+                            .map_err(|e| {
+                                error!(error = %e, "Dynamic client registration failed");
+                                anyhow!("failed to register client: {e}")
+                            })?;
+                    debug!(client_id = %client_id, "Client registered successfully");
+                    let state = oauthflow::generate_state().map_err(|e| {
+                        error!(error = %e, "Failed to generate state");
+                        anyhow!("failed to generate state: {e}")
+                    })?;
+                    let verifier = oauthflow::generate_pkce_verifier();
+                    let url = oauthflow::build_authorization_url(
+                        &auth_metadata.authorization_endpoint,
+                        &client_id,
+                        &redirect_uri,
+                        &state,
+                        &oauthflow::s256_challenge_from_verifier(&verifier),
+                        &resource_indicator,
+                        &[],
+                    );
+                    debug!(url = %url, "Authorization URL built");
+                    *prepared.lock().unwrap() = Prepared {
+                        redirect_uri,
+                        client_id,
+                        client_secret,
+                        auth_method,
+                        verifier,
+                        state: state.clone(),
+                        done: true,
+                    };
+                    Ok(callback::AuthorizationRequest { url, state })
+                })
+            })
+        };
+
+        let result = async {
+            let (code, received_state) =
+                match callback::request_authorization_code(oauth_ctx.clone(), 0, prepare).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        error!(error = %e, "Failed to get authorization code");
+                        self.decline_oauth(ctx, session_id, req).await;
+                        if !prepared.lock().unwrap().done {
+                            return Err(e);
+                        }
+                        return Err(anyhow!("failed to get authorization code: {e}"));
+                    }
+                };
+            let p = std::mem::take(&mut *prepared.lock().unwrap());
+            if received_state != p.state {
+                self.decline_oauth(ctx, session_id, req).await;
+                return Err(anyhow!("state mismatch in authorization response"));
+            }
+
+            debug!("Authorization code received, exchanging for token");
+            let token = match oauthflow::exchange_code_for_token_with_auth_method(
+                &auth_metadata.token_endpoint,
+                &code,
+                &p.verifier,
+                &p.client_id,
+                &p.client_secret,
+                &p.redirect_uri,
+                &resource_indicator,
+                &p.auth_method,
+            )
+            .await
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    error!(error = %e, "Failed to exchange code for token");
+                    self.decline_oauth(ctx, session_id, req).await;
+                    return Err(anyhow!("failed to exchange code for token: {e}"));
+                }
+            };
+            debug!(token_type = %token.token_type, "Token obtained successfully");
+
+            let mut token_data = Map::new();
+            token_data.insert("access_token".into(), token.access_token.clone().into());
+            token_data.insert("token_type".into(), token.token_type.clone().into());
+            if token.expires_in > 0 {
+                token_data.insert("expires_in".into(), token.expires_in.into());
+            }
+            if !token.refresh_token.is_empty() {
+                token_data.insert("refresh_token".into(), token.refresh_token.clone().into());
+            }
+
+            debug!("Sending token to server");
+            self.client
+                .resume_elicitation(
+                    ctx,
+                    session_id,
+                    ElicitationAction::Accept,
+                    token_data,
+                    Some(&req.elicitation_id),
+                )
+                .await
+                .map_err(|e| {
+                    error!(error = %e, "Failed to send token to server");
+                    anyhow!("failed to send token to server: {e}")
+                })?;
+            debug!("OAuth flow completed successfully");
+            Ok(())
+        }
+        .await;
+        oauth_ctx.cancel.cancel();
+        let _ = deadline.await;
+        result
     }
 
     /// Go `resolvedAgent`: when no specific agent has been selected, both
@@ -799,8 +1106,16 @@ impl Inner {
         if !active {
             return false;
         }
-        // Go clears pending OAuth elicitations on SessionRecovered here;
-        // the OAuth tracking is not ported (module deviation note).
+        if let Event::SessionRecovered { session_id, .. } = &event {
+            // Root idleness does not complete detached sub-session requests.
+            self.state
+                .lock()
+                .unwrap()
+                .pending_oauth
+                .retain(|_, r| !(r.session_id.is_empty() || r.session_id == *session_id));
+        } else {
+            self.track_oauth_elicitation(&event);
+        }
         handler(event);
         true
     }
@@ -934,8 +1249,9 @@ impl Inner {
 
         let submitted = {
             let mut state = self.state.lock().unwrap();
-            // Go clears pendingOAuthElicitations on session change; the
-            // OAuth tracking is not ported.
+            if state.session_id != session_id {
+                state.pending_oauth.clear();
+            }
             state.session_id = session_id.clone();
             state.submitted.get(&session_id).copied().unwrap_or(0)
         };
@@ -1013,8 +1329,8 @@ impl Inner {
                 Event::Error { .. } => saw_error = true,
                 _ => {}
             }
-            // Go's send closure: filter titles, then deliver (OAuth tracking
-            // is not ported).
+            // Go's send closure: filter titles, track OAuth requests, then
+            // deliver.
             let send = |event: Event| -> bool {
                 if let Event::SessionTitle {
                     session_id,
@@ -1028,6 +1344,7 @@ impl Inner {
                         return true;
                     }
                 }
+                self.track_oauth_elicitation(&event);
                 try_send(&tx, event)
             };
             let subscription = self.background.lock().unwrap().subscription.clone();
@@ -1422,18 +1739,11 @@ impl ruagent_runtime::runtime::Runtime for RemoteRuntime {
         content: Map<String, Value>,
         elicitation_id: Option<&str>,
     ) -> ruagent_core::Result<()> {
-        // Go serialises responses behind the OAuth tracking map; with the
-        // OAuth flow unported, every response delegates straight to the
-        // backend (module deviation note).
-        let session_id = self.inner.active_session_id();
         self.inner
-            .block_on(self.inner.client.resume_elicitation(
-                ctx,
-                &session_id,
-                action,
-                content,
-                elicitation_id,
-            ))
+            .block_on(
+                self.inner
+                    .resume_elicitation(ctx, action, content, elicitation_id),
+            )
             .map_err(Into::into)
     }
 

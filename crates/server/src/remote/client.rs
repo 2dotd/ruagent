@@ -24,6 +24,8 @@
 //!   wires for that variant carry `"session_id":""` where Go relied on the
 //!   zero value (client_test.go ports).
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -246,7 +248,68 @@ fn decode_sse_event(payload: &Value) -> anyhow::Result<Option<Event>> {
     if !EVENT_TYPES.contains(&kind) {
         return Ok(None);
     }
-    Ok(Some(decode_event_value(payload)?))
+    let event = decode_event_value(payload)?;
+    if kind == "elicitation_request" {
+        record_elicitation_meta(obj);
+    }
+    Ok(Some(event))
+}
+
+/// What the Rust `Event::ElicitationRequest` drops from Go's
+/// `ElicitationRequestEvent`: its `meta` and `session_id`, which the remote
+/// runtime's OAuth tracking (`trackOAuthElicitation`) reads.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ElicitationMeta {
+    pub meta: Map<String, Value>,
+    pub session_id: String,
+}
+
+/// Bound of the side-table, Go `remoteHistoryMaxElicitations`.
+const MAX_ELICITATION_METAS: usize = 4096;
+
+/// Elicitation IDs are unique per request (Go `requestElicitation`), so one
+/// process-wide table serves every client.
+fn elicitation_metas() -> &'static Mutex<HashMap<String, ElicitationMeta>> {
+    static METAS: OnceLock<Mutex<HashMap<String, ElicitationMeta>>> = OnceLock::new();
+    METAS.get_or_init(Default::default)
+}
+
+fn record_elicitation_meta(obj: &Map<String, Value>) {
+    let id = obj
+        .get("elicitation_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(Value::Object(meta)) = obj.get("meta") else {
+        return;
+    };
+    if id.is_empty() || meta.is_empty() {
+        return;
+    }
+    let mut metas = elicitation_metas()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if metas.len() < MAX_ELICITATION_METAS || metas.contains_key(id) {
+        metas.insert(
+            id.to_string(),
+            ElicitationMeta {
+                meta: meta.clone(),
+                session_id: obj
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            },
+        );
+    }
+}
+
+/// Removes and returns the `meta`/`session_id` a decoded elicitation request
+/// carried on the wire.
+fn take_elicitation_meta(elicitation_id: &str) -> Option<ElicitationMeta> {
+    elicitation_metas()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(elicitation_id)
 }
 
 /// Go's `sendClientEvent`: send, or abort on ctx cancellation. Deviation: a
@@ -2246,6 +2309,10 @@ async fn process_session_event_line(
 /// resolution, so there is no recursion.
 #[async_trait]
 impl Backend for Client {
+    fn elicitation_meta(&self, elicitation_id: &str) -> Option<ElicitationMeta> {
+        take_elicitation_meta(elicitation_id)
+    }
+
     async fn get_agent(&self, ctx: &Context, id: &str) -> anyhow::Result<Config> {
         self.get_agent(ctx, id).await
     }

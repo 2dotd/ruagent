@@ -6,14 +6,17 @@
 //! capability, so the manager stays correct until the real implementations
 //! land. See docs/port/server.md §5 for the running deviation list.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
+use ruagent_config::latest::BudgetConfig;
 use ruagent_core::tools::ToolSet;
 use ruagent_core::{Context, Error, Result};
 use ruagent_runtime::agent::Agent;
+use ruagent_runtime::runtime::model_switcher::{ModelSwitcher, ModelSwitcherConfig};
+use ruagent_runtime::runtime::LocalRuntimeBuilder;
 use ruagent_runtime::runtime::{Event, QueuedMessage, Runtime};
 use ruagent_runtime::session::store::Store;
 use ruagent_runtime::session::{SharedSession, TitleState};
@@ -107,17 +110,90 @@ pub trait TeamLoader: Send + Sync {
     ) -> Result<LoadedTeam>;
 }
 
-/// Go `teamloader.LoadResult` (pkg/teamloader/teamloader.go:208), trimmed to
-/// what `runtimeForSession` consumes today. The remaining fields (Models,
-/// Providers, ProviderRegistry, AgentDefaultModels, Budget/Budgets/
-/// AgentBudgets, EncryptedConfig) are added when qw-a1's teamloader lands.
+/// Go `teamloader.LoadResult` (pkg/teamloader/teamloader.go:208): the
+/// fields `runtimeForSession` consumes.
 pub struct LoadedTeam {
     pub team: Team,
+    /// Go `Models`/`Providers`/`ProviderRegistry`/`AgentDefaultModels`/
+    /// `EncryptedConfig`, as the model switcher reads them. `None` leaves
+    /// the runtime without a model switcher. `models_gateway` and
+    /// `env_provider` are overwritten from the manager's runtime config
+    /// (Go reads both from `rc`).
+    pub model_switcher: Option<ModelSwitcherConfig>,
+    /// Go `Budget`: the run-wide ceiling, `None` when the manifest sets none.
+    pub budget: Option<BudgetConfig>,
+    /// Go `Budgets`/`AgentBudgets`: named budgets and the names each agent
+    /// declared.
+    pub budgets: BTreeMap<String, BudgetConfig>,
+    pub agent_budgets: BTreeMap<String, Vec<String>>,
+}
+
+impl LoadedTeam {
+    /// A load result carrying only the team.
+    pub fn new(team: Team) -> Self {
+        Self {
+            team,
+            model_switcher: None,
+            budget: None,
+            budgets: BTreeMap::new(),
+            agent_budgets: BTreeMap::new(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Runtime construction (slice 2: runtimeForSession).
 // ---------------------------------------------------------------------------
+
+/// Go `runtimeForSession`'s `[]runtime.Opt` (session_manager.go:2036-2049),
+/// as data: a factory applies them to its runtime builder
+/// ([`RuntimeOptions::apply`] for a [`LocalRuntimeBuilder`]). Go's
+/// `WithTracer` has no counterpart (no runtime tracer seam) and
+/// `WithModelsDevFallback` is folded into `models_dev_store` (the config's
+/// store already applies the fallback).
+pub struct RuntimeOptions {
+    /// Go `WithCurrentAgent`: the resolved agent name.
+    pub current_agent: String,
+    /// Go `WithManagedOAuth(false)`: the API client drives OAuth.
+    pub managed_oauth: bool,
+    /// Go `WithUnmanagedOAuthRedirectURI(rc.MCPOAuthRedirectURI)`.
+    pub unmanaged_oauth_redirect_uri: String,
+    /// Go `WithSessionStore(sm.sessionStore)`.
+    pub session_store: Arc<dyn Store>,
+    /// Go `WithModelSwitcherConfig`.
+    pub model_switcher: Option<ModelSwitcherConfig>,
+    /// Go `modelSwitcherCfg.ModelsStore = rc.ModelsDevStore()`; `None` when
+    /// the shared store could not be obtained (the runtime uses its own).
+    pub models_dev_store: Option<Arc<ruagent_platform::modelsdev::Store>>,
+    /// Go `WithBudget(loadResult.Budget)`.
+    pub budget: Option<BudgetConfig>,
+    /// Go `WithNamedBudgets(loadResult.Budgets, loadResult.AgentBudgets)`.
+    pub budgets: BTreeMap<String, BudgetConfig>,
+    pub agent_budgets: BTreeMap<String, Vec<String>>,
+}
+
+impl RuntimeOptions {
+    /// Go `runtime.New(ctx, t, opts...)`'s option application, for a
+    /// factory that builds a [`LocalRuntime`](ruagent_runtime::runtime::LocalRuntime).
+    pub fn apply(self, team: &Team, builder: LocalRuntimeBuilder) -> LocalRuntimeBuilder {
+        let mut builder = builder
+            .with_current_agent(self.current_agent)
+            .with_managed_oauth(self.managed_oauth)
+            .with_unmanaged_oauth_redirect_uri(self.unmanaged_oauth_redirect_uri)
+            .with_session_store(self.session_store)
+            .with_named_budgets(self.budgets, self.agent_budgets);
+        if let Some(cfg) = self.model_switcher {
+            builder = builder.with_model_resolver(ModelSwitcher::new(Arc::new(team.clone()), cfg));
+        }
+        if let Some(store) = self.models_dev_store {
+            builder = builder.with_models_dev_store(store);
+        }
+        if let Some(budget) = self.budget {
+            builder = builder.with_budget(budget);
+        }
+        builder
+    }
+}
 
 /// Go `SessionManager.newRuntime` (session_manager.go:122): when non-nil it
 /// replaces `runtime.New` as the runtime constructor in `runtimeForSession`.
@@ -125,9 +201,20 @@ pub struct LoadedTeam {
 /// loaded.
 pub trait RuntimeFactory: Send + Sync {
     /// Go: `func(context.Context, *team.Team, ...runtime.Opt)
-    /// (runtime.Runtime, error)`. Go's `runtime.Opt`s (e.g. `WithMCPApps`)
-    /// have no ruagent counterpart yet, so the seam carries none.
+    /// (runtime.Runtime, error)`, for factories that ignore the options.
     fn new_runtime(&self, ctx: &Context, team: Team) -> Result<Arc<dyn ServerRuntime>>;
+
+    /// Go `newRuntime(ctx, t, opts...)`: `runtimeForSession` calls this one.
+    /// The default drops the options, for factories (test fakes) that build
+    /// their runtime without them.
+    fn new_runtime_with(
+        &self,
+        ctx: &Context,
+        team: Team,
+        _opts: RuntimeOptions,
+    ) -> Result<Arc<dyn ServerRuntime>> {
+        self.new_runtime(ctx, team)
+    }
 }
 
 /// Default factory: fails closed. Go's nil `newRuntime` falls back to
@@ -194,11 +281,7 @@ impl EventMerger for IdentityEventMerger {
 /// job runs.
 pub trait TitlePlanner: Send + Sync {
     /// Go `sessiontitle.Prepare(sess, gen)`.
-    fn prepare(
-        &self,
-        sess: &SharedSession,
-        title_gen: Option<&Generator>,
-    ) -> Option<TitleAttempt>;
+    fn prepare(&self, sess: &SharedSession, title_gen: Option<&Generator>) -> Option<TitleAttempt>;
 }
 
 /// Go `*sessiontitle.Attempt`: the start state plus the generate closure.
@@ -206,8 +289,11 @@ pub trait TitlePlanner: Send + Sync {
 /// IS `TitleState` (`claim_auto_title`/`save_auto_title`), so it rides
 /// directly instead of as opaque JSON.
 pub type TitleGenerateFn = Arc<
-    dyn Fn(&Context, &SharedSession, Arc<dyn Store>)
-        -> BoxFuture<'static, Result<(TitleState, String)>>
+    dyn Fn(
+            &Context,
+            &SharedSession,
+            Arc<dyn Store>,
+        ) -> BoxFuture<'static, Result<(TitleState, String)>>
         + Send
         + Sync,
 >;
