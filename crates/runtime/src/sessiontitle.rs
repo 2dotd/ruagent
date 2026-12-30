@@ -202,7 +202,10 @@ impl Generator {
             return Ok((generate_once(ctx, m, prompt).await?, m.id().to_string()));
         }
         let c = &self.completers[idx - self.models.len()];
-        Ok((complete_once(ctx, c.as_ref(), &prompt[1].content).await?, c.name()))
+        Ok((
+            complete_once(ctx, c.as_ref(), &prompt[1].content).await?,
+            c.name(),
+        ))
     }
 
     /// Go `Refine`: `(title, changed)`.
@@ -289,9 +292,7 @@ async fn generate_once(ctx: &Context, m: &Arc<dyn Provider>, prompt: &[Message])
 }
 
 /// Go `drainStream`: the concatenated delta content.
-async fn drain_stream(
-    mut stream: ruagent_core::provider::MessageStream,
-) -> Result<String> {
+async fn drain_stream(mut stream: ruagent_core::provider::MessageStream) -> Result<String> {
     let mut raw = String::new();
     while let Some(r) = stream.next().await {
         if let Some(c) = r?.choices.first() {
