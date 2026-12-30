@@ -6,16 +6,21 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
+mod command;
+pub use command::{configs_from_value, start, Config};
+
 pub const REFRESH_INTERVAL: Duration = Duration::from_millis(50);
 pub const STREAM_INTERVAL: Duration = Duration::from_millis(50);
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize)]
 pub struct Input {
     pub markdown: String,
     pub message_type: String,
     pub is_streaming: bool,
     pub available_width: usize,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub session_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub message_id: String,
 }
 

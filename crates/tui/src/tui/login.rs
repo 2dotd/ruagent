@@ -171,10 +171,10 @@ impl AppModel {
     /// Handles `/login` and `/logout`; gives other messages back.
     pub(crate) fn handle_login_msg(&mut self, msg: Msg) -> Result<Cmd, Msg> {
         if let Some(open) = msg.downcast_ref::<OpenLoginDialogMsg>() {
-            return Ok(self.open_login_dialog(&open.provider));
+            return Ok(self.open_login_dialog(&open.provider, Vec::new()));
         }
         if let Some(open) = msg.downcast_ref::<OpenLogoutDialogMsg>() {
-            return Ok(self.open_logout_dialog(&open.provider));
+            return Ok(self.open_logout_dialog(&open.provider, None));
         }
         Err(msg)
     }
@@ -189,7 +189,11 @@ impl AppModel {
     }
 
     /// Go `handleOpenLoginDialog`.
-    fn open_login_dialog(&mut self, provider_arg: &str) -> Cmd {
+    pub(crate) fn open_login_dialog(
+        &mut self,
+        provider_arg: &str,
+        opts: Vec<crate::dialog::LoginDialogOption>,
+    ) -> Cmd {
         if self.cassette_mode {
             return notification::info_cmd(
                 "/login is disabled during session recording and cassette replay.",
@@ -222,13 +226,17 @@ impl AppModel {
             selected.callback_note = SANDBOX_CALLBACK_NOTE.to_string();
         }
         cmd_handler(OpenDialogMsg {
-            model: new_login_dialog(self.ctx(), selected, Vec::new()),
+            model: new_login_dialog(self.login_context(), selected, opts),
             originating_event: None,
         })
     }
 
     /// Go `handleOpenLogoutDialog`: only providers that can sign out.
-    fn open_logout_dialog(&mut self, provider_arg: &str) -> Cmd {
+    pub(crate) fn open_logout_dialog(
+        &mut self,
+        provider_arg: &str,
+        after_success: Option<Cmd>,
+    ) -> Cmd {
         if self.cassette_mode {
             return notification::info_cmd(
                 "/logout is disabled during session recording and cassette replay.",
@@ -283,9 +291,55 @@ impl AppModel {
             }
         };
         cmd_handler(OpenDialogMsg {
-            model: new_logout_dialog(self.ctx(), selected, Vec::new()),
+            model: new_logout_dialog(
+                self.login_context(),
+                selected,
+                after_success
+                    .map(|c| vec![crate::dialog::with_logout_success_command(c)])
+                    .unwrap_or_default(),
+            ),
             originating_event: None,
         })
+    }
+}
+
+impl AppModel {
+    /// Go `loginContext`: cancelled on managed shutdown so /login flows
+    /// release their callback listener.
+    pub(crate) fn login_context(&self) -> Context {
+        self.login_ctx.clone()
+    }
+
+    /// Go `rejectAuthDialogOpen`: mutual exclusion between /login and
+    /// /logout at dialog insertion time.
+    pub(crate) fn reject_auth_dialog_open(
+        &mut self,
+        model: &mut dyn crate::dialog::common::dialog::Dialog,
+    ) -> Option<Cmd> {
+        let notice = if crate::dialog::is_login_dialog(model)
+            && self.dialog_mgr.has_dialog(&|d| d.is_logout_dialog())
+        {
+            notification::info_cmd(
+                "Finish or cancel the active /logout dialog before running /login.",
+            )
+        } else if crate::dialog::is_logout_dialog(model)
+            && self.dialog_mgr.has_dialog(&|d| d.is_login_dialog())
+        {
+            notification::info_cmd(
+                "Finish or cancel the active /login flow before running /logout.",
+            )
+        } else if !self
+            .dialog_mgr
+            .has_dialog(&|d| d.is_login_dialog() || d.is_logout_dialog())
+        {
+            return None;
+        } else {
+            Cmd::none()
+        };
+        Some(crate::tea::sequence(vec![
+            notice,
+            crate::dialog::discard_auth_dialog(model),
+        ]))
     }
 }
 

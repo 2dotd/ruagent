@@ -364,6 +364,22 @@ impl EditorModel {
         self.textarea.value()
     }
 
+    /// Go `Banner()`: the attachment bar above the composer.
+    pub(crate) fn banner_mut(&mut self) -> &mut AttachmentBanner {
+        &mut self.banner
+    }
+
+    /// Go `ScrollByWheel`: moves the viewport by `delta` lines.
+    pub fn scroll_by_wheel(&mut self, delta: i32) {
+        for _ in 0..delta.unsigned_abs() {
+            if delta < 0 {
+                self.textarea.cursor_up();
+            } else {
+                self.textarea.cursor_down();
+            }
+        }
+    }
+
     /// Go `SetValue`.
     pub fn set_value(&mut self, val: &str) {
         self.pending_pastes.clear();

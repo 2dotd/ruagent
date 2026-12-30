@@ -25,6 +25,41 @@ use crate::tea::{
 
 struct TerminalGuard;
 
+/// Set while a child process owns the terminal (Go `ReleaseTerminal`).
+static HANDOFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Forces a full repaint after the terminal was handed back.
+static REPAINT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Go `Program.ReleaseTerminal`: restores cooked mode for a child process
+/// and stops reading input until [`restore_terminal`].
+pub(crate) fn release_terminal() {
+    HANDOFF.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = disable_raw_mode();
+    let mut out = io::stdout();
+    let _ = execute!(
+        out,
+        Show,
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    );
+}
+
+/// Go `Program.RestoreTerminal`.
+pub(crate) fn restore_terminal() {
+    let _ = enable_raw_mode();
+    let mut out = io::stdout();
+    let _ = execute!(
+        out,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste,
+        Hide
+    );
+    REPAINT.store(true, std::sync::atomic::Ordering::SeqCst);
+    HANDOFF.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 impl TerminalGuard {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
@@ -64,6 +99,16 @@ pub async fn run_terminal<M: Model + 'static>(model: M) -> anyhow::Result<M> {
     let opts = ProgramOptions {
         on_frame: Some(Box::new(move |view: &tea::View| {
             let mut prev = lf.lock().unwrap();
+            if HANDOFF.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            if REPAINT.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                prev.clear();
+            }
+            if !view.window_title.is_empty() {
+                let mut out = io::stdout();
+                let _ = execute!(out, crossterm::terminal::SetTitle(&view.window_title));
+            }
             if *prev == view.content {
                 return;
             }
@@ -74,7 +119,11 @@ pub async fn run_terminal<M: Model + 'static>(model: M) -> anyhow::Result<M> {
             let _ = out.write_all(normalized.as_bytes());
             let _ = out.flush();
         })),
-        ..Default::default()
+        on_raw: Some(Box::new(|raw: &tea::RawMsg| {
+            let mut out = io::stdout();
+            let _ = out.write_all(raw.content.as_bytes());
+            let _ = out.flush();
+        })),
     };
 
     let program = Program::new(model, opts);
@@ -91,6 +140,10 @@ pub async fn run_terminal<M: Model + 'static>(model: M) -> anyhow::Result<M> {
         .name("tui-crossterm-events".into())
         .spawn(move || {
             while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                if HANDOFF.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
                 match event::poll(Duration::from_millis(25)) {
                     Ok(true) => {
                         if let Ok(ev) = event::read() {

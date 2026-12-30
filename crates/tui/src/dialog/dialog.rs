@@ -49,6 +49,8 @@ pub trait Manager: Model {
     fn top_background_event(&self) -> Option<&Msg>;
     fn top_dialog(&mut self) -> Option<&mut (dyn Dialog + 'static)>;
     fn has_dialog(&self, pred: &dyn Fn(&dyn Dialog) -> bool) -> bool;
+    /// Like `has_dialog`, with mutable access for `as_any_mut` type checks.
+    fn has_dialog_mut(&mut self, pred: &mut dyn FnMut(&mut dyn Dialog) -> bool) -> bool;
     fn take_background_dialogs(&mut self, pred: &dyn Fn(&Msg) -> bool) -> Vec<OpenDialogMsg>;
     fn clear_scrollbar_pointer(&mut self);
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
@@ -528,6 +530,10 @@ impl Manager for DialogManager {
 
     fn has_dialog(&self, pred: &dyn Fn(&dyn Dialog) -> bool) -> bool {
         self.stack.iter().any(|e| pred(e.dialog.as_ref()))
+    }
+
+    fn has_dialog_mut(&mut self, pred: &mut dyn FnMut(&mut dyn Dialog) -> bool) -> bool {
+        self.stack.iter_mut().any(|e| pred(e.dialog.as_mut()))
     }
 
     fn take_background_dialogs(&mut self, pred: &dyn Fn(&Msg) -> bool) -> Vec<OpenDialogMsg> {

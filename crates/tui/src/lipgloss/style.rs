@@ -34,7 +34,16 @@ pub struct Border {
 
 impl Border {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(t: &str, b: &str, l: &str, r: &str, tl: &str, tr: &str, bl: &str, br: &str) -> Self {
+    pub(crate) fn new(
+        t: &str,
+        b: &str,
+        l: &str,
+        r: &str,
+        tl: &str,
+        tr: &str,
+        bl: &str,
+        br: &str,
+    ) -> Self {
         Self {
             top: t.into(),
             bottom: b.into(),
@@ -131,7 +140,12 @@ impl Style {
     bool_rule!(bold, unset_bold, get_bold, bold);
     bool_rule!(italic, unset_italic, get_italic, italic);
     bool_rule!(underline, unset_underline, get_underline, underline);
-    bool_rule!(strikethrough, unset_strikethrough, get_strikethrough, strikethrough);
+    bool_rule!(
+        strikethrough,
+        unset_strikethrough,
+        get_strikethrough,
+        strikethrough
+    );
     bool_rule!(reverse, unset_reverse, get_reverse, reverse);
     bool_rule!(blink, unset_blink, get_blink, blink);
     bool_rule!(faint, unset_faint, get_faint, faint);
@@ -406,6 +420,20 @@ impl Style {
         let m = self.get_margin();
         m[1] + m[3] + self.get_horizontal_padding() + self.get_horizontal_border_size()
     }
+    /// Padding + borders + margins on the top and bottom.
+    pub fn get_vertical_frame_size(&self) -> usize {
+        let m = self.get_margin();
+        let p = self.get_padding();
+        m[0] + m[2] + p[0] + p[2] + self.get_vertical_border_size()
+    }
+    /// `Style.GetPaddingLeft`.
+    pub fn get_padding_left(&self) -> usize {
+        self.padding[3].unwrap_or(0)
+    }
+    /// `Style.GetPaddingTop`.
+    pub fn get_padding_top(&self) -> usize {
+        self.padding[0].unwrap_or(0)
+    }
 
     fn is_empty(&self) -> bool {
         *self == Style::default()
@@ -426,9 +454,27 @@ impl Style {
             self.margin_bg = other.bg;
         }
         take!(
-            bold, italic, underline, strikethrough, reverse, blink, faint, fg, bg, width, height, align_h,
-            align_v, margin_bg, border_style, inline, max_width, max_height, underline_spaces,
-            strikethrough_spaces, color_whitespace
+            bold,
+            italic,
+            underline,
+            strikethrough,
+            reverse,
+            blink,
+            faint,
+            fg,
+            bg,
+            width,
+            height,
+            align_h,
+            align_v,
+            margin_bg,
+            border_style,
+            inline,
+            max_width,
+            max_height,
+            underline_spaces,
+            strikethrough_spaces,
+            color_whitespace
         );
         for i in 0..4 {
             if self.border_sides[i].is_none() {
@@ -462,8 +508,8 @@ impl Style {
         let inline = self.get_inline();
         let max_width = self.max_width.unwrap_or(0);
         let max_height = self.max_height.unwrap_or(0);
-        let underline_spaces =
-            self.underline_spaces.unwrap_or(false) || (underline && self.underline_spaces.unwrap_or(true));
+        let underline_spaces = self.underline_spaces.unwrap_or(false)
+            || (underline && self.underline_spaces.unwrap_or(true));
         let strikethrough_spaces = self.strikethrough_spaces.unwrap_or(false)
             || (strikethrough && self.strikethrough_spaces.unwrap_or(true));
         let style_whitespace = reverse;
@@ -670,18 +716,31 @@ impl Style {
         let n = lines.len();
         for (i, l) in lines.iter().enumerate() {
             if has_left {
-                out.push_str(&style_border(&left[i % left.len()].to_string(), fg[3], bg[3]));
+                out.push_str(&style_border(
+                    &left[i % left.len()].to_string(),
+                    fg[3],
+                    bg[3],
+                ));
             }
             out.push_str(l);
             if has_right {
-                out.push_str(&style_border(&right[i % right.len()].to_string(), fg[1], bg[1]));
+                out.push_str(&style_border(
+                    &right[i % right.len()].to_string(),
+                    fg[1],
+                    bg[1],
+                ));
             }
             if i < n - 1 {
                 out.push('\n');
             }
         }
         if has_bottom {
-            let bottom = horizontal_edge(&border.bottom_left, &border.bottom, &border.bottom_right, width);
+            let bottom = horizontal_edge(
+                &border.bottom_left,
+                &border.bottom,
+                &border.bottom_right,
+                width,
+            );
             out.push('\n');
             out.push_str(&style_border(&bottom, fg[2], bg[2]));
         }
@@ -771,7 +830,13 @@ fn pad(s: &str, n: usize, left: bool, style: Option<&Sgr>) -> String {
         sp = st.styled(&sp);
     }
     s.split('\n')
-        .map(|l| if left { format!("{sp}{l}") } else { format!("{l}{sp}") })
+        .map(|l| {
+            if left {
+                format!("{sp}{l}")
+            } else {
+                format!("{l}{sp}")
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }

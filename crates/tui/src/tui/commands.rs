@@ -5,53 +5,30 @@ use crate::components::notification;
 use crate::core::cmd_handler;
 use crate::dialog::common::dialog::OpenDialogMsg;
 use crate::dialog::new_mcp_prompt_input_dialog;
-use crate::messages::{
-    AgentCommandMsg, MCPPromptMsg, OpenURLMsg, RestartToolsetMsg, SendMsg, ShowMCPPromptInputMsg,
-    TogglePauseMsg,
-};
-use crate::service::PauseState;
-use crate::tea::{self, Cmd, Model as _, Msg};
+use crate::messages::{OpenURLMsg, SendMsg, ShowMCPPromptInputMsg};
+use crate::tea::{self, Cmd, Model as _};
 use ruagent_runtime::runtime::mcp::PromptInfo;
 
 use super::model::AppModel;
 
 impl AppModel {
-    /// Handles command messages; gives other messages back.
-    pub(crate) fn handle_command_msg(&mut self, msg: Msg) -> Result<Cmd, Msg> {
-        if let Some(c) = msg.downcast_ref::<AgentCommandMsg>() {
-            return Ok(self.handle_agent_command(&c.command));
+    /// Go `handleShowMCPPromptInput`.
+    pub(crate) fn handle_show_mcp_prompt_input(&mut self, show: ShowMCPPromptInputMsg) -> Cmd {
+        let info = show
+            .prompt_info
+            .and_then(|i| (i as Box<dyn std::any::Any>).downcast::<PromptInfo>().ok());
+        match info {
+            Some(info) => cmd_handler(OpenDialogMsg {
+                model: new_mcp_prompt_input_dialog(&show.prompt_name, *info),
+                originating_event: None,
+            }),
+            None => notification::error_cmd("Invalid prompt info"),
         }
-        if let Some(p) = msg.downcast_ref::<MCPPromptMsg>() {
-            return Ok(self.handle_mcp_prompt(&p.prompt_name, &p.arguments));
-        }
-        let msg = match msg.downcast::<ShowMCPPromptInputMsg>() {
-            Ok(show) => {
-                let show = *show;
-                let info = show
-                    .prompt_info
-                    .and_then(|i| (i as Box<dyn std::any::Any>).downcast::<PromptInfo>().ok());
-                return Ok(match info {
-                    Some(info) => cmd_handler(OpenDialogMsg {
-                        model: new_mcp_prompt_input_dialog(&show.prompt_name, *info),
-                        originating_event: None,
-                    }),
-                    None => notification::error_cmd("Invalid prompt info"),
-                });
-            }
-            Err(m) => m,
-        };
-        if let Some(r) = msg.downcast_ref::<RestartToolsetMsg>() {
-            return Ok(self.handle_restart_toolset(&r.name));
-        }
-        if msg.is::<TogglePauseMsg>() {
-            return Ok(self.handle_toggle_pause());
-        }
-        Err(msg)
     }
 
     /// Go `handleAgentCommand`: URL commands open the browser; agent
     /// commands switch first and only send once the switch succeeded.
-    fn handle_agent_command(&mut self, command: &str) -> Cmd {
+    pub(crate) fn handle_agent_command(&mut self, command: &str) -> Cmd {
         let ctx = self.ctx();
         let cmd = self.application.lookup_command(&ctx, command);
         if let Some(c) = cmd.as_ref().filter(|c| !c.url.is_empty()) {
@@ -99,7 +76,7 @@ impl AppModel {
     }
 
     /// Go `handleMCPPrompt`.
-    fn handle_mcp_prompt(
+    pub(crate) fn handle_mcp_prompt(
         &mut self,
         name: &str,
         args: &std::collections::HashMap<String, String>,
@@ -108,15 +85,19 @@ impl AppModel {
             Err(err) => {
                 notification::error_cmd(format!("Error executing MCP prompt '{name}': {err}"))
             }
-            Ok(content) => self.update(tea::msg(SendMsg {
+            // Start the turn before the next message in a sequence arrives.
+            Ok(content) => match self.command_result(SendMsg {
                 content,
                 ..Default::default()
-            })),
+            }) {
+                Some(result) => self.update(result),
+                None => Cmd::none(),
+            },
         }
     }
 
     /// Go `handleRestartToolset`: the restart runs off the update loop.
-    fn handle_restart_toolset(&mut self, name: &str) -> Cmd {
+    pub(crate) fn handle_restart_toolset(&mut self, name: &str) -> Cmd {
         if name.is_empty() {
             return notification::error_cmd("usage: /toolset-restart <name>");
         }
@@ -138,37 +119,6 @@ impl AppModel {
             Some(tea::msg(notification::ShowMsg { text, kind }))
         });
         tea::batch(vec![notice, restart])
-    }
-
-    /// Go `handleTogglePause`.
-    fn handle_toggle_pause(&mut self) -> Cmd {
-        let (paused, supported) = self.application.toggle_pause();
-        let Some(tab) = self.tabs.get(&self.active_tab_id) else {
-            return Cmd::none();
-        };
-        let state = std::sync::Arc::clone(&tab.session_state);
-        let working = tab.chat_page.is_working();
-        if !supported {
-            return notification::info_cmd("Pause is not supported with remote runtimes");
-        }
-        if paused {
-            if working {
-                state.set_pause_state(PauseState::Pausing);
-                return notification::info_cmd(
-                    "Pausing after the current request — /pause again to resume",
-                );
-            }
-            state.set_pause_state(PauseState::Paused);
-            return tea::batch(vec![
-                notification::info_cmd("Runtime paused — /pause again to resume"),
-                self.relayout_active_tab(),
-            ]);
-        }
-        state.set_pause_state(PauseState::None);
-        tea::batch(vec![
-            notification::success_cmd("Runtime resumed"),
-            self.relayout_active_tab(),
-        ])
     }
 }
 

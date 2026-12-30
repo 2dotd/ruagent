@@ -64,7 +64,7 @@ impl AppModel {
             render_images: s.get_render_images(),
             show_banner: s.get_show_banner(),
             hide_single_tab: s.hide_single_tab,
-            top_margin: s.top_margin,
+            top_margin: self.show_top_margin,
             fade_scroll_edges: s.get_fade_scroll_edges(),
             yolo: s.yolo,
             restore_tabs: s.get_restore_tabs(),
@@ -83,7 +83,7 @@ impl AppModel {
     }
 
     /// Go `applyVisibleReplies`.
-    fn apply_visible_replies(&mut self, policy: VisibleReplies) {
+    pub(crate) fn apply_visible_replies(&mut self, policy: VisibleReplies) {
         self.visible_replies = policy;
         for tab in self.tabs.values_mut() {
             tab.chat_page.set_visible_replies(policy);
@@ -91,17 +91,24 @@ impl AppModel {
     }
 
     /// Go `applyLayoutSettings`: every tab shares one layout; not persisted.
-    fn apply_layout_settings(&mut self, mut settings: LayoutSettings) -> Cmd {
+    pub(crate) fn apply_layout_settings(&mut self, mut settings: LayoutSettings) -> Cmd {
+        let was_enabled = self.plan_sidebar_enabled();
         settings.sidebar_position = SidebarPosition::parse(settings.sidebar_position.as_str());
         settings.section_spacing = SectionSpacing::parse(settings.section_spacing.as_str());
         settings.sidebar_info_mode = SidebarInfoMode::parse(settings.sidebar_info_mode.as_str());
         self.layout_settings = settings;
+        if !self.plan_sidebar_enabled() {
+            self.cancel_sidebar_plan_edit();
+        }
         let mut cmds: Vec<Cmd> = self
             .tabs
             .values_mut()
             .map(|t| t.chat_page.set_layout_settings(settings))
             .collect();
-        cmds.push(self.relayout_active_tab());
+        cmds.push(self.resize_all());
+        if !was_enabled && self.plan_sidebar_enabled() {
+            cmds.push(self.refresh_plan_sidebar_cmd());
+        }
         tea::batch(cmds)
     }
 
@@ -115,6 +122,8 @@ impl AppModel {
         self.send_mode = p.send_mode;
         self.interrupt_mode = p.interrupt_confirmation;
         self.show_banner = p.show_banner;
+        crate::components::scrollview::set_edge_fade_enabled(p.fade_scroll_edges);
+        crate::components::messages::set_sticky_user_message_enabled(p.sticky_user_message);
         self.compact_work_log = p.compact_work_log;
         self.apply_visible_replies(p.visible_replies);
         for tab in self.tabs.values_mut() {
@@ -132,18 +141,37 @@ impl AppModel {
             state.set_expand_thinking(p.expand_thinking);
             state.set_hide_tool_results(p.hide_tool_results);
         }
+        let mut images_need_restart = false;
         if let Some(writer) = self.image_writer.as_mut() {
+            images_need_restart = p.render_images && !writer.enabled() && !writer.supported();
             let before = writer.rendering_enabled();
             writer.set_enabled(p.render_images);
             cmds.push(self.sync_image_rendering(before));
         }
+        self.tab_bar
+            .set_max_title_length(p.tab_title_max_length.max(0) as usize);
+        self.tab_bar.set_hide_single(p.hide_single_tab);
+        self.status_bar
+            .set_show_new_tab(self.tab_bar.height() == 0 && self.supervisor.spawner().is_some());
         cmds.push(self.update_active_tab(tea::msg(SessionToggleChangedMsg)));
-        cmds.push(self.relayout_active_tab());
+        let old_margin = self.top_margin();
+        let terminal_height = self.height + old_margin;
+        self.show_top_margin = p.top_margin;
+        if self.ready && old_margin != self.top_margin_for_height(terminal_height) {
+            let width = self.width;
+            cmds.push(self.handle_window_resize(width, terminal_height));
+        } else {
+            cmds.push(self.resize_all());
+        }
 
         if let Err(err) = save(&p) {
             tracing::warn!(error = %err, "Failed to save settings to user config");
             cmds.push(notification::warning_cmd(
                 "Settings applied but could not be saved",
+            ));
+        } else if images_need_restart {
+            cmds.push(notification::info_cmd(
+                "Settings updated. Restart to check terminal image support.",
             ));
         } else {
             cmds.push(notification::success_cmd("Settings updated"));

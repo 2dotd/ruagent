@@ -124,6 +124,46 @@ where
     })
 }
 
+/// `uv.UnknownOscEvent`: an OSC reply the input parser did not recognise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownOscMsg(pub String);
+
+/// `tea.SuspendMsg`: the program is about to suspend (Ctrl+Z).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuspendMsg;
+
+/// `tea.ResumeMsg`: the program resumed after a suspend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumeMsg;
+
+/// `tea.Suspend`.
+pub fn suspend() -> Cmd {
+    Cmd::msg(SuspendMsg)
+}
+
+/// `tea.KeyboardEnhancementsMsg`: the terminal's reported key flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyboardEnhancementsMsg {
+    pub flags: u32,
+}
+
+/// `tea.BackgroundColorMsg`: the terminal background polarity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundColorMsg {
+    pub dark: bool,
+}
+
+/// `uv.DarkColorSchemeEvent` / `uv.LightColorSchemeEvent` (DEC mode 2031).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorSchemeMsg {
+    pub dark: bool,
+}
+
+/// `tea.RequestBackgroundColor`: OSC 11 query.
+pub fn request_background_color() -> Cmd {
+    raw("\x1b]11;?\x07")
+}
+
 /// `tea.QuitMsg`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuitMsg;

@@ -32,6 +32,12 @@ pub trait AppHandle: Send + Sync {
     );
     fn is_event_generation(&self, generation: u64) -> bool;
     fn retire_events(&self);
+
+    /// The full TUI surface behind this handle, when it has one (spawned
+    /// tabs then get their own application, as Go's `*app.App`).
+    fn as_tui_app(self: Arc<Self>) -> Option<Arc<dyn crate::tui::app::TuiApp>> {
+        None
+    }
 }
 
 pub type CleanupFn = Box<dyn FnOnce() + Send>;
@@ -68,6 +74,15 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
+    /// A second handle onto the same sessions (Go shares the pointer).
+    pub fn clone_handle(&self) -> Supervisor {
+        Supervisor {
+            inner: Arc::clone(&self.inner),
+            spawner: self.spawner.clone(),
+            program_ready: Arc::clone(&self.program_ready),
+        }
+    }
+
     pub fn new(spawner: Option<SessionSpawner>) -> Self {
         Self {
             inner: Arc::new(RwLock::new(Inner {
@@ -338,10 +353,7 @@ impl Supervisor {
 
     pub fn get_tabs(&self) -> (Vec<TabInfo>, usize) {
         let inner = self.inner.read().unwrap();
-        (
-            build_tab_info_locked(&inner),
-            active_index_locked(&inner),
-        )
+        (build_tab_info_locked(&inner), active_index_locked(&inner))
     }
 
     pub fn reorder_tab(&self, from_idx: usize, to_idx: usize) {

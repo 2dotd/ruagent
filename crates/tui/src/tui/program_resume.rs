@@ -2,8 +2,6 @@
 //! `WithProgramResume` / `WithInstanceTabs` options and `restoreInstanceTabs`
 //! (`tui.go`, `tabs.go`): the UI-side seam of terminal program resume.
 //!
-//! Deviation: the Rust event loop has no `tea.ResumeMsg` (no suspend/resume),
-//! so the `continued` callback is stored but never fired.
 
 use std::sync::Arc;
 
@@ -21,7 +19,7 @@ use crate::messages::{
 };
 use crate::service::supervisor::{CleanupFn, SessionInfo};
 use crate::service::SessionState;
-use crate::tea::Msg;
+use crate::tea::{Msg, ResumeMsg};
 
 use super::app::TuiApp;
 use super::model::{AppModel, TuiOption};
@@ -59,7 +57,6 @@ pub type ResumeHookFn = Arc<dyn Fn() + Send + Sync>;
 pub(crate) struct ProgramResumeState {
     update: Option<ResumeUpdateFn>,
     clear: Option<ResumeHookFn>,
-    #[allow(dead_code)]
     continued: Option<ResumeHookFn>,
     instance_tabs: Vec<InstanceTab>,
     instance_active_id: String,
@@ -72,6 +69,7 @@ pub fn with_instance_tabs(extra_tabs: Vec<InstanceTab>, active_session_id: Strin
     Box::new(move |m| {
         m.program_resume.instance_tabs = extra_tabs;
         m.program_resume.instance_active_id = active_session_id;
+        m.isolate_tab_state = true;
         m.explicit_session = true;
     })
 }
@@ -108,7 +106,8 @@ pub(crate) fn should_update_program_resume(msg: &Msg) -> bool {
                 | Event::Paused { .. }
         );
     }
-    msg.is::<CloseDialogMsg>()
+    msg.is::<ResumeMsg>()
+        || msg.is::<CloseDialogMsg>()
         || msg.is::<TabsUpdatedMsg>()
         || msg.is::<SpawnSessionMsg>()
         || msg.is::<SwitchTabMsg>()
@@ -200,6 +199,19 @@ impl AppModel {
                         ..Default::default()
                     };
                 };
+                if let Some(pending) = &tm.pending_restore {
+                    return ProgramResumeTab {
+                        session_id: pending.clone(),
+                        working_dir: self
+                            .supervisor
+                            .get_runner(&info.session_id)
+                            .map(|r| r.lock().unwrap().working_dir.clone())
+                            .unwrap_or_default(),
+                        pending: true,
+                        store: tm.app.session_store(),
+                        ..Default::default()
+                    };
+                }
                 match tm.app.session() {
                     Some(sess) => {
                         let s = sess.read().unwrap();
@@ -235,6 +247,13 @@ impl AppModel {
             return;
         }
         update(self.program_resume_snapshot());
+    }
+
+    /// Go: `Update` reports `tea.ResumeMsg` to the reporter.
+    pub(crate) fn program_resume_continued(&self) {
+        if let Some(f) = &self.program_resume.continued {
+            f();
+        }
     }
 
     /// Go `clearProgramResume`: intentional exit; fires once.

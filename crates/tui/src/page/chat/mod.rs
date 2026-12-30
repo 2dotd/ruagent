@@ -16,14 +16,17 @@ mod sidebar_grip;
 mod tests;
 
 pub use app::{ChatApp, GeneratedFileRef, ResolvedGeneratedFile, TitleUpdateError};
-pub use banner::{composite_banner, leave_banner, point_banner, reset_banner, sync_banner_snow};
+pub use banner::{
+    composite_banner, leave_banner, point_banner, reset_banner, sync_banner_snow,
+    sync_banner_snow_enabled,
+};
 pub use chat::{
     cancel_startup_banner, cleanup, defer_startup_prompts, finish_startup_prompts,
     is_title_editing, new, release_startup_prompts, reserve_startup_prompts, start_startup_banner,
     startup_cancelled, watch_git_branch, with_banner_interaction, with_banner_snow,
     with_command_parser, with_hide_sidebar, with_interrupt_mode, with_layout_settings,
-    with_lean_mode, with_markdown_display, with_run_lifecycle, with_send_mode,
-    with_show_banner, with_tool_renderers, ChatPage, KeyMap, Page, PageOption, SidebarSettings,
+    with_lean_mode, with_markdown_display, with_run_lifecycle, with_send_mode, with_show_banner,
+    with_tool_renderers, ChatPage, KeyMap, Page, PageOption, SidebarSettings,
 };
 pub use effects::{Effects, GlobalMsg};
 pub use hittest::{HitTest, MouseTarget};

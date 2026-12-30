@@ -29,6 +29,18 @@ pub fn sync_banner_snow(page: &mut dyn Page, now: SystemTime) -> Cmd {
     Cmd::none()
 }
 
+/// Like [`sync_banner_snow`], stopping the snow when the page is not on
+/// screen (Go `SyncBannerSnow(page, onScreen)`).
+pub fn sync_banner_snow_enabled(page: &mut dyn Page, now: SystemTime, on_screen: bool) -> Cmd {
+    if on_screen {
+        return sync_banner_snow(page, now);
+    }
+    if let Some(p) = page.as_chat_page_mut() {
+        p.banner_snow_motion.stop();
+    }
+    Cmd::none()
+}
+
 /// Clears pointer-driven wordmark and snow motion when leaving the pane (`LeaveBanner`).
 pub fn leave_banner(page: &mut dyn Page) -> Cmd {
     let Some(p) = page.as_chat_page_mut() else {

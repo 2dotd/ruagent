@@ -62,6 +62,30 @@ impl SnapshotsSource for CommandSourceBox {
     }
 }
 
+/// Typed failures of the optional app capabilities (Go sentinel errors
+/// `runtime.ErrUnsupported`, `harness.ErrDiscoveryPending`,
+/// `app.ErrTitleGenerating`, `app.ErrNothingToUndo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppError {
+    Unsupported,
+    DiscoveryPending,
+    TitleGenerating,
+    NothingToUndo,
+    Other(String),
+}
+
+impl std::fmt::Display for AppError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AppError::Unsupported => f.write_str("unsupported"),
+            AppError::DiscoveryPending => f.write_str("discovery pending"),
+            AppError::TitleGenerating => f.write_str("title is being generated"),
+            AppError::NothingToUndo => f.write_str("nothing to undo"),
+            AppError::Other(s) => f.write_str(s),
+        }
+    }
+}
+
 /// Application surface consumed by the top-level [`super::AppModel`].
 pub trait TuiApp:
     ChatApp + CommandCategoriesSource + ElicitationResponder + AppHandle + Send + Sync
@@ -160,5 +184,117 @@ pub trait TuiApp:
 
     fn startup_input(&self) -> (Option<String>, String, Vec<String>) {
         (None, String::new(), Vec::new())
+    }
+
+    /// Go `App.SendFirstMessage`: prepares the first command-line prompt and
+    /// reports it as a `StartupPromptsMsg`.
+    fn send_first_message(&self) -> Option<crate::tea::Cmd> {
+        let (Some(prompt), _, queued) = self.startup_input() else {
+            return None;
+        };
+        let session_id = ChatApp::session(self)
+            .map(|s| s.read().unwrap().id.clone())
+            .unwrap_or_default();
+        let mut prompts = vec![prompt];
+        prompts.extend(queued);
+        Some(crate::tea::Cmd::msg(crate::messages::StartupPromptsMsg {
+            session_id,
+            prompts,
+            first_attachment: None,
+            err: None,
+        }))
+    }
+
+    /// Go `App.IsCurrentOperation`: drops results of superseded operations.
+    fn is_current_operation(&self, _msg: &crate::tea::Msg) -> bool {
+        true
+    }
+
+    /// Go `App.Resume`: answers a tool confirmation / max-iterations prompt.
+    fn resume(&self, _req: ruagent_runtime::runtime::resume::ResumeRequest) {}
+
+    /// Go `App.TrackCurrentAgentModel`.
+    fn track_current_agent_model(&self, _model: &str) {}
+
+    /// Go `App.ExportHTML`.
+    fn export_html(&self, _ctx: &Context, _filename: &str) -> Result<String, String> {
+        Err("HTML export is not supported by this runtime".to_string())
+    }
+
+    /// Go `evaluation.Save`: the written file.
+    fn save_eval(&self, _filename: &str) -> String {
+        String::new()
+    }
+
+    /// Go `App.CompactLiveSession`.
+    fn compact_live_session(
+        &self,
+        _ctx: &Context,
+        _session_id: &str,
+        _additional_prompt: &str,
+    ) -> Result<(), String> {
+        Err("live session compaction is not supported by this runtime".to_string())
+    }
+
+    /// Go `App.UndoLastSnapshot`: the number of restored files.
+    fn undo_last_snapshot(&self, _ctx: &Context) -> Result<usize, AppError> {
+        Err(AppError::NothingToUndo)
+    }
+
+    /// Go `App.ListSnapshots`: the file count of each snapshot.
+    fn list_snapshots(&self) -> Vec<i32> {
+        Vec::new()
+    }
+
+    /// Go `App.ResetSnapshot`.
+    fn reset_snapshot(&self, _ctx: &Context, _keep: i32) -> Result<usize, AppError> {
+        Err(AppError::NothingToUndo)
+    }
+
+    /// Go `App.DropAttachedFile`: the dropped path.
+    fn drop_attached_file(&self, _ctx: &Context, path: &str) -> Result<String, String> {
+        Err(format!("{path} is not attached"))
+    }
+
+    /// Go `App.PermissionsInfo`.
+    fn permissions_info(&self) -> Option<ruagent_runtime::runtime::PermissionsInfo> {
+        None
+    }
+
+    /// Go `App.ContextBreakdown`.
+    fn context_breakdown(
+        &self,
+        _ctx: &Context,
+    ) -> Result<crate::dialog::ContextBreakdown, AppError> {
+        Err(AppError::Unsupported)
+    }
+
+    /// Go `App.LiveSessions`.
+    fn live_sessions(&self, _ctx: &Context) -> Vec<crate::dialog::LiveSession> {
+        Vec::new()
+    }
+
+    /// Go `App.AgentConfigInfo`.
+    fn agent_config_info(
+        &self,
+        _ctx: &Context,
+        _agent_name: &str,
+    ) -> crate::dialog::AgentConfigInfo {
+        Default::default()
+    }
+
+    /// Go `App.PrepareSideQuery`: the runner of an isolated `/btw` request.
+    fn prepare_side_query(&self, _ctx: &Context) -> Result<crate::dialog::SideQueryRunner, String> {
+        Err("Side questions are not supported by this runtime".to_string())
+    }
+
+    /// Go `App.RefreshModelsCatalog`.
+    fn refresh_models_catalog(&self, _ctx: &Context) -> Result<(), AppError> {
+        Err(AppError::Unsupported)
+    }
+
+    /// Go `App.CurrentAgentToolsetStatuses`.
+    fn agent_toolset_statuses(&self) -> Vec<ToolsetStatus> {
+        ToolsetStatusSource::current_agent_toolset_statuses(self)
     }
 }
