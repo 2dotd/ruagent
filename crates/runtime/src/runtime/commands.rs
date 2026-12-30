@@ -10,11 +10,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use regex::Regex;
-use ruagent_config::types::Command;
+use ruagent_config::types::{Command, Commands};
 use ruagent_core::tools::{FunctionCall, NoopRuntime, Tool, ToolCall};
 use ruagent_core::{Context, Result};
 
 use super::{CurrentAgentInfo, Runtime};
+use crate::session::SharedSession;
 
 /// Go `CommandEvaluator`.
 pub trait CommandEvaluator: Send + Sync {
@@ -54,15 +55,23 @@ pub(crate) fn replace_command_evaluator_factory_for_test(
     std::mem::replace(&mut *slot, factory)
 }
 
-/// Go `commandLookup` + `commandTools`: what the slash-command resolver needs
-/// from a runtime. Every [`Runtime`] provides it. Go's session-scoped
-/// variants (`SessionAgentCommands`/`SessionAgentTools`) and the per-runtime
-/// `CommandEvaluatorFactory` are not ported: commands and tools come from
-/// the current agent and the evaluator is the global one.
+/// Go `commandLookup` + `commandTools` (+ the optional session-scoped
+/// `sessionCommandLookup` / `sessionCommandTools` and the per-runtime
+/// `CommandEvaluatorFactory`): what the slash-command resolver needs from a
+/// runtime. Every [`Runtime`] provides it.
 #[async_trait]
 pub trait CommandSource: Send + Sync {
     fn current_agent_info(&self, ctx: &Context) -> CurrentAgentInfo;
     async fn current_agent_tools(&self, ctx: &Context) -> Result<Vec<Tool>>;
+    fn session_agent_commands(&self, _ctx: &Context, _sess: &SharedSession) -> Option<Commands> {
+        None
+    }
+    async fn session_agent_tools(&self, _ctx: &Context, _sess: &SharedSession) -> Option<Result<Vec<Tool>>> {
+        None
+    }
+    fn command_evaluator_factory(&self) -> Option<Option<CommandEvaluatorFactory>> {
+        None
+    }
 }
 
 #[async_trait]
@@ -73,6 +82,65 @@ impl<T: Runtime + ?Sized> CommandSource for T {
     async fn current_agent_tools(&self, ctx: &Context) -> Result<Vec<Tool>> {
         Runtime::current_agent_tools(self, ctx).await
     }
+    fn session_agent_commands(&self, ctx: &Context, sess: &SharedSession) -> Option<Commands> {
+        Some(Runtime::session_agent_commands(self, ctx, Some(sess)))
+    }
+    async fn session_agent_tools(&self, ctx: &Context, sess: &SharedSession) -> Option<Result<Vec<Tool>>> {
+        Runtime::session_agent_tools(self, ctx, sess).await
+    }
+    fn command_evaluator_factory(&self) -> Option<Option<CommandEvaluatorFactory>> {
+        Runtime::command_evaluator_factory(self)
+    }
+}
+
+/// Go `globalCommandFactory`.
+pub fn global_command_factory() -> Option<CommandEvaluatorFactory> {
+    global_command_evaluator_factory()
+}
+
+/// Go `commandAgentTools`: the session's request agent's tools when the
+/// runtime knows them, else the current agent's.
+pub async fn command_agent_tools(
+    ctx: &Context,
+    rt: &(impl CommandSource + ?Sized),
+    sess: Option<&SharedSession>,
+) -> Result<Vec<Tool>> {
+    if let Some(sess) = sess {
+        if let Some(tools) = rt.session_agent_tools(ctx, sess).await {
+            return tools;
+        }
+    }
+    rt.current_agent_tools(ctx).await
+}
+
+/// Go `LookupSessionCommand`: the command comes from the agent the
+/// session's next request starts on when the runtime can tell.
+pub fn lookup_session_command(
+    ctx: &Context,
+    rt: &(impl CommandSource + ?Sized),
+    sess: Option<&SharedSession>,
+    user_input: &str,
+) -> Option<(Command, String)> {
+    let input = user_input.strip_prefix('/')?;
+    let (name, rest) = input.split_once(' ').unwrap_or((input, ""));
+    let commands = sess
+        .and_then(|s| rt.session_agent_commands(ctx, s))
+        .unwrap_or_else(|| rt.current_agent_info(ctx).commands);
+    commands.get(name).map(|c| (c.clone(), rest.to_string()))
+}
+
+/// Go `ResolveSessionCommand`: [`resolve_command`] for a command typed in
+/// `sess`; the runtime's own evaluator factory wins over the global one.
+pub async fn resolve_session_command(
+    ctx: &Context,
+    rt: &(impl CommandSource + ?Sized),
+    sess: Option<&SharedSession>,
+    user_input: &str,
+) -> String {
+    let factory = rt
+        .command_evaluator_factory()
+        .unwrap_or_else(global_command_factory);
+    resolve_session_command_with(ctx, rt, sess, user_input, factory).await
 }
 
 /// Matches `${args...}` placeholders (`${args}`, `${args[N]}`,
@@ -114,7 +182,17 @@ pub(crate) async fn resolve_command_with(
     user_input: &str,
     factory: Option<CommandEvaluatorFactory>,
 ) -> String {
-    let Some((command, rest)) = lookup_command(ctx, rt, user_input) else {
+    resolve_session_command_with(ctx, rt, None, user_input, factory).await
+}
+
+async fn resolve_session_command_with(
+    ctx: &Context,
+    rt: &(impl CommandSource + ?Sized),
+    sess: Option<&SharedSession>,
+    user_input: &str,
+    factory: Option<CommandEvaluatorFactory>,
+) -> String {
+    let Some((command, rest)) = lookup_session_command(ctx, rt, sess, user_input) else {
         return user_input.to_string();
     };
     if command.instruction.is_empty() {
@@ -130,14 +208,14 @@ pub(crate) async fn resolve_command_with(
                 );
             }
         }
-        Some(factory) => match rt.current_agent_tools(ctx).await {
+        Some(factory) => match command_agent_tools(ctx, rt, sess).await {
             Ok(tools) => instruction = factory(tools).evaluate(ctx, &instruction, &args),
             Err(err) => {
                 tracing::warn!(error = %err, "Failed to get agent tools for JS expression execution")
             }
         },
     }
-    instruction = execute_tool_commands(ctx, rt, &instruction).await;
+    instruction = execute_tool_commands(ctx, rt, sess, &instruction).await;
     if !rest.is_empty() && !args_placeholder_regex().is_match(&command.instruction) {
         instruction.push(' ');
         instruction.push_str(&rest);
@@ -246,13 +324,14 @@ fn find_matching_paren(b: &[u8], open: usize) -> Option<usize> {
 async fn execute_tool_commands(
     ctx: &Context,
     rt: &(impl CommandSource + ?Sized),
+    sess: Option<&SharedSession>,
     instruction: &str,
 ) -> String {
     let commands = parse_tool_commands(instruction);
     if commands.is_empty() {
         return instruction.to_string();
     }
-    let tools = match rt.current_agent_tools(ctx).await {
+    let tools = match command_agent_tools(ctx, rt, sess).await {
         Ok(tools) => tools,
         Err(err) => {
             tracing::warn!(error = %err, "Failed to get agent tools for command execution");

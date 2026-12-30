@@ -187,6 +187,8 @@ pub(crate) struct Inner {
     pub(crate) non_interactive: bool,
     /// Go `foregroundElicitationOnly` (`WithForegroundElicitationOnly`).
     pub(crate) foreground_elicitation_only: bool,
+    /// Go `commandEvaluator` (`WithCommandEvaluatorFactory`).
+    pub(crate) command_evaluator: Option<Option<super::commands::CommandEvaluatorFactory>>,
     /// Go `liveSessions` (`liveSessionsMu`).
     pub(crate) live_sessions: super::live_session::LiveSessions,
     /// Go `toolListTimeout` / `toolStartTimeout`.
@@ -260,10 +262,17 @@ pub struct LocalRuntimeBuilder {
     harness_factory: Option<Option<super::harness::HarnessFactory>>,
     tool_list_timeout: Duration,
     tool_start_timeout: Duration,
+    command_evaluator: Option<Option<super::commands::CommandEvaluatorFactory>>,
     model_resolver: Option<Arc<dyn ModelResolver>>,
 }
 
 impl LocalRuntimeBuilder {
+    /// Go `WithCommandEvaluatorFactory`: `None` leaves `${...}` expressions
+    /// unexpanded even when a global evaluator is registered.
+    pub fn with_command_evaluator_factory(mut self, factory: Option<super::commands::CommandEvaluatorFactory>) -> Self {
+        self.command_evaluator = Some(factory);
+        self
+    }
     /// Go `WithToolListTimeout`: non-positive values keep the default.
     pub fn with_tool_list_timeout(mut self, d: Duration) -> Self {
         if !d.is_zero() {
@@ -565,6 +574,7 @@ impl LocalRuntimeBuilder {
                 harness_factory: self.harness_factory,
                 tool_list_timeout: self.tool_list_timeout,
                 live_sessions: Default::default(),
+                command_evaluator: self.command_evaluator,
                 tool_start_timeout: self.tool_start_timeout,
             }),
         })
@@ -607,6 +617,7 @@ impl LocalRuntime {
             foreground_elicitation_only: false,
             harness_factory: None,
             tool_list_timeout: DEFAULT_TOOL_LIST_TIMEOUT,
+            command_evaluator: None,
             tool_start_timeout: ruagent_tools::startable::DEFAULT_START_TIMEOUT,
         }
     }
@@ -944,6 +955,19 @@ impl LocalRuntime {
         }
     }
 
+    /// Go `requestAgent`: a routed session restarts each request at the
+    /// entry agent.
+    pub(crate) fn request_agent(&self, sess: &SharedSession) -> Arc<Agent> {
+        let (routed, pinned) = {
+            let s = sess.read().unwrap();
+            (s.is_routed(), s.agent_name.is_empty())
+        };
+        if routed && pinned {
+            return self.current_agent();
+        }
+        self.resolve_session_agent(sess)
+    }
+
     /// Go `CurrentAgentCommands`.
     pub fn current_agent_commands(&self) -> ruagent_config::types::Commands {
         self.current_agent().commands().clone()
@@ -1082,7 +1106,7 @@ impl Runtime for LocalRuntime {
         sess: Option<&SharedSession>,
     ) -> ruagent_config::types::Commands {
         match sess {
-            Some(sess) => self.resolve_session_agent(sess).commands().clone(),
+            Some(sess) => self.request_agent(sess).commands().clone(),
             None => self.current_agent().commands().clone(),
         }
     }
@@ -1135,6 +1159,16 @@ impl Runtime for LocalRuntime {
 
     async fn current_agent_tools(&self, ctx: &Context) -> Result<Vec<Tool>> {
         self.current_agent().tools(ctx).await
+    }
+
+    /// Go `SessionAgentTools`: the request agent's tools.
+    async fn session_agent_tools(&self, ctx: &Context, sess: &SharedSession) -> Option<Result<Vec<Tool>>> {
+        Some(self.request_agent(sess).tools(ctx).await)
+    }
+
+    /// Go `LocalRuntime.CommandEvaluatorFactory`.
+    fn command_evaluator_factory(&self) -> Option<Option<super::commands::CommandEvaluatorFactory>> {
+        self.inner.command_evaluator.clone()
     }
 
     async fn restart_toolset(&self, _ctx: &Context, name: &str) -> Result<()> {

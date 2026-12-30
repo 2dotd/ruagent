@@ -137,6 +137,15 @@ pub trait Runtime: Send + Sync {
     fn current_agent_name(&self, ctx: &Context) -> String;
     fn set_current_agent(&self, ctx: &Context, agent_name: &str) -> Result<()>;
     async fn current_agent_tools(&self, ctx: &Context) -> Result<Vec<Tool>>;
+    /// Go `sessionCommandTools.SessionAgentTools`: `None` = capability absent.
+    async fn session_agent_tools(&self, _ctx: &Context, _sess: &SharedSession) -> Option<Result<Vec<Tool>>> {
+        None
+    }
+    /// Go `CommandEvaluatorFactory()` on a runtime: `None` = use the global
+    /// factory; `Some(None)` = expressions explicitly disabled.
+    fn command_evaluator_factory(&self) -> Option<Option<commands::CommandEvaluatorFactory>> {
+        None
+    }
 
     /// Go `CurrentAgentToolsetStatuses`: lifecycle status for each toolset
     /// of the active agent, in declaration order. Default: empty — the
