@@ -23,6 +23,7 @@ use futures::stream;
 use ruagent_core::chat::MessageRole;
 use ruagent_core::Context;
 use ruagent_runtime::runtime::event::Event as RuntimeEvent;
+use ruagent_runtime::runtime::local::ResponseCacheBypass;
 use ruagent_runtime::runtime::loop_steps::ERROR_CODE_HOOK_BLOCKED;
 use ruagent_runtime::runtime::toolexec::ClientExecutedApproval;
 use ruagent_runtime::runtime::{
@@ -149,6 +150,8 @@ pub(crate) struct RunSetup {
     pub(crate) current_agent: String,
     /// Go `runtime.WithMessageTransform`, in registration order.
     pub(crate) transforms: Vec<(String, SharedTransform)>,
+    /// Go `runtime.WithResponseCacheBypass(appContext.bypassCache(sess.ID))`.
+    pub(crate) response_cache_bypass: Option<ResponseCacheBypass>,
 }
 
 #[async_trait]
@@ -188,6 +191,9 @@ impl RunnerFactory for LocalRunnerFactory {
             .with_tool_approval(Arc::new(ClientExecutedApproval));
         for (name, transform) in setup.transforms {
             builder = builder.with_message_transform(name, into_runtime(transform));
+        }
+        if let Some(bypass) = setup.response_cache_bypass {
+            builder = builder.with_response_cache_bypass(bypass);
         }
         let runtime = builder.build().map_err(|e| e.to_string())?;
         Ok(Arc::new(runtime))
@@ -514,6 +520,7 @@ impl Server {
                 if prompt.is_none() {
                     // A handoff moved only the previous runtime's agent.
                     answered.agent = turn_agent(&sess);
+                    sess.continues_turn = true;
                 }
                 answered.warnings.extend(warnings);
                 let shared = sess.shared();
@@ -1281,9 +1288,15 @@ async fn handle_run_inner(state: &HandlerState, headers: &HeaderMap, body: Bytes
             super::state::state_transform(shared, &session_id),
         ));
     }
+    let bypass: ResponseCacheBypass = {
+        let app_context = app_context.clone();
+        let session_id = session_id.clone();
+        Arc::new(move |candidate: &str| app_context.bypasses_cache(&session_id, candidate))
+    };
     let setup = RunSetup {
         current_agent: state.server.run_agent(&answered),
         transforms,
+        response_cache_bypass: Some(bypass),
     };
     let runner = match state.server.factory.create_for(setup).await {
         Ok(runner) => runner,

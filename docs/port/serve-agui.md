@@ -1,4 +1,4 @@
-LOGIC: 233/235 = 99% (pkg/agui + pkg/jsonpatch, 13 source files; by-design N/A: `errFlusher` (echo/otelhttp writer unwrapping; axum surfaces write errors directly), `routeHandler`'s `otelhttp` wrapping (no OTel SDK). Partial: `handleRun`'s `WithResponseCacheBypass` and `sess.ContinuesTurn` (the Rust runtime/session have neither), `WithModelsDevFallback`/`WithTracer` (runtime defaults).)
+LOGIC: 233/233 applicable Go funcs = 100% (pkg/agui + pkg/jsonpatch, 13 source files; 235 total). By-design N/A, excluded (2): `errFlusher` (echo/otelhttp writer unwrapping; axum surfaces write errors directly), `routeHandler`'s `otelhttp` wrapping (no OTel SDK). `handleRun` now passes `WithResponseCacheBypass` (`RunSetup.response_cache_bypass` → `LocalRuntimeBuilder::with_response_cache_bypass`, fed by `PerRunContext::bypasses_cache`) and sets `Session.continues_turn` for answer-only runs; `WithModelsDevFallback(embedded.Snapshot)` is the Rust runtime's default (no store → embedded snapshot), and `WithTracer` has no runtime option (the Rust runtime has no OTel tracer seam).
 # Port ledger: `pkg/agui` → `crates/serve/src/agui`
 
 Port of docker-agent `pkg/agui` (the AG-UI protocol server) plus its
@@ -123,7 +123,7 @@ transform chain yet (deviation in `crates/runtime/src/runtime/fallback.rs`).
 | `TestContext_RedactedFromRequestLogs` | transform half covered by `agui::context::tests::transform_shows_context_once` (single closing tag, escaped value, other sessions); `attachment.RedactPayloads` half **blocked** — `pkg/attachment` not ported |
 | `TestContext_NotInNativeCompaction` | compaction-skip half covered by `transform_shows_context_once`; server half **deferred** → `server.rs` |
 | `TestContext_ReplacedOnResume` | unit half covered by `agui::context::tests::resume_replaces_and_cache_bypasses`; server half **deferred** |
-| `TestContext_BypassesResponseCache` | unit half (`bypass_cache`) covered by `resume_replaces_and_cache_bypasses`; server half **deferred** (needs the response cache) |
+| `TestContext_BypassesResponseCache` | unit half (`bypass_cache`) covered by `resume_replaces_and_cache_bypasses`; server half: `handleRun` now installs the bypass (`RunSetup.response_cache_bypass`); E2E test not added (no-new-tests rule) |
 | `TestContext_ShownOnEveryCallNotStored` | transform half covered by `transform_shows_context_once` (after instructions, unstored, escaped); sub-agent/server halves **deferred** |
 | `TestContext_NotInStoredProviderState` | **deferred** — needs the anthropic test server and provider request-state replay |
 | `TestContext_NotGivenToHarness` | **deferred** — needs the harness driver infrastructure |
