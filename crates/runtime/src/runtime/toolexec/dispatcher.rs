@@ -87,7 +87,13 @@ pub trait Emitter: Send + Sync {
         output: &str,
         agent: &str,
     ) {
-        self.emit(Event::tool_call_response(tool_call_id, tool, result, output, agent));
+        self.emit(Event::tool_call_response(
+            tool_call_id,
+            tool,
+            result,
+            output,
+            agent,
+        ));
     }
     /// Go `EmitToolCallConfirmation`.
     fn emit_tool_call_confirmation(
@@ -1454,11 +1460,9 @@ impl<'a> Call<'a> {
     async fn run_tool(&mut self, ctx: &Context, exec: &Exec) -> CallOutcome {
         match exec {
             Exec::Client => {
-                self.d.emitter.emit_tool_call(
-                    self.tc.clone(),
-                    self.tool.clone(),
-                    self.agent(),
-                );
+                self.d
+                    .emitter
+                    .emit_tool_call(self.tc.clone(), self.tool.clone(), self.agent());
                 CallOutcome::default()
             }
             // post_tool_use does not fire for runtime-managed handlers —
@@ -1513,11 +1517,10 @@ impl<'a> Call<'a> {
             }
             child.hide_input = false;
         }
-        child.d.emitter.emit_tool_call(
-            child.tc.clone(),
-            tool.clone(),
-            child.agent(),
-        );
+        child
+            .d
+            .emitter
+            .emit_tool_call(child.tc.clone(), tool.clone(), child.agent());
         let res = match &tool.handler {
             Some(h) => {
                 let rt = CallRuntime { c: &child };
@@ -1562,11 +1565,9 @@ impl<'a> Call<'a> {
     /// a model-requested tool call runs; nested invocations and gate actions
     /// run outside it.
     async fn invoke(&self, ctx: &Context, exec: &Exec) -> (ToolCallResult, Option<StopRunError>) {
-        self.d.emitter.emit_tool_call(
-            self.tc.clone(),
-            self.tool.clone(),
-            self.agent(),
-        );
+        self.d
+            .emitter
+            .emit_tool_call(self.tc.clone(), self.tool.clone(), self.agent());
         let rt = CallRuntime { c: self };
         let res = match exec {
             Exec::Runtime(h) => h.call(ctx, self.sess, &self.tc, &rt).await,
@@ -1792,11 +1793,9 @@ impl<'a> Call<'a> {
             return;
         }
         self.started = true;
-        self.d.emitter.emit_tool_call(
-            self.tc.clone(),
-            self.tool.clone(),
-            self.agent(),
-        );
+        self.d
+            .emitter
+            .emit_tool_call(self.tc.clone(), self.tool.clone(), self.agent());
     }
 
     async fn add_message(&self, ctx: &Context, msg: ChatMessage) {
