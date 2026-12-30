@@ -187,6 +187,9 @@ pub(crate) struct Inner {
     pub(crate) non_interactive: bool,
     /// Go `foregroundElicitationOnly` (`WithForegroundElicitationOnly`).
     pub(crate) foreground_elicitation_only: bool,
+    /// Go `toolListTimeout` / `toolStartTimeout`.
+    pub(crate) tool_list_timeout: Duration,
+    pub(crate) tool_start_timeout: Duration,
     /// Go `harnessFactory` (`WithHarnessFactory`): `None` = the global
     /// driver, `Some(None)` = harnesses disabled.
     pub(crate) harness_factory: Option<Option<super::harness::HarnessFactory>>,
@@ -202,6 +205,23 @@ pub(crate) struct BudgetSlot {
 #[derive(Clone)]
 pub struct LocalRuntime {
     pub(crate) inner: Arc<Inner>,
+}
+
+/// Go `defaultToolListTimeout`.
+pub const DEFAULT_TOOL_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Go `agentToolsetStatuses`: one status per toolset, declaration order.
+pub async fn agent_toolset_statuses(a: &Agent) -> Vec<ruagent_tools::status::ToolsetStatus> {
+    let mut out = Vec::new();
+    for ts in a.tool_sets() {
+        out.push(super::inspection::toolset_status(&ts).await);
+    }
+    out
+}
+
+/// Go `getAgentModelID`: empty when no model is configured.
+pub fn get_agent_model_id(a: &Agent) -> Option<ModelId> {
+    a.model().map(|m| m.id())
 }
 
 /// Go `Opt`s for `NewLocalRuntime`.
@@ -236,10 +256,26 @@ pub struct LocalRuntimeBuilder {
     non_interactive: bool,
     foreground_elicitation_only: bool,
     harness_factory: Option<Option<super::harness::HarnessFactory>>,
+    tool_list_timeout: Duration,
+    tool_start_timeout: Duration,
     model_resolver: Option<Arc<dyn ModelResolver>>,
 }
 
 impl LocalRuntimeBuilder {
+    /// Go `WithToolListTimeout`: non-positive values keep the default.
+    pub fn with_tool_list_timeout(mut self, d: Duration) -> Self {
+        if !d.is_zero() {
+            self.tool_list_timeout = d;
+        }
+        self
+    }
+    /// Go `WithToolStartTimeout`: non-positive values keep the default.
+    pub fn with_tool_start_timeout(mut self, d: Duration) -> Self {
+        if !d.is_zero() {
+            self.tool_start_timeout = d;
+        }
+        self
+    }
     /// Go `WithHarnessFactory`: this runtime's harness driver; `None`
     /// disables harnesses even when a global driver is registered.
     pub fn with_harness_factory(mut self, factory: Option<super::harness::HarnessFactory>) -> Self {
@@ -525,6 +561,8 @@ impl LocalRuntimeBuilder {
                 non_interactive: self.non_interactive,
                 foreground_elicitation_only: self.foreground_elicitation_only,
                 harness_factory: self.harness_factory,
+                tool_list_timeout: self.tool_list_timeout,
+                tool_start_timeout: self.tool_start_timeout,
             }),
         })
     }
@@ -565,6 +603,8 @@ impl LocalRuntime {
             non_interactive: false,
             foreground_elicitation_only: false,
             harness_factory: None,
+            tool_list_timeout: DEFAULT_TOOL_LIST_TIMEOUT,
+            tool_start_timeout: ruagent_tools::startable::DEFAULT_START_TIMEOUT,
         }
     }
 
@@ -833,19 +873,88 @@ impl LocalRuntime {
         }
     }
 
+    /// Go `agentDetailsFromTeam` (sync half): the effective model accounts
+    /// for an active fallback cooldown.
     fn agent_details(&self) -> Vec<AgentDetails> {
         self.inner
             .team
             .agents_info()
             .into_iter()
-            .map(|i| AgentDetails {
-                name: i.name,
-                description: i.description,
-                provider: i.provider,
-                model: i.model,
-                thinking: String::new(),
+            .map(|i| {
+                let (mut provider, mut model) = (i.provider, i.model);
+                if let Ok(a) = self.inner.team.agent(&i.name) {
+                    if let Some(s) = self.inner.fallback.cooldowns.get(&i.name) {
+                        if let Some(fb) = a.fallback_models().get(s.fallback_index) {
+                            let id = fb.id();
+                            provider = id.provider.clone();
+                            model = id.model.clone();
+                        }
+                    }
+                }
+                AgentDetails {
+                    name: i.name,
+                    description: i.description,
+                    provider,
+                    model,
+                    thinking: String::new(),
+                }
             })
             .collect()
+    }
+
+    /// Go `agentDetailsFromTeamWithPending`: details with thinking labels,
+    /// plus the harness configs whose effort discovery is still pending.
+    pub async fn agent_details_from_team_with_pending(
+        &self,
+        ctx: &Context,
+    ) -> (Vec<AgentDetails>, Vec<ruagent_config::latest::HarnessConfig>) {
+        let mut details = self.agent_details();
+        let mut pending = Vec::new();
+        for d in &mut details {
+            let Ok(a) = self.inner.team.agent(&d.name) else {
+                continue;
+            };
+            if let Some(h) = a.harness() {
+                let (label, waiting) = self.harness_thinking_label_with_pending(ctx, Some(&h)).await;
+                d.thinking = label;
+                if waiting {
+                    pending.push(h);
+                }
+            } else {
+                d.thinking = self.agent_thinking_label(ctx, &a).await;
+            }
+        }
+        (details, pending)
+    }
+
+    /// Go `agentThinkingLabel`. Deviation: providers expose no model config,
+    /// so only harness agents get a label here.
+    pub async fn agent_thinking_label(&self, ctx: &Context, a: &Agent) -> String {
+        match a.harness() {
+            Some(h) => self.harness_thinking_label(ctx, Some(&h)).await,
+            None => String::new(),
+        }
+    }
+
+    /// Go `CurrentAgentCommands`.
+    pub fn current_agent_commands(&self) -> ruagent_config::types::Commands {
+        self.current_agent().commands().clone()
+    }
+
+    /// Go `AgentToolsetStatuses`: side-effect-free; unknown agents yield none.
+    pub async fn agent_toolset_statuses(&self, name: &str) -> Vec<ruagent_tools::status::ToolsetStatus> {
+        match self.inner.team.agent(name) {
+            Ok(a) => agent_toolset_statuses(&a).await,
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Go `WithToolListTimeout` / `WithToolStartTimeout` values.
+    pub fn tool_list_timeout(&self) -> Duration {
+        self.inner.tool_list_timeout
+    }
+    pub fn tool_start_timeout(&self) -> Duration {
+        self.inner.tool_start_timeout
     }
 
     pub(crate) fn emit_team_info(&self, current: &str, events: &EventSink) {
