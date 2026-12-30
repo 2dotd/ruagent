@@ -303,10 +303,22 @@ impl ModelSwitcher {
         agent_name: &str,
         level: Level,
     ) -> Result<Level> {
-        let agent = self.agent(agent_name)?;
-        let configs = self
-            .effective_configs(agent_name)
-            .ok_or_else(|| err("agent has no model configured"))?;
+        self.apply_agent_thinking_level(ctx, agent_name, |supported, _| {
+            if !supported.contains(&level) {
+                return Err(err(format!(
+                    "thinking level {:?} is not supported by this model (supported: {})",
+                    level.as_str(),
+                    level_names(supported)
+                )));
+            }
+            Ok(level)
+        })
+        .await
+    }
+
+    /// Go `resolveThinkingLevelsForModels`: the primary model's supported
+    /// levels and its current level.
+    pub fn resolve_thinking_levels_for_models(&self, configs: &[ModelConfig]) -> Result<(Vec<Level>, Level)> {
         let base = configs
             .first()
             .ok_or_else(|| err("agent has no model configured"))?;
@@ -316,15 +328,37 @@ impl ModelSwitcher {
                 base.model
             )));
         }
-        let supported = modelinfo::supported_thinking_levels(&base.provider, &base.model);
-        if !supported.contains(&level) {
-            let names: Vec<&str> = supported.iter().map(|l| l.as_str()).collect();
-            return Err(err(format!(
-                "thinking level {:?} is not supported by this model (supported: {})",
-                level.as_str(),
-                names.join(", ")
-            )));
-        }
+        Ok((
+            modelinfo::supported_thinking_levels(&base.provider, &base.model),
+            current_thinking_level(base),
+        ))
+    }
+
+    /// Go `resolveAgentThinkingLevels`: the read-only source of truth shared
+    /// with the setter, so an offered level is never rejected. Harness agents
+    /// resolve through `LocalRuntime::harness_thinking_levels`.
+    pub fn resolve_agent_thinking_levels(&self, agent_name: &str) -> Result<(Vec<Level>, Level)> {
+        self.agent(agent_name)?;
+        let configs = self
+            .effective_configs(agent_name)
+            .ok_or_else(|| err("agent has no model configured"))?;
+        self.resolve_thinking_levels_for_models(&configs)
+    }
+
+    /// Go `applyAgentThinkingLevel`: one snapshot of the effective configs is
+    /// used for both validation and provider recreation.
+    pub async fn apply_agent_thinking_level(
+        &self,
+        ctx: &Context,
+        agent_name: &str,
+        pick: impl FnOnce(&[Level], Level) -> Result<Level>,
+    ) -> Result<Level> {
+        let agent = self.agent(agent_name)?;
+        let configs = self
+            .effective_configs(agent_name)
+            .ok_or_else(|| err("agent has no model configured"))?;
+        let (supported, current) = self.resolve_thinking_levels_for_models(&configs)?;
+        let level = pick(&supported, current)?;
         let configs = configs
             .into_iter()
             .map(|mut cfg| {
@@ -338,8 +372,23 @@ impl ModelSwitcher {
         self.install(ctx, agent_name, &agent, configs)
             .await
             .map_err(|e| err(format!("failed to apply thinking level: {e}")))?;
+        tracing::info!(agent = agent_name, level = level.as_str(), "Set agent thinking level");
         Ok(level)
     }
+}
+
+/// Go `levelNames`: levels as a comma-separated list for error messages.
+pub fn level_names(levels: &[Level]) -> String {
+    levels.iter().map(|l| l.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// Go `currentThinkingLevel`: unset, disabled, token-based or adaptive
+/// budgets report `None` so the first cycle step lands on a concrete level.
+pub fn current_thinking_level(cfg: &ModelConfig) -> Level {
+    cfg.thinking_budget
+        .as_ref()
+        .and_then(ThinkingBudget::effort_level)
+        .unwrap_or(Level::None)
 }
 
 #[cfg(test)]

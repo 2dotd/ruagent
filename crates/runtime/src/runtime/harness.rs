@@ -110,6 +110,11 @@ pub trait HarnessProvider: Send + Sync {
     ) -> Option<Result<String>> {
         None
     }
+    /// Go `EffortResolver.SupportedEffortLevels`: `None` when the driver
+    /// does not resolve effort levels.
+    async fn supported_effort_levels(&self, _ctx: &Context) -> Option<Result<EffortCapabilities>> {
+        None
+    }
     /// Go `Eliciter.WithElicitation`: `None` when the harness cannot ask
     /// mid-turn questions through the elicitation flow.
     fn with_elicitation(
@@ -118,6 +123,36 @@ pub trait HarnessProvider: Send + Sync {
     ) -> Option<Arc<dyn HarnessProvider>> {
         None
     }
+}
+
+/// Go `harness.EffortCapabilities`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EffortCapabilities {
+    pub levels: Vec<ruagent_support::effort::Level>,
+    /// `None` = adaptive (Go's empty level).
+    pub current: Option<ruagent_support::effort::Level>,
+}
+
+/// Go `harness.ErrDiscoveryPending`.
+pub const ERR_DISCOVERY_PENDING: &str = "harness capability discovery in progress";
+
+/// Go `nonBlockingDiscoveryKey`.
+#[derive(Clone, Copy)]
+struct NonBlockingDiscovery(bool);
+
+/// Go `harness.WithNonBlockingDiscovery`.
+pub fn with_non_blocking_discovery(ctx: &Context) -> Context {
+    ctx.with_value(NonBlockingDiscovery(true))
+}
+
+/// Go `harness.WithBlockingDiscovery`.
+pub fn with_blocking_discovery(ctx: &Context) -> Context {
+    ctx.with_value(NonBlockingDiscovery(false))
+}
+
+/// Go `harness.NonBlockingDiscovery`.
+pub fn non_blocking_discovery(ctx: &Context) -> bool {
+    ctx.value::<NonBlockingDiscovery>().is_some_and(|v| v.0)
 }
 
 /// Go `harness.Factory`.
@@ -590,6 +625,59 @@ impl LocalRuntime {
         self.effective_model_id(a)
             .map(|m| m.to_string())
             .unwrap_or_default()
+    }
+
+    /// Go `harnessThinkingLevels`: through the driver's effort resolver.
+    pub async fn harness_thinking_levels(&self, ctx: &Context, cfg: Option<&HarnessConfig>) -> Result<EffortCapabilities> {
+        let kind = cfg.map(|c| c.r#type.clone()).unwrap_or_default();
+        let unsupported = || {
+            ruagent_core::Error::Other(anyhow::anyhow!(
+                "harness {kind:?} does not support thinking levels: {}",
+                super::ERR_UNSUPPORTED
+            ))
+        };
+        let Ok(p) = self.new_harness_provider(cfg) else {
+            return Err(unsupported());
+        };
+        match p.supported_effort_levels(ctx).await {
+            Some(Err(e)) if e.to_string() == ERR_DISCOVERY_PENDING => Err(e),
+            Some(Ok(caps)) if !caps.levels.is_empty() => Ok(caps),
+            _ => Err(unsupported()),
+        }
+    }
+
+    /// Go `harnessThinkingLabel`.
+    pub async fn harness_thinking_label(&self, ctx: &Context, cfg: Option<&HarnessConfig>) -> String {
+        self.harness_thinking_label_with_pending(ctx, cfg).await.0
+    }
+
+    /// Go `harnessThinkingLabelWithPending`: non-blocking discovery so
+    /// display-only snapshots never wait on an external CLI.
+    pub async fn harness_thinking_label_with_pending(&self, ctx: &Context, cfg: Option<&HarnessConfig>) -> (String, bool) {
+        match self.harness_thinking_levels(&with_non_blocking_discovery(ctx), cfg).await {
+            Err(e) if e.to_string() == ERR_DISCOVERY_PENDING => (String::new(), true),
+            Err(_) => (String::new(), false),
+            Ok(caps) => match caps.current {
+                None => ("adaptive".into(), false),
+                Some(ruagent_support::effort::Level::None) => ("off".into(), false),
+                Some(l) => (l.as_str().into(), false),
+            },
+        }
+    }
+
+    /// Go `applyHarnessThinkingLevel`: the agent's next turns pass the
+    /// picked level to the CLI.
+    pub async fn apply_harness_thinking_level(
+        &self,
+        ctx: &Context,
+        a: &Agent,
+        pick: impl FnOnce(&[ruagent_support::effort::Level], Option<ruagent_support::effort::Level>) -> Result<ruagent_support::effort::Level>,
+    ) -> Result<ruagent_support::effort::Level> {
+        let caps = self.harness_thinking_levels(ctx, a.harness().as_ref()).await?;
+        let next = pick(&caps.levels, caps.current)?;
+        a.set_harness_effort(next.as_str().into());
+        tracing::info!(agent = a.name(), level = next.as_str(), "Set agent thinking level");
+        Ok(next)
     }
 
     /// Go `harnessElicitation`: `None` when nobody can answer, so the harness
