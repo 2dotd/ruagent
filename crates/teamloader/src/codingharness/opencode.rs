@@ -140,7 +140,9 @@ impl Provider {
             .spawn()
             .map_err(|e| other(format!("start opencode server: {e}")))?;
 
-        let client = reqwest::Client::new();
+        let client = ruagent_platform::httpclient::HttpClient::new()
+            .inner()
+            .clone();
         let dir = directory_query(&cwd);
         let turn = async {
             wait_for_server(&client, &base_url).await?;
