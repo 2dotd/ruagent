@@ -110,6 +110,11 @@ pub trait Store: Send + Sync {
     async fn set_session_starred(&self, id: &str, starred: bool) -> Result<()>;
     /// Returns the message row id.
     async fn add_message(&self, session_id: &str, msg: &Message) -> Result<i64>;
+    /// Go `AddRunPrompt`: records a run's prompt once across repeated runs
+    /// (explicit user prompts are idempotent by prompt ID or row ID).
+    async fn add_run_prompt(&self, session_id: &str, msg: &Message) -> Result<i64> {
+        self.add_message(session_id, msg).await
+    }
     async fn update_message(&self, session_id: &str, message_id: i64, msg: &Message) -> Result<()>;
     /// Go `Store.AddSubSession`: atomically persist the sub-session snapshot,
     /// replace its item history, and link it to the parent. The parent link
@@ -396,6 +401,26 @@ impl Store for InMemorySessionStore {
         m.id = id;
         self.with(session_id, |s| s.messages.push(Item::message(m)))?;
         Ok(id)
+    }
+    async fn add_run_prompt(&self, session_id: &str, msg: &Message) -> Result<i64> {
+        if session_id.is_empty() {
+            return Err(err_empty_id());
+        }
+        let (prompt_id, row_id) = user_message_key(msg);
+        if !prompt_id.is_empty() || row_id != 0 {
+            let found = self.with(session_id, |s| {
+                s.messages.iter().rev().find_map(|i| {
+                    let m = i.message.as_ref()?;
+                    let (p, r) = user_message_key(m);
+                    ((!prompt_id.is_empty() && prompt_id == p) || (row_id != 0 && row_id == r))
+                        .then_some(m.id)
+                })
+            })?;
+            if let Some(id) = found {
+                return Ok(id);
+            }
+        }
+        self.add_message(session_id, msg).await
     }
     async fn update_message(&self, session_id: &str, message_id: i64, msg: &Message) -> Result<()> {
         self.with(session_id, |s| {
@@ -833,6 +858,58 @@ type ItemColumns<'a> = (
 );
 /// (id, item_type, agent_name, message_json, implicit, subsession_id)
 type ItemRow = (i64, String, String, Option<String>, bool, Option<String>);
+
+/// Go `storedUserMessage`.
+const STORED_USER_MESSAGE: &str = "SELECT id FROM session_items
+    WHERE session_id = ?1 AND item_type = 'message' AND NOT COALESCE(implicit, 0)
+    AND json_extract(message_json, '$.role') = 'user'
+    AND (id = ?2 OR NULLIF(json_extract(message_json, '$.message_id'), '') = ?3)
+    ORDER BY position DESC LIMIT 1";
+
+/// Go `Message.userMessageKey`: only explicit user messages are idempotent.
+pub fn user_message_key(m: &Message) -> (String, i64) {
+    if m.implicit || m.message.role != ruagent_core::chat::MessageRole::User {
+        return (String::new(), 0);
+    }
+    if !m.message.message_id.is_empty() {
+        return (m.message.message_id.clone(), 0);
+    }
+    (String::new(), m.id)
+}
+
+/// Go `parseRelativeSessionRef`: "-N" is the Nth most recent session.
+fn parse_relative_session_ref(r: &str) -> Option<usize> {
+    if !r.starts_with('-') {
+        return None;
+    }
+    match r.parse::<i64>() {
+        Ok(n) if n < 0 => usize::try_from(-n).ok(),
+        _ => None,
+    }
+}
+
+/// Go `IsRelativeSessionRef`.
+pub fn is_relative_session_ref(r: &str) -> bool {
+    parse_relative_session_ref(r).is_some()
+}
+
+/// Go `ResolveSessionID`: relative refs resolve against the newest-first
+/// summaries; anything else is returned as is.
+pub async fn resolve_session_id(store: &dyn Store, r: &str) -> Result<String> {
+    let Some(offset) = parse_relative_session_ref(r) else {
+        return Ok(r.to_string());
+    };
+    let summaries = store
+        .get_session_summaries()
+        .await
+        .map_err(|e| CoreError::Other(anyhow::anyhow!("getting session summaries: {e}")))?;
+    summaries.get(offset - 1).map(|s| s.id.clone()).ok_or_else(|| {
+        CoreError::Other(anyhow::anyhow!(
+            "session offset {offset} out of range (have {} sessions)",
+            summaries.len()
+        ))
+    })
+}
 
 fn insert_item(conn: &Connection, session_id: &str, item: &Item) -> Result<i64> {
     let pos = next_position(conn, session_id)?;
@@ -1411,6 +1488,30 @@ impl Store for SqliteSessionStore {
                 return Err(err_not_found(session_id));
             }
             insert_item(c, session_id, &Item::message(msg.clone()))
+        })
+    }
+    async fn add_run_prompt(&self, session_id: &str, msg: &Message) -> Result<i64> {
+        if session_id.is_empty() {
+            return Err(err_empty_id());
+        }
+        let (prompt_id, row_id) = user_message_key(msg);
+        if prompt_id.is_empty() && row_id == 0 {
+            return self.add_message(session_id, msg).await;
+        }
+        // Go `addUserMessage`: look up and insert under one connection lock
+        // so writers cannot append the same prompt twice.
+        self.run(|c| {
+            if !exists(c, session_id)? {
+                return Err(err_not_found(session_id));
+            }
+            let stored: Option<i64> = c
+                .query_row(STORED_USER_MESSAGE, params![session_id, row_id, prompt_id], |r| r.get(0))
+                .optional()
+                .map_err(sql_err)?;
+            match stored {
+                Some(id) => Ok(id),
+                None => insert_item(c, session_id, &Item::message(msg.clone())),
+            }
         })
     }
     async fn update_message(&self, session_id: &str, message_id: i64, msg: &Message) -> Result<()> {

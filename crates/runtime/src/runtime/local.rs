@@ -641,6 +641,18 @@ impl LocalRuntime {
         }
     }
 
+    /// Go `emitPrompt`'s persist step: a run's prompt is stored once across
+    /// repeated runs (`AddRunPrompt`).
+    pub(crate) async fn store_run_prompt(&self, sess: &SharedSession, msg: &session::Message) {
+        if !Self::is_persisted(sess) {
+            return;
+        }
+        let id = sess.read().unwrap().id.clone();
+        if let Err(e) = self.inner.session_store.add_run_prompt(&id, msg).await {
+            tracing::warn!(session_id = %id, error = %e, "Failed to persist run prompt");
+        }
+    }
+
     pub(crate) async fn store_usage(&self, sess: &SharedSession) {
         if !Self::is_persisted(sess) {
             return;

@@ -469,7 +469,7 @@ impl LocalRuntime {
             }
         };
         if let Some((pos, m)) = &prompt {
-            self.store_message(sess, m).await;
+            self.store_run_prompt(sess, m).await;
             let mut e = Event::user_message(
                 &m.message.content,
                 &sid,
