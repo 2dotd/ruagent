@@ -33,6 +33,7 @@ use ruagent_sandbox::Options as SandboxOptions;
 use ruagent_teamloader::load::load_with_config;
 
 use super::flags::{first_arg, session_db_path, RuntimeConfig};
+use super::program_resume::{with_program_resume, ResumeReporter};
 use super::run::{parse_on_event_flags, runtime_opts, RunCmd, RunExecFlags};
 use super::run_event_hooks::EventHooks;
 use super::run_listen::{start_session_coordinator, CoordinatorWiring, LocalRuntimeServer};
@@ -50,6 +51,14 @@ use crate::runner::{self, Input, RunError};
 use crate::userconfig;
 
 pub(super) const APP_NAME: &str = "ruagent";
+
+/// Go `resumeReporterKey`: the reporter of this run plus the strictly read
+/// user hooks it requires.
+#[derive(Clone)]
+struct ResumeSlot {
+    reporter: Arc<ResumeReporter>,
+    hooks: Option<ruagent_config::latest::HooksConfig>,
+}
 
 impl RunCmd {
     /// Go `runOrExec` for a local agent file.
@@ -198,6 +207,24 @@ impl RunCmd {
             flags.apply_alias_options(&alias);
         }
 
+        // Go runRunCommand (run.go:437) + runOrExec (run.go:479-485): attach
+        // the resume reporter; a failed strict hooks read keeps the run but
+        // never advertises an unsafe resume.
+        let use_tui = !f.exec && (f.force_tui || std::io::stdout().is_terminal());
+        if let Some(reporter) = with_program_resume(
+            &ctx.context,
+            tokio_rt.handle(),
+            f,
+            &ctx.changed,
+            rc,
+            &args,
+            use_tui,
+        ) {
+            if let Ok(hooks) = super::resume_preflight::resume_hooks() {
+                ctx.context = ctx.context.with_value(ResumeSlot { reporter, hooks });
+            }
+        }
+
         let agent_file = first_arg(&args).to_string();
         let messages: Vec<String> = args.iter().skip(1).cloned().collect();
 
@@ -280,6 +307,14 @@ impl RunCmd {
         let source = resolve(agent_file, None, &ResolveOptions::default())
             .map_err(|e| CliError::Runtime(e.to_string()))?;
         let mut run_config = loader_runtime_config(rc)?;
+        // Go runOrExec (run.go:479-485): an advertised resume must re-run
+        // with the strictly read user hooks.
+        let resume = gctx.value::<ResumeSlot>().cloned();
+        let mut resume_opened = false;
+        if let Some(slot) = &resume {
+            run_config.config.global_hooks = slot.hooks.clone();
+        }
+        let resume = resume.map(|s| s.reporter);
         if let Some(url) = gateway_override {
             // Go record.go: the fake/recording proxy becomes the models gateway.
             run_config.models_gateway = url;
@@ -491,7 +526,19 @@ impl RunCmd {
                 cassette_path: cassette_path.to_string(),
                 agent_file: agent_file.to_string(),
             });
-            run_full_tui(
+            // Go run.go:648: wire the resume reporter once its store opens.
+            let mut extra = Vec::new();
+            if let Some(r) = &resume {
+                if !flags.lean
+                    && cassette_path.is_empty()
+                    && f.fake.is_empty()
+                    && r.open_store().is_ok()
+                {
+                    extra.push(r.tui_option(true));
+                    resume_opened = true;
+                }
+            }
+            let res = run_full_tui(
                 &gctx,
                 f,
                 rt.clone(),
@@ -500,8 +547,15 @@ impl RunCmd {
                 messages,
                 &mut reader,
                 record.as_ref(),
+                extra,
             )
-            .await
+            .await;
+            if resume_opened {
+                if let Some(r) = &resume {
+                    r.close_store();
+                }
+            }
+            res
         } else {
             let r = runner::run(
                 &gctx,
@@ -590,36 +644,7 @@ pub(super) async fn create_local_runtime_and_session_with(
         team.agent(&req.agent_name)
     }
     .map_err(|e| CliError::Runtime(format!("{e:#}")))?;
-
-    // Go NewLocalRuntime → buildHooksExecutors: one hook executor per agent
-    // over the runtime working dir, with the stock builtin registry. The
-    // Rust builder takes hooks from the outside instead, so the CLI wires
-    // them here.
-    let hook_registry = Arc::new(ruagent_hooks::Registry::new());
-    ruagent_hooks::builtins::register_runtime(&hook_registry)
-        .map_err(|e| CliError::Runtime(format!("registering hook builtins: {e}")))?;
-    // Go NewLocalRuntime registers the evaluator hook factory on the
-    // runtime registry (runtime.go:853); the CLI builds the registry here,
-    // so the registration moves with it.
-    ruagent_runtime::runtime::evaluator_usage::register_evaluator_hook(&hook_registry, team);
-    let hooks = Arc::new(
-        ruagent_runtime::runtime::hooks_executor::HooksExecutors::new(
-            team,
-            &req.working_dir,
-            None,
-            Some(hook_registry),
-        ),
-    );
-
-    let rt = configure(runtime_opts(
-        team,
-        store.clone(),
-        agt.name(),
-        &req.working_dir,
-    ))
-    .with_hooks(hooks)
-    .build()
-    .map_err(|e| CliError::Runtime(format!("creating runtime: {e}")))?;
+    let rt = build_local_runtime(team, agt.name(), store.clone(), &req.working_dir, configure)?;
 
     let sess = if !req.resume_session_id.is_empty() {
         // Resolve relative session references (e.g., "-1" for the last
@@ -669,6 +694,43 @@ pub(super) async fn create_local_runtime_and_session_with(
         build_session_opts(agt.as_ref(), team, req)
     };
     Ok((rt, sess))
+}
+
+/// The runtime half of [`create_local_runtime_and_session_with`]: hook
+/// executors plus the runtime options, shared with the `--resume-instance`
+/// tab restore (Go `buildInstanceTabRuntime`).
+pub(super) fn build_local_runtime(
+    team: &Team,
+    agent_name: &str,
+    store: Arc<dyn Store>,
+    working_dir: &str,
+    configure: impl FnOnce(LocalRuntimeBuilder) -> LocalRuntimeBuilder,
+) -> Result<LocalRuntime> {
+    // Go NewLocalRuntime → buildHooksExecutors: one hook executor per agent
+    // over the runtime working dir, with the stock builtin registry. The
+    // Rust builder takes hooks from the outside instead, so the CLI wires
+    // them here.
+    let hook_registry = Arc::new(ruagent_hooks::Registry::new());
+    ruagent_hooks::builtins::register_runtime(&hook_registry)
+        .map_err(|e| CliError::Runtime(format!("registering hook builtins: {e}")))?;
+    // Go NewLocalRuntime registers the evaluator hook factory on the
+    // runtime registry (runtime.go:853); the CLI builds the registry here,
+    // so the registration moves with it.
+    ruagent_runtime::runtime::evaluator_usage::register_evaluator_hook(&hook_registry, team);
+    let hooks = Arc::new(
+        ruagent_runtime::runtime::hooks_executor::HooksExecutors::new(
+            team,
+            working_dir,
+            None,
+            Some(hook_registry),
+        ),
+    );
+
+    let rt = configure(runtime_opts(team, store.clone(), agent_name, working_dir))
+        .with_hooks(hooks)
+        .build()
+        .map_err(|e| CliError::Runtime(format!("creating runtime: {e}")))?;
+    Ok(rt)
 }
 
 /// Go `(*runExecFlags).buildSessionOpts` (run.go:1334). WithToolsApproved
@@ -797,6 +859,7 @@ pub(super) async fn run_full_tui(
     messages: &[String],
     stdin: &mut impl Read,
     record: Option<&super::record_tui::RecordTui>,
+    extra_tui_opts: Vec<ruagent_tui::tui::TuiOption>,
 ) -> std::result::Result<(), RunError> {
     let mut opts = Vec::new();
     if let Some(gen) = rt.title_generator(ctx) {
@@ -833,6 +896,7 @@ pub(super) async fn run_full_tui(
     if record.is_some() || !f.fake.is_empty() {
         tui_opts.push(ruagent_tui::tui::with_cassette_mode());
     }
+    tui_opts.extend(extra_tui_opts);
 
     let Some(record) = record else {
         return ruagent_tui::tui::run(ctx, None, tui_app, wd, None, tui_opts)

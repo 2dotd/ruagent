@@ -210,6 +210,14 @@ impl<'a> RunFlagSet<'a> {
             .unwrap_or_default()
     }
 
+    /// Long names of every changed flag (Go `Flags().VisitAll` + `Changed`).
+    pub(super) fn changed_longs(&self) -> Vec<String> {
+        self.visit()
+            .into_iter()
+            .filter_map(|a| a.get_long().map(str::to_string))
+            .collect()
+    }
+
     /// Go `cmd.Flags().Visit`: changed flags in lexicographic order.
     fn visit(&self) -> Vec<&Arg> {
         let mut args: Vec<&Arg> = self

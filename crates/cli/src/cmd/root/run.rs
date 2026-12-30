@@ -427,6 +427,16 @@ impl RunCmd {
         gateway_pre_run(&mut rc, &userconfig::load)?;
         self.validate(ctx)?;
         let use_tui = !self.flags.exec && (self.flags.force_tui || std::io::stdout().is_terminal());
+        // Go run.go:338-343.
+        if !self.flags.resume_instance.is_empty() {
+            super::resume_instance::validate_resume_instance_invocation(
+                &self.args,
+                &ctx.changed,
+                use_tui,
+                &self.flags.resume_instance,
+            )?;
+            return self.run_resume_instance(ctx, &rc);
+        }
         if use_tui {
             apply_theme(&self.flags.theme);
         }

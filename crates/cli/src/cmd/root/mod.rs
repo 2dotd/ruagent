@@ -27,8 +27,10 @@ mod mock_script_test;
 pub mod models;
 pub mod new;
 pub mod plans;
+mod program_resume;
 pub mod record;
 mod record_tui;
+mod resume_instance;
 pub mod resume_preflight;
 pub mod run;
 #[cfg(test)]
@@ -422,17 +424,28 @@ where
 {
     let args: Vec<String> = args.into_iter().map(Into::into).collect();
 
+    // Go root.Execute: remove the resume capability from the environment
+    // before startup can spawn any child (including the updater); a valid
+    // token rides on the context and is re-exported only to a re-exec.
+    use ruagent_support::programresume as pr;
+    let token = std::env::var(pr::TOKEN_ENV).unwrap_or_default();
+    std::env::remove_var(pr::TOKEN_ENV);
+    let mut context = context;
+    let mut re_exec_env = Vec::new();
+    if pr::valid_token(&token) {
+        context = context.with_value(program_resume::ResumeToken(token.clone()));
+        re_exec_env.push(format!("{}={token}", pr::TOKEN_ENV));
+    }
+
     // Go root.Execute: remove the previous update's backup before startup
     // can spawn any child, then the opt-in self-update. Management and
-    // --resume-instance invocations never update. DEVIATION: Go passes the
-    // programresume handoff token as reExecEnv; that package is not ported
-    // yet, so the hook passes no extra env (docs/port/cli.md).
+    // --resume-instance invocations never update.
     crate::selfupdate::cleanup();
     if crate::selfupdate::is_enabled()
         && !is_management_invocation(&args)
         && !is_resume_instance_invocation(&args)
     {
-        crate::selfupdate::run(io.stdin, io.stderr, &[]);
+        crate::selfupdate::run(io.stdin, io.stderr, &re_exec_env);
     }
 
     // Go Execute (standalone): DMR talks to the engine the docker CLI would

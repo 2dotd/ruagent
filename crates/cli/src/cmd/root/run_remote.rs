@@ -200,6 +200,7 @@ impl RunCmd {
                 // The remote server owns model traffic; --record's local
                 // proxy never runs here.
                 None,
+                Vec::new(),
             )
             .await
         } else {
