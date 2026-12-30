@@ -2,6 +2,38 @@
 
 LOGIC: 1455/1531 Go funcs = 95.0% (2027-01-04 h-runtime; `python3 crates/runtime/logic_metric.py [x [y]]`: a Go func of the owned packages, `pkg/runtime/remote` excluded, counts as migrated when its snake_case name appears in crates/runtime or tools/builtin/agent, or its Go name is cited in backticks on a Rust line that does not say it is left out/deferred/missing. `x` lists per-file gaps, `y` adds the missing names.)
 
+## Remaining Go funcs after 95.0% (2027-01-04, h-runtime): plan
+
+The 76 funcs `logic_metric.py x y` still lists, by what happens to them.
+
+To migrate:
+- `modelcatalog/dmr_models.go`: `listDMRModels`, `buildDMRChoices`, `applyDMRMetadata`, `populateDMRChoices` (DMR lister injected on the `Catalog`).
+- `modelcatalog/gateway_models.go`: `listGatewayModels`, `buildGatewayChoices` (via `ruagent_model::provider::modelsgateway`).
+- `toolexec/dispatcher.go`: `sameInvocation`, `replaySafe`, `onlyAsBefore`, `journalStart`, `confirmationMutex` (the call journal of `durable::RunRecord`, read from the context).
+- `skill_content.go`: `bindSkillRuntime` (command tools run with a skill runtime that applies skill-content hooks).
+- `harness_provider.go`: `harnessTitleGenerator` (harness agents only; see blocked `title_generator`).
+- `runtime.go`: `WithManagedOAuth`, `WithUnmanagedOAuthRedirectURI` (with Go `configureToolsetHandlers`, which no Rust code called).
+- `model_switcher.go`: `WithDeferredChatGPTAuth`.
+- `hooks.go` `executeOnToolApprovalDecisionHooks`, `tool_dispatch.go` `DispatchQuiet`, `toolexec/shell_grant.go` `commandGrantCoversCall`, `session/generated_media_manifest.go` `deleteGeneratedKeys`, `session/routing_decision.go` `cloneRoutingDecision`.
+
+Blocked (needs a change outside this crate):
+- core providers expose no `BaseConfig`/provider opts: `native_compaction.go` (`nativeCompactor`, `unwrapProvider`, `compactNatively`, `compactionCost`), `tool_catalog.go` (4), `declaredContextLimit`, `discoveredContextLimit`, `providerOptBool`, `model_switcher.go` `modelSupportsThinking` (also needs `family` on `ModelDefinition`, whose test literals cannot change).
+- core streams carry no serving/dispatched model or media deltas: `fallback.go` (`finalModelFor`, `servingModelFrom`, `dispatchedModelFrom`, `dispatchedConfig`), `generated_file.go` `materializeGeneratedMedia`.
+- core chat messages have no `RetryOf`: `retry_history.go` (`StreamRetryRoot`, `IsEmptyStreamRetry`).
+- core `ToolCallResult` has no `MCPApp`: `mcp_apps.go` (7).
+- the `Runtime` trait's MCP prompt and model-switching methods are sync (app/tui callers): `discoverMCPPrompts`, `WithModelSwitcherConfig`, `WithProviderRegistry`.
+- background agents are not ported (tools `agent` builtin has no runtime side): `background_runtime.go` (6), `background_compaction.go` `startBackgroundCompaction`, `background_worktree.go` `prepareBackgroundWorktree`, `agent_delegation.go` (`backgroundAuthRequiredNote`, `forwardBackgroundUsage`).
+- RAG toolsets (wave-3 rag crate): `rag.go` `forwardRAGEvents`.
+- `ContinuesTurn` is set only by the AG-UI server (not ported): `routing.go` `persistRoute`.
+- `pkg/runtime/wire` is Go's WIP HTTP scaffold with no consumer; it needs an HTTP server stack: `decodeJSON`, `writeJSON`, `writeError`.
+
+N/A by design:
+- OTel tracing is not ported: `WithTracer`, `startSpan` (runtime.go, dispatcher.go).
+- The SQLite store creates the current schema instead of replaying Go migrations, and keeps summary items as JSON: `NewMigrationManager`, `getAllMigrations`, `summaryColumns`.
+- `Session` is a plain value shared as `Arc<RwLock<_>>`, so it holds no root pointer: `WithRootOf`.
+- No compaction controller object (the checks are `LocalRuntime` methods): `newCompactionController`.
+- `Session` has no eval criteria (evals live in the eval crate): `cloneEvalCriteria`, `cloneEvalResult`, `cloneEvalResultChecks`.
+
 ## Status (2027-01-04, h-runtime): LOGIC target (95%) reached
 
 Third session (src only, no new tests):
