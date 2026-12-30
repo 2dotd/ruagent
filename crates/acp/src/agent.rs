@@ -838,6 +838,83 @@ impl Agent {
         self.run_config.clone_config()
     }
 
+    /// Go `modelAuthenticationError` (authentication.go:254-313): provider
+    /// constructors do not consistently type missing-key errors, so on a
+    /// failed override check only its model requirements, using the same
+    /// env snapshot. `Some` is the error to answer instead of the switch
+    /// failure: a cancellation, or the auth-required error.
+    pub(crate) async fn model_authentication_error(
+        &self,
+        ctx: &Context,
+        switcher: &ruagent_runtime::runtime::model_switcher::ModelSwitcher,
+        model_ref: &str,
+    ) -> Option<RequestError> {
+        use ruagent_config::latest;
+
+        if ctx.is_cancelled() {
+            return Some(crate::prompt::cancel_error());
+        }
+        let mut cfg = latest::Config::default();
+        cfg.models = switcher.config().models.clone();
+        cfg.providers = switcher.config().providers.clone();
+        fn add(cfg: &mut latest::Config, seen: &mut HashSet<String>, model_ref: &str) -> bool {
+            if model_ref.is_empty() {
+                return true;
+            }
+            if !seen.insert(model_ref.to_string()) {
+                return false;
+            }
+            let ok = add_ref(cfg, seen, model_ref);
+            seen.remove(model_ref);
+            ok
+        }
+        fn add_ref(cfg: &mut latest::Config, seen: &mut HashSet<String>, model_ref: &str) -> bool {
+            let mut model_ref = model_ref.to_string();
+            let mut model = cfg.models.get(&model_ref).cloned();
+            if let Some(m) = &model {
+                if m.provider.is_empty() && m.model.contains(',') {
+                    model_ref = m.model.clone();
+                    model = None;
+                }
+            }
+            if model.is_none() && model_ref.contains(',') {
+                return model_ref.split(',').all(|part| add(cfg, seen, part.trim()));
+            }
+            if model.is_none() {
+                let Ok(parsed) = latest::parse_model_ref(&model_ref) else {
+                    return false;
+                };
+                cfg.models.insert(model_ref.clone(), parsed);
+            }
+            cfg.agents.0.push(latest::AgentConfig {
+                model: model_ref,
+                ..Default::default()
+            });
+            true
+        }
+        if !add(&mut cfg, &mut HashSet::new(), model_ref) {
+            return None;
+        }
+        let rc = self.runtime_config(ctx);
+        let result = ruagent_configload::config::check_required_env_vars(
+            ctx,
+            &cfg,
+            &rc.models_gateway,
+            &rc.env_provider(),
+            &[],
+        )
+        .await;
+        if ctx.is_cancelled() {
+            return Some(crate::prompt::cancel_error());
+        }
+        let err = anyhow::Error::new(result.err()?);
+        if is_authentication_required(&err) {
+            *self.credential_refresh.lock().unwrap() = true;
+            return Some(host_credentials_required());
+        }
+        None
+    }
+
     /// Set the team-loading seam. Go builds the closure inline in
     /// `NewAgent` (defaults + ACP toolset registry + working dir); the seam
     /// keeps the injection point for `run.rs` and tests. Returns false when
@@ -1887,8 +1964,14 @@ impl Agent {
                         .config
                         .remember_restored(&name, &model_ref, snapshot),
                     Err(err) => {
+                        let auth_err = self
+                            .model_authentication_error(ctx, &switcher, &model_ref)
+                            .await;
                         acp_sess.mark_closed();
                         let _ = acp_sess.cleanup(ctx).await;
+                        if let Some(auth_err) = auth_err {
+                            return Err(auth_err);
+                        }
                         return Err(internal_error(&format!(
                             "restoring model override for {name}: {err}"
                         )));

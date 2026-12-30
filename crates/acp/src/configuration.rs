@@ -570,6 +570,14 @@ impl Agent {
             }
         };
         if let Err(err) = result {
+            if !model_ref.is_empty() {
+                if let Some(auth_err) = self
+                    .model_authentication_error(ctx, switcher, &model_ref)
+                    .await
+                {
+                    return Err(auth_err);
+                }
+            }
             return Err(invalid_params(&err.to_string()));
         }
         let applied = selected.snapshot_model_override();

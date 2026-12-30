@@ -11,12 +11,14 @@
 //!   value, set on the run context by `runAgent`.
 //! - Go holds `*Agent`; this holds a `Weak<Agent>` (the agent's team owns
 //!   the toolset, registry.rs has the same cycle note).
-//! - `edit_file` does not attach Go's presentation-only `fileChange` diff
-//!   metadata: the `toolcall` diff branch is not ported.
+//! - `edit_file`'s presentation-only `fileChange` is recorded under the
+//!   tool call ID instead of in the result `meta` (which is serialized and
+//!   would persist the file contents); the completion builder takes it.
 
 use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use async_trait::async_trait;
 use ruagent_core::tools::{Tool, ToolCall, ToolCallResult, ToolHandler, ToolRuntime, ToolSet};
@@ -426,7 +428,8 @@ impl FilesystemToolset {
             Ok(content) => content,
             Err(err) => return Ok(ToolCallResult::error(format!("Error reading file: {err}"))),
         };
-        let mut modified = original;
+        let read_path = resolved.clone();
+        let mut modified = original.clone();
         for (i, edit) in args.edits.iter().enumerate() {
             // An empty oldText would match at offset 0 and silently prepend.
             if edit.old_text.is_empty() {
@@ -457,6 +460,7 @@ impl FilesystemToolset {
             Ok(path) => path,
             Err(err) => return Ok(ToolCallResult::error(format!("Error: {err}"))),
         };
+        let change_target = modified.clone();
         if let Err(err) = self
             .write(ctx, &agent, session_id, &resolved, modified)
             .await
@@ -472,6 +476,90 @@ impl FilesystemToolset {
                 "File edited successfully but post-edit command failed: {err}"
             )));
         }
+        if !self.base.has_post_edit_commands() && read_path == resolved {
+            if let Some(change) = captured_file_change(&resolved, &original, &change_target) {
+                record_file_change(&call.id, change);
+            }
+        }
         Ok(ToolCallResult::success("File edited successfully"))
     }
+}
+
+/// Go `fileChange`: presentation-only, so it travels beside the tool result
+/// (keyed by tool call ID) instead of in the serialized `meta`, which would
+/// persist the file contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    pub path: String,
+    pub old_text: Option<String>,
+    pub new_text: String,
+}
+
+/// Go `maxFileDiffBytes`.
+const MAX_FILE_DIFF_BYTES: usize = 1 << 20;
+
+/// Bound of the pending-change table: completions normally take their entry
+/// at once; this only caps entries whose completion never arrives.
+const MAX_PENDING_FILE_CHANGES: usize = 1024;
+
+fn pending_file_changes() -> &'static Mutex<HashMap<String, FileChange>> {
+    static PENDING: OnceLock<Mutex<HashMap<String, FileChange>>> = OnceLock::new();
+    PENDING.get_or_init(Default::default)
+}
+
+fn record_file_change(tool_call_id: &str, change: FileChange) {
+    if tool_call_id.is_empty() {
+        return;
+    }
+    let mut pending = pending_file_changes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if pending.len() < MAX_PENDING_FILE_CHANGES || pending.contains_key(tool_call_id) {
+        pending.insert(tool_call_id.to_string(), change);
+    }
+}
+
+/// The edit diff recorded for a tool call, removed on read.
+pub(crate) fn take_file_change(tool_call_id: &str) -> Option<FileChange> {
+    pending_file_changes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(tool_call_id)
+}
+
+/// Go `capturedFileChange`: the edit's diff, unless its JSON encoding would
+/// exceed [`MAX_FILE_DIFF_BYTES`].
+pub(crate) fn captured_file_change(path: &str, before: &str, after: &str) -> Option<FileChange> {
+    // Include JSON escaping in the cap before allocating the encoded snapshot.
+    let mut remaining =
+        MAX_FILE_DIFF_BYTES - r#"{"type":"diff","path":"","oldText":"","newText":""}"#.len();
+    for part in [path, before, after] {
+        remaining = consume_json_string_budget(part, remaining)?;
+    }
+    Some(FileChange {
+        path: path.to_string(),
+        old_text: Some(before.to_string()),
+        new_text: after.to_string(),
+    })
+}
+
+/// Go `consumeJSONStringBudget`: the budget left after `text`'s JSON string
+/// encoding (Go's `encoding/json` escaping: `<`, `>`, `&`, U+2028 and
+/// U+2029 as `\uXXXX`), or `None` when it does not fit. Rust strings are
+/// valid UTF-8, so Go's invalid-rune rejection cannot arise.
+pub(crate) fn consume_json_string_budget(text: &str, remaining: usize) -> Option<usize> {
+    if text.len() > remaining {
+        return None;
+    }
+    let mut remaining = remaining;
+    for c in text.chars() {
+        let cost = match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            c if (c as u32) < 0x20 || c == '<' || c == '>' || c == '&' => 6,
+            '\u{2028}' | '\u{2029}' => 6,
+            c => c.len_utf8(),
+        };
+        remaining = remaining.checked_sub(cost)?;
+    }
+    Some(remaining)
 }

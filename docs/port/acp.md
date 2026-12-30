@@ -1,4 +1,4 @@
-LOGIC: 208/211 = 99% (unported: capturedFileChange, consumeJSONStringBudget — left out on purpose, see Migration status; modelAuthenticationError — switch failures surface as invalid params. By-design N/A: `elicitationWriter`/`elicitationReader`/`elicitationRequestID` stream rewriting, replaced by direct raw-JSON requests in `elicitation.rs`)
+LOGIC: 211/211 = 100% (`capturedFileChange` + `consumeJSONStringBudget` ported in `filesystem_toolset`: the presentation-only diff is kept beside the result, keyed by tool call ID, and `build_tool_call_complete` attaches it — the Rust `meta` is serialized, so it cannot carry it; `modelAuthenticationError` ported as `Agent::model_authentication_error`, checked on failed model switches in `set_config_option` and on cold-load override restore. By-design N/A, excluded: `elicitationWriter`/`elicitationReader`/`elicitationRequestID` stream rewriting, replaced by direct raw-JSON requests in `elicitation.rs`)
 
 ﻿# `crates/acp` (`ruagent-acp`)
 
@@ -33,13 +33,13 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | `elicitation.go`, `elicitation_transport.go` (session-scoped `elicitation/create` for toolset elicitations, local declines, answer validation; wired through `LocalRuntimeBuilder::with_elicitation_handler`) | `elicitation` | done (4 tests in `elicitation_tests.rs`) — the request is serialized with top-level `sessionId` and the response read raw, instead of Go's outbound/inbound line rewriting; `WithNonInteractive(handler == nil)` has no Rust runtime option |
 | `authentication.go` lifecycle (credential refresh waiting for live sessions, Logout retiring client MCP and draining foreground work, sticky cleanup errors) | `agent` | mostly done — Logout closes registered sessions and cancels/joins session operations; Authenticate refuses during session operations and discards the previous validation team. Left out: the asynchronous logout handle (Logout drains synchronously) and the sticky `cleanupErr` |
 | `runagent.go`, `prompt.go`, `turn.go`, `usage`/`outcome`/`toolcall` wiring of the `Prompt` RPC (`runAgent`/`runAgentEvent` turn machinery, `session/update` emission, tool-call wire layer) | `prompt` | done (10 tests in `prompt_tests.rs`) — steering, elicitation, MCP process lifecycle pending |
-| `toolcall.go` (pure wire content builders: start/complete/update payloads, title+detail, tool kind, locations, argument parsing, todo plan-update trio) | `toolcall` | done (19 tests) — `*fileChange` diff branch of `buildToolCallComplete` pending with filesystem.go |
+| `toolcall.go` (pure wire content builders: start/complete/update payloads, title+detail, tool kind, locations, argument parsing, todo plan-update trio) | `toolcall` | done (19 tests) — `*fileChange` diff branch via the tool-call side table |
 | `steering.go`, `extensions.go` (`Agent.Steer` RPC via `_session/steering`, `runSteeredTurn`, `Session.steer`/`settleSteering`, `turnSteering`) | `steering`, `prompt` | done (21 pure tests + steering_test.go 5/5 in `prompt_tests.rs`) |
 | `tool_lifecycle.go` (pure state/helpers of the `toolCallTracker`) | `tool_lifecycle` | done (15 state tests) — wire builders landed in `toolcall`; a test-only wire harness (`tool_lifecycle_wire_tests.rs`) ports 9 wire-side lifecycle Go tests 1:1 (incl. the `ToolCallConfirmation` permission flow); `TestToolLifecycleRuntimeRejectAndPolicyDeny` ignored pending the `Agent.Prompt`/`runtime.New`/session-permission layers; `Prompt`/`promptOutcome` stop reasons pending |
 | `commands.go` (`supportedCommand`, `availableCommands`, `parseSlashCommand`, `dispatchCommand` wired into `Prompt`: `/new` rejection, `/usage`, `/compact` over `Runtime::summarize`, configured commands with agent switching) | `commands` | done (10 pure + 5 dispatch tests); remaining commands_test.go cases intentionally not ported (25% test policy) |
 | `content.go` (resource-link helpers + `buildUserMessage`/`readResourceLink` over a `ResourceLinkClient` seam) | `content` | done (7 tests) — `Agent` method wiring (promptInput/runTurn) + content_test.go ledger rows pending |
 | `mcp.go` (validation helpers + `clientMCPTools`/`clientMCPGeneration`/`prepareClientMCP`, wired into NewSession/Load/Resume/close) | `mcp` | done (9 tests; LoadSession client-MCP test in `load_tests.rs`) — mcp_test.go lifecycle tests pending; Go's experimental events/tasks switches and scoped elicitation handler not applied |
-| `filesystem.go` (path containment + `FilesystemToolset`: read_file/read_multiple_files/write_file/edit_file through `fs/read_text_file`/`fs/write_text_file`, capability-gated exposure, session-root containment, post-edit commands; `withSessionID` → `AcpSessionId` context value set by `runAgent`) | `filesystem`, `filesystem_toolset`, `registry` | done (10 path tests + 4 toolset tests) — not ported: the `fileChange` diff metadata for edit completions (`toolcall` diff branch) |
+| `filesystem.go` (path containment + `FilesystemToolset`: read_file/read_multiple_files/write_file/edit_file through `fs/read_text_file`/`fs/write_text_file`, capability-gated exposure, session-root containment, post-edit commands; `withSessionID` → `AcpSessionId` context value set by `runAgent`) | `filesystem`, `filesystem_toolset`, `registry` | done (10 path tests + 4 toolset tests) — `fileChange` diff for edit completions via the tool-call side table |
 | `tool_name.go` | `tool_name` | done (3 tests) |
 | `message_ids.go` | `message_ids` | done (7 tests) |
 | `pathcase_caseinsensitive.go`, `pathcase_unix.go` | `pathcase` | done (2 tests) |
@@ -47,7 +47,7 @@ crates.io has `agent-client-protocol` 5.10.0 on `agent-client-protocol-schema` 1
 | `outcome.go` (pure prompt-outcome helper only) | `outcome` | done (15 tests) — `Prompt` wiring pending |
 | `usage.go` (usage accounting of the acp `Session`) | `usage` | done (7 tests) — `Session`/`Prompt` wiring pending |
 | `terminal.go`, `terminal_tool.go`, `terminal_unix.go`/`terminal_windows.go` (`terminalManager` ownership/poisoning/cleanup, client-terminal `shell` over `terminal/*`, `terminalEnvironment`; registry branches; session cleanup + turn/reconnect failure probes) | `terminal`, `registry` | done (5 tests in `terminal_tests.rs`) — intentionally not tested: cancellation/late-create races, concurrent close (code ported) |
-| `configuration.go` (`session/set_config_option`, `session/set_mode`, `config_option_update`/`current_mode_update`, safety mode + `model` + `thought_level` selectors over the session's runtime `ModelSwitcher`, model-override persistence and cold-load restore) | `configuration`, `agent` | done (7 + 2 tests) — `modelAuthenticationError` not ported (switch failures are -32602); `HasActiveWork` gating n/a; Rust SQLite store does not persist `safety_policy` |
+| `configuration.go` (`session/set_config_option`, `session/set_mode`, `config_option_update`/`current_mode_update`, safety mode + `model` + `thought_level` selectors over the session's runtime `ModelSwitcher`, model-override persistence and cold-load restore) | `configuration`, `agent` | done (7 + 2 tests) — `modelAuthenticationError` ported (auth-required answers before -32602); `HasActiveWork` gating n/a; Rust SQLite store does not persist `safety_policy` |
 | `delete.go` (`UnstableDeleteSession` RPC: single in-flight deletion, descendant guard, close+drain, stored-subtree delete; Stop joins it; session cleanup now calls `Runtime::close` and drains detached) | `delete` | done (13 of 15 Go tests in `delete_tests.rs`) |
 | `list.go` (`ListSessions` RPC + pagination/cursor/path-validation core) | `list`, `agent` | done (8 + 5 RPC tests in `list_rpc_tests.rs`) |
 
@@ -124,11 +124,10 @@ client filesystem and client terminal toolsets, client MCP servers,
 configuration (safety mode), W3C trace-context propagation.
 
 Intentionally left out or blocked:
-- `modelAuthenticationError`: not ported (needs per-model credential
-  requirement checks); switch failures surface as invalid params.
-- Edit-completion diff (`fileChange` metadata): `ToolCallResult.meta` is a
-  serialized value in Rust, so attaching file contents would persist them
-  (Go keeps it presentation-only); left out on purpose.
+- Edit-completion diff (`fileChange`): `ToolCallResult.meta` is a
+  serialized value in Rust, so the diff rides a per-tool-call side table
+  (`filesystem_toolset::take_file_change`) instead (Go keeps it
+  presentation-only in `Meta`).
 - Logout runs its drain synchronously; sticky `cleanupErr` is not kept.
 - Rust SQLite store does not persist `safety_policy` (runtime crate).
 
@@ -1104,7 +1103,7 @@ the workspace-dir test).
 | `determineToolKind` (131-178) | `determine_tool_kind` — name-prefix map, then the `read_only_hint` annotation fallback, else `other` |
 | `parseToolCallArguments` (241-248) | `parse_tool_call_arguments` → `Option<Map>`: `None` ↔ Go's nil map (JSON `null`, `rawInput` omitted); `Some` ↔ the decoded object or the `{"raw": json}` fallback; `tracing::warn` on failure |
 | `toolCallTitle` (88-95), `toolCallDetail` (97-129) | `tool_call_title` (annotation title → call name, detail appended after `": "`), `tool_call_detail` (first string arg key, whitespace-collapsed, 80-rune ellipsis) |
-| `buildToolCallComplete` (49-70) | `build_tool_call_complete` — success/error `ToolCallResult` mapping (`output`, `content[0].content`, `meta`); the `*fileChange` diff branch (55-61) stays pending (untyped `serde_json::Value` meta cannot type-assert; no target test asserts it) |
+| `buildToolCallComplete` (49-70) | `build_tool_call_complete` — success/error `ToolCallResult` mapping (`output`, `content[0].content`, `meta`); the `*fileChange` diff branch (55-61) reads the side table (`take_file_change`) |
 | `buildToolCallStart` (23-47) | `build_tool_call_start` + `ToolCallStartOpt` closures — meta, kind, status, content, rawOutput; `rawInput` only for `Some` args; locations closure applied only when non-empty (Go's plain `Locations` field, NOT the SDK's `with_start_locations` which injects `rawInput.path`) |
 | `buildToolCallUpdate` (72-86) | `build_tool_call_update` — struct literal carrying meta, toolCallId, title, kind, status, rawInput, locations |
 | `extractLocations` (180-216), `toolLocationPath` (218-239) | `extract_locations` + `tool_location_path` — `crate::filesystem::{clean, join_paths, is_abs}` + newly-public `volume_name`; local `expand_home_dir`/`has_url_scheme` (Go's `url.Parse` error path approximated by a scheme scan) |

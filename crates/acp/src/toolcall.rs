@@ -9,11 +9,11 @@
 //! test-only wire harness in `tool_lifecycle_wire_tests.rs` mirrors it.
 //!
 //! Deviations:
-//! - `buildToolCallComplete`'s `*fileChange` diff branch (toolcall.go:56-61)
-//!   is skipped: Go type-asserts `event.Result.Meta` (an `any`) to the
-//!   unexported `*fileChange` from filesystem.go; the Rust meta is always
-//!   an untyped `serde_json::Value`, so the assertion is unrepresentable
-//!   until filesystem.go lands. No target test asserts the diff branch.
+//! - `buildToolCallComplete`'s `*fileChange` diff branch (toolcall.go:56-61):
+//!   Go type-asserts `event.Result.Meta` to the presentation-only
+//!   `*fileChange`; the Rust meta is a serialized `serde_json::Value`, so
+//!   the change travels beside the result, keyed by tool call ID
+//!   (`filesystem_toolset::take_file_change`).
 //! - Go decodes every JSON number as `float64` inside `map[string]any`;
 //!   `serde_json` keeps integer precision. The wire shape is identical
 //!   except for integers beyond 2^53, which Go would already have
@@ -43,7 +43,8 @@ use crate::sdk::helpers::{
 };
 use crate::sdk::types_gen::{
     PlanEntry, PlanEntryPriority, PlanEntryStatus, SessionToolCallUpdate, SessionUpdate,
-    SessionUpdateToolCall, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind,
+    SessionUpdateToolCall, ToolCallContent, ToolCallContentDiff, ToolCallLocation, ToolCallStatus,
+    ToolCallUpdate, ToolKind,
 };
 use crate::tool_name::tool_name_meta;
 
@@ -83,8 +84,8 @@ pub fn build_tool_call_start(
 
 /// Go `buildToolCallComplete` (toolcall.go:49-69) over the mapped event
 /// fields: the tracker-issued `tool_call_id`, the mapped `tool_name`, and
-/// the event's `response`/`result`. The `*fileChange` diff branch is
-/// pending (module docs).
+/// the event's `response`/`result`. The `*fileChange` diff comes from the
+/// edit's side-table entry (module docs).
 pub fn build_tool_call_complete(
     tool_call_id: &str,
     tool_name: &str,
@@ -96,7 +97,20 @@ pub fn build_tool_call_complete(
     } else {
         ToolCallStatus::completed()
     };
-    let content = vec![tool_content(text_block(response))];
+    let mut content = vec![tool_content(text_block(response))];
+    // Taken whatever the outcome, so a failed edit leaves no entry behind.
+    let change = crate::filesystem_toolset::take_file_change(tool_call_id);
+    if status == ToolCallStatus::completed() && result.is_some() {
+        if let Some(change) = change.filter(|c| crate::filesystem::is_abs(&c.path)) {
+            content.push(ToolCallContent::Diff(ToolCallContentDiff {
+                meta: None,
+                new_text: change.new_text,
+                old_text: change.old_text,
+                path: change.path,
+                r#type: "diff".into(),
+            }));
+        }
+    }
     let tool_name = tool_name.to_string();
     update_tool_call(
         tool_call_id,
