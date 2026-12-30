@@ -230,25 +230,13 @@ impl HookDispatcher for HooksExecutors {
                 // state machine is ported (session::instruction_context);
                 // the runtime's PrepareInstructionContext call (hooks.go:325)
                 // is not wired yet.
-                let instructions: Vec<String> = r
-                    .instruction_context
-                    .iter()
-                    .filter(|s| {
-                        !s.unavailable
-                            && !s.removed
-                            && !s.set_marker
-                            && !s.content.trim().is_empty()
-                    })
-                    .map(|s| s.content.clone())
-                    .collect();
-                let additional_context =
-                    match (r.additional_context.is_empty(), instructions.is_empty()) {
-                        (true, false) => instructions.join("\n"),
-                        (false, false) => {
-                            format!("{}\n{}", r.additional_context, instructions.join("\n"))
-                        }
-                        _ => r.additional_context.clone(),
-                    };
+                let folded = folded_instructions(&r.instruction_context);
+                let additional_context = match (r.additional_context.is_empty(), folded.is_empty())
+                {
+                    (true, false) => folded,
+                    (false, false) => format!("{}\n{folded}", r.additional_context),
+                    _ => r.additional_context.clone(),
+                };
                 let mut seam = from_hooks_result(r);
                 seam.additional_context = additional_context;
                 Some(seam)
@@ -259,6 +247,31 @@ impl HookDispatcher for HooksExecutors {
                 None
             }
         }
+    }
+}
+
+/// The instruction sources [`HooksExecutors::dispatch`] folds into the
+/// additional context: available, non-removed, non-marker, with content.
+pub(crate) fn folded_instructions(sources: &[ruagent_hooks::InstructionContext]) -> String {
+    sources
+        .iter()
+        .filter(|s| !s.unavailable && !s.removed && !s.set_marker && !s.content.trim().is_empty())
+        .map(|s| s.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Go `contextMessages` reads the hook's own additional context: undoes the
+/// fold so `legacyMessages` adds each instruction source exactly once.
+pub(crate) fn unfolded_additional_context(r: &HookResult) -> &str {
+    let folded = folded_instructions(&r.instruction_context);
+    let ctx = r.additional_context.as_str();
+    if folded.is_empty() {
+        return ctx;
+    }
+    match ctx.strip_suffix(folded.as_str()) {
+        Some(rest) => rest.strip_suffix('\n').unwrap_or(rest),
+        None => ctx,
     }
 }
 

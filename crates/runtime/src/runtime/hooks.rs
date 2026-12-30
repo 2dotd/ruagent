@@ -232,10 +232,15 @@ pub const AGENT_SWITCH_KIND_HANDOFF: &str = "handoff";
 /// message; empty for no result or no context.
 pub(crate) fn context_messages(r: &Option<HookResult>) -> Vec<ChatMessage> {
     match r {
-        Some(r) if !r.additional_context.is_empty() => {
-            vec![ChatMessage::system(&r.additional_context)]
+        Some(r) => {
+            let ctx = super::hooks_executor::unfolded_additional_context(r);
+            if ctx.is_empty() {
+                Vec::new()
+            } else {
+                vec![ChatMessage::system(ctx)]
+            }
         }
-        _ => Vec::new(),
+        None => Vec::new(),
     }
 }
 
