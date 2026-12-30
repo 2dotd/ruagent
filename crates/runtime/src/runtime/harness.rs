@@ -15,14 +15,16 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use async_trait::async_trait;
 use ruagent_config::latest::HarnessConfig;
-use ruagent_core::chat::{FinishReason, Message as ChatMessage, MessagePartType, MessageRole, Usage as ChatUsage};
+use ruagent_core::chat::{
+    FinishReason, Message as ChatMessage, MessagePartType, MessageRole, Usage as ChatUsage,
+};
 use ruagent_core::tools::{FunctionCall, Tool, ToolCall, ToolCallResult};
 use ruagent_core::{Context, Result};
 
 use super::event::{Event, EventSink, MessageUsage};
 use super::local::LocalRuntime;
 use crate::agent::Agent;
-use crate::runtime::artifacts::{sanitize_mime_type, FALLBACK_DISPLAY_NAME};
+use crate::runtime::artifacts::{FALLBACK_DISPLAY_NAME, sanitize_mime_type};
 use crate::session::{self, SharedSession};
 
 /// Go `harness.EventType`.
@@ -100,7 +102,12 @@ pub trait HarnessProvider: Send + Sync {
     ) -> Result<()>;
     /// Go `Completer.Complete`: `None` when the driver cannot answer
     /// one-shot prompts.
-    async fn complete(&self, _ctx: &Context, _system_prompt: &str, _prompt: &str) -> Option<Result<String>> {
+    async fn complete(
+        &self,
+        _ctx: &Context,
+        _system_prompt: &str,
+        _prompt: &str,
+    ) -> Option<Result<String>> {
         None
     }
     /// Go `Eliciter.WithElicitation`: `None` when the harness cannot ask
@@ -114,7 +121,8 @@ pub trait HarnessProvider: Send + Sync {
 }
 
 /// Go `harness.Factory`.
-pub type HarnessFactory = Arc<dyn Fn(&HarnessConfig) -> Result<Arc<dyn HarnessProvider>> + Send + Sync>;
+pub type HarnessFactory =
+    Arc<dyn Fn(&HarnessConfig) -> Result<Arc<dyn HarnessProvider>> + Send + Sync>;
 
 /// Go `ErrHarnessNotRegistered`.
 pub const ERR_HARNESS_NOT_REGISTERED: &str =
@@ -312,11 +320,7 @@ fn fresh_harness_messages(sess: &session::Session) -> Vec<ChatMessage> {
             _ => {}
         }
     }
-    if meaningful {
-        msgs
-    } else {
-        Vec::new()
-    }
+    if meaningful { msgs } else { Vec::new() }
 }
 
 /// Go `harnessPrompt`.
@@ -361,7 +365,10 @@ fn harness_message_content(msg: &ChatMessage) -> String {
                         sanitize_mime_type(&doc.mime_type)
                     ));
                 } else {
-                    parts.push(format!("Attached document {name}:\n{}", doc.source.inline_text));
+                    parts.push(format!(
+                        "Attached document {name}:\n{}",
+                        doc.source.inline_text
+                    ));
                 }
             }
             _ => {}
@@ -372,7 +379,11 @@ fn harness_message_content(msg: &ChatMessage) -> String {
 
 /// Go `shouldWarnOnCacheMiss`: a turn past the first that read nothing from
 /// the prompt cache.
-pub(crate) fn should_warn_on_cache_miss(enabled: bool, sess: &session::Session, usage: Option<&MessageUsage>) -> bool {
+pub(crate) fn should_warn_on_cache_miss(
+    enabled: bool,
+    sess: &session::Session,
+    usage: Option<&MessageUsage>,
+) -> bool {
     let Some(usage) = usage else {
         return false;
     };
@@ -392,7 +403,10 @@ pub(crate) fn should_warn_on_cache_miss(enabled: bool, sess: &session::Session, 
 /// Go `usageHasTokens`.
 pub fn usage_has_tokens(usage: Option<&ChatUsage>) -> bool {
     usage.is_some_and(|u| {
-        u.input_tokens > 0 || u.output_tokens > 0 || u.cached_input_tokens > 0 || u.cache_write_tokens > 0
+        u.input_tokens > 0
+            || u.output_tokens > 0
+            || u.cached_input_tokens > 0
+            || u.cache_write_tokens > 0
     })
 }
 
@@ -479,14 +493,20 @@ impl HarnessTurn<'_> {
 
     fn handle(&mut self, ev: HarnessEvent) {
         match ev.kind {
-            HarnessEventType::SessionId => self.reported_session_id = ev.session_id.trim().to_string(),
+            HarnessEventType::SessionId => {
+                self.reported_session_id = ev.session_id.trim().to_string()
+            }
             HarnessEventType::Text => {
                 if ev.text.is_empty() || is_harness_replay_text(&self.streamed, &ev.text) {
                     return;
                 }
                 self.streamed.push_str(&ev.text);
-                self.events
-                    .emit(Event::agent_choice(self.agent, self.session_id, &ev.text, self.message_id));
+                self.events.emit(Event::agent_choice(
+                    self.agent,
+                    self.session_id,
+                    &ev.text,
+                    self.message_id,
+                ));
             }
             HarnessEventType::Reasoning => {
                 if !ev.reasoning.is_empty() {
@@ -513,15 +533,22 @@ impl HarnessTurn<'_> {
                         pending.call.function.arguments = arguments;
                         self.pending.insert(pending.key.clone(), pending.clone());
                     }
-                    self.events
-                        .emit(Event::tool_call(pending.call, pending.definition, self.agent));
+                    self.events.emit(Event::tool_call(
+                        pending.call,
+                        pending.definition,
+                        self.agent,
+                    ));
                     return;
                 }
                 self.seq += 1;
-                let pending = new_harness_tool_call(self.seq, &ev, harness_tool_call_arguments(&ev));
+                let pending =
+                    new_harness_tool_call(self.seq, &ev, harness_tool_call_arguments(&ev));
                 self.pending.insert(pending.key.clone(), pending.clone());
-                self.events
-                    .emit(Event::tool_call(pending.call, pending.definition, self.agent));
+                self.events.emit(Event::tool_call(
+                    pending.call,
+                    pending.definition,
+                    self.agent,
+                ));
             }
             HarnessEventType::ToolResult => self.complete_tool_call(&ev),
             HarnessEventType::Result => {
@@ -539,13 +566,18 @@ impl HarnessTurn<'_> {
 
 impl LocalRuntime {
     /// Go `newHarnessProvider`: the runtime's factory, else the global one.
-    pub(crate) fn new_harness_provider(&self, cfg: Option<&HarnessConfig>) -> Result<Arc<dyn HarnessProvider>> {
+    pub(crate) fn new_harness_provider(
+        &self,
+        cfg: Option<&HarnessConfig>,
+    ) -> Result<Arc<dyn HarnessProvider>> {
         let factory = match &self.inner.harness_factory {
             Some(f) => f.clone(),
             None => global_factory().read().unwrap().clone(),
         };
         let (Some(factory), Some(cfg)) = (factory, cfg) else {
-            return Err(ruagent_core::Error::Other(anyhow::anyhow!(ERR_HARNESS_NOT_REGISTERED)));
+            return Err(ruagent_core::Error::Other(anyhow::anyhow!(
+                ERR_HARNESS_NOT_REGISTERED
+            )));
         };
         factory(cfg)
     }
@@ -572,28 +604,38 @@ impl LocalRuntime {
             let s = sess.read().unwrap();
             (s.id.clone(), s.non_interactive)
         };
-        if self.inner.non_interactive || non_interactive || self.background_elicitation_unanswerable(ctx) {
+        if self.inner.non_interactive
+            || non_interactive
+            || self.background_elicitation_unanswerable(ctx)
+        {
             return None;
         }
         let rt = self.clone();
         let agent = a.name().to_string();
-        Some(Arc::new(move |ctx: Context, req: ruagent_core::elicitation::ElicitParams| {
-            let rt = rt.clone();
-            let spec = super::elicitation::ElicitationSpec {
-                message: req.message,
-                mode: req.mode.unwrap_or_default(),
-                schema: req.requested_schema,
-                meta: req.meta,
-                agent_name: agent.clone(),
-                session_id: sid.clone(),
-                ..Default::default()
-            };
-            Box::pin(async move { rt.request_elicitation(&ctx, spec).await })
-        }))
+        Some(Arc::new(
+            move |ctx: Context, req: ruagent_core::elicitation::ElicitParams| {
+                let rt = rt.clone();
+                let spec = super::elicitation::ElicitationSpec {
+                    message: req.message,
+                    mode: req.mode.unwrap_or_default(),
+                    schema: req.requested_schema,
+                    meta: req.meta,
+                    agent_name: agent.clone(),
+                    session_id: sid.clone(),
+                    ..Default::default()
+                };
+                Box::pin(async move { rt.request_elicitation(&ctx, spec).await })
+            },
+        ))
     }
 
     /// Go `rememberHarnessSessionID`: sub-sessions persist with their parent.
-    async fn remember_harness_session_id(&self, sess: &SharedSession, a: &Agent, harness_session_id: &str) {
+    async fn remember_harness_session_id(
+        &self,
+        sess: &SharedSession,
+        a: &Agent,
+        harness_session_id: &str,
+    ) {
         {
             let mut s = sess.write().unwrap();
             let key = harness_session_attribute_key(&s.id, a);
@@ -643,8 +685,13 @@ impl LocalRuntime {
             finish_reason: Some(FinishReason::Stop),
             ..Default::default()
         };
-        self.add_message(sess, session::Message::agent(a.name(), msg), a.name(), events)
-            .await;
+        self.add_message(
+            sess,
+            session::Message::agent(a.name(), msg),
+            a.name(),
+            events,
+        )
+        .await;
         let Some(usage) = turn.usage.clone() else {
             return;
         };
@@ -673,7 +720,10 @@ impl LocalRuntime {
         self.store_usage(sess).await;
         events.emit(Event::token_usage(&sid, a.name(), usage_event));
         if warn {
-            events.emit(Event::warning("This agent turn did not use the prompt cache.", a.name()));
+            events.emit(Event::warning(
+                "This agent turn did not use the prompt cache.",
+                a.name(),
+            ));
         }
     }
 
@@ -706,7 +756,13 @@ impl LocalRuntime {
         }
 
         let model_id = self.agent_model_label(a);
-        events.emit(Event::agent_info(a.name(), &model_id, a.description(), a.welcome_message(), 0));
+        events.emit(Event::agent_info(
+            a.name(),
+            &model_id,
+            a.description(),
+            a.welcome_message(),
+            0,
+        ));
 
         let reason = self
             .run_harness_turn(ctx, sess, a, provider, &model_id, pending_prompt, events)
@@ -732,7 +788,10 @@ impl LocalRuntime {
         pending_prompt: Option<&session::Message>,
         events: &EventSink,
     ) -> &'static str {
-        use super::loop_steps::{TURN_END_REASON_CANCELED, TURN_END_REASON_ERROR, TURN_END_REASON_HOOK_BLOCKED, TURN_END_REASON_NORMAL};
+        use super::loop_steps::{
+            TURN_END_REASON_CANCELED, TURN_END_REASON_ERROR, TURN_END_REASON_HOOK_BLOCKED,
+            TURN_END_REASON_NORMAL,
+        };
         // Harnesses take one user prompt: lifecycle hooks run, injected
         // instructions are not forwarded.
         self.execute_turn_start_hooks(ctx, sess, a).await;
@@ -747,7 +806,8 @@ impl LocalRuntime {
             .await;
         if stop {
             tracing::warn!(agent = a.name(), session_id = %sid, reason = %msg, "before_llm_call hook signalled run termination");
-            self.emit_hook_driven_shutdown(ctx, a, sess, &msg, events).await;
+            self.emit_hook_driven_shutdown(ctx, a, sess, &msg, events)
+                .await;
             return TURN_END_REASON_HOOK_BLOCKED;
         }
         if let Some(r) = rewritten {
@@ -790,7 +850,8 @@ impl LocalRuntime {
             cost: 0.0,
             reported_session_id: String::new(),
         };
-        self.record_prompt_acceptance(ctx, sess, pending_prompt).await;
+        self.record_prompt_acceptance(ctx, sess, pending_prompt)
+            .await;
         let res = {
             let mut handle = |ev: HarnessEvent| turn.handle(ev);
             if harness_session_id.is_empty() {
@@ -811,7 +872,9 @@ impl LocalRuntime {
         }
         if let Err(e) = res {
             if ctx.is_cancelled() {
-                turn.complete_remaining_tool_calls(ToolCallResult::error("External harness was canceled."));
+                turn.complete_remaining_tool_calls(ToolCallResult::error(
+                    "External harness was canceled.",
+                ));
                 return TURN_END_REASON_CANCELED;
             }
             let msg = format!("harness {} failed: {e}", provider.name());
@@ -821,7 +884,9 @@ impl LocalRuntime {
             self.notify_error(ctx, a, sess, &msg).await;
             return TURN_END_REASON_ERROR;
         }
-        turn.complete_remaining_tool_calls(ToolCallResult::success("Completed by external harness."));
+        turn.complete_remaining_tool_calls(ToolCallResult::success(
+            "Completed by external harness.",
+        ));
 
         let mut content = turn.streamed.trim().to_string();
         if content.is_empty() && !turn.final_result.trim().is_empty() {
@@ -831,8 +896,16 @@ impl LocalRuntime {
         // A harness reports 0 when it omits a cost: surface only non-zero
         // figures so a billed turn is never reported as free.
         let hook_cost = (turn.cost != 0.0).then_some(turn.cost);
-        self.execute_after_llm_call_hooks(ctx, sess, a, model_id, &content, turn.usage.as_ref(), hook_cost)
-            .await;
+        self.execute_after_llm_call_hooks(
+            ctx,
+            sess,
+            a,
+            model_id,
+            &content,
+            turn.usage.as_ref(),
+            hook_cost,
+        )
+        .await;
         self.record_harness_assistant_message(sess, a, &turn, &content, model_id, events)
             .await;
         self.execute_stop_hooks(ctx, sess, a, &content).await;
