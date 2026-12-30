@@ -88,7 +88,9 @@ pub(crate) fn summary_from_hook(
 
 /// Go `compactionSummaryModel`: the dedicated compaction model, else the
 /// agent's own.
-pub(crate) fn compaction_summary_model(a: &Agent) -> Option<Arc<dyn ruagent_core::provider::Provider>> {
+pub(crate) fn compaction_summary_model(
+    a: &Agent,
+) -> Option<Arc<dyn ruagent_core::provider::Provider>> {
     a.compaction_model().or_else(|| a.model())
 }
 
@@ -96,7 +98,9 @@ pub(crate) fn compaction_summary_model(a: &Agent) -> Option<Arc<dyn ruagent_core
 pub(crate) fn unknown_context_window_message(a: &Agent) -> String {
     const FIX: &str = "Define that model in the models section with context_window set to its context window (inline provider/model references cannot set context_window), or point compaction_model at a model with a known context window.";
     match compaction_summary_model(a) {
-        None => format!("Session compaction failed: the summary model's context window is unknown. {FIX}"),
+        None => format!(
+            "Session compaction failed: the summary model's context window is unknown. {FIX}"
+        ),
         Some(m) if a.compaction_model().is_some() => format!(
             "Session compaction failed: the compaction model {:?} has no known context window. {FIX}",
             m.id().to_string()
@@ -128,7 +132,11 @@ impl LocalRuntime {
 
     /// Go `compactionContextLimitChecked`. Deviation: providers expose no
     /// clone-with-options, so the summary model's own ID is resolved.
-    pub(crate) async fn compaction_context_limit_checked(&self, ctx: &Context, a: &Agent) -> Result<i64> {
+    pub(crate) async fn compaction_context_limit_checked(
+        &self,
+        ctx: &Context,
+        a: &Agent,
+    ) -> Result<i64> {
         let Some(model) = compaction_summary_model(a) else {
             return Ok(0);
         };
@@ -138,7 +146,12 @@ impl LocalRuntime {
     /// Go `effectiveContextLimit`: the primary's window capped by a smaller
     /// dedicated compaction model's; an unresolvable side falls back to the
     /// other.
-    pub async fn effective_context_limit(&self, ctx: &Context, a: &Agent, primary_limit: i64) -> i64 {
+    pub async fn effective_context_limit(
+        &self,
+        ctx: &Context,
+        a: &Agent,
+        primary_limit: i64,
+    ) -> i64 {
         if a.compaction_model().is_none() {
             return primary_limit;
         }

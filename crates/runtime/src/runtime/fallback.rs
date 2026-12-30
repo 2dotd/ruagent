@@ -122,7 +122,13 @@ pub fn is_retryable_idle_stream(err: &Error, res: &StreamResult) -> bool {
 }
 
 /// Go `logFallbackAttempt`.
-fn log_fallback_attempt(agent: &str, m: &ModelWithFallback, attempt: usize, max_retries: usize, err: &str) {
+fn log_fallback_attempt(
+    agent: &str,
+    m: &ModelWithFallback,
+    attempt: usize,
+    max_retries: usize,
+    err: &str,
+) {
     if m.is_fallback {
         tracing::warn!(agent, model = %m.provider.id(), fallback_index = m.index, attempt = attempt + 1, max_retries = max_retries + 1, previous_error = %err, "Fallback model attempt");
     } else {
@@ -286,7 +292,8 @@ impl FallbackExecutor {
             let prepared;
             let messages: &[Message] = match &self.prepare {
                 Some(p) => {
-                    prepared = p.prepare_for_model(ctx, &session_id, a.name(), &m.provider.id(), messages);
+                    prepared =
+                        p.prepare_for_model(ctx, &session_id, a.name(), &m.provider.id(), messages);
                     &prepared
                 }
                 None => messages,
@@ -443,7 +450,15 @@ impl FallbackExecutor {
             return Err(Error::Cancelled);
         }
         let (d, ra) = self
-            .handle_model_error(ctx, err, a, m, attempt, has_fallbacks, primary_failed_non_retryable)
+            .handle_model_error(
+                ctx,
+                err,
+                a,
+                m,
+                attempt,
+                has_fallbacks,
+                primary_failed_non_retryable,
+            )
             .await;
         if d == RetryDecision::Return {
             return Err(Error::Cancelled);
