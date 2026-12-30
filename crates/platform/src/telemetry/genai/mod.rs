@@ -27,11 +27,11 @@ pub use context::{
     with_conversation_id, without_content_capture, OtelParent, ENV_CAPTURE_MESSAGE_CONTENT,
 };
 pub use embedding::{start_embedding, EmbeddingRequest, EmbeddingSpan};
-pub use errors::{classify_error, ERROR_TYPE_OTHER};
+pub use errors::{classify_error, StreamKeyValue, StreamValue, ERROR_TYPE_OTHER};
 pub use runtime::*;
 pub use span::{server_address_from_url, start_chat, ChatRequest, ChatSpan};
 pub use span_util::{string_slice, INSTRUMENTATION_NAME};
-pub use stream::wrap_stream;
+pub use stream::{wrap_stream, wrap_stream_with_attributer, StreamAttributer};
 
 #[cfg(test)]
 mod tests;

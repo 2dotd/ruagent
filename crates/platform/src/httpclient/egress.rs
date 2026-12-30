@@ -188,3 +188,14 @@ pub fn traced_default_transport() -> Arc<dyn RoundTripper> {
         super::desktop_transport::ReqwestTransport::with_environment_proxy(),
     ))
 }
+
+/// Option for [`traced_client`] (Go `func(*http.Client)`): the transport is
+/// the client here, so an option wraps or replaces it.
+pub type TracedClientOpt = Box<dyn FnOnce(Arc<dyn RoundTripper>) -> Arc<dyn RoundTripper>>;
+
+/// Go `TracedClient`: [`traced_default_transport`] with the options applied
+/// in order after construction.
+pub fn traced_client(opts: impl IntoIterator<Item = TracedClientOpt>) -> Arc<dyn RoundTripper> {
+    opts.into_iter()
+        .fold(traced_default_transport(), |rt, opt| opt(rt))
+}

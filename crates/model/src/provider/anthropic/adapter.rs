@@ -21,6 +21,7 @@ use serde_json::{Map, Value};
 
 use super::attribution::{refusal_category, server_fallback_attempts, Refusal, ServedSlot};
 use super::conversation_updates::with_request_context;
+use super::thinking::thinking_transformations;
 use super::wrap::{wrap_anthropic_error, ApiError};
 use super::PROVIDER_STATE_NAME;
 use crate::provider::oaistream::EventStream;
@@ -116,6 +117,12 @@ impl WireUsage {
     }
 }
 
+fn transformations(v: &Value) -> Option<Vec<Value>> {
+    v.get("input_transformations")
+        .and_then(Value::as_array)
+        .cloned()
+}
+
 /// SDK `Message` accumulation over raw JSON.
 #[derive(Debug, Default)]
 pub(crate) struct Accumulator {
@@ -132,6 +139,9 @@ pub(crate) struct Accumulator {
     /// `delta.stop_details` (`null` when the turn carries none).
     pub(crate) stop_details: Value,
     diagnostics: Option<Value>,
+    /// `input_transformations`: final in `message_start` unless a
+    /// mid-stream fallback's `message_delta` replaces it.
+    pub(crate) input_transformations: Vec<Value>,
 }
 
 impl Accumulator {
@@ -147,6 +157,7 @@ impl Accumulator {
                         .map(WireUsage::from_value)
                         .unwrap_or_default(),
                     diagnostics: msg.get("diagnostics").filter(|d| !d.is_null()).cloned(),
+                    input_transformations: transformations(&msg).unwrap_or_default(),
                     ..Default::default()
                 };
                 if let Some(Value::Array(blocks)) = msg.get("content") {
@@ -174,6 +185,10 @@ impl Accumulator {
                 }
                 if let Some(d) = ev.pointer("/delta/diagnostics").filter(|d| !d.is_null()) {
                     self.diagnostics = Some(d.clone());
+                }
+                // A null list keeps message_start's; an empty one replaces it.
+                if let Some(t) = transformations(ev) {
+                    self.input_transformations = t;
                 }
             }
             "content_block_start" => {
@@ -605,6 +620,9 @@ impl StreamAdapter {
                 }
             }
             "message_stop" => {
+                for dropped in thinking_transformations(&self.message.input_transformations) {
+                    tracing::warn!(block = %dropped, "Anthropic dropped invalidated thinking");
+                }
                 response.choices[0].finish_reason =
                     Some(finish_reason(&self.stop_reason, self.tool_call));
                 let state = if self.raw_lost {

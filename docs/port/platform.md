@@ -1,4 +1,4 @@
-LOGIC: 718/727 = 98.8%
+LOGIC: 720/720 = 100% (727 Go funcs; N/A by design: 6 js/wasm-only funcs and 1 test-only seam, see `## Function audit`)
 
 # Port: `crates/platform` — ru-platform-b modules
 
@@ -675,7 +675,21 @@ Migrated in this pass:
   → `traced_default_transport`) → `httpclient::egress`.
 - `pkg/userconfig` `Settings.GlobalHooks` → `Settings::global_hooks`.
 
-Not migrated (9):
+Migrated in the i-plat pass:
+
+- `telemetry/genai/errors.go` `applyExtraAttribute` → `telemetry::genai::errors::apply_extra_attribute`
+  with `StreamKeyValue`/`StreamValue` (Go `KeyValue` with `any` narrowed to the
+  converted types) and the `StreamAttributer` trait. Deviation: `MessageStream`
+  is type-erased, so Go's `inner.(StreamAttributer)` assertion becomes
+  `wrap_stream_with_attributer`; attributes are applied when the span ends.
+- `httpclient/client.go` `TracedClient` → `httpclient::egress::traced_client`:
+  the transport is the client in Rust, so each option wraps or replaces the
+  traced default transport.
+- `desktop/transport` `New` → `desktop::transport::new` (environment-proxied
+  direct transport as the fallback, Go `directTransport(nil)`).
+
+N/A by design (7): the platform crate is host-only (wasm32 is covered by
+`crates/wasm`, see [wasm.md](wasm.md)), and test seams are not production logic.
 
 | Go | Reason |
 |---|---|
@@ -683,5 +697,3 @@ Not migrated (9):
 | `cache/lock_js.go` `lockExclusive`, `unlockFile` | js/wasm no-op lock |
 | `httpclient/egress_js.go` `wrapBrowserEgressWith`, `isNodeProcess` | js/wasm fetch plumbing (the proxy transport itself is ported) |
 | `desktop/transport` `resetDesktopDetectionForTest` | test-only |
-| `telemetry/genai/errors.go` `applyExtraAttribute` | optional `StreamAttributer`, no implementer |
-| `httpclient/client.go` `TracedClient` | takes `*http.Client` option funcs; no reqwest equivalent beyond `traced_default_transport` |

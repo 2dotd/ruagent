@@ -80,6 +80,16 @@ pub fn set_desktop_running_for_test(detect: Detector) -> impl FnOnce() {
     }
 }
 
+/// Go `New`: [`new_with_direct_transport`] over the default
+/// (environment-proxied) direct transport.
+pub async fn new(ctx: &Context) -> Arc<dyn RoundTripper> {
+    new_with_direct_transport(
+        ctx,
+        Arc::new(crate::httpclient::desktop_transport::ReqwestTransport::with_environment_proxy()),
+    )
+    .await
+}
+
 /// Go `NewWithDirectTransport`: Desktop's proxy transport when Desktop is
 /// running, `direct` otherwise.
 pub async fn new_with_direct_transport(

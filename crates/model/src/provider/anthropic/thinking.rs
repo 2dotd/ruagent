@@ -486,6 +486,19 @@ impl Client {
     }
 }
 
+/// Go `thinkingTransformations`: `path: reason` of every `thinking_dropped`
+/// input transformation.
+pub(crate) fn thinking_transformations(entries: &[Value]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| e.get("type").and_then(Value::as_str) == Some("thinking_dropped"))
+        .map(|e| {
+            let field = |k| e.get(k).and_then(Value::as_str).unwrap_or("");
+            format!("{}: {}", field("path"), field("reason"))
+        })
+        .collect()
+}
+
 /// Go `applySpeed`.
 pub(crate) fn apply_speed(
     body: &mut Map<String, Value>,

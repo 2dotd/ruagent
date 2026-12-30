@@ -3,8 +3,9 @@
 //! optional output content) and ends it.
 //!
 //! Deviation: Rust streams have no `Close`; the span ends when the stream is
-//! exhausted, fails, or is dropped. Go's optional `StreamAttributer` on the
-//! inner stream has no implementer and is not ported.
+//! exhausted, fails, or is dropped. `MessageStream` is type-erased, so Go's
+//! `inner.(StreamAttributer)` assertion becomes an explicit attributer passed
+//! to [`wrap_stream_with_attributer`].
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -18,14 +19,39 @@ use ruagent_core::tools::ToolCall;
 use ruagent_core::Result;
 
 use super::content::set_output_messages;
+use super::errors::{apply_extra_attribute, StreamKeyValue};
 use super::span::ChatSpan;
+
+/// Go `StreamAttributer`: provider-specific span attributes read once the
+/// stream completes. Must be safe to call after the stream ended.
+pub trait StreamAttributer: Send + Sync {
+    fn gen_ai_stream_attributes(&self) -> Vec<StreamKeyValue>;
+}
 
 /// Go `WrapStream`.
 pub fn wrap_stream(span: Arc<ChatSpan>, inner: MessageStream) -> MessageStream {
+    wrap(span, inner, None)
+}
+
+/// Go `WrapStream` for an inner stream that implements `StreamAttributer`.
+pub fn wrap_stream_with_attributer(
+    span: Arc<ChatSpan>,
+    inner: MessageStream,
+    attributer: Arc<dyn StreamAttributer>,
+) -> MessageStream {
+    wrap(span, inner, Some(attributer))
+}
+
+fn wrap(
+    span: Arc<ChatSpan>,
+    inner: MessageStream,
+    attributer: Option<Arc<dyn StreamAttributer>>,
+) -> MessageStream {
     let capture = span.captures_content();
     Box::pin(InstrumentedStream {
         span,
         inner,
+        attributer,
         capture,
         ended: false,
         finish_seen: false,
@@ -39,6 +65,7 @@ pub fn wrap_stream(span: Arc<ChatSpan>, inner: MessageStream) -> MessageStream {
 struct InstrumentedStream {
     span: Arc<ChatSpan>,
     inner: MessageStream,
+    attributer: Option<Arc<dyn StreamAttributer>>,
     capture: bool,
     ended: bool,
     finish_seen: bool,
@@ -124,6 +151,11 @@ impl InstrumentedStream {
             return;
         }
         self.ended = true;
+        if let Some(attributer) = &self.attributer {
+            for kv in attributer.gen_ai_stream_attributes() {
+                apply_extra_attribute(&self.span, kv);
+            }
+        }
         if self.capture {
             let calls: Vec<ToolCall> = self
                 .order

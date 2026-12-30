@@ -234,9 +234,77 @@ fn process_group_killer(child: &Child) -> impl FnOnce() {
     }
 }
 
-/// Go `processGroupKiller` (windows/other). Deviation: Windows has no job
-/// object here (Go `killOnCloseJob`), so only the shell itself is killed.
-#[cfg(not(unix))]
+/// Go `processGroupKiller` (windows): the shell's descendants share a job
+/// object that terminates its processes when the handle is closed.
+#[cfg(windows)]
+fn process_group_killer(child: &Child) -> impl FnOnce() {
+    let job = kill_on_close_job(child.id()).ok();
+    move || {
+        if let Some(job) = job {
+            // SAFETY: `job` is a handle we own and close exactly once.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(job as _);
+            }
+        }
+    }
+}
+
+/// Go `killOnCloseJob`: a job object with `KILL_ON_JOB_CLOSE` holding `pid`.
+/// The handle is returned as `isize` so the killer stays `Send`.
+#[cfg(windows)]
+fn kill_on_close_job(pid: u32) -> std::io::Result<isize> {
+    use std::io::Error;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    // SAFETY: plain Win32 calls; every handle opened here is closed on each
+    // error path, and the process handle is closed before returning.
+    unsafe {
+        let job = CreateJobObjectW(null(), null());
+        if job.is_null() {
+            return Err(Error::last_os_error());
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) == 0
+        {
+            let err = Error::last_os_error();
+            CloseHandle(job);
+            return Err(err);
+        }
+        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+        if process.is_null() {
+            let err = Error::last_os_error();
+            CloseHandle(job);
+            return Err(err);
+        }
+        let assigned = AssignProcessToJobObject(job, process);
+        let err = Error::last_os_error();
+        CloseHandle(process);
+        if assigned == 0 {
+            CloseHandle(job);
+            return Err(err);
+        }
+        Ok(job as isize)
+    }
+}
+
+/// Go `processGroupKiller` (other): nothing to kill beyond the shell.
+#[cfg(not(any(unix, windows)))]
 fn process_group_killer(_: &Child) -> impl FnOnce() {
     || {}
 }

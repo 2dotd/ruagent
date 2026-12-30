@@ -3,9 +3,10 @@
 //! back. Every pull starts anonymous and falls back to keychain credentials
 //! once when the registry answers 401, 403 or 429.
 //!
-//! Deviation: Go routes through `desktop/transport` (Docker Desktop proxy);
-//! `ruagent_platform::desktop` has no proxy dialer yet, so requests go
-//! direct. Transient errors are retried (see [`registry`]).
+//! Deviation: Go routes registry calls through `desktop/transport` (Docker
+//! Desktop proxy); [`Registry`] talks over a plain `reqwest::Client`, so
+//! requests go direct. [`new_transport`] exposes the Desktop-aware
+//! transport. Transient errors are retried (see [`registry`]).
 
 pub mod name;
 pub mod registry;
@@ -19,6 +20,14 @@ pub use name::{parse_reference, Reference};
 pub use registry::{
     Auth, DockerConfigKeychain, Keychain, Registry, RegistryError, StaticKeychain, TransportError,
 };
+
+/// Go `NewTransport` (deprecated there in favour of `desktop/transport.New`):
+/// the Docker Desktop proxy when available, direct connections otherwise.
+pub async fn new_transport(
+    ctx: &Context,
+) -> Arc<dyn ruagent_platform::httpclient::desktop_transport::RoundTripper> {
+    ruagent_platform::desktop::transport::new(ctx).await
+}
 
 /// Go `FullyQualifiedReference`.
 pub fn fully_qualified_reference(r: &str) -> Result<String, String> {

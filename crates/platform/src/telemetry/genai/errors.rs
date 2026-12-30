@@ -87,3 +87,38 @@ pub fn classify_error(err: &(dyn StdError + 'static)) -> String {
     }
     ERROR_TYPE_OTHER.into()
 }
+
+/// Go `KeyValue` of the optional `StreamAttributer`; Go's `any` value is
+/// limited to the types `applyExtraAttribute` converts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamKeyValue {
+    pub key: String,
+    pub value: StreamValue,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamValue {
+    String(String),
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    StringSlice(Vec<String>),
+}
+
+/// Go `applyExtraAttribute`: empty keys are dropped.
+pub(crate) fn apply_extra_attribute(span: &super::span::ChatSpan, kv: StreamKeyValue) {
+    use opentelemetry::{Array, KeyValue, StringValue, Value};
+    if kv.key.is_empty() {
+        return;
+    }
+    let value = match kv.value {
+        StreamValue::String(v) => Value::from(v),
+        StreamValue::Bool(v) => Value::from(v),
+        StreamValue::Int(v) => Value::from(v),
+        StreamValue::Float(v) => Value::from(v),
+        StreamValue::StringSlice(v) => Value::Array(Array::String(
+            v.into_iter().map(StringValue::from).collect(),
+        )),
+    };
+    span.set_attributes(vec![KeyValue::new(kv.key, value)]);
+}
