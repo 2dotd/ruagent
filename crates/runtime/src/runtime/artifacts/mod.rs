@@ -10,15 +10,17 @@ pub mod media_markers;
 mod media_save_failure;
 mod resolve;
 
-pub use display::{sanitize_mime_type, FALLBACK_DISPLAY_NAME, FALLBACK_MIME_TYPE, MAX_WARNING_BYTES};
+pub use display::{
+    FALLBACK_DISPLAY_NAME, FALLBACK_MIME_TYPE, MAX_WARNING_BYTES, sanitize_mime_type,
+};
 pub use generated_media_prompt_filename::{
     apply_user_prompt_requested_path, extract_explicit_output_filename,
 };
 pub use materialize::{NowFn, Service, WriteFn};
-pub use media_save_failure::{save_failure_reason, RETRY_WITH_DEBUG_ADVICE};
+pub use media_save_failure::{RETRY_WITH_DEBUG_ADVICE, save_failure_reason};
 pub use resolve::{
-    GeneratedFileRef, GeneratedFileUnavailable, ResolvedGeneratedFile,
-    ERR_GENERATED_FILE_UNAVAILABLE,
+    ERR_GENERATED_FILE_UNAVAILABLE, GeneratedFileRef, GeneratedFileUnavailable,
+    ResolvedGeneratedFile,
 };
 
 #[cfg(test)]
