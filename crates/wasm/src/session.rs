@@ -62,6 +62,9 @@ pub trait Responder {
         action: &str,
         content: Option<Map<String, Value>>,
     ) -> Result<(), String>;
+    /// Go `turn.cancel`: cuts the running turn short in the backend. The
+    /// default does nothing: the session also stops delivering events.
+    fn abort(&self) {}
 }
 
 /// What the session drives (Go `*embeddedchat.Session`).
@@ -98,6 +101,7 @@ impl Handle {
     pub fn abort(&self) {
         if self.state.lock().unwrap().active {
             self.abort.store(true, Ordering::SeqCst);
+            self.responder.abort();
         }
     }
 

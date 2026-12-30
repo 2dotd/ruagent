@@ -13,7 +13,7 @@ crate-type = ["cdylib", "rlib"]
 default = ["native"]
 # Config parsing through ruagent-configload. Off for wasm32 until the
 # workspace's lower crates build there (see docs/port/wasm.md).
-native = ["dep:ruagent-config", "dep:ruagent-configload", "dep:ruagent-core", "dep:ruagent-hooks", "dep:ruagent-rag", "dep:url", "dep:regex"]
+native = ["dep:ruagent-config", "dep:ruagent-configload", "dep:ruagent-core", "dep:ruagent-hooks", "dep:ruagent-rag", "dep:url", "dep:regex", "dep:ruagent-runtime", "dep:ruagent-model", "dep:ruagent-tools", "dep:ruagent-mcp", "dep:ruagent-memory", "dep:ruagent-platform", "dep:ruagent-teamloader", "dep:ruagent-serve", "dep:tokio", "dep:anyhow", "dep:futures"]
 
 [dependencies]
 serde_json.workspace = true
@@ -24,6 +24,19 @@ ruagent-hooks = { workspace = true, optional = true }
 ruagent-rag = { path = "../rag", optional = true }
 url = { version = "2", optional = true }
 regex = { version = "1", optional = true }
+# Runtime-backed sessions on the host (Go openSession/newSession and the
+# browser registries); see docs/port/wasm.md.
+ruagent-runtime = { workspace = true, optional = true }
+ruagent-model = { workspace = true, optional = true }
+ruagent-tools = { workspace = true, optional = true }
+ruagent-mcp = { workspace = true, optional = true }
+ruagent-memory = { workspace = true, optional = true }
+ruagent-platform = { workspace = true, optional = true }
+ruagent-teamloader = { workspace = true, optional = true }
+ruagent-serve = { path = "../serve", optional = true }
+tokio = { workspace = true, optional = true }
+anyhow = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"

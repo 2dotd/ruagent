@@ -1,4 +1,4 @@
-LOGIC: 45/88 Go funcs = 51% (9/16 Go source files fully: events, handle, main, session, small, small_off, small_tags, rag_off, cloud_off; 4 partially: bridge, runtime, toolsets, rag). Everything that builds for wasm32 with features off is ported: event projection, reply/options parsing and document caps, the session turn lifecycle and compat chat; the config audit and parseConfig/listAgents run on the host (`native`). Blocked: providers.go, cloud.go, vertex.go and the runtime-backed halves (opening a session, browser toolset/provider registries, RAG indexing, JS promise glue) — they need ruagent-runtime/model/tools to build for wasm32 (workspace tokio = full → mio, rusqlite, notify).
+LOGIC: 63/89 Go funcs = 71% (13/15 Go source files fully: events, session, runtime, toolsets, providers, vertex, cloud, cloud_off, rag, rag_off, small, small_off, small_tags; bridge 6/19, handle 3/11, main 5/10). The runtime-backed session (openSession/newSession/lifetimeContext, browser toolset and provider registries, cloud/Vertex/DMR, ragCreator, profile tables, jsToMessages, runCompatChat) now runs on the host (`native`) over ruagent-serve embeddedchat. Blocked (26): the wasm32 JS glue — bridge.go throwingError/jsError/rejectedPromise/newPromise/promise/emit/notify/isThenable/awaitJS/firstArg/describe/stringifyJS/jsToJSON, handle.go sessionHandle wrappers (newSessionHandle, method, send, emit, confirm, respondToElicitation, restart, close), main.go main/onEventArg/createSessionJS/abortJS/chatJS — they only serve createSession/chat, which need the runtime crates to build for wasm32 (workspace tokio = full → mio, rusqlite, notify). No by-design N/A items.
 
 # `crates/wasm` — port of docker-agent `cmd/wasm`
 
@@ -30,10 +30,17 @@ usable and emits nothing after it, pending-confirmation tracking by call ID,
 confirm/elicitation answers with reject/decline fallback, per-turn usage
 sums, idempotent close, and the compat `chat()` flow.
 
-Left out (blocked, see the audit below): the runtime-backed `Backend`
-(opening an embedded chat session), browser toolset/provider registries,
-RAG indexing and the cloud/Vertex providers. They need the runtime crates to
-build for wasm32.
+Also migrated (host, `native`): the runtime-backed session. `Host`
+audits the YAML, loads the team with the browser toolset registry (remote
+MCP, datetime, calculator, think, random, per-session todo/plan/memory,
+user_prompt, session_context, fetch, api, model_picker, openapi, rag over
+session documents) and the demo providers (OpenAI-compatible, Anthropic,
+Google with the Vertex token rules, cloud bedrock/DMR), and drives it through
+`ruagent_serve::embeddedchat` as the `ChatSession` backend.
+
+Left out (blocked, see the audit below): the wasm32 JS glue for
+`createSession`/`chat` (promises, `awaitJS`, session handle methods). On
+wasm32 there is no backend, because the runtime crates do not build there.
 
 ## Module map
 
@@ -46,7 +53,10 @@ build for wasm32.
 | `runtime.go` `checkBrowserConfig`, `checkHooks`; `toolsets.go` `checkBrowserToolset`, `checkRemoteMCP`, `checkMemory`; `rag.go` `checkRAG`; `small_off.go`/`small.go` `checkOpenAPI`, `browserBuiltinHooks`, profile split | `audit.rs` (feature `native`, `Profile`) | no (needs config) |
 | `main.go` JS registration | `bindings.rs` (`EventProjector`, `parseDecision`, `parseElicitationAnswer`) | yes |
 | `session.go` `chatSession` (start/run/send, trackConfirmation, confirm, respondToElicitation, abort, restart, close, resumeRequest), `handle.go` `answer`, `main.go` `runCompatChat` | `session.rs` (`ChatSession` over a `Backend` trait, `Handle`, `compat_chat`) | yes |
-| `session.go` `openSession`, `runtime.go` `newSession`/`lifetimeContext`, `toolsets.go` creators, `rag.go` `ragCreator`, `providers.go`, `cloud.go`, `vertex.go`, `small*.go` `modelsStore`/`registerProviders`, `bridge.go` JS promise glue (`awaitJS`, `promise`, `notify`, `emit`) and `jsToMessages`, `handle.go` JS method wrappers | — | blocked: a `Backend` needs `ruagent_serve::embeddedchat` + the runtime, model and tools crates, which do not build for wasm32 (workspace `tokio = full` → mio, `rusqlite`, `notify`) |
+| `session.go` `openSession`, `runtime.go` `host`/`newSession`/`lifetimeContext`, `small*.go` `browserFeatures`/`configVersions`/`modelsStore`/`profileLoadOpts`, `bridge.go` `jsToMessages`, `main.go` `runCompatChat` (with the session), `httpclient` `parseEgressProxyURL` | `host.rs` (`Host`, `EmbeddedBackend`, `run_compat_chat`, `messages_from_json`) | no (native) |
+| `toolsets.go` `browserToolsets`/`browserToolsetCreators`/`browserMemory`/`mcpCreator`, `small_off.go` `registerOpenAPI`/`openapiCreator`, `rag.go` `registerRAG`/`ragCreator` | `toolsets.rs` | no (native) |
+| `providers.go`, `vertex.go`, `cloud.go`, `cloud_off.go`, `small*.go` `registerProviders` | `providers.rs` (`demo_providers(profile, cloud)`) | no (native) |
+| `bridge.go` JS promise glue (`awaitJS`, `promise`, `notify`, `emit`, …), `handle.go` JS method wrappers, `main.go` `createSessionJS`/`chatJS`/`abortJS`/`main` | — | blocked: on wasm32 there is no `Backend` (the runtime crates do not build there: workspace `tokio = full` → mio, `rusqlite`, `notify`) |
 
 ## Patterns
 
@@ -86,6 +96,27 @@ coordinator: make `tokio` features per crate, then put sqlite/notify/fs
 watchers in `ruagent-support` behind a default `native` feature.
 
 ## Deviations
+
+- Host sessions (`host.rs`): the `Backend` is synchronous, so
+  `EmbeddedBackend` drives the async embedded chat through a tokio
+  `Handle` (call from outside async code, multi-thread runtime). Abort
+  cancels the turn's context through `Responder::abort` (Go `turn.cancel`).
+- Rust `embeddedchat::new` only takes a built team, so `Host::new_session`
+  loads it with `teamloader::load_with_config` and the browser registries
+  (what Go passes as `LoadOpts`). Go's JS `${...}` expander is the
+  engine-less env expander; `WithManagedOAuth(false)` has no runtime
+  builder option (the redirect URI goes through
+  `RuntimeConfig.mcp_oauth_redirect_uri`).
+- The egress proxy is validated and stored on the session context
+  (`EgressProxy`); like Go's native transports, nothing on the host reads
+  it (only Go's browser transports route through it).
+- Go build tags `docker_agent_wasm_small` / `_rag` / `_cloud` are runtime
+  choices on the host: `Profile` and `Host::browser(profile, cloud)`.
+- Cloud bedrock keeps the native credential resolution (Go's js build
+  accepts only a bearer token); pass `token_key` /
+  `AWS_BEARER_TOKEN_BEDROCK` in the session env.
+- The openapi creator re-checks the spec URL against the session env map
+  (Go reads the same values through the runtime config's env provider).
 
 - `check_openapi` expands `${env.X}`/`${X}` from the session env before the
   scheme check; Go uses the JavaScript `${...}` expander (goja), which is not ported.

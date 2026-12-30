@@ -13,6 +13,10 @@
 //!   cannot honour, behind `native`.
 //! - [`config`] (Go `parseConfigJS`/`listAgentsJS`/`configToMap`), behind
 //!   the `native` feature.
+//! - [`host`] (Go `openSession`/`newSession`, `lifetimeContext`, profile
+//!   tables), [`providers`] (Go `providers.go`, `cloud*.go`, `vertex.go`)
+//!   and [`toolsets`] (Go browser toolset registry, `ragCreator`): the
+//!   runtime-backed session, behind `native`.
 //! - [`bindings`]: the `wasm-bindgen` exports, wasm32 only.
 //!
 //! Both portable modules work on `serde_json::Value`, so they build for
@@ -27,6 +31,12 @@ pub mod session;
 pub mod audit;
 #[cfg(feature = "native")]
 pub mod config;
+#[cfg(feature = "native")]
+pub mod host;
+#[cfg(feature = "native")]
+pub mod providers;
+#[cfg(feature = "native")]
+pub mod toolsets;
 
 #[cfg(target_arch = "wasm32")]
 pub mod bindings;
