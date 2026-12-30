@@ -258,7 +258,11 @@ impl LocalRuntime {
             let idle = idle_retry
                 .filter(|b| *b)
                 .map(|_| IdleStreamRetryAllowance::enabled(sess.read().unwrap().parent_id.clone()));
+            // Go elicitationBridge.swap / finalizeEventChannel: nested
+            // streams keep the parent's elicitation pipe.
+            let previous = rt.inner.elicitation.bridge.swap(Some(sink.sender()));
             rt.run_stream_loop(&ctx, &sess, idle, &sink).await;
+            rt.inner.elicitation.bridge.restore_and_close(previous);
         });
         rx
     }

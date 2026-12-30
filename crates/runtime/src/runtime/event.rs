@@ -1151,6 +1151,11 @@ impl EventSink {
     pub fn emit(&self, e: Event) {
         let _ = self.tx.send(e);
     }
+
+    /// The underlying sender (the elicitation bridge's stream slot).
+    pub(crate) fn sender(&self) -> mpsc::UnboundedSender<Event> {
+        self.tx.clone()
+    }
 }
 
 /// Every wire `type` tag, mirroring `pkg/runtime/event_registry.go`.

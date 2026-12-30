@@ -178,6 +178,15 @@ pub(crate) struct Inner {
     pub(crate) budget: Mutex<BudgetSlot>,
     /// Go `directElicitation` (`WithElicitationHandler`).
     pub(crate) direct_elicitation: Option<ruagent_tools::elicitation::ElicitationHandler>,
+    /// Go elicitation bridge, waiter registry, decline notes and sink.
+    pub(crate) elicitation: super::elicitation::ElicitationState,
+    /// Go tools-changed and background-event sinks.
+    pub(crate) sinks: super::toolset_events::RuntimeSinks,
+    /// Go `nonInteractive` (`WithNonInteractive`): headless runtimes decline
+    /// elicitations instead of waiting.
+    pub(crate) non_interactive: bool,
+    /// Go `foregroundElicitationOnly` (`WithForegroundElicitationOnly`).
+    pub(crate) foreground_elicitation_only: bool,
 }
 
 /// Go `LocalRuntime`'s budget slot pair (`budgetStarted`, `budget`).
@@ -221,10 +230,24 @@ pub struct LocalRuntimeBuilder {
     transforms: Vec<RegisteredTransform>,
     models_dev_store: Option<Arc<ruagent_platform::modelsdev::Store>>,
     direct_elicitation: Option<ruagent_tools::elicitation::ElicitationHandler>,
+    non_interactive: bool,
+    foreground_elicitation_only: bool,
     model_resolver: Option<Arc<dyn ModelResolver>>,
 }
 
 impl LocalRuntimeBuilder {
+    /// Go `WithNonInteractive`: headless (e.g. MCP serve) runtimes decline
+    /// elicitations instead of waiting for a user.
+    pub fn with_non_interactive(mut self, v: bool) -> Self {
+        self.non_interactive = v;
+        self
+    }
+    /// Go `WithForegroundElicitationOnly`: the elicitation sink only serves
+    /// the foreground, so background agents' requests are declined.
+    pub fn with_foreground_elicitation_only(mut self) -> Self {
+        self.foreground_elicitation_only = true;
+        self
+    }
     /// Go `WithElicitationHandler` (runtime.go:500): toolset elicitations
     /// during a run go to `handler` instead of the embedder's event path.
     pub fn with_elicitation_handler(
@@ -487,6 +510,10 @@ impl LocalRuntimeBuilder {
                     set: shared_budget,
                 }),
                 direct_elicitation: self.direct_elicitation,
+                elicitation: Default::default(),
+                sinks: Default::default(),
+                non_interactive: self.non_interactive,
+                foreground_elicitation_only: self.foreground_elicitation_only,
             }),
         })
     }
@@ -524,6 +551,8 @@ impl LocalRuntime {
             models_dev_store: None,
             direct_elicitation: None,
             model_resolver: None,
+            non_interactive: false,
+            foreground_elicitation_only: false,
         }
     }
 
@@ -1050,22 +1079,16 @@ impl Runtime for LocalRuntime {
     }
 
     fn run_stream(&self, ctx: &Context, sess: SharedSession) -> mpsc::UnboundedReceiver<Event> {
-        let scoped;
-        let ctx = match &self.inner.direct_elicitation {
-            // Go loop.go:456: the run's toolsets elicit through the scope.
-            Some(handler) => {
-                scoped = ruagent_tools::elicitation::with_handler_scope(
-                    ctx,
-                    ruagent_tools::elicitation::HandlerScope {
-                        elicitation: Some(handler.clone()),
-                        oauth_success: None,
-                    },
-                );
-                &scoped
-            }
-            None => ctx,
-        };
-        self.run_stream_with(ctx, sess, None)
+        // Go loop.go:456 / configureToolsetHandlers: the run's toolsets
+        // elicit through the scope (the direct handler, else the bridge).
+        let ctx = ruagent_tools::elicitation::with_handler_scope(
+            ctx,
+            ruagent_tools::elicitation::HandlerScope {
+                elicitation: Some(self.scoped_elicitation_handler()),
+                oauth_success: None,
+            },
+        );
+        self.run_stream_with(&ctx, sess, None)
     }
 
     async fn run(&self, ctx: &Context, sess: SharedSession) -> Result<Vec<session::Message>> {
@@ -1098,15 +1121,35 @@ impl Runtime for LocalRuntime {
     fn resume_elicitation(
         &self,
         _ctx: &Context,
-        _action: ElicitationAction,
-        _content: serde_json::Map<String, serde_json::Value>,
-        _elicitation_id: Option<&str>,
+        action: ElicitationAction,
+        content: serde_json::Map<String, serde_json::Value>,
+        elicitation_id: Option<&str>,
     ) -> Result<()> {
-        // Go: errors when no elicitation is pending; the elicitation bridge
-        // (MCP) is not ported, so none ever is.
-        Err(Error::Other(anyhow::anyhow!(
-            "no elicitation request in progress"
-        )))
+        self.resume_elicitation_impl(action, content, elicitation_id)
+    }
+
+    fn cancel_elicitations(&self) {
+        self.cancel_elicitations_impl();
+    }
+
+    fn on_elicitation_request(&self, handler: Option<Arc<dyn Fn(Event) + Send + Sync>>) {
+        self.set_elicitation_sink(handler);
+    }
+
+    fn on_elicitation_request_with_context(&self, handler: Option<super::ContextSinkHandler>) {
+        self.set_elicitation_context_sink(handler);
+    }
+
+    fn on_tools_changed(&self, handler: Option<Arc<dyn Fn(Event) + Send + Sync>>) {
+        self.set_tools_changed_handler(handler);
+    }
+
+    fn on_background_event(&self, handler: Option<Arc<dyn Fn(Event) + Send + Sync>>) {
+        self.set_background_event_handler(handler);
+    }
+
+    fn on_background_event_with_context(&self, handler: Option<super::ContextSinkHandler>) {
+        self.set_background_event_context_handler(handler);
     }
 
     fn session_store(&self) -> Arc<dyn Store> {

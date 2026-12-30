@@ -10,6 +10,7 @@ pub mod context_breakdown;
 pub(crate) mod conversation_state;
 pub mod cooldown_manager;
 pub mod evaluator_usage;
+pub mod elicitation;
 pub mod event;
 pub mod eventmerge;
 pub mod fallback;
@@ -38,6 +39,7 @@ pub(crate) mod skill_runner;
 pub mod streaming;
 pub mod structured_output;
 pub mod toolexec;
+pub mod toolset_events;
 pub mod transforms;
 
 #[cfg(test)]
