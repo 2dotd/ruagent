@@ -138,7 +138,11 @@ pub trait Runtime: Send + Sync {
     fn set_current_agent(&self, ctx: &Context, agent_name: &str) -> Result<()>;
     async fn current_agent_tools(&self, ctx: &Context) -> Result<Vec<Tool>>;
     /// Go `sessionCommandTools.SessionAgentTools`: `None` = capability absent.
-    async fn session_agent_tools(&self, _ctx: &Context, _sess: &SharedSession) -> Option<Result<Vec<Tool>>> {
+    async fn session_agent_tools(
+        &self,
+        _ctx: &Context,
+        _sess: &SharedSession,
+    ) -> Option<Result<Vec<Tool>>> {
         None
     }
     /// Go `CommandEvaluatorFactory()` on a runtime: `None` = use the global

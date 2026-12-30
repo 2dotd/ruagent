@@ -269,7 +269,10 @@ pub struct LocalRuntimeBuilder {
 impl LocalRuntimeBuilder {
     /// Go `WithCommandEvaluatorFactory`: `None` leaves `${...}` expressions
     /// unexpanded even when a global evaluator is registered.
-    pub fn with_command_evaluator_factory(mut self, factory: Option<super::commands::CommandEvaluatorFactory>) -> Self {
+    pub fn with_command_evaluator_factory(
+        mut self,
+        factory: Option<super::commands::CommandEvaluatorFactory>,
+    ) -> Self {
         self.command_evaluator = Some(factory);
         self
     }
@@ -1162,12 +1165,18 @@ impl Runtime for LocalRuntime {
     }
 
     /// Go `SessionAgentTools`: the request agent's tools.
-    async fn session_agent_tools(&self, ctx: &Context, sess: &SharedSession) -> Option<Result<Vec<Tool>>> {
+    async fn session_agent_tools(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+    ) -> Option<Result<Vec<Tool>>> {
         Some(self.request_agent(sess).tools(ctx).await)
     }
 
     /// Go `LocalRuntime.CommandEvaluatorFactory`.
-    fn command_evaluator_factory(&self) -> Option<Option<super::commands::CommandEvaluatorFactory>> {
+    fn command_evaluator_factory(
+        &self,
+    ) -> Option<Option<super::commands::CommandEvaluatorFactory>> {
         self.inner.command_evaluator.clone()
     }
 

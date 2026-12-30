@@ -66,7 +66,11 @@ pub trait CommandSource: Send + Sync {
     fn session_agent_commands(&self, _ctx: &Context, _sess: &SharedSession) -> Option<Commands> {
         None
     }
-    async fn session_agent_tools(&self, _ctx: &Context, _sess: &SharedSession) -> Option<Result<Vec<Tool>>> {
+    async fn session_agent_tools(
+        &self,
+        _ctx: &Context,
+        _sess: &SharedSession,
+    ) -> Option<Result<Vec<Tool>>> {
         None
     }
     fn command_evaluator_factory(&self) -> Option<Option<CommandEvaluatorFactory>> {
@@ -85,7 +89,11 @@ impl<T: Runtime + ?Sized> CommandSource for T {
     fn session_agent_commands(&self, ctx: &Context, sess: &SharedSession) -> Option<Commands> {
         Some(Runtime::session_agent_commands(self, ctx, Some(sess)))
     }
-    async fn session_agent_tools(&self, ctx: &Context, sess: &SharedSession) -> Option<Result<Vec<Tool>>> {
+    async fn session_agent_tools(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+    ) -> Option<Result<Vec<Tool>>> {
         Runtime::session_agent_tools(self, ctx, sess).await
     }
     fn command_evaluator_factory(&self) -> Option<Option<CommandEvaluatorFactory>> {
