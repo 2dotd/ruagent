@@ -25,6 +25,13 @@ ruagent-platform.workspace = true
 ruagent-platform-ext.workspace = true
 # Production: the `rag` toolset creator (Go toolsets.go `rag.Creator`).
 ruagent-rag = { path = "../rag" }
+# codingharness: Claude Code permission-prompt MCP server (loopback) and
+# its bearer token.
+axum = "0.8"
+rand = "0.8"
+tokio-util.workspace = true
+# codingharness opencode driver: local HTTP/SSE server API.
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 ruagent-support.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

@@ -75,6 +75,41 @@ pub trait CliProvider: Send + Sync {
     fn effort_capabilities(&self) -> Option<EffortCapabilities> {
         None
     }
+    /// Go `streamingProvider` / `resumingStreamingProvider`: a custom
+    /// transport that replaces the argv runner.
+    fn streaming(&self) -> Option<&dyn StreamingProvider> {
+        None
+    }
+    /// Go `EffortProvider` backed by runtime discovery; preferred over
+    /// [`CliProvider::effort_capabilities`].
+    fn effort_discovery(&self) -> Option<&dyn EffortDiscovery> {
+        None
+    }
+}
+
+/// Go `EffortProvider.EffortCapabilities(ctx)` for drivers that ask the
+/// CLI; a non-blocking cache miss errors with `ERR_DISCOVERY_PENDING`.
+#[async_trait::async_trait]
+pub trait EffortDiscovery: Send + Sync {
+    async fn effort_capabilities(&self, ctx: &Context) -> Result<EffortCapabilities>;
+}
+
+/// Go `streamingProvider` + `resumingStreamingProvider`.
+#[async_trait::async_trait]
+pub trait StreamingProvider: Send + Sync {
+    async fn run(
+        &self,
+        ctx: &Context,
+        prompt: &str,
+        handle: &mut (dyn FnMut(HarnessEvent) + Send),
+    ) -> Result<()>;
+    async fn resume(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        prompt: &str,
+        handle: &mut (dyn FnMut(HarnessEvent) + Send),
+    ) -> Result<()>;
 }
 
 /// Go `harness.Run`.
@@ -84,6 +119,9 @@ pub async fn run(
     prompt: &str,
     handle: &mut (dyn FnMut(HarnessEvent) + Send),
 ) -> Result<()> {
+    if let Some(sp) = p.streaming() {
+        return sp.run(ctx, prompt, handle).await;
+    }
     run_args(ctx, p, p.print_args(prompt), handle).await
 }
 
@@ -98,10 +136,13 @@ pub async fn resume(
     if session_id.is_empty() {
         return Err(other("resume: session ID is empty"));
     }
+    if let Some(sp) = p.streaming() {
+        return sp.resume(ctx, session_id, prompt, handle).await;
+    }
     run_args(ctx, p, p.resume_args(session_id, prompt), handle).await
 }
 
-fn other(msg: impl Into<String>) -> Error {
+pub(crate) fn other(msg: impl Into<String>) -> Error {
     Error::Other(anyhow::anyhow!(msg.into()))
 }
 
@@ -288,7 +329,7 @@ pub fn parse_json(line: &str) -> Option<Map<String, Value>> {
     }
 }
 
-fn json_number(m: &Map<String, Value>, key: &str) -> Option<i64> {
+pub(crate) fn json_number(m: &Map<String, Value>, key: &str) -> Option<i64> {
     m.get(key)?.as_f64().map(|f| f as i64)
 }
 

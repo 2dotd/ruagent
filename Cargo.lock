@@ -4482,10 +4482,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "futures",
  "libc",
  "pretty_assertions",
+ "rand 0.8.8",
  "regex",
+ "reqwest 0.12.28",
  "ruagent-config",
  "ruagent-configload",
  "ruagent-core",
@@ -4503,6 +4506,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "wiremock",
 ]

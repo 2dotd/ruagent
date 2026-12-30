@@ -1,36 +1,34 @@
 //! Port of docker-agent `pkg/codingharness` (`provider.go`, `register.go`,
 //! `claudecli.go` `Complete`) plus the `github.com/rumpl/harness` drivers it
-//! wraps ([`base`], [`claudecode`], [`codex`], [`pi`], [`commandcode`]).
+//! wraps ([`base`], [`claudecode`], [`codex`], [`pi`], [`commandcode`],
+//! [`opencode`], [`antigravity`]).
 //!
 //! [`factory`] is the runtime driver for `harness:` agents; register it
 //! with `ruagent_runtime::runtime::harness::register_harness` (done by
 //! [`crate::defaults::opts`]).
 //!
 //! Deviations:
-//! - `opencode` (HTTP server runner) and `antigravity` (model catalog
-//!   discovery) drivers are not ported: [`new_provider`] reports them as
-//!   unsupported.
-//! - `claudepermissions.go`/`claudequestions.go` (Claude Code questions
-//!   routed through an in-process MCP permission-prompt server) are not
-//!   ported, so [`HarnessProvider::with_elicitation`] stays `None` and
-//!   Claude Code asks in plain text — Go's own fallback when that server
-//!   cannot start.
 //! - The Claude Code CLI probe and `RunClaudeLogin` live in
 //!   `ruagent-cli` (`cmd::root::{doctor, setup}`), their only callers.
 
+pub mod antigravity;
 pub mod base;
 pub mod claudecode;
+pub mod claudepermissions;
+pub mod claudequestions;
 pub mod codex;
 pub mod commandcode;
+pub mod opencode;
 pub mod pi;
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use ruagent_config::latest::HarnessConfig;
+use ruagent_core::elicitation::ElicitationHandler;
 use ruagent_core::{Context, Error, Result};
 use ruagent_runtime::runtime::harness::{
-    non_blocking_discovery, EffortCapabilities, HarnessFactory, HarnessHandler, HarnessProvider,
+    EffortCapabilities, HarnessFactory, HarnessHandler, HarnessProvider,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -62,12 +60,12 @@ pub fn new_provider(cfg: Option<&HarnessConfig>) -> Result<Arc<dyn CliProvider>>
         TYPE_CODEX => Arc::new(codex::Provider::new(&cfg.model, &cfg.effort)),
         TYPE_PI => Arc::new(pi::Provider::new(&cfg.model, &cfg.effort)),
         TYPE_COMMAND_CODE => Arc::new(commandcode::Provider::new(&cfg.model, &cfg.effort)),
-        TYPE_OPEN_CODE | TYPE_ANTIGRAVITY => {
-            return Err(other(format!(
-                "harness type {:?} is not supported by ruagent yet",
-                cfg.r#type
-            )))
-        }
+        TYPE_OPEN_CODE => Arc::new(opencode::Provider::new(
+            &cfg.model,
+            &cfg.agent,
+            cfg.thinking,
+        )),
+        TYPE_ANTIGRAVITY => Arc::new(antigravity::Provider::new(&cfg.model, &cfg.effort)),
         other_type => return Err(other(format!("unsupported harness type {other_type:?}"))),
     })
 }
@@ -78,7 +76,7 @@ pub fn factory() -> HarnessFactory {
         let cli = new_provider(Some(cfg))?;
         let base = Provider { cli };
         Ok(if cfg.r#type == TYPE_CLAUDE_CODE {
-            Arc::new(ClaudeCodeProvider { base }) as Arc<dyn HarnessProvider>
+            Arc::new(ClaudeCodeProvider { base, elicit: None }) as Arc<dyn HarnessProvider>
         } else {
             Arc::new(base) as Arc<dyn HarnessProvider>
         })
@@ -111,11 +109,16 @@ impl HarnessProvider for Provider {
         base::resume(ctx, self.cli.as_ref(), session_id, prompt, handle).await
     }
 
-    /// Go `provider.SupportedEffortLevels`. Every ported driver answers from
-    /// static data, so non-blocking discovery never reports pending.
+    /// Go `provider.SupportedEffortLevels`; discovering drivers read the
+    /// runtime's non-blocking flag from `ctx`.
     async fn supported_effort_levels(&self, ctx: &Context) -> Option<Result<EffortCapabilities>> {
-        let _ = non_blocking_discovery(ctx);
-        let caps = self.cli.effort_capabilities().unwrap_or_default();
+        let caps = match self.cli.effort_discovery() {
+            Some(d) => match d.effort_capabilities(ctx).await {
+                Ok(caps) => caps,
+                Err(e) => return Some(Err(e)),
+            },
+            None => self.cli.effort_capabilities().unwrap_or_default(),
+        };
         Some(Ok(EffortCapabilities {
             levels: caps
                 .levels
@@ -127,9 +130,54 @@ impl HarnessProvider for Provider {
     }
 }
 
-/// Go `claudeCodeProvider`: also answers one-shot prompts (session titles).
+/// Go `claudeCodeProvider`: also answers one-shot prompts (session titles)
+/// and, with an elicitation handler, puts Claude Code's questions and plan
+/// approvals to the user.
+#[derive(Clone)]
 struct ClaudeCodeProvider {
     base: Provider,
+    elicit: Option<ElicitationHandler>,
+}
+
+impl ClaudeCodeProvider {
+    /// Go `withPermissionPrompts`: when the server cannot start the turn
+    /// still runs, and Claude Code asks in plain text.
+    async fn with_permission_prompts(
+        &self,
+        ctx: &Context,
+        session_id: Option<&str>,
+        prompt: &str,
+        handle: HarnessHandler<'_>,
+    ) -> Result<()> {
+        let cli = self.base.cli.as_ref();
+        let server = match &self.elicit {
+            Some(elicit) => match claudepermissions::start(ctx, elicit.clone()).await {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::warn!(error = %e, "Claude Code questions will be asked in plain text: the permission prompt server did not start");
+                    None
+                }
+            },
+            None => None,
+        };
+        let wrapped;
+        let cli: &dyn CliProvider = match &server {
+            Some(s) => {
+                wrapped = claudepermissions::WithPermissionFlags {
+                    inner: cli,
+                    flags: &s.flags,
+                };
+                &wrapped
+            }
+            None => cli,
+        };
+        let res = match session_id {
+            Some(id) => base::resume(ctx, cli, id, prompt, handle).await,
+            None => base::run(ctx, cli, prompt, handle).await,
+        };
+        drop(server);
+        res
+    }
 }
 
 #[async_trait]
@@ -139,7 +187,8 @@ impl HarnessProvider for ClaudeCodeProvider {
     }
 
     async fn run(&self, ctx: &Context, prompt: &str, handle: HarnessHandler<'_>) -> Result<()> {
-        self.base.run(ctx, prompt, handle).await
+        self.with_permission_prompts(ctx, None, prompt, handle)
+            .await
     }
 
     async fn resume(
@@ -149,7 +198,8 @@ impl HarnessProvider for ClaudeCodeProvider {
         prompt: &str,
         handle: HarnessHandler<'_>,
     ) -> Result<()> {
-        self.base.resume(ctx, session_id, prompt, handle).await
+        self.with_permission_prompts(ctx, Some(session_id), prompt, handle)
+            .await
     }
 
     async fn complete(
@@ -163,6 +213,14 @@ impl HarnessProvider for ClaudeCodeProvider {
 
     async fn supported_effort_levels(&self, ctx: &Context) -> Option<Result<EffortCapabilities>> {
         self.base.supported_effort_levels(ctx).await
+    }
+
+    /// Go `WithElicitation`.
+    fn with_elicitation(&self, elicit: ElicitationHandler) -> Option<Arc<dyn HarnessProvider>> {
+        Some(Arc::new(Self {
+            base: self.base.clone(),
+            elicit: Some(elicit),
+        }))
     }
 }
 
