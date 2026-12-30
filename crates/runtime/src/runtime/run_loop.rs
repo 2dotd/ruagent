@@ -59,6 +59,27 @@ pub enum TurnControl {
     Exit,
 }
 
+/// Go `steerResult`.
+#[derive(Default)]
+struct SteerResult {
+    drained: bool,
+    message_count_before: usize,
+    stop: bool,
+    stop_msg: String,
+    context_msgs: Vec<ChatMessage>,
+}
+
+/// Go `appendNewlineToQueuedMessage`: some chat templates glue adjacent
+/// user messages together; only a trailing text part is extended.
+fn append_newline_to_queued_message(mut sm: super::QueuedMessage) -> super::QueuedMessage {
+    match sm.multi_content.last_mut() {
+        None => sm.content.push('\n'),
+        Some(p) if p.kind == Some(ruagent_core::chat::MessagePartType::Text) => p.text.push('\n'),
+        Some(_) => {}
+    }
+    sm
+}
+
 /// Go `loopState` / `runState` (the ported subset).
 pub(crate) struct LoopState {
     iteration: i32,
@@ -336,49 +357,98 @@ impl LocalRuntime {
         events.emit(e);
     }
 
-    /// Go `drainSteeredQueue`: returns the pre-drain own-message count.
+    /// Go `drainSteeredQueue`: appends the queued messages and fires
+    /// user_steering_messages_submit.
+    async fn drain_steered_queue(&self, ctx: &Context, sess: &SharedSession, a: &Agent, events: &EventSink) -> SteerResult {
+        let steered = self.inner.steer_queue.drain(ctx);
+        if steered.is_empty() {
+            return SteerResult::default();
+        }
+        let before = sess.read().unwrap().own_message_count();
+        let n = steered.len();
+        let mut contents = Vec::with_capacity(n);
+        for (i, mut sm) in steered.into_iter().enumerate() {
+            contents.push(hooks::prompt_text(&sm.content, &sm.multi_content).0);
+            if i < n - 1 {
+                sm = append_newline_to_queued_message(sm);
+            }
+            self.add_user_message(sess, sm, events).await;
+        }
+        let (stop, stop_msg, context_msgs) = self
+            .execute_user_steering_messages_submit_hooks(ctx, sess, a, contents)
+            .await;
+        SteerResult {
+            drained: true,
+            message_count_before: before,
+            stop,
+            stop_msg,
+            context_msgs,
+        }
+    }
+
+    /// Go `drainAndEmitSteered`: a routed invocation keeps input queued
+    /// until its boundary.
+    async fn drain_and_emit_steered(&self, ctx: &Context, sess: &SharedSession, a: &Agent, events: &EventSink) -> SteerResult {
+        if sess.read().unwrap().is_routed() {
+            return SteerResult::default();
+        }
+        self.drain_steered_queue(ctx, sess, a, events).await
+    }
+
+    /// Go `drainSteeredQueueAtBoundary`.
+    async fn drain_steered_queue_at_boundary(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        a: &Agent,
+        ls: &LoopState,
+        events: &EventSink,
+    ) -> SteerResult {
+        if ls.route.is_some() {
+            return self.drain_steered_queue(ctx, sess, a, events).await;
+        }
+        self.drain_and_emit_steered(ctx, sess, a, events).await
+    }
+
+    /// Go `applySteering`: `true` when the hook blocked the run.
+    async fn apply_steering(
+        &self,
+        ctx: &Context,
+        sess: &SharedSession,
+        a: &Agent,
+        ls: &mut LoopState,
+        sr: SteerResult,
+        events: &EventSink,
+    ) -> bool {
+        if sr.stop {
+            tracing::warn!(agent = a.name(), session_id = %Self::sid(sess), reason = %sr.stop_msg, "user_steering_messages_submit hook signalled run termination");
+            self.emit_hook_driven_shutdown(ctx, a, sess, &sr.stop_msg, events).await;
+            return true;
+        }
+        ls.user_prompt_msgs = sr.context_msgs;
+        false
+    }
+
+    /// Drain + apply: `Some((pre-drain own-message count, blocked))`.
     async fn drain_steered(
         &self,
         ctx: &Context,
         sess: &SharedSession,
         a: &Agent,
         ls: &mut LoopState,
+        at_boundary: bool,
         events: &EventSink,
     ) -> Option<(usize, bool)> {
-        let steered = self.inner.steer_queue.drain(ctx);
-        if steered.is_empty() {
+        let sr = if at_boundary {
+            self.drain_steered_queue_at_boundary(ctx, sess, a, ls, events).await
+        } else {
+            self.drain_and_emit_steered(ctx, sess, a, events).await
+        };
+        if !sr.drained {
             return None;
         }
-        let before = sess.read().unwrap().own_message_count();
-        let n = steered.len();
-        let mut texts = Vec::new();
-        for (i, mut sm) in steered.into_iter().enumerate() {
-            texts.push(sm.content.clone());
-            if i < n - 1 {
-                // Some chat templates glue adjacent user messages together.
-                match sm.multi_content.last_mut() {
-                    None => sm.content.push('\n'),
-                    Some(p)
-                        if p.kind.is_none()
-                            || p.kind == Some(ruagent_core::chat::MessagePartType::Text) =>
-                    {
-                        p.text.push('\n')
-                    }
-                    Some(_) => {}
-                }
-            }
-            self.add_user_message(sess, sm, events).await;
-        }
-        let (stop, msg, context_msgs) = self
-            .execute_user_steering_messages_submit_hooks(ctx, sess, a, texts)
-            .await;
-        if stop {
-            self.emit_hook_driven_shutdown(ctx, a, sess, &msg, events)
-                .await;
-            return Some((before, true));
-        }
-        ls.user_prompt_msgs = context_msgs;
-        Some((before, false))
+        let before = sr.message_count_before;
+        Some((before, self.apply_steering(ctx, sess, a, ls, sr, events).await))
     }
 
     /// Go `runStreamLoop`.
@@ -717,7 +787,7 @@ impl LocalRuntime {
 
             self.check_compaction(ctx, sess, &a, context_limit, 0, events)
                 .await;
-            if let Some((before, stop)) = self.drain_steered(ctx, sess, &a, ls, events).await {
+            if let Some((before, stop)) = self.drain_steered(ctx, sess, &a, ls, false, events).await {
                 if stop {
                     return;
                 }
@@ -1270,7 +1340,7 @@ impl LocalRuntime {
         }
         ls.prev_turn_made_tool_calls = !answer.calls.is_empty();
         ls.tool_model_override = resolve_model_override(&answer.calls, &t.tools);
-        if let Some((before_steer, stop)) = self.drain_steered(ctx, sess, a, ls, events).await {
+        if let Some((before_steer, stop)) = self.drain_steered(ctx, sess, a, ls, false, events).await {
             if stop {
                 return Some((TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED));
             }
@@ -1357,7 +1427,7 @@ impl LocalRuntime {
         }
 
         // Re-check the steer queue: closes the race with the mid-loop drain.
-        if let Some((_, stop)) = self.drain_steered(ctx, sess, a, ls, events).await {
+        if let Some((_, stop)) = self.drain_steered(ctx, sess, a, ls, true, events).await {
             if stop {
                 return (TurnControl::Exit, TURN_END_REASON_HOOK_BLOCKED);
             }
