@@ -38,7 +38,6 @@ use ruagent_support::safety;
 use super::dispatcher::{Approval, Call, Dispatcher, Emitter, ResumeChannel};
 use super::permissions::{NamedChecker, parse_tool_input};
 use crate::agent::Agent;
-use crate::runtime::event::Event;
 use crate::runtime::hooks::HookDispatcher;
 use crate::session::SharedSession;
 
@@ -189,13 +188,13 @@ impl Gate {
         res.output = c
             .apply_tool_response_transform(ctx, res.output.clone(), is_error)
             .await;
-        self.emitter.emit(Event::tool_call_response(
+        self.emitter.emit_tool_call_response(
             &c.tc.id,
             tool.clone(),
             Some(res.clone()),
             &res.output,
             self.agent.name(),
-        ));
+        );
         if let (true, message) = c.post_hook(ctx, &res).await {
             return Err(Error::Other(anyhow::Error::new(StopRunError { message })));
         }

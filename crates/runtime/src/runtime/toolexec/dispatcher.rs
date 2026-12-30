@@ -65,6 +65,48 @@ pub struct CallOutcome {
 #[async_trait]
 pub trait Emitter: Send + Sync {
     fn emit(&self, e: Event);
+    /// Go `EmitToolCall`.
+    fn emit_tool_call(&self, tc: ToolCall, tool: Tool, agent: &str) {
+        self.emit(Event::tool_call(tc, tool, agent));
+    }
+    /// Go `EmitToolCallOutput`: a streamed chunk of a tool's output.
+    fn emit_tool_call_output(&self, tool_call_id: &str, tool: Tool, output: &str, agent: &str) {
+        self.emit(Event::ToolCallOutput {
+            ctx: super::super::event::AgentContext::new(agent),
+            tool_call_id: tool_call_id.into(),
+            tool_definition: tool,
+            output: output.into(),
+        });
+    }
+    /// Go `EmitToolCallResponse`.
+    fn emit_tool_call_response(
+        &self,
+        tool_call_id: &str,
+        tool: Tool,
+        result: Option<ToolCallResult>,
+        output: &str,
+        agent: &str,
+    ) {
+        self.emit(Event::tool_call_response(tool_call_id, tool, result, output, agent));
+    }
+    /// Go `EmitToolCallConfirmation`.
+    fn emit_tool_call_confirmation(
+        &self,
+        tc: ToolCall,
+        tool: Tool,
+        agent: &str,
+        metadata: std::collections::BTreeMap<String, String>,
+    ) {
+        let mut e = Event::tool_call_confirmation(tc, tool, agent);
+        if let Event::ToolCallConfirmation { metadata: m, .. } = &mut e {
+            *m = metadata;
+        }
+        self.emit(e);
+    }
+    /// Go `EmitHookBlocked`.
+    fn emit_hook_blocked(&self, tc: ToolCall, tool: Tool, message: &str, agent: &str) {
+        self.emit(Event::hook_blocked(tc, tool, message, agent));
+    }
     /// Records `msg` in the session, persists it and emits MessageAdded.
     async fn add_message(
         &self,
@@ -968,12 +1010,12 @@ impl<'a> Call<'a> {
             "Tool blocked by hook"
         );
         self.notify_approval(ctx, "deny", source).await;
-        self.d.emitter.emit(Event::hook_blocked(
+        self.d.emitter.emit_hook_blocked(
             self.reported_call(),
             self.tool.clone(),
             &message,
             self.agent(),
-        ));
+        );
         self.error_response(ctx, &message).await;
     }
 
@@ -1412,11 +1454,11 @@ impl<'a> Call<'a> {
     async fn run_tool(&mut self, ctx: &Context, exec: &Exec) -> CallOutcome {
         match exec {
             Exec::Client => {
-                self.d.emitter.emit(Event::tool_call(
+                self.d.emitter.emit_tool_call(
                     self.tc.clone(),
                     self.tool.clone(),
                     self.agent(),
-                ));
+                );
                 CallOutcome::default()
             }
             // post_tool_use does not fire for runtime-managed handlers —
@@ -1471,11 +1513,11 @@ impl<'a> Call<'a> {
             }
             child.hide_input = false;
         }
-        child.d.emitter.emit(Event::tool_call(
+        child.d.emitter.emit_tool_call(
             child.tc.clone(),
             tool.clone(),
             child.agent(),
-        ));
+        );
         let res = match &tool.handler {
             Some(h) => {
                 let rt = CallRuntime { c: &child };
@@ -1502,13 +1544,13 @@ impl<'a> Call<'a> {
         response.output = output;
         response.meta = meta;
         response.documents = documents;
-        child.d.emitter.emit(Event::tool_call_response(
+        child.d.emitter.emit_tool_call_response(
             &child.tc.id,
             tool.clone(),
             Some(response.clone()),
             &response.output,
             child.agent(),
-        ));
+        );
         // Go returns the handler's raw result and error; the transformed
         // response only feeds the events.
         res
@@ -1520,11 +1562,11 @@ impl<'a> Call<'a> {
     /// a model-requested tool call runs; nested invocations and gate actions
     /// run outside it.
     async fn invoke(&self, ctx: &Context, exec: &Exec) -> (ToolCallResult, Option<StopRunError>) {
-        self.d.emitter.emit(Event::tool_call(
+        self.d.emitter.emit_tool_call(
             self.tc.clone(),
             self.tool.clone(),
             self.agent(),
-        ));
+        );
         let rt = CallRuntime { c: self };
         let res = match exec {
             Exec::Runtime(h) => h.call(ctx, self.sess, &self.tc, &rt).await,
@@ -1560,13 +1602,13 @@ impl<'a> Call<'a> {
         res.output = output;
         res.meta = meta;
         res.documents = documents;
-        self.d.emitter.emit(Event::tool_call_response(
+        self.d.emitter.emit_tool_call_response(
             &self.tc.id,
             self.tool.clone(),
             Some(res.clone()),
             &res.output,
             self.agent(),
-        ));
+        );
         if !self.out_of_band {
             self.record_tool_response(ctx, &res).await;
         }
@@ -1723,13 +1765,13 @@ impl<'a> Call<'a> {
             }
             self.start_out_of_band();
         }
-        self.d.emitter.emit(Event::tool_call_response(
+        self.d.emitter.emit_tool_call_response(
             &self.tc.id,
             self.tool.clone(),
             Some(ToolCallResult::error(&error_msg)),
             &error_msg,
             self.agent(),
-        ));
+        );
         if self.out_of_band {
             return;
         }
@@ -1750,11 +1792,11 @@ impl<'a> Call<'a> {
             return;
         }
         self.started = true;
-        self.d.emitter.emit(Event::tool_call(
+        self.d.emitter.emit_tool_call(
             self.tc.clone(),
             self.tool.clone(),
             self.agent(),
-        ));
+        );
     }
 
     async fn add_message(&self, ctx: &Context, msg: ChatMessage) {
@@ -1969,12 +2011,12 @@ impl ToolRuntime for CallRuntime<'_> {
             .c
             .apply_tool_response_transform(ctx, output.to_string(), false)
             .await;
-        self.c.d.emitter.emit(Event::ToolCallOutput {
-            ctx: AgentContext::new(self.c.agent()),
-            tool_call_id: self.c.tc.id.clone(),
-            tool_definition: self.c.tool.clone(),
-            output,
-        });
+        self.c.d.emitter.emit_tool_call_output(
+            &self.c.tc.id,
+            self.c.tool.clone(),
+            &output,
+            self.c.agent(),
+        );
     }
     /// Go `callRuntime.Recall`.
     async fn recall(&self, ctx: &Context, message: &str) -> Result<()> {

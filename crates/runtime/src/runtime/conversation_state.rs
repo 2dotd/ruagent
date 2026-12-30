@@ -139,7 +139,9 @@ impl ThoughtAppender {
     pub(crate) async fn bind(store: Arc<dyn Store>, sess: &SharedSession, caller: &Agent) -> Self {
         let extras = sess.read().unwrap().extra_tool_sets.0.clone();
         let lineage = Lineage::of(sess);
+        // Go `thinkOwners`.
         let owners = toolset_owners::<ThinkToolSet>(caller, &extras);
+        // Go `thoughtRoot`: resolved once per batch.
         let root = if !owners.is_empty() && store.think_scratchpad_store().is_some() {
             Some(
                 state_root(store.as_ref(), &lineage, "think", ERR_SCRATCHPAD_OWNER)
