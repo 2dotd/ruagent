@@ -4,8 +4,8 @@
 
 pub mod desktop_transport;
 pub mod session;
-pub mod ssrf;
 pub mod sse;
+pub mod ssrf;
 
 use std::sync::Arc;
 use std::time::Duration;

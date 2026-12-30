@@ -1,8 +1,8 @@
 //! Subset of docker-agent `pkg/modelsdev`: `ID`, canonical provider IDs, cost
 //! tables (`types.go` costs, `catalog_cost.go`, `service_tier.go`) and an
-//! in-memory `Store` with alias resolution (the HTTP-fetching catalogue is
-//! deferred), plus the catalogue wire types (`types`), the embedded
-//! snapshot (`embedded`) and its generator (`internal::gen`).
+//! catalogue `Store` with cache/fetch/fallback loading and alias resolution,
+//! plus the catalogue wire types (`types`), the embedded snapshot
+//! (`embedded`) and its generator (`internal::gen`).
 
 mod catalog_cost;
 mod service_tier;
@@ -11,8 +11,6 @@ mod service_tier_test;
 
 pub use types::{Cost, CostTier, Rates, TierSpec};
 
-use std::collections::HashMap;
-use std::fmt;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -61,7 +59,7 @@ pub fn canonical_provider_id(provider: &str) -> &str {
 
 /// Go `datePattern` (store.go:539): matches date suffixes like -20251101,
 /// -2024-11-20, etc.
-fn date_pattern() -> &'static Regex {
+pub(crate) fn date_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| Regex::new(r"-\d{4}-?\d{2}-?\d{2}$").expect("valid date pattern"))
 }
@@ -93,144 +91,12 @@ pub struct Model {
     pub modalities: Modalities,
 }
 
-/// In-memory stand-in for `modelsdev.Store`; lookups never hit the network.
-#[derive(Debug, Default, Clone)]
-pub struct Store {
-    models: HashMap<Id, Model>,
-}
+pub mod store;
 
-impl Store {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_model(mut self, id: Id, model: Model) -> Self {
-        self.models.insert(id, model);
-        self
-    }
-
-    /// Go `GetModel`: returns a copy (Go `*Model` over a value copy) whose
-    /// cost carries the catalogue corrections (`forModel`) and, for exact
-    /// matches, the derived fast-tier premium (`withFastPricing`).
-    pub fn get_model(&self, id: &Id) -> Result<Model, String> {
-        if id.provider.is_empty() || id.model.is_empty() {
-            return Err(format!("invalid model ID: {:?}", id_string(id)));
-        }
-        if let Some(mut m) = self.lookup_model(id) {
-            m.cost = m
-                .cost
-                .map(|c| c.with_fast_pricing(self, id).into_owned());
-            return Ok(m);
-        }
-        // Go `Store.GetModel` (store.go:329): a legacy alias provider falls
-        // back to its canonical models.dev ID (fireworks -> fireworks-ai, …).
-        // Deviation: Go also probes google-vertex and tracks `exists` for the
-        // error text; this flat store keeps the single error message.
-        let canonical = canonical_provider_id(&id.provider);
-        if canonical != id.provider {
-            if let Some(m) = self.lookup_model(&new_id(canonical, &id.model)) {
-                return Ok(m);
-            }
-        }
-        Err(format!("model {id} not found"))
-    }
-
-    /// Go `lookupModel` (catalogue-cost correction only; the bedrock/ovh
-    /// ID fallbacks belong to the deferred fetch catalogue).
-    fn lookup_model(&self, id: &Id) -> Option<Model> {
-        let mut m = self.models.get(id)?.clone();
-        m.cost = m.cost.map(|c| c.for_model(id).into_owned());
-        Some(m)
-    }
-
-    /// Go `db.Providers` walk (`cmd/root/models.go` collectModels): every
-    /// stored model as `(provider, model, model)`, sorted for determinism
-    /// (Go's map iteration order is random but the caller sorts rows anyway).
-    pub fn all_models(&self) -> Vec<(&str, &str, &Model)> {
-        let mut out: Vec<(&str, &str, &Model)> = self
-            .models
-            .iter()
-            .map(|(id, m)| (id.provider.as_str(), id.model.as_str(), m))
-            .collect();
-        out.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-        out
-    }
-
-    /// Go `ResolveModelAlias` (pkg/modelsdev/store.go:545): resolves a model
-    /// alias to its pinned version — the model whose display name is the
-    /// alias's display name minus " (latest)" and whose ID carries a date
-    /// suffix. Already-pinned (date-suffixed), unknown and non-alias models
-    /// return the input unchanged.
-    ///
-    /// Deviations: Go's `getProvider` may fetch the catalogue over HTTP
-    /// first; this in-memory store never does, so the provider probe is the
-    /// exact ID followed by the canonical (legacy-mapped) ID, in Go's lookup
-    /// order. (A provider with zero models is indistinguishable from absent
-    /// in this flat store.) Go returns the first random map match when
-    /// several pinned variants share the base display name; the sorted pick
-    /// keeps the result stable.
-    pub fn resolve_model_alias(&self, provider: &str, model: &str) -> String {
-        if provider.is_empty() || model.is_empty() {
-            return model.to_string();
-        }
-
-        // If the model already has a date suffix, it's already pinned.
-        if date_pattern().is_match(model) {
-            return model.to_string();
-        }
-
-        // Go `getProvider`: the exact provider ID, else the canonical one.
-        let canonical = canonical_provider_id(provider);
-        let mut provider_models: Vec<(&Id, &Model)> = self
-            .models
-            .iter()
-            .filter(|(id, _)| id.provider == provider)
-            .collect();
-        if provider_models.is_empty() {
-            provider_models = self
-                .models
-                .iter()
-                .filter(|(id, _)| id.provider == canonical)
-                .collect();
-        }
-
-        // Check if the model exists and is marked as "(latest)".
-        let Some((_, alias)) = provider_models.iter().find(|(id, _)| id.model == model) else {
-            return model.to_string();
-        };
-        if !alias.name.contains("(latest)") {
-            return model.to_string();
-        }
-
-        // Find the pinned version by matching the base display name,
-        // e.g. "Claude Sonnet 4 (latest)" -> "Claude Sonnet 4".
-        let base_display_name = alias
-            .name
-            .strip_suffix(" (latest)")
-            .unwrap_or(alias.name.as_str());
-        let mut pinned: Vec<&str> = provider_models
-            .iter()
-            .filter(|(id, m)| {
-                id.model != model
-                    && !m.name.contains("(latest)")
-                    && m.name == base_display_name
-                    && date_pattern().is_match(&id.model)
-            })
-            .map(|(id, _)| id.model.as_str())
-            .collect();
-        pinned.sort();
-        match pinned.first() {
-            Some(pinned_model) => (*pinned_model).to_string(),
-            None => model.to_string(),
-        }
-    }
-}
-
-impl fmt::Display for Store {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Store({} models)", self.models.len())
-    }
-}
+pub use store::{
+    fetch, fetch_from_api, new_database_store, new_store, Fallback, Fetcher, KnownProvider, Store,
+    StoreOptions, API_HOST, CACHE_FILE_NAME, MODELS_DEV_API_URL,
+};
 
 #[cfg(test)]
 mod tests {
@@ -388,7 +254,12 @@ mod tests {
                 "claude-3-opus-20240229",
                 "claude-3-opus-20240229",
             ),
-            ("resolves openai alias", "openai", "gpt-4o", "gpt-4o-2024-11-20"),
+            (
+                "resolves openai alias",
+                "openai",
+                "gpt-4o",
+                "gpt-4o-2024-11-20",
+            ),
             (
                 "returns original for unknown provider",
                 "unknown",
@@ -404,7 +275,11 @@ mod tests {
             ("returns original for empty provider", "", "model", "model"),
             ("returns original for empty model", "anthropic", "", ""),
         ] {
-            assert_eq!(store.resolve_model_alias(provider, model), expected, "{name}");
+            assert_eq!(
+                store.resolve_model_alias(provider, model),
+                expected,
+                "{name}"
+            );
         }
     }
 
@@ -446,7 +321,11 @@ mod tests {
                 "model-20260101",
                 "{canonical}"
             );
-            assert_eq!(store.resolve_model_alias(legacy, "unknown"), "unknown", "{legacy}");
+            assert_eq!(
+                store.resolve_model_alias(legacy, "unknown"),
+                "unknown",
+                "{legacy}"
+            );
 
             let store = store.with_model(
                 new_id(legacy, "latest"),

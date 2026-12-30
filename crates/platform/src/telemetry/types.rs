@@ -382,9 +382,9 @@ pub struct Client {
     // Go: httpClient HTTPClient (types.go:266) — an interface in Go; the
     // port stores a concrete reqwest client. None ≡ the zero value's nil.
     pub(super) http_client: Option<reqwest::Client>,
-    pub(super) endpoint: String,  // Docker events API endpoint
-    pub(super) api_key: String,   // Docker events API key for authentication
-    pub(super) header: String,    // Authorization header for remote telemetry
+    pub(super) endpoint: String,        // Docker events API endpoint
+    pub(super) api_key: String,         // Docker events API key for authentication
+    pub(super) header: String,          // Authorization header for remote telemetry
     pub(super) version: RwLock<String>, // App version for User-Agent and events
     // Go: mu sync.RWMutex guards version + session with one lock; the port
     // splits them because they protect disjoint state and no Go critical
@@ -412,7 +412,12 @@ impl Client {
 
     /// Go `RecordSessionStart` (events.go:53): initializes session tracking
     /// and returns the session ID.
-    pub fn record_session_start(&self, ctx: &Context, agent_name: &str, session_id: &str) -> String {
+    pub fn record_session_start(
+        &self,
+        ctx: &Context,
+        agent_name: &str,
+        session_id: &str,
+    ) -> String {
         {
             let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
             *session = SessionState {
@@ -558,7 +563,10 @@ impl Client {
     /// `client.session` directly; the field is private in the port).
     #[cfg(test)]
     pub(crate) fn session_state(&self) -> SessionState {
-        self.session.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -578,7 +586,14 @@ mod tests {
         let session_id = client.record_session_start(&ctx, "test-agent", "test-session-id");
         assert_eq!("test-session-id", session_id);
 
-        client.record_tool_call(&ctx, "test-tool", "session-id", "agent-name", std::time::Duration::from_millis(1), None);
+        client.record_tool_call(
+            &ctx,
+            "test-tool",
+            "session-id",
+            "agent-name",
+            std::time::Duration::from_millis(1),
+            None,
+        );
         client.record_token_usage(&ctx, "test-model", 100, 50, 0.5);
 
         client.record_session_end(&ctx);
@@ -689,8 +704,14 @@ mod tests {
             error: String::new(),
         };
         let props = empty.to_structured_properties();
-        assert!(props.get("args").is_none(), "empty args omitted (Go omitempty)");
-        assert!(props.get("error").is_none(), "empty error omitted (Go omitempty)");
+        assert!(
+            props.get("args").is_none(),
+            "empty args omitted (Go omitempty)"
+        );
+        assert!(
+            props.get("error").is_none(),
+            "empty error omitted (Go omitempty)"
+        );
         assert_eq!(Value::from(true), props["is_success"]);
 
         let full = CommandEvent {

@@ -78,7 +78,9 @@ impl Error {
 
     /// Go `errors.Is` against a sentinel-style variant.
     pub fn is(&self, target: &Error) -> bool {
-        contains(self, |e| std::mem::discriminant(e) == std::mem::discriminant(target))
+        contains(self, |e| {
+            std::mem::discriminant(e) == std::mem::discriminant(target)
+        })
     }
 }
 

@@ -142,7 +142,11 @@ fn resolve_headers() {
     ]);
     let ctx = with_headers(&Context::background(), upstream);
 
-    type Case = (&'static str, HashMap<String, String>, HashMap<String, String>);
+    type Case = (
+        &'static str,
+        HashMap<String, String>,
+        HashMap<String, String>,
+    );
     let cases: Vec<Case> = vec![
         (
             "no placeholders",
@@ -165,10 +169,7 @@ fn resolve_headers() {
                 ("Authorization", "${headers.Authorization}"),
                 ("X-Req", "${headers.X-Request-Id}"),
             ]),
-            map(&[
-                ("Authorization", "Bearer secret"),
-                ("X-Req", "abc-123"),
-            ]),
+            map(&[("Authorization", "Bearer secret"), ("X-Req", "abc-123")]),
         ),
         (
             "mixed static and placeholder",
@@ -176,10 +177,7 @@ fn resolve_headers() {
                 ("Authorization", "${headers.Authorization}"),
                 ("Accept", "text/html"),
             ]),
-            map(&[
-                ("Authorization", "Bearer secret"),
-                ("Accept", "text/html"),
-            ]),
+            map(&[("Authorization", "Bearer secret"), ("Accept", "text/html")]),
         ),
         (
             "placeholder with surrounding text",
@@ -236,20 +234,14 @@ async fn header_transport_resolves_from_context_per_request() {
     let ctx = Context::background();
 
     let up1 = header_map(&[("Authorization", "Bearer one")]);
-    let req = reqwest::Client::new()
-        .get(srv.uri())
-        .build()
-        .unwrap();
+    let req = reqwest::Client::new().get(srv.uri()).build().unwrap();
     transport
         .round_trip(&with_headers(&ctx, up1), req, None)
         .await
         .unwrap();
 
     let up2 = header_map(&[("Authorization", "Bearer two")]);
-    let req = reqwest::Client::new()
-        .get(srv.uri())
-        .build()
-        .unwrap();
+    let req = reqwest::Client::new().get(srv.uri()).build().unwrap();
     transport
         .round_trip(&with_headers(&ctx, up2), req, None)
         .await
@@ -296,10 +288,7 @@ async fn header_transport_with_resolver_invoked_per_request() {
         HeaderTransport::with_resolver(base_client(), map(&[("X-Call", "req")]), resolve);
     let ctx = Context::background();
     for _ in 0..2 {
-        let req = reqwest::Client::new()
-            .get(srv.uri())
-            .build()
-            .unwrap();
+        let req = reqwest::Client::new().get(srv.uri()).build().unwrap();
         transport.round_trip(&ctx, req, None).await.unwrap();
     }
 
@@ -336,10 +325,7 @@ async fn header_transport_does_not_forward_headers_across_origins() {
         map(&[("Authorization", "Bearer secret")]),
     );
 
-    let req = reqwest::Client::new()
-        .get(source.uri())
-        .build()
-        .unwrap();
+    let req = reqwest::Client::new().get(source.uri()).build().unwrap();
     let resp = drive_redirects(&transport, &Context::background(), req).await;
     assert_eq!(resp.status(), 204);
 
@@ -415,10 +401,7 @@ async fn header_transport_rejects_https_downgrade_redirect() {
         .build()
         .unwrap();
     // http scheme → the downgrade guard must fire before the base runs.
-    let redirected = reqwest::Client::new()
-        .get(srv.uri())
-        .build()
-        .unwrap();
+    let redirected = reqwest::Client::new().get(srv.uri()).build().unwrap();
 
     let err = transport
         .round_trip(&ctx, redirected, Some(original.url()))
@@ -586,7 +569,8 @@ fn origin_edge_cases() {
 /// proceeds to the base transport (and fails there, not with the guard).
 #[tokio::test]
 async fn downgrade_guard_allows_http_to_http() {
-    let transport = HeaderTransport::for_origin(base_client(), "https://example.test", HashMap::new());
+    let transport =
+        HeaderTransport::for_origin(base_client(), "https://example.test", HashMap::new());
     let original = reqwest::Client::new()
         .get("http://127.0.0.1:1/start")
         .build()
@@ -623,10 +607,7 @@ async fn header_transport_skips_invalid_values() {
     headers.insert("X-Good".to_string(), "fine".to_string());
     let transport = HeaderTransport::new(base_client(), headers);
 
-    let req = reqwest::Client::new()
-        .get(srv.uri())
-        .build()
-        .unwrap();
+    let req = reqwest::Client::new().get(srv.uri()).build().unwrap();
     transport
         .round_trip(&Context::background(), req, None)
         .await

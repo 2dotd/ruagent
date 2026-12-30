@@ -2,8 +2,8 @@
 
 use std::borrow::Cow;
 
-use super::types::{Cost, Rates};
-use super::{Id, Store};
+use super::types::{Cost, Database, Rates};
+use super::Id;
 
 /// Go `anthropicFastPremium`: Anthropic publishes fast input and output at
 /// twice standard and states that prompt-caching multipliers apply on top,
@@ -78,15 +78,12 @@ impl Cost {
 
     /// Go `withFastPricing`: derives a uniform premium only when gateway and
     /// vendor base rates agree.
-    pub(super) fn with_fast_pricing(&self, db: &Store, id: &Id) -> Cow<'_, Cost> {
+    pub(super) fn with_fast_pricing(&self, db: &Database, id: &Id) -> Cow<'_, Cost> {
         if id.provider != "openai" {
             return Cow::Borrowed(self);
         }
-        let vercel_cost = |model: &str| {
-            db.models
-                .get(&super::new_id("vercel", model))
-                .and_then(|m| m.cost.as_ref())
-        };
+        let vercel_cost =
+            |model: &str| db.providers.get("vercel")?.models.get(model)?.cost.as_ref();
         let mut model = id.model.as_str();
         loop {
             let standard = vercel_cost(&format!("openai/{model}"));

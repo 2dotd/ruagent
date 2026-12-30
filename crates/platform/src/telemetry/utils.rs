@@ -323,7 +323,13 @@ mod tests {
             "expected telemetry enabled by default"
         );
 
-        for (value, want) in [("", true), ("true", true), ("false", false), ("1", true), ("yes", true)] {
+        for (value, want) in [
+            ("", true),
+            ("true", true),
+            ("false", false),
+            ("1", true),
+            ("yes", true),
+        ] {
             env::set_var("TELEMETRY_ENABLED", value);
             assert_eq!(
                 want,

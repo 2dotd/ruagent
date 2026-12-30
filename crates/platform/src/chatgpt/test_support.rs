@@ -19,8 +19,8 @@ use tokio::sync::MutexGuard;
 
 use super::lock::{self, StoreFileLockMode};
 use super::seams::{self, BrowserOpener, CallbackListener, CallbackListenerFactory};
-use super::store::{self, Credentials};
 use super::store::CLIENT_ID;
+use super::store::{self, Credentials};
 
 /// Callback query mutator shared by `fake_browser`/`trigger_callback`
 /// (Go `triggerCallbackAsync`'s mutate closure).
@@ -128,10 +128,7 @@ pub(crate) fn timeout_context(dur: Duration) -> Context {
 /// Go `<-session.settled` with a deadline: resolves once the session has
 /// settled (whether before or after the call — the watch channel never
 /// misses a settle, like Go's closed channels).
-pub(crate) async fn wait_settled(
-    session: &super::login::LoginSession,
-    timeout: Duration,
-) -> bool {
+pub(crate) async fn wait_settled(session: &super::login::LoginSession, timeout: Duration) -> bool {
     let mut rx = session.settled_signal();
     if *rx.borrow_and_update() {
         return true;
@@ -462,10 +459,7 @@ fn percent_decode(input: &str) -> String {
 
 /// The callback URL for an authorization URL with the given mutations
 /// applied (Go `fakeBrowser` / `triggerCallbackAsync` query building).
-pub(crate) fn callback_url(
-    auth_url: &str,
-    mutate: Option<&QueryMutator>,
-) -> String {
+pub(crate) fn callback_url(auth_url: &str, mutate: Option<&QueryMutator>) -> String {
     let query = parse_query(auth_url);
     let mut callback: HashMap<String, String> = HashMap::new();
     callback.insert("code".to_string(), "auth-code-1".to_string());
@@ -484,16 +478,15 @@ pub(crate) fn callback_url(
 /// callback server closes the connection after each response). Stands in
 /// for Go's `http.DefaultClient.Do`.
 pub(crate) fn http_get(url: &str) -> std::io::Result<(u16, String)> {
-    let parsed = url::Url::parse(url).map_err(|e| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string())
-    })?;
+    let parsed = url::Url::parse(url)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     let host = parsed
         .host_str()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no host"))?
         .to_string();
-    let port = parsed.port_or_known_default().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "no port")
-    })?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no port"))?;
     let mut stream = std::net::TcpStream::connect((host.as_str(), port))?;
     let target = match parsed.query() {
         Some(query) => format!("{}?{query}", parsed.path()),
@@ -513,9 +506,7 @@ pub(crate) fn http_get(url: &str) -> std::io::Result<(u16, String)> {
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "no status line")
-        })?;
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "no status line"))?;
     Ok((status, body.to_string()))
 }
 
@@ -523,9 +514,7 @@ pub(crate) fn http_get(url: &str) -> std::io::Result<(u16, String)> {
 /// the authorization URL the agent would open, asserts the authorize
 /// parameters, and immediately calls the localhost callback back on a
 /// separate thread (like the real redirect).
-pub(crate) fn fake_browser(
-    mutate: Option<QueryMutator>,
-) -> BrowserOpener {
+pub(crate) fn fake_browser(mutate: Option<QueryMutator>) -> BrowserOpener {
     Arc::new(move |_ctx, auth_url| {
         let query = parse_query(auth_url);
         let get = |key: &str| query.get(key).map(String::as_str).unwrap_or("");
@@ -610,10 +599,7 @@ impl Gate {
 
     /// Hook side: block until released (no stream to probe).
     pub fn wait_release_blocking(&self) {
-        let rx = self
-            .release_rx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let rx = self.release_rx.lock().unwrap_or_else(|e| e.into_inner());
         let _ = rx.recv();
     }
 
@@ -624,10 +610,7 @@ impl Gate {
     pub fn wait_release(&self, stream: &mut std::net::TcpStream) -> bool {
         loop {
             {
-                let rx = self
-                    .release_rx
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let rx = self.release_rx.lock().unwrap_or_else(|e| e.into_inner());
                 match rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(()) => return true,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}

@@ -213,9 +213,11 @@ pub async fn start_login(ctx: &Context) -> Result<Arc<LoginSession>, Error> {
     // Go oauth2.GenerateVerifier: 32 random bytes, base64url (no padding);
     // S256ChallengeFromVerifier hashes the verifier and base64url-encodes.
     let mut verifier_raw = [0u8; 32];
-    rand::rngs::OsRng.try_fill_bytes(&mut verifier_raw).map_err(|e| {
-        Error::wrapped("failed to generate verifier", Error::Message(e.to_string()))
-    })?;
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut verifier_raw)
+        .map_err(|e| {
+            Error::wrapped("failed to generate verifier", Error::Message(e.to_string()))
+        })?;
     let verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(verifier_raw);
     let state = random_state()?;
 
@@ -615,7 +617,10 @@ impl LoginSession {
         if let Some(err_code) = query.get("error").filter(|code| !code.is_empty()) {
             let err_code = bound_runes(err_code, MAX_CALLBACK_ERROR_CODE_RUNES);
             let description = bound_runes(
-                query.get("error_description").map(String::as_str).unwrap_or(""),
+                query
+                    .get("error_description")
+                    .map(String::as_str)
+                    .unwrap_or(""),
                 MAX_CALLBACK_ERROR_DESC_RUNES,
             );
             let detail;
@@ -1106,8 +1111,7 @@ impl CallbackListener for ProductionListener {
                         Err(e)
                             if matches!(
                                 e.kind(),
-                                std::io::ErrorKind::WouldBlock
-                                    | std::io::ErrorKind::Interrupted
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
                             ) =>
                         {
                             false
@@ -1178,38 +1182,36 @@ impl CallbackServer {
     /// session on unexpected accept errors.
     fn serve(self: Arc<Self>) {
         let this = self.clone();
-        let thread = std::thread::spawn(move || {
-            loop {
-                match this.listener.inner.accept() {
-                    Ok(stream) => {
-                        let slot = Arc::new(AtomicBool::new(false));
-                        this.connections
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(slot.clone());
-                        let session = this.session.clone();
-                        let handle = this.handle.clone();
-                        std::thread::spawn(move || {
-                            handle.block_on(session.handle_connection(stream));
-                            slot.store(true, Ordering::SeqCst);
-                        });
-                    }
-                    Err(e) => {
-                        if this.shutting_down.load(Ordering::SeqCst) || is_listener_closed(&e) {
-                            return;
-                        }
-                        let session = this.session.clone();
-                        let handle = this.handle.clone();
-                        handle.block_on(async move {
-                            session
-                                .settle_error(Error::wrapped(
-                                    "callback server failed",
-                                    Error::Message(e.to_string()),
-                                ))
-                                .await;
-                        });
+        let thread = std::thread::spawn(move || loop {
+            match this.listener.inner.accept() {
+                Ok(stream) => {
+                    let slot = Arc::new(AtomicBool::new(false));
+                    this.connections
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(slot.clone());
+                    let session = this.session.clone();
+                    let handle = this.handle.clone();
+                    std::thread::spawn(move || {
+                        handle.block_on(session.handle_connection(stream));
+                        slot.store(true, Ordering::SeqCst);
+                    });
+                }
+                Err(e) => {
+                    if this.shutting_down.load(Ordering::SeqCst) || is_listener_closed(&e) {
                         return;
                     }
+                    let session = this.session.clone();
+                    let handle = this.handle.clone();
+                    handle.block_on(async move {
+                        session
+                            .settle_error(Error::wrapped(
+                                "callback server failed",
+                                Error::Message(e.to_string()),
+                            ))
+                            .await;
+                    });
+                    return;
                 }
             }
         });
@@ -1238,10 +1240,7 @@ impl CallbackServer {
         // Shutdown waits for idle connections until the context deadline).
         loop {
             let pending = {
-                let connections = self
-                    .connections
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
                 connections
                     .iter()
                     .filter(|slot| !slot.load(Ordering::SeqCst))
@@ -1384,11 +1383,12 @@ mod tests {
         let issuer = FakeIssuer::start(&make_jwt(&chatgpt_claims("acc", "plus")), "");
         stack.push(seams::set_auth_base_url_for_tests(&issuer.uri()));
         stack.push(seams::set_callback_addr_for_tests("127.0.0.1:0"));
-        let mutate: QueryMutator =
-            Arc::new(|callback| {
-                callback.insert("state".to_string(), "forged".to_string());
-            });
-        stack.push(seams::set_browser_opener_for_tests(fake_browser(Some(mutate))));
+        let mutate: QueryMutator = Arc::new(|callback| {
+            callback.insert("state".to_string(), "forged".to_string());
+        });
+        stack.push(seams::set_browser_opener_for_tests(fake_browser(Some(
+            mutate,
+        ))));
 
         let ctx = timeout_context(Duration::from_secs(10));
         let mut out: Vec<u8> = Vec::new();
@@ -1415,7 +1415,9 @@ mod tests {
                 "the user cancelled".to_string(),
             );
         });
-        stack.push(seams::set_browser_opener_for_tests(fake_browser(Some(mutate))));
+        stack.push(seams::set_browser_opener_for_tests(fake_browser(Some(
+            mutate,
+        ))));
 
         let ctx = timeout_context(Duration::from_secs(10));
         let mut out: Vec<u8> = Vec::new();
@@ -1446,10 +1448,12 @@ mod tests {
         let browser_calls = Arc::new(AtomicI32::new(0));
         let calls = Arc::clone(&browser_calls);
         let mut stack = SeamStack::default();
-        stack.push(seams::set_browser_opener_for_tests(Arc::new(move |_ctx, _url| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Err(Error::Message("browser unavailable in sandbox".into()))
-        })));
+        stack.push(seams::set_browser_opener_for_tests(Arc::new(
+            move |_ctx, _url| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(Error::Message("browser unavailable in sandbox".into()))
+            },
+        )));
 
         let mut id_claims = chatgpt_claims("acc_new", "pro");
         id_claims["email"] = json!("new@example.com");
@@ -1871,7 +1875,10 @@ mod tests {
         assert_eq!(snap.email, "snap@example.com");
 
         gate.release();
-        refresh_task.await.expect("refresh task").expect("refresh ok");
+        refresh_task
+            .await
+            .expect("refresh task")
+            .expect("refresh ok");
     }
 
     /// Coordinator-required addition (no Go counterpart): the wait loop's
@@ -1999,7 +2006,10 @@ mod tests {
 
         // Now let the refresh finish and release storeMu.
         refresh_gate.release();
-        refresh_task.await.expect("refresh task").expect("refresh ok");
+        refresh_task
+            .await
+            .expect("refresh task")
+            .expect("refresh ok");
         let _ = join_callback(cb).await;
 
         let (result, err) = tokio::time::timeout(Duration::from_secs(5), wait_task)
@@ -2228,11 +2238,10 @@ mod tests {
             .expect("callback 1 within 5s")
             .expect("callback 1");
 
-        let error_mutate: QueryMutator =
-            Arc::new(|v| {
-                v.remove("code");
-                v.insert("error".to_string(), "access_denied".to_string());
-            });
+        let error_mutate: QueryMutator = Arc::new(|v| {
+            v.remove("code");
+            v.insert("error".to_string(), "access_denied".to_string());
+        });
         let cb2 = trigger_callback(&session.auth_url, Some(error_mutate));
         let cb2_result = tokio::time::timeout(Duration::from_secs(5), join_callback(cb2))
             .await
@@ -2383,16 +2392,18 @@ mod tests {
             .expect("start login");
         let addr = session.listener_addr().expect("listener addr");
 
-        let error_mutate: QueryMutator =
-            Arc::new(|v| {
-                v.remove("code");
-                v.insert("error".to_string(), "access_denied".to_string());
-            });
+        let error_mutate: QueryMutator = Arc::new(|v| {
+            v.remove("code");
+            v.insert("error".to_string(), "access_denied".to_string());
+        });
         let cb = trigger_callback(&session.auth_url, Some(error_mutate));
         let (_, wait_err) = session.wait(&Context::background()).await;
         let _ = join_callback(cb).await;
         let wait_err = wait_err.expect("wait error");
-        assert!(wait_err.to_string().contains("access_denied"), "got: {wait_err}");
+        assert!(
+            wait_err.to_string().contains("access_denied"),
+            "got: {wait_err}"
+        );
         assert_rebindable(&addr);
     }
 
@@ -2433,9 +2444,9 @@ mod tests {
         stack.push(seams::set_callback_addr_for_tests("127.0.0.1:0"));
 
         let state = GatedState::new(None);
-        stack.push(seams::set_callback_listener_for_tests(gated_listener_factory(Arc::clone(
-            &state,
-        ))));
+        stack.push(seams::set_callback_listener_for_tests(
+            gated_listener_factory(Arc::clone(&state)),
+        ));
 
         let session = start_login(&Context::background())
             .await
@@ -2450,11 +2461,13 @@ mod tests {
         // blocked in the hook (it would hold the session and the port).
         let _guard = HookGuard::new(Arc::clone(&response_gate), Arc::clone(&session));
         let hook_gate = Arc::clone(&response_gate);
-        *session.on_after_commit.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Arc::new(move || {
-                hook_gate.entered();
-                hook_gate.wait_release_blocking();
-            }));
+        *session
+            .on_after_commit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move || {
+            hook_gate.entered();
+            hook_gate.wait_release_blocking();
+        }));
 
         let waiter = Arc::clone(&session);
         let wait_task = tokio::spawn(async move { waiter.wait(&Context::background()).await });
@@ -2584,10 +2597,9 @@ mod tests {
 
         // Start a losing callback whose token exchange hangs until its
         // client is aborted.
-        let slow_mutate: QueryMutator =
-            Arc::new(|v| {
-                v.insert("code".to_string(), "slow-code".to_string());
-            });
+        let slow_mutate: QueryMutator = Arc::new(|v| {
+            v.insert("code".to_string(), "slow-code".to_string());
+        });
         let slow_done = trigger_callback(&session.auth_url, Some(slow_mutate));
         let entered = Arc::clone(&slow_gate);
         tokio::task::spawn_blocking(move || entered.wait_entered())
@@ -2609,12 +2621,10 @@ mod tests {
 
         let _ = join_callback(fast_done).await;
         // The losing exchange's client was aborted by the shutdown.
-        tokio::task::spawn_blocking(move || {
-            slow_cancelled_rx.recv_timeout(Duration::from_secs(5))
-        })
-        .await
-        .expect("join")
-        .expect("losing exchange was not cancelled");
+        tokio::task::spawn_blocking(move || slow_cancelled_rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .expect("join")
+            .expect("losing exchange was not cancelled");
         let _ = join_callback(slow_done).await;
     }
 
@@ -2639,8 +2649,8 @@ mod tests {
         // blocks in acquire_store_file_lock rather than finishing
         // immediately.
         let lock_path = super::super::lock::lock_path_for(&creds_store.path);
-        let external_lock = super::super::lock::try_acquire_file_lock(&lock_path)
-            .expect("external file lock");
+        let external_lock =
+            super::super::lock::try_acquire_file_lock(&lock_path).expect("external file lock");
 
         let (contended_tx, contended_rx) = std::sync::mpsc::channel::<()>();
         stack.push(seams::set_on_file_lock_contended(Arc::new(move || {
@@ -2751,10 +2761,7 @@ mod tests {
 
         let (_, wait_err) = session.wait(&Context::background()).await;
         let wait_err = wait_err.expect("wait error");
-        assert!(
-            is_credentials_changed(&wait_err),
-            "got: {wait_err}"
-        );
+        assert!(is_credentials_changed(&wait_err), "got: {wait_err}");
         assert!(
             !store::has_credentials_file(),
             "stale login must not resurrect credentials removed by another process"
@@ -2773,10 +2780,11 @@ mod tests {
         stack.push(seams::set_auth_base_url_for_tests(&issuer.uri()));
         stack.push(seams::set_callback_addr_for_tests("127.0.0.1:0"));
 
-        let session = tokio::time::timeout(Duration::from_secs(5), start_login(&Context::background()))
-            .await
-            .expect("start login within 5s")
-            .expect("start login");
+        let session =
+            tokio::time::timeout(Duration::from_secs(5), start_login(&Context::background()))
+                .await
+                .expect("start login within 5s")
+                .expect("start login");
 
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -3045,14 +3053,15 @@ mod tests {
         let start = Instant::now();
         let canceller = Arc::clone(&session);
         let cancel_task = tokio::spawn(async move { canceller.cancel().await });
-        let (result, cancel_err) = match tokio::time::timeout(Duration::from_secs(1), cancel_task).await {
-            Ok(res) => res.expect("cancel task panicked"),
-            Err(_) => {
-                gate.release();
-                let _ = tokio::time::timeout(Duration::from_secs(5), join_callback(cb)).await;
-                panic!("Cancel blocked while commitCredentials revalidated on disk");
-            }
-        };
+        let (result, cancel_err) =
+            match tokio::time::timeout(Duration::from_secs(1), cancel_task).await {
+                Ok(res) => res.expect("cancel task panicked"),
+                Err(_) => {
+                    gate.release();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), join_callback(cb)).await;
+                    panic!("Cancel blocked while commitCredentials revalidated on disk");
+                }
+            };
         assert!(result.is_none());
         let cancel_err = cancel_err.expect("cancel error");
         assert!(is_cancelled(&cancel_err), "got: {cancel_err}");
@@ -3221,12 +3230,11 @@ mod tests {
             "denied\x1b]52;c;ZXZpbA==\x07\r\n\u{009b}2J{}",
             "y".repeat(1000)
         );
-        let error_mutate: QueryMutator =
-            Arc::new(move |v| {
-                v.remove("code");
-                v.insert("error".to_string(), evil_code.clone());
-                v.insert("error_description".to_string(), evil_desc.clone());
-            });
+        let error_mutate: QueryMutator = Arc::new(move |v| {
+            v.remove("code");
+            v.insert("error".to_string(), evil_code.clone());
+            v.insert("error_description".to_string(), evil_desc.clone());
+        });
         let cb = trigger_callback(&session.auth_url, Some(error_mutate));
         let (_, wait_err) = session.wait(&Context::background()).await;
         let _ = join_callback(cb).await;
@@ -3235,7 +3243,11 @@ mod tests {
 
         assert!(msg.contains("access_denied"), "got: {msg}");
         assert!(msg.contains("..."), "truncation marker missing: {msg}");
-        assert!(msg.len() < 600, "untrusted callback error must be bounded: {}", msg.len());
+        assert!(
+            msg.len() < 600,
+            "untrusted callback error must be bounded: {}",
+            msg.len()
+        );
         for r in msg.chars() {
             assert!(
                 !(r < '\u{20}' || ('\u{7f}'..='\u{9f}').contains(&r)),
@@ -3274,11 +3286,13 @@ mod tests {
         // explicit release — an orphaned logout would hold the file lock.
         let _gate_guard = GateGuard(Arc::clone(&logout_gate));
         let hook_gate = Arc::clone(&logout_gate);
-        stack.push(seams::set_on_before_remove_credentials(Arc::new(move || {
-            let _ = gen_tx.send(());
-            hook_gate.entered();
-            hook_gate.wait_release_blocking();
-        })));
+        stack.push(seams::set_on_before_remove_credentials(Arc::new(
+            move || {
+                let _ = gen_tx.send(());
+                hook_gate.entered();
+                hook_gate.wait_release_blocking();
+            },
+        )));
         let (cont_tx, cont_rx) = std::sync::mpsc::channel::<()>();
         stack.push(seams::set_on_file_lock_contended(Arc::new(move || {
             let _ = cont_tx.send(());
@@ -3286,9 +3300,8 @@ mod tests {
 
         let logout_ctx = Context::background();
         let logout_ctx_task = logout_ctx.clone();
-        let logout_task = tokio::spawn(async move {
-            store::logout_context(&logout_ctx_task).await.map(|_| ())
-        });
+        let logout_task =
+            tokio::spawn(async move { store::logout_context(&logout_ctx_task).await.map(|_| ()) });
         tokio::task::spawn_blocking(move || gen_rx.recv_timeout(Duration::from_secs(5)))
             .await
             .expect("join")

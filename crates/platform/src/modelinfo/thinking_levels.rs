@@ -7,8 +7,10 @@
 use ruagent_support::effort::{supported_levels, Level, LevelMap};
 
 use super::claude;
-use super::{at_least_gpt, bedrock_claude_model_name, gemini_generation, has_google_qualifier,
-            is_openai_vendor, leading_int, normalize};
+use super::{
+    at_least_gpt, bedrock_claude_model_name, gemini_generation, has_google_qualifier,
+    is_openai_vendor, leading_int, normalize,
+};
 
 /// Go `SupportedThinkingLevels`: the ordered thinking-effort levels a
 /// reasoning-capable model accepts for user-selectable cycling. Callers are
@@ -248,25 +250,61 @@ mod tests {
             // claude sonnet tops out at high
             ("anthropic", "claude-sonnet-4-5", &[None, Low, Medium, High]),
             // claude haiku tops out at high
-            ("anthropic", "claude-haiku-4-5-20251001", &[None, Low, Medium, High]),
+            (
+                "anthropic",
+                "claude-haiku-4-5-20251001",
+                &[None, Low, Medium, High],
+            ),
             // claude opus 4.5 tops out at high
             ("anthropic", "claude-opus-4-5", &[None, Low, Medium, High]),
             // date-stamped opus 4.0 tops out at high
-            ("anthropic", "claude-opus-4-20250514", &[None, Low, Medium, High]),
+            (
+                "anthropic",
+                "claude-opus-4-20250514",
+                &[None, Low, Medium, High],
+            ),
             // claude opus 4.6 gets max but not xhigh
-            ("anthropic", "claude-opus-4-6", &[None, Low, Medium, High, Max]),
+            (
+                "anthropic",
+                "claude-opus-4-6",
+                &[None, Low, Medium, High, Max],
+            ),
             // claude opus 4.7 gets xhigh and max
-            ("anthropic", "claude-opus-4-7", &[None, Low, Medium, High, XHigh, Max]),
+            (
+                "anthropic",
+                "claude-opus-4-7",
+                &[None, Low, Medium, High, XHigh, Max],
+            ),
             // claude opus 4.8 gets xhigh and max
-            ("anthropic", "claude-opus-4-8", &[None, Low, Medium, High, XHigh, Max]),
+            (
+                "anthropic",
+                "claude-opus-4-8",
+                &[None, Low, Medium, High, XHigh, Max],
+            ),
             // claude sonnet 4.6 gets max but not xhigh
-            ("anthropic", "claude-sonnet-4-6", &[None, Low, Medium, High, Max]),
+            (
+                "anthropic",
+                "claude-sonnet-4-6",
+                &[None, Low, Medium, High, Max],
+            ),
             // dotted opus version
-            ("anthropic", "claude-opus-4.6", &[None, Low, Medium, High, Max]),
+            (
+                "anthropic",
+                "claude-opus-4.6",
+                &[None, Low, Medium, High, Max],
+            ),
             // bedrock regional opus 4.7 gets xhigh and max
-            ("amazon-bedrock", "us.anthropic.claude-opus-4-7", &[None, Low, Medium, High, XHigh, Max]),
+            (
+                "amazon-bedrock",
+                "us.anthropic.claude-opus-4-7",
+                &[None, Low, Medium, High, XHigh, Max],
+            ),
             // bedrock regional sonnet 4.6 gets max but not xhigh
-            ("amazon-bedrock", "global.anthropic.claude-sonnet-4-6", &[None, Low, Medium, High, Max]),
+            (
+                "amazon-bedrock",
+                "global.anthropic.claude-sonnet-4-6",
+                &[None, Low, Medium, High, Max],
+            ),
             // bedrock sonnet tops out at high
             (
                 "amazon-bedrock",
@@ -274,7 +312,11 @@ mod tests {
                 &[None, Low, Medium, High],
             ),
             // claude opus 5 gets xhigh and max
-            ("anthropic", "claude-opus-5", &[None, Low, Medium, High, XHigh, Max]),
+            (
+                "anthropic",
+                "claude-opus-5",
+                &[None, Low, Medium, High, XHigh, Max],
+            ),
             // bedrock claude opus 5 gets xhigh and max
             (
                 "amazon-bedrock",
@@ -282,48 +324,108 @@ mod tests {
                 &[None, Low, Medium, High, XHigh, Max],
             ),
             // claude fable gets xhigh and max
-            ("anthropic", "claude-fable-5", &[None, Low, Medium, High, XHigh, Max]),
+            (
+                "anthropic",
+                "claude-fable-5",
+                &[None, Low, Medium, High, XHigh, Max],
+            ),
             // claude mythos 5 gets xhigh and max
-            ("anthropic", "claude-mythos-5", &[None, Low, Medium, High, XHigh, Max]),
+            (
+                "anthropic",
+                "claude-mythos-5",
+                &[None, Low, Medium, High, XHigh, Max],
+            ),
             // claude mythos preview gets max but not xhigh
-            ("anthropic", "claude-mythos-preview", &[None, Low, Medium, High, Max]),
+            (
+                "anthropic",
+                "claude-mythos-preview",
+                &[None, Low, Medium, High, Max],
+            ),
             // gpt-5 tops out at high
             ("openai", "gpt-5", &[None, Minimal, Low, Medium, High]),
             // gpt-5.1 tops out at high
-            ("openai", "gpt-5.1-codex", &[None, Minimal, Low, Medium, High]),
+            (
+                "openai",
+                "gpt-5.1-codex",
+                &[None, Minimal, Low, Medium, High],
+            ),
             // gpt-5.2 gets xhigh
-            ("openai", "gpt-5.2", &[None, Minimal, Low, Medium, High, XHigh]),
+            (
+                "openai",
+                "gpt-5.2",
+                &[None, Minimal, Low, Medium, High, XHigh],
+            ),
             // gpt-5.4 variant gets xhigh
-            ("openai_responses", "gpt-5.4-mini", &[None, Minimal, Low, Medium, High, XHigh]),
+            (
+                "openai_responses",
+                "gpt-5.4-mini",
+                &[None, Minimal, Low, Medium, High, XHigh],
+            ),
             // gpt-5.6 gets xhigh, max, and drops minimal
             ("openai", "gpt-5.6", &[None, Low, Medium, High, XHigh, Max]),
             // gpt-5.6-sol gets xhigh, max, and drops minimal
-            ("openai", "gpt-5.6-sol", &[None, Low, Medium, High, XHigh, Max]),
+            (
+                "openai",
+                "gpt-5.6-sol",
+                &[None, Low, Medium, High, XHigh, Max],
+            ),
             // gpt-5.6-terra gets xhigh, max, and drops minimal
-            ("openai_responses", "gpt-5.6-terra", &[None, Low, Medium, High, XHigh, Max]),
+            (
+                "openai_responses",
+                "gpt-5.6-terra",
+                &[None, Low, Medium, High, XHigh, Max],
+            ),
             // gpt-5.6-luna gets xhigh, max, and drops minimal
-            ("openai", "gpt-5.6-luna", &[None, Low, Medium, High, XHigh, Max]),
+            (
+                "openai",
+                "gpt-5.6-luna",
+                &[None, Low, Medium, High, XHigh, Max],
+            ),
             // gpt-5.7 (future minor) keeps xhigh, max, and dropped minimal
             ("openai", "gpt-5.7", &[None, Low, Medium, High, XHigh, Max]),
             // gpt-6-astra gets the full gpt-5.6+ ladder (xhigh, max, dropped
             // minimal) even though it rejects wire 'none'
-            ("openai", "gpt-6-astra", &[None, Low, Medium, High, XHigh, Max]),
+            (
+                "openai",
+                "gpt-6-astra",
+                &[None, Low, Medium, High, XHigh, Max],
+            ),
             // chatgpt provider maps to the openai scale
             ("chatgpt", "gpt-5.6", &[None, Low, Medium, High, XHigh, Max]),
             // chatgpt provider with gpt-5.2 gets the openai scale (including minimal)
-            ("chatgpt", "gpt-5.2", &[None, Minimal, Low, Medium, High, XHigh]),
+            (
+                "chatgpt",
+                "gpt-5.2",
+                &[None, Minimal, Low, Medium, High, XHigh],
+            ),
             // o-series tops out at high
             ("openai", "o3", &[None, Minimal, Low, Medium, High]),
             // gemini 3 pro has no xhigh
-            ("google", "gemini-3-pro-preview", &[None, Minimal, Low, Medium, High]),
+            (
+                "google",
+                "gemini-3-pro-preview",
+                &[None, Minimal, Low, Medium, High],
+            ),
             // vertex alias maps to gemini scale
-            ("vertexai", "gemini-3-flash-preview", &[None, Minimal, Low, Medium, High]),
+            (
+                "vertexai",
+                "gemini-3-flash-preview",
+                &[None, Minimal, Low, Medium, High],
+            ),
             // gemini 4 hydrogen gets xhigh and drops minimal
-            ("google", "gemini-4-hydrogen", &[None, Low, Medium, High, XHigh]),
+            (
+                "google",
+                "gemini-4-hydrogen",
+                &[None, Low, Medium, High, XHigh],
+            ),
             // gemini 4 neon gets xhigh and drops minimal
             ("google", "gemini-4-neon", &[None, Low, Medium, High, XHigh]),
             // vertex gemini 4 neon gets xhigh and drops minimal
-            ("vertexai", "gemini-4-neon@us", &[None, Low, Medium, High, XHigh]),
+            (
+                "vertexai",
+                "gemini-4-neon@us",
+                &[None, Low, Medium, High, XHigh],
+            ),
             // gemini 4 carbon drops minimal and tops out at high
             ("google", "gemini-4-carbon", &[None, Low, Medium, High]),
             // gemini 4 argon drops minimal and tops out at high
@@ -340,13 +442,25 @@ mod tests {
             // vercel without the openai/ qualifier keeps the conservative scale
             ("vercel", "gpt-5.6", &[None, Low, Medium, High]),
             // vercel with a non-openai qualified model is not reclassified
-            ("vercel", "anthropic/claude-sonnet-5-5", &[None, Low, Medium, High]),
+            (
+                "vercel",
+                "anthropic/claude-sonnet-5-5",
+                &[None, Low, Medium, High],
+            ),
             // vercel with google/ qualified gemini-4-neon resolves to google
             // scale (xhigh, no minimal)
-            ("vercel", "google/gemini-4-neon", &[None, Low, Medium, High, XHigh]),
+            (
+                "vercel",
+                "google/gemini-4-neon",
+                &[None, Low, Medium, High, XHigh],
+            ),
             // openrouter with google/ qualified gemini-4-carbon resolves to
             // google scale (high, no minimal)
-            ("openrouter", "google/gemini-4-carbon", &[None, Low, Medium, High]),
+            (
+                "openrouter",
+                "google/gemini-4-carbon",
+                &[None, Low, Medium, High],
+            ),
             // openrouter with google/ qualified gemini-3-flash-preview includes minimal
             (
                 "openrouter",
@@ -504,7 +618,11 @@ mod tests {
             ("gpt-6-luna-2026-09-22-extra", false),
         ];
         for (model_id, want) in cases {
-            assert_eq!(openai_supports_none_effort(model_id), *want, "none {model_id:?}");
+            assert_eq!(
+                openai_supports_none_effort(model_id),
+                *want,
+                "none {model_id:?}"
+            );
             assert_eq!(
                 openai_supports_chat_tools_with_none_effort(model_id),
                 *want,
@@ -559,7 +677,11 @@ mod tests {
             ("gpt-6", true),
         ];
         for (model_id, want) in cases {
-            assert_eq!(openai_supports_explicit_prompt_cache(model_id), *want, "{model_id}");
+            assert_eq!(
+                openai_supports_explicit_prompt_cache(model_id),
+                *want,
+                "{model_id}"
+            );
         }
     }
 

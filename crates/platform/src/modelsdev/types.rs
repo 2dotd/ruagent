@@ -3,7 +3,7 @@
 //! Go's `encoding/json`).
 //!
 //! These are the wire/catalogue types. The in-memory [`super::Store`]
-//! keeps its own trimmed [`super::Model`] view until `store.go` is ported;
+//! keeps its own trimmed [`super::Model`] view;
 //! [`Database::to_store`] bridges the two.
 
 use std::collections::BTreeMap;
@@ -183,32 +183,8 @@ pub struct CachedData {
 }
 
 impl Database {
-    /// Builds the in-memory [`super::Store`] view of this catalogue.
+    /// Builds an in-memory store over this catalogue.
     pub fn to_store(&self) -> super::Store {
-        let mut store = super::Store::new();
-        for (provider, p) in &self.providers {
-            for (id, m) in &p.models {
-                store = store.with_model(
-                    super::new_id(provider, id),
-                    super::Model {
-                        id: id.clone(),
-                        name: m.name.clone(),
-                        family: m.family.clone(),
-                        reasoning: m.reasoning,
-                        tool_call: m.tool_call,
-                        cost: m.cost.clone(),
-                        limit: super::Limit {
-                            context: m.limit.context,
-                            output: m.limit.output,
-                        },
-                        modalities: super::Modalities {
-                            input: m.modalities.input.clone(),
-                            output: m.modalities.output.clone(),
-                        },
-                    },
-                );
-            }
-        }
-        store
+        super::new_database_store(self)
     }
 }

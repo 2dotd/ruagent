@@ -223,7 +223,9 @@ fn file_cache_corrupt_file() {
     let path = dir.path().join("cache.json");
     std::fs::write(&path, b"not json").unwrap();
 
-    let err = Cache::new(enabled(&path)).err().expect("expected a load error");
+    let err = Cache::new(enabled(&path))
+        .err()
+        .expect("expected a load error");
     assert!(format!("{err:#}").contains("loading cache file"), "{err:#}");
 }
 
@@ -547,7 +549,9 @@ fn file_cache_json_null_and_bad_shapes() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("cache.json");
         std::fs::write(&path, body).unwrap();
-        let err = Cache::new(enabled(&path)).err().expect("expected a load error");
+        let err = Cache::new(enabled(&path))
+            .err()
+            .expect("expected a load error");
         assert!(
             format!("{err:#}").contains("loading cache file"),
             "{body}: {err:#}"

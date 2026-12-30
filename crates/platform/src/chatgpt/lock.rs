@@ -156,7 +156,10 @@ pub(crate) async fn acquire_store_file_lock(
             Ok(lock) => return Ok(lock),
             Err(e) => {
                 if !is_lock_unavailable(&e) {
-                    return Err(wrap_io(format!("lock credentials file {}", lock_path.display()), e));
+                    return Err(wrap_io(
+                        format!("lock credentials file {}", lock_path.display()),
+                        e,
+                    ));
                 }
                 seams::on_file_lock_contended();
                 if Instant::now() > deadline {
@@ -205,7 +208,10 @@ mod tests {
         // A second non-blocking attempt must observe contention (Go
         // TestAcquireStoreFileLock_PlatformBehavior OS branch).
         let err = try_acquire_file_lock(&lock_path_for(&path)).expect_err("contended");
-        assert!(is_lock_unavailable(&err), "contention must be lock-unavailable: {err}");
+        assert!(
+            is_lock_unavailable(&err),
+            "contention must be lock-unavailable: {err}"
+        );
 
         drop(first);
         let second = acquire_store_file_lock(&Context::background(), &path)
@@ -220,7 +226,9 @@ mod tests {
         let path = temp_lock_path("creds2.json");
         let ctx = Context::background();
         ctx.cancel.cancel();
-        let err = acquire_store_file_lock(&ctx, &path).await.expect_err("cancelled");
+        let err = acquire_store_file_lock(&ctx, &path)
+            .await
+            .expect_err("cancelled");
         assert!(super::super::error::is_cancelled(&err));
     }
 
@@ -240,7 +248,9 @@ mod tests {
 
         let ctx = Context::background();
         ctx.cancel.cancel();
-        let err = acquire_store_file_lock(&ctx, &path).await.expect_err("cancelled");
+        let err = acquire_store_file_lock(&ctx, &path)
+            .await
+            .expect_err("cancelled");
         assert!(super::super::error::is_cancelled(&err));
         restore();
     }
@@ -254,7 +264,10 @@ mod tests {
             .await
             .expect_err("unsupported");
         assert!(matches!(err, Error::UnsupportedFileLock));
-        assert!(!lock_path_for(&path).exists(), "must not create a sentinel lockfile");
+        assert!(
+            !lock_path_for(&path).exists(),
+            "must not create a sentinel lockfile"
+        );
         let _ = Arc::new(0);
         restore();
     }
@@ -297,9 +310,12 @@ mod tests {
         // stdin (Go: io.Copy(io.Discard, os.Stdin)).
         if let Ok(helper_path) = std::env::var(LOCK_HELPER_PATH_ENV) {
             if !helper_path.is_empty() {
-                let _held = acquire_store_file_lock(&Context::background(), std::path::Path::new(&helper_path))
-                    .await
-                    .expect("helper acquires lock");
+                let _held = acquire_store_file_lock(
+                    &Context::background(),
+                    std::path::Path::new(&helper_path),
+                )
+                .await
+                .expect("helper acquires lock");
                 // --nocapture is required on the child invocation: libtest
                 // captures println! into the test-output pipe by default.
                 println!("locked");

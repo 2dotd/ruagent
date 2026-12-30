@@ -82,9 +82,7 @@ pub(crate) fn store(cred_hash: &str, token: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Err(err) =
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-        {
+        if let Err(err) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
             tracing::debug!(
                 target: "hubauth",
                 error = %err,
@@ -145,10 +143,7 @@ mod tests {
     // Ports Go makeToken: a fake-signed JWT shaped like the ones Docker issues
     // for Hub. The default issuer/audience are the trusted ones exchange.rs
     // validates against, so a fresh token passes `validate`.
-    fn make_token(
-        exp: DateTime<Utc>,
-        edit: impl FnOnce(&mut Map<String, Value>),
-    ) -> String {
+    fn make_token(exp: DateTime<Utc>, edit: impl FnOnce(&mut Map<String, Value>)) -> String {
         let mut claims = Map::new();
         claims.insert("exp".to_string(), json!(exp.timestamp()));
         claims.insert("iss".to_string(), json!("https://api.docker.com/"));
@@ -258,11 +253,8 @@ mod tests {
         {
             forget();
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                get_cache_dir(),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .unwrap();
+            std::fs::set_permissions(get_cache_dir(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
 
             store("fingerprint", &long_lived());
 

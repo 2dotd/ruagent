@@ -127,7 +127,10 @@ pub fn set_global_telemetry_version(version: &str) {
 /// for automatic telemetry initialization. The root package calls this to
 /// pass the `--debug` flag state.
 pub fn set_global_telemetry_debug_mode(debug: bool) {
-    GLOBAL_SETTINGS.lock().unwrap_or_else(|e| e.into_inner()).debug_mode = debug;
+    GLOBAL_SETTINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .debug_mode = debug;
 }
 
 /// Go `EnsureGlobalTelemetryInitialized` (global.go:82): ensures telemetry
@@ -162,7 +165,12 @@ pub fn ensure_global_telemetry_initialized(ctx: &Context) {
         // Use the telemetry logger wrapper for consistency
         TelemetryLogger::new(sink).info(
             "Auto-initialized telemetry",
-            vec![json!("enabled"), json!(enabled), json!("debug"), json!(debug_mode)],
+            vec![
+                json!("enabled"),
+                json!(enabled),
+                json!("debug"),
+                json!(debug_mode),
+            ],
         );
     }
 }

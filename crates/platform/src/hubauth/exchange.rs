@@ -117,7 +117,9 @@ pub(crate) mod seams {
             .unwrap_or_else(|e| e.into_inner())
             .replace(Arc::new(f));
         Box::new(move || {
-            *LOOKUP_CREDENTIALS.write().unwrap_or_else(|e| e.into_inner()) = previous.clone();
+            *LOOKUP_CREDENTIALS
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = previous.clone();
         })
     }
 
@@ -138,7 +140,9 @@ pub(crate) mod seams {
     /// to "unset".
     pub(crate) fn clear_overrides() {
         *LOGIN_ENDPOINT.write().unwrap_or_else(|e| e.into_inner()) = None;
-        *LOOKUP_CREDENTIALS.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *LOOKUP_CREDENTIALS
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -168,9 +172,8 @@ fn resolve_login_endpoint() -> String {
     if override_url.is_empty() {
         return DEFAULT_LOGIN_ENDPOINT.to_string();
     }
-    let valid = url::Url::parse(&override_url).is_ok_and(|u| {
-        u.scheme() == "https" && is_docker_host(u.host_str().unwrap_or(""))
-    });
+    let valid = url::Url::parse(&override_url)
+        .is_ok_and(|u| u.scheme() == "https" && is_docker_host(u.host_str().unwrap_or("")));
     if valid {
         override_url
     } else {
@@ -276,11 +279,7 @@ fn retry_delay(attempt: u32, retry_after: Duration) -> Duration {
 
 /// Performs one token exchange. Returns the server's requested delay alongside
 /// the error when the failure is worth retrying.
-async fn exchange(
-    ctx: &Context,
-    username: &str,
-    secret: &str,
-) -> Result<String, ExchangeError> {
+async fn exchange(ctx: &Context, username: &str, secret: &str) -> Result<String, ExchangeError> {
     let body = serde_json::json!({ "username": username, "password": secret }).to_string();
     let request = client()
         .post(seams::login_endpoint())
@@ -323,15 +322,16 @@ async fn decode_token(response: reqwest::Response) -> Result<String, ExchangeErr
         let chunk = chunk.map_err(|e| decode_error(e.to_string()))?;
         body.extend_from_slice(&chunk);
         if body.len() > MAX_BODY {
-            return Err(decode_error("token exchange response too large".to_string()));
+            return Err(decode_error(
+                "token exchange response too large".to_string(),
+            ));
         }
     }
     #[derive(serde::Deserialize)]
     struct Parsed {
         token: String,
     }
-    let parsed: Parsed =
-        serde_json::from_slice(&body).map_err(|e| decode_error(e.to_string()))?;
+    let parsed: Parsed = serde_json::from_slice(&body).map_err(|e| decode_error(e.to_string()))?;
     Ok(parsed.token)
 }
 
@@ -435,7 +435,9 @@ pub(crate) fn validate(token: &str) -> Result<(), HubError> {
 
 /// Reads a single header value as a string, if present and valid UTF-8.
 fn header(map: &reqwest::header::HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
-    map.get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
+    map.get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
 }
 
 /// The no-redirect client for the PAT exchange. A redirect would resend the PAT
@@ -600,20 +602,14 @@ mod tests {
             (
                 "unexpected issuer",
                 make_token(later, |claims| {
-                    claims.insert(
-                        "iss".to_string(),
-                        json!("https://evil.example.com/"),
-                    );
+                    claims.insert("iss".to_string(), json!("https://evil.example.com/"));
                 }),
                 "unexpected issuer",
             ),
             (
                 "unexpected audience",
                 make_token(later, |claims| {
-                    claims.insert(
-                        "aud".to_string(),
-                        json!(["https://evil.example.com"]),
-                    );
+                    claims.insert("aud".to_string(), json!(["https://evil.example.com"]));
                 }),
                 "unexpected audience",
             ),

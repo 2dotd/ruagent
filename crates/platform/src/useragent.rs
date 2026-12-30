@@ -66,7 +66,9 @@ fn header_name(name: &'static str) -> reqwest::header::HeaderName {
 /// ported into this crate. Tests that install a provider must hold the
 /// crate-wide [`crate::test_lock`].
 pub fn set_desktop_version(provider: Option<Arc<dyn DesktopVersion>>) {
-    *DESKTOP_VERSION.write().expect("desktop-version lock poisoned") = provider;
+    *DESKTOP_VERSION
+        .write()
+        .expect("desktop-version lock poisoned") = provider;
 }
 
 fn desktop_version() -> Option<Arc<dyn DesktopVersion>> {
@@ -153,10 +155,7 @@ mod tests {
     }
 
     fn request() -> reqwest::Request {
-        reqwest::Request::new(
-            reqwest::Method::GET,
-            "http://example.com/".parse().unwrap(),
-        )
+        reqwest::Request::new(reqwest::Method::GET, "http://example.com/".parse().unwrap())
     }
 
     fn get<'a>(req: &'a reqwest::Request, name: &str) -> Option<&'a str> {
@@ -222,7 +221,13 @@ mod tests {
         set_identity(&mut req, &Context::background()).await;
         assert_eq!(get(&req, "user-agent"), Some(header()));
         assert_eq!(get(&req, HEADER_AGENT_VERSION), Some(VERSION));
-        assert_eq!(req.headers().get_all(reqwest::header::USER_AGENT).into_iter().count(), 1);
+        assert_eq!(
+            req.headers()
+                .get_all(reqwest::header::USER_AGENT)
+                .into_iter()
+                .count(),
+            1
+        );
     }
 
     // fetch.go/api client.go apply operator headers AFTER SetIdentity so

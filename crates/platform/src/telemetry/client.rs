@@ -216,7 +216,14 @@ mod tests {
         let ctx = Context::background();
         // Note: debug mode does NOT disable HTTP calls - it only adds extra
         // logging (Go comment) — but disabled does, and nothing here sends.
-        let client = new_client(&ctx, Arc::new(TracingSink), false, false, "test-version", None);
+        let client = new_client(
+            &ctx,
+            Arc::new(TracingSink),
+            false,
+            false,
+            "test-version",
+            None,
+        );
 
         // This should not panic
         let command_event = CommandEvent {
@@ -258,7 +265,10 @@ mod tests {
         }
         impl TelemetrySink for CapturingSink {
             fn log(&self, level: Level, msg: &str) {
-                self.lines.lock().expect("sink lock").push((level, msg.to_string()));
+                self.lines
+                    .lock()
+                    .expect("sink lock")
+                    .push((level, msg.to_string()));
             }
         }
 
@@ -266,12 +276,7 @@ mod tests {
         let logger = TelemetryLogger::new(sink.clone());
         logger.info(
             "auto\ninitialized",
-            vec![
-                json!("enabled"),
-                json!(true),
-                json!("note"),
-                json!("x\ry"),
-            ],
+            vec![json!("enabled"), json!(true), json!("note"), json!("x\ry")],
         );
 
         let lines = sink.lines.lock().expect("sink lock");

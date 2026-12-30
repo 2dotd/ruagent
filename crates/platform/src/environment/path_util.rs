@@ -84,13 +84,22 @@ mod tests {
     fn validate_path() {
         let a = root().join("a");
         let a_s = a.to_string_lossy().into_owned();
-        assert_eq!(validate_path_in_directory("", &a_s).unwrap_err(), "empty path");
+        assert_eq!(
+            validate_path_in_directory("", &a_s).unwrap_err(),
+            "empty path"
+        );
         assert_eq!(
             validate_path_in_directory(".", &a_s).unwrap_err(),
             "empty or invalid path"
         );
-        assert_eq!(validate_path_in_directory("x/y", &a_s).unwrap(), a.join("x").join("y"));
-        assert_eq!(validate_path_in_directory("x/../y", &a_s).unwrap(), a.join("y"));
+        assert_eq!(
+            validate_path_in_directory("x/y", &a_s).unwrap(),
+            a.join("x").join("y")
+        );
+        assert_eq!(
+            validate_path_in_directory("x/../y", &a_s).unwrap(),
+            a.join("y")
+        );
         assert_eq!(
             validate_path_in_directory("../y", &a_s).unwrap_err(),
             "path outside allowed directory: ../y"
@@ -112,7 +121,10 @@ mod tests {
             "path contains directory traversal sequences"
         );
         let xy = root().join("x").join("y");
-        assert_eq!(validate_path_in_directory(&xy.to_string_lossy(), "").unwrap(), xy);
+        assert_eq!(
+            validate_path_in_directory(&xy.to_string_lossy(), "").unwrap(),
+            xy
+        );
         assert_eq!(
             validate_path_in_directory("../y", "").unwrap_err(),
             "path contains directory traversal sequences"

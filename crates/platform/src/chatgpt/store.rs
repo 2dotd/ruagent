@@ -225,7 +225,8 @@ pub async fn load_snapshot() -> Result<Credentials, Error> {
 /// acquiring storeMu and also returns a non-secret fingerprint of the file
 /// on disk. Like Go's three-value return, the fingerprint is available even
 /// when the credentials themselves failed to load.
-pub async fn load_snapshot_with_fingerprint() -> (Result<Credentials, Error>, CredentialsFingerprint) {
+pub async fn load_snapshot_with_fingerprint() -> (Result<Credentials, Error>, CredentialsFingerprint)
+{
     let Some(path) = credentials_path() else {
         return (Err(Error::NotLoggedIn), CredentialsFingerprint::default());
     };
@@ -740,7 +741,10 @@ mod tests {
         assert_eq!(loaded.email, creds.email);
         assert!(logged_in().await);
 
-        assert!(logout().await.expect("logout"), "logout removes the stored login");
+        assert!(
+            logout().await.expect("logout"),
+            "logout removes the stored login"
+        );
         assert!(!logged_in().await);
 
         assert!(
@@ -776,7 +780,10 @@ mod tests {
         assert!(is_not_logged_in(&err));
         assert!(!logged_in().await);
 
-        assert!(!logout().await.expect("logout without storage"), "nothing to remove");
+        assert!(
+            !logout().await.expect("logout without storage"),
+            "nothing to remove"
+        );
 
         let err = save(&Credentials {
             access_token: "x".into(),
@@ -892,7 +899,9 @@ mod tests {
         use super::super::claims::{chatgpt_claims, make_jwt};
         use super::super::error::is_cancelled;
         use super::super::seams;
-        use super::super::test_support::{Gate, IssuerResponse, IssuerServer, SeamStack, TempCreds};
+        use super::super::test_support::{
+            Gate, IssuerResponse, IssuerServer, SeamStack, TempCreds,
+        };
         use super::super::token::access_token;
 
         let new_access = make_jwt(&chatgpt_claims("acc_refreshed", "plus"));
@@ -962,7 +971,9 @@ mod tests {
 
         use super::super::claims::{chatgpt_claims, make_jwt};
         use super::super::seams;
-        use super::super::test_support::{Gate, IssuerResponse, IssuerServer, SeamStack, TempCreds};
+        use super::super::test_support::{
+            Gate, IssuerResponse, IssuerServer, SeamStack, TempCreds,
+        };
         use super::super::token::access_token;
 
         let new_access = make_jwt(&chatgpt_claims("acc_refreshed", "plus"));
@@ -1005,10 +1016,7 @@ mod tests {
         let token = refresh.await.expect("refresh task").expect("refresh ok");
         assert_eq!(token, new_access);
 
-        let removed = logout
-            .await
-            .expect("logout task")
-            .expect("logout ok");
+        let removed = logout.await.expect("logout task").expect("logout ok");
         assert!(removed, "logout removes the refreshed credentials");
         assert!(
             !logged_in().await,
@@ -1369,14 +1377,13 @@ mod tests {
             .await;
         let (_, fp_a) = load_snapshot_with_fingerprint().await;
 
-        let external = lock::try_acquire_file_lock(&lock::lock_path_for(&creds.path))
-            .expect("external lock");
+        let external =
+            lock::try_acquire_file_lock(&lock::lock_path_for(&creds.path)).expect("external lock");
 
         let ctx = Context::background();
         let task_ctx = ctx.clone();
-        let done = tokio::spawn(async move {
-            logout_if_matches_context(&task_ctx, Some(&fp_a)).await
-        });
+        let done =
+            tokio::spawn(async move { logout_if_matches_context(&task_ctx, Some(&fp_a)).await });
         ctx.cancel.cancel();
 
         let err = tokio::time::timeout(std::time::Duration::from_secs(2), done)
@@ -1385,7 +1392,10 @@ mod tests {
             .expect("logout task panicked")
             .expect_err("cancelled logout");
         assert!(is_cancelled(&err), "{err}");
-        assert!(logged_in().await, "cancelled logout must leave credentials intact");
+        assert!(
+            logged_in().await,
+            "cancelled logout must leave credentials intact"
+        );
         drop(external);
     }
 
@@ -1504,9 +1514,10 @@ mod tests {
         // unlink — credentials and generation must survive.
         let ctx = Context::background();
         let hook_token = ctx.cancel.clone();
-        let hook_restore = seams::set_on_before_remove_credentials(std::sync::Arc::new(move || {
-            hook_token.cancel();
-        }));
+        let hook_restore =
+            seams::set_on_before_remove_credentials(std::sync::Arc::new(move || {
+                hook_token.cancel();
+            }));
 
         let err = logout_if_matches_context(&ctx, Some(&fp_a))
             .await
@@ -1552,7 +1563,8 @@ mod tests {
             .await
             .expect_err("unlink fails on a non-empty directory");
         assert!(
-            err.to_string().contains("failed to remove ChatGPT credentials"),
+            err.to_string()
+                .contains("failed to remove ChatGPT credentials"),
             "{err}"
         );
 

@@ -110,10 +110,14 @@ impl Client {
     /// Go `printEvent` (http.go:53): prints the event in debug mode.
     pub(crate) fn print_event(&self, event: &EventPayload) {
         match serde_json::to_string_pretty(event) {
-            Ok(output) => self.logger.info("event", vec![json!("event"), json!(output)]),
+            Ok(output) => self
+                .logger
+                .info("event", vec![json!("event"), json!(output)]),
             Err(err) => {
-                self.logger
-                    .error("Failed to marshal telemetry event", vec![json!(err.to_string())]);
+                self.logger.error(
+                    "Failed to marshal telemetry event",
+                    vec![json!(err.to_string())],
+                );
             }
         }
     }
@@ -127,14 +131,24 @@ pub(crate) async fn send_event(state: SendState, event: EventPayload) {
     if !state.api_key.is_empty() && !state.endpoint.is_empty() && state.enabled {
         state.logger.debug(
             "Sending telemetry event via HTTP",
-            vec![json!("event_type"), json!(event.event), json!("endpoint"), json!(state.endpoint)],
+            vec![
+                json!("event_type"),
+                json!(event.event),
+                json!("endpoint"),
+                json!(state.endpoint),
+            ],
         );
 
         // Perform HTTP request inline
         if let Err(err) = perform_http_request(&state, &event, &state.version).await {
             state.logger.debug(
                 "Failed to send telemetry event to Docker API",
-                vec![json!("error"), json!(err.to_string()), json!("event_type"), json!(event.event)],
+                vec![
+                    json!("error"),
+                    json!(err.to_string()),
+                    json!("event_type"),
+                    json!(event.event),
+                ],
             );
         } else {
             state.logger.debug(
@@ -183,8 +197,10 @@ pub(crate) async fn send_event(state: SendState, event: EventPayload) {
     // Enhanced debug logging with full event structure
     if state.logger.enabled(Level::DEBUG) {
         if let Ok(json_data) = serde_json::to_string(&event) {
-            state.logger
-                .debug("Full telemetry event JSON", vec![json!("json"), json!(json_data)]);
+            state.logger.debug(
+                "Full telemetry event JSON",
+                vec![json!("json"), json!(json_data)],
+            );
         }
     }
 }
@@ -260,13 +276,12 @@ async fn perform_http_request(
 
     // Send with the 10s deadline (Go: context.WithTimeout on a
     // WithoutCancel ctx — the deadline is the only bound).
-    let response = match tokio::time::timeout(Duration::from_secs(10), client.execute(request))
-        .await
-    {
-        Ok(Ok(response)) => response,
-        Ok(Err(err)) => return Err(anyhow!("HTTP request failed: {err}")),
-        Err(_elapsed) => return Err(anyhow!("HTTP request failed: deadline exceeded")),
-    };
+    let response =
+        match tokio::time::timeout(Duration::from_secs(10), client.execute(request)).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(err)) => return Err(anyhow!("HTTP request failed: {err}")),
+            Err(_elapsed) => return Err(anyhow!("HTTP request failed: deadline exceeded")),
+        };
 
     // Check response status
     let status = response.status();
@@ -379,14 +394,15 @@ mod tests {
         // barrier makes the capture final; one event was dispatched.
         drain_telemetry_sends("event verification sends").await;
         let requests = server.received_requests().await.unwrap_or_default();
-        assert!(
-            !requests.is_empty(),
-            "Expected HTTP request to be made"
-        );
+        assert!(!requests.is_empty(), "Expected HTTP request to be made");
         let req = &requests[0];
 
         assert_eq!("POST", req.method.as_str(), "expected POST request");
-        assert_eq!("/events", req.url.path(), "expected the client endpoint path");
+        assert_eq!(
+            "/events",
+            req.url.path(),
+            "expected the client endpoint path"
+        );
         assert_eq!(
             Some("application/json"),
             req.headers
@@ -401,9 +417,7 @@ mod tests {
         );
         assert_eq!(
             Some("test-api-key"),
-            req.headers
-                .get("test-header")
-                .and_then(|v| v.to_str().ok()),
+            req.headers.get("test-header").and_then(|v| v.to_str().ok()),
             "expected test-header to carry test-api-key"
         );
 
@@ -421,7 +435,10 @@ mod tests {
             "expected event type 'command'"
         );
         let properties = &record["properties"];
-        assert!(properties.is_object(), "expected properties object in event");
+        assert!(
+            properties.is_object(),
+            "expected properties object in event"
+        );
         assert_eq!(
             Some("run"),
             properties["action"].as_str(),
@@ -456,7 +473,10 @@ mod tests {
             let event = client.create_event("test_event", props(&[("action", "run")]));
 
             assert_eq!(Some(&json!("run")), event.properties.get("action"));
-            assert_eq!(Some(&json!("test-version")), event.properties.get("version"));
+            assert_eq!(
+                Some(&json!("test-version")),
+                event.properties.get("version")
+            );
             assert_eq!(Some(&json!("test-uuid")), event.properties.get("user_uuid"));
             // Ensure no unexpected tag keys leaked in
             assert!(
@@ -470,7 +490,10 @@ mod tests {
             let _tags = EnvGuard::set("TELEMETRY_TAGS", "source_system=github-actions");
             let event = client.create_event("test_event", props(&[("action", "run")]));
 
-            assert_eq!(Some(&json!("github-actions")), event.properties.get("source_system"));
+            assert_eq!(
+                Some(&json!("github-actions")),
+                event.properties.get("source_system")
+            );
             assert_eq!(Some(&json!("run")), event.properties.get("action"));
         }
 
@@ -482,7 +505,10 @@ mod tests {
             );
             let event = client.create_event("test_event", props(&[("action", "run")]));
 
-            assert_eq!(Some(&json!("github-actions")), event.properties.get("source_system"));
+            assert_eq!(
+                Some(&json!("github-actions")),
+                event.properties.get("source_system")
+            );
             assert_eq!(Some(&json!("docker/cagent")), event.properties.get("repo"));
             assert_eq!(Some(&json!("pr-review")), event.properties.get("workflow"));
         }
@@ -495,8 +521,14 @@ mod tests {
             );
             let event = client.create_event("test_event", props(&[("action", "run")]));
 
-            assert_eq!(Some(&json!("github-actions")), event.properties.get("source_system"));
-            assert_eq!(Some(&json!("docker/docker-agent")), event.properties.get("repo"));
+            assert_eq!(
+                Some(&json!("github-actions")),
+                event.properties.get("source_system")
+            );
+            assert_eq!(
+                Some(&json!("docker/docker-agent")),
+                event.properties.get("repo")
+            );
         }
 
         {
@@ -507,7 +539,10 @@ mod tests {
             );
             let event = client.create_event("test_event", props(&[("action", "run")]));
 
-            assert_eq!(Some(&json!("valid_value")), event.properties.get("valid_key"));
+            assert_eq!(
+                Some(&json!("valid_value")),
+                event.properties.get("valid_key")
+            );
             assert_eq!(Some(&json!("good")), event.properties.get("another"));
             assert!(event.properties.get("malformed_no_equals").is_none());
             assert!(event.properties.get("").is_none());

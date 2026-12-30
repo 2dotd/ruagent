@@ -19,7 +19,10 @@ pub fn open_browser(ctx: &Context, url_to_open: &str) -> Result<(), Error> {
     let (program, args): (&str, Vec<String>) = match std::env::consts::OS {
         "windows" => (
             "rundll32",
-            vec!["url.dll,FileProtocolHandler".to_string(), url_to_open.to_string()],
+            vec![
+                "url.dll,FileProtocolHandler".to_string(),
+                url_to_open.to_string(),
+            ],
         ),
         "macos" => ("open", vec![url_to_open.to_string()]),
         "linux" => ("xdg-open", vec![url_to_open.to_string()]),
@@ -58,8 +61,8 @@ fn validate(raw: &str) -> Result<(), Error> {
             "refusing to open URL that looks like a command-line flag: {raw:?}"
         )));
     }
-    let parsed = url::Url::parse(raw)
-        .map_err(|e| Error::Message(format!("invalid URL {raw:?}: {e}")))?;
+    let parsed =
+        url::Url::parse(raw).map_err(|e| Error::Message(format!("invalid URL {raw:?}: {e}")))?;
     if parsed.scheme().is_empty() {
         return Err(Error::Message(format!(
             "URL must include a scheme (e.g. https://): {raw:?}"

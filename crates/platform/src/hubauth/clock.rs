@@ -140,7 +140,10 @@ mod tests {
 
         let date = http_date(Utc::now() - Duration::from_secs(3600));
         learn_clock_skew(Some(&date));
-        assert!(!expiring(&token), "once the skew is known, the token is fine");
+        assert!(
+            !expiring(&token),
+            "once the skew is known, the token is fine"
+        );
 
         CLOCK_SKEW_NANOS.store(previous, Ordering::Relaxed);
     }
@@ -157,10 +160,8 @@ mod tests {
         {
             let previous = CLOCK_SKEW_NANOS.swap(0, Ordering::Relaxed);
             // Long-lived enough to stay valid once our clock is corrected forward.
-            let hub = install_fake_hub(&make_token(
-                Utc::now() + chrono::Duration::hours(3),
-                |_| {},
-            ));
+            let hub =
+                install_fake_hub(&make_token(Utc::now() + chrono::Duration::hours(3), |_| {}));
             install_secret(TEST_TOKEN);
             let date = http_date(Utc::now() + Duration::from_secs(3600));
             hub.respond_with(&[("Date", &date)]);

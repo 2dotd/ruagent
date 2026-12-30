@@ -84,7 +84,9 @@ fn redirect_checks() {
     for n in 0..3 {
         assert!(check_bounded(n, 3).is_ok());
     }
-    assert!(check_bounded(3, 3).unwrap_err().contains("stopped after 3 redirects"));
+    assert!(check_bounded(3, 3)
+        .unwrap_err()
+        .contains("stopped after 3 redirects"));
 
     for (target, hops, want) in [
         ("https://example.com/agent.yaml", 1, ""),
@@ -104,7 +106,11 @@ fn redirect_checks() {
         ("http://localhost:8080/agent.yaml", 1, ""),
         ("http://example.com/agent.yaml", 1, "non-localhost"),
         ("https://localhost/agent.yaml", 1, "non-localhost"),
-        ("http://169.254.169.254/latest/meta-data/", 1, "non-localhost"),
+        (
+            "http://169.254.169.254/latest/meta-data/",
+            1,
+            "non-localhost",
+        ),
         ("http://10.0.0.1/agent.yaml", 1, "non-localhost"),
         ("http://127.0.0.1/agent.yaml", 1, "non-localhost"),
         ("http://localhost/agent.yaml", 10, "10 redirects"),
@@ -153,11 +159,23 @@ fn canonical_host_port_cases() {
 
 #[test]
 fn guard_url_literals_and_proxy_exemption() {
-    for t in ["http://127.0.0.1/", "http://[::1]/", "http://10.0.0.1/", "http://169.254.169.254/latest/meta-data/", "http://0.0.0.0/"] {
-        assert!(guard_url(&u(t)).unwrap_err().contains("non-public address"), "{t}");
+    for t in [
+        "http://127.0.0.1/",
+        "http://[::1]/",
+        "http://10.0.0.1/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://0.0.0.0/",
+    ] {
+        assert!(
+            guard_url(&u(t)).unwrap_err().contains("non-public address"),
+            "{t}"
+        );
     }
     assert!(guard_url(&u("https://8.8.8.8/")).is_ok());
-    assert!(guard_url(&u("https://example.com/")).is_ok(), "names are checked at resolution");
+    assert!(
+        guard_url(&u("https://example.com/")).is_ok(),
+        "names are checked at resolution"
+    );
     let proxies: HashSet<String> = ["10.0.0.1:3128".to_string()].into();
     assert!(guard_url_with(&u("http://10.0.0.1:3128/"), &proxies).is_ok());
     assert!(guard_url_with(&u("http://10.0.0.1:3129/"), &proxies).is_err());
@@ -185,7 +203,10 @@ async fn resolver_refuses_names_resolving_to_private_ips() {
 // Go TestProxyDialAllowlist_NoDNSAtConstruction: hostnames are kept verbatim.
 #[test]
 fn allowlist_keeps_hostnames_without_dns() {
-    assert_eq!(proxy_host_port("http://proxy.invalid:3128"), "proxy.invalid:3128");
+    assert_eq!(
+        proxy_host_port("http://proxy.invalid:3128"),
+        "proxy.invalid:3128"
+    );
 }
 
 #[tokio::test]

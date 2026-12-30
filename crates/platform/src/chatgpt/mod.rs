@@ -32,14 +32,14 @@ pub use claims::{parse_claims, TokenClaims};
 pub use error::{contains, is_cancelled, is_credentials_changed, is_not_logged_in, Error};
 pub use lock::StoreFileLockMode;
 pub use login::{login, start_login, LoginResult, LoginSession};
-pub use store::{
-    credentials_path_public, default_credentials_path, has_credentials_file, load,
-    load_snapshot, load_snapshot_with_fingerprint, logged_in, logout, logout_context,
-    logout_if_matches_context, Credentials, CredentialsFingerprint,
-};
 /// Go `chatgpt.SetCredentialsPathForTests`: public test seam for the
 /// credentials store location (used by `cmd/root/doctor` tests).
 pub use seams::set_credentials_path_for_tests;
+pub use store::{
+    credentials_path_public, default_credentials_path, has_credentials_file, load, load_snapshot,
+    load_snapshot_with_fingerprint, logged_in, logout, logout_context, logout_if_matches_context,
+    Credentials, CredentialsFingerprint,
+};
 pub use token::access_token;
 
 /// Go `chatgpt.ProviderName`: the built-in model provider name backed by

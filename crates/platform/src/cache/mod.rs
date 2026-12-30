@@ -290,8 +290,7 @@ fn load_from_file(path: &Path, entries: &mut HashMap<String, String>) -> Result<
         Ok(d) => d,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => {
-            return Err(anyhow!(e))
-                .with_context(|| format!("reading cache file {:?}", path));
+            return Err(anyhow!(e)).with_context(|| format!("reading cache file {:?}", path));
         }
     };
     if data.is_empty() {
@@ -300,8 +299,8 @@ fn load_from_file(path: &Path, entries: &mut HashMap<String, String>) -> Result<
     // Go's `json.Unmarshal` into a map treats JSON null as "set to nil"
     // without error; `Option` mirrors that (null → None, anything else that
     // is not an object of strings → error).
-    let decoded: Option<HashMap<String, String>> = serde_json::from_slice(&data)
-        .with_context(|| format!("loading cache file {:?}", path))?;
+    let decoded: Option<HashMap<String, String>> =
+        serde_json::from_slice(&data).with_context(|| format!("loading cache file {:?}", path))?;
     if let Some(decoded) = decoded {
         entries.extend(decoded);
     }
@@ -315,9 +314,7 @@ fn mtime_of(path: &Path) -> Option<SystemTime> {
 }
 
 fn stat_mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
 /// Go `cache.lockFile`: takes an exclusive advisory lock on
@@ -350,8 +347,7 @@ fn lock_file(path: &Path) -> Result<LockGuard> {
 
     // Go: `unix.Flock(fd, LOCK_EX)` (blocking). fs4 maps to flock on unix
     // and LockFileEx on Windows.
-    FileExt::lock_exclusive(&file)
-        .with_context(|| format!("locking {:?}", lock_path))?;
+    FileExt::lock_exclusive(&file).with_context(|| format!("locking {:?}", lock_path))?;
 
     Ok(LockGuard(file))
 }

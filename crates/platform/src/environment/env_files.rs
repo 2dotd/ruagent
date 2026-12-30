@@ -129,7 +129,11 @@ mod tests {
     #[test]
     fn absolute_path_traversal() {
         // Volume-qualified so the absolute case is absolute on Windows too.
-        let root = std::env::temp_dir().ancestors().last().unwrap().to_path_buf();
+        let root = std::env::temp_dir()
+            .ancestors()
+            .last()
+            .unwrap()
+            .to_path_buf();
         let base = root.join("base");
         let r = base.as_path();
         let sep = std::path::MAIN_SEPARATOR;

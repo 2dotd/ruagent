@@ -34,8 +34,7 @@ pub fn with_headers(ctx: &Context, headers: HeaderMap) -> Context {
 
 /// Port of Go `HeadersFromContext`: `None` if no headers are present.
 pub fn headers_from_context(ctx: &Context) -> Option<HeaderMap> {
-    ctx.value::<UpstreamHeaders>()
-        .map(|h| h.0.clone())
+    ctx.value::<UpstreamHeaders>().map(|h| h.0.clone())
 }
 
 /// Port of Go `Handler` (the echo middleware `pkg/server` installs via

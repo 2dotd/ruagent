@@ -310,6 +310,33 @@ pub fn is_claude(id: &Id) -> bool {
     is_bedrock_claude_id(&id.model) || normalize(&id.model).starts_with("claude-")
 }
 
+/// Go `IsClaude` with a store: the models.dev family wins when the model
+/// is catalogued, otherwise the name patterns of [`is_claude`] decide.
+pub fn is_claude_with_store(store: Option<&Store>, id: &Id) -> bool {
+    let family = lookup_family(store, id);
+    if !family.is_empty() {
+        return is_claude_family(&family);
+    }
+    is_claude(id)
+}
+
+/// Go `LookupFamily`: the models.dev family ("claude-opus", "gpt", ...), or
+/// "" when the store is absent, the id incomplete or the model unknown.
+pub fn lookup_family(store: Option<&Store>, id: &Id) -> String {
+    let Some(store) = store else {
+        return String::new();
+    };
+    if id.provider.is_empty() || id.model.is_empty() {
+        return String::new();
+    }
+    store.get_model(id).map(|m| m.family).unwrap_or_default()
+}
+
+/// Go `IsClaudeFamily`.
+pub fn is_claude_family(family: &str) -> bool {
+    family.starts_with("claude-")
+}
+
 /// Port of `ContextLimit`: catalogue context window, or `fallback` when unknown.
 pub fn context_limit(store: Option<&Store>, id: &Id, fallback: i64) -> i64 {
     store
@@ -505,7 +532,11 @@ mod tests {
             let got = gemini_generation(model);
             assert_eq!(got.is_some(), *want_ok, "ok mismatch {model:?}");
             if *want_ok {
-                assert_eq!(got, Some((*want_major, want_variant.to_string())), "{model:?}");
+                assert_eq!(
+                    got,
+                    Some((*want_major, want_variant.to_string())),
+                    "{model:?}"
+                );
             }
         }
     }

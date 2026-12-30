@@ -34,7 +34,11 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 fn in_v6_prefix(ip: Ipv6Addr, prefix: [u16; 8], bits: u32) -> bool {
     let a = u128::from(ip);
     let p = u128::from(Ipv6Addr::from(prefix));
-    let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
+    let mask = if bits == 0 {
+        0
+    } else {
+        u128::MAX << (128 - bits)
+    };
     a & mask == p & mask
 }
 
@@ -195,11 +199,13 @@ impl Default for SsrfResolver {
 impl Resolve for SsrfResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
-        let trusted = self.proxies.iter().any(|p| {
-            split_host_port(p).is_some_and(|(h, _)| h.eq_ignore_ascii_case(&host))
-        });
+        let trusted = self
+            .proxies
+            .iter()
+            .any(|p| split_host_port(p).is_some_and(|(h, _)| h.eq_ignore_ascii_case(&host)));
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
             if trusted {
                 return Ok(Box::new(addrs.into_iter()) as Addrs);
             }
@@ -235,7 +241,10 @@ pub fn check_bounded(hops: usize, max: usize) -> Result<(), String> {
 pub fn check_https_only(u: &Url, hops: usize, max: usize) -> Result<(), String> {
     check_bounded(hops, max)?;
     if u.scheme() != "https" {
-        return Err(format!("refusing redirect to non-https URL {:?}", redacted(u)));
+        return Err(format!(
+            "refusing redirect to non-https URL {:?}",
+            redacted(u)
+        ));
     }
     Ok(())
 }
@@ -244,7 +253,10 @@ pub fn check_https_only(u: &Url, hops: usize, max: usize) -> Result<(), String> 
 pub fn check_localhost_only(u: &Url, hops: usize, max: usize) -> Result<(), String> {
     check_bounded(hops, max)?;
     if u.scheme() != "http" || u.host_str() != Some("localhost") {
-        return Err(format!("refusing redirect to non-localhost URL {:?}", redacted(u)));
+        return Err(format!(
+            "refusing redirect to non-localhost URL {:?}",
+            redacted(u)
+        ));
     }
     Ok(())
 }
@@ -308,7 +320,9 @@ pub fn client_for_allow_private_ips(timeout: Duration, allow_private_ips: bool) 
     } else {
         ssrf_safe_client_builder(Redirects::Bounded(10))
     };
-    b.timeout(timeout).build().expect("static reqwest client config")
+    b.timeout(timeout)
+        .build()
+        .expect("static reqwest client config")
 }
 
 /// Go `NewSafeClient`; `unsafe_for_tests` skips every guard.

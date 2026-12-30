@@ -77,7 +77,11 @@ impl Client {
             Err(err) => {
                 self.logger.error(
                     "Failed to convert structured properties to map",
-                    vec![json!(err.to_string()), json!("event_type"), json!(event_type)],
+                    vec![
+                        json!(err.to_string()),
+                        json!("event_type"),
+                        json!(event_type),
+                    ],
                 );
                 return;
             }
@@ -199,12 +203,14 @@ mod tests {
         );
 
         for (i, req) in requests.iter().enumerate() {
-            assert_eq!("POST", req.method.as_str(), "request {i}: expected POST method");
+            assert_eq!(
+                "POST",
+                req.method.as_str(),
+                "request {i}: expected POST method"
+            );
             assert_eq!(
                 Some("test-session-key"),
-                req.headers
-                    .get("test-header")
-                    .and_then(|v| v.to_str().ok()),
+                req.headers.get("test-header").and_then(|v| v.to_str().ok()),
                 "request {i}: expected test-header to carry test-session-key"
             );
         }
@@ -411,7 +417,11 @@ mod tests {
         );
 
         for (i, req) in requests.iter().enumerate() {
-            assert_eq!("POST", req.method.as_str(), "request {i}: expected POST method");
+            assert_eq!(
+                "POST",
+                req.method.as_str(),
+                "request {i}: expected POST method"
+            );
             assert_eq!(
                 "/api",
                 req.url.path(),
@@ -431,9 +441,7 @@ mod tests {
             );
             assert_eq!(
                 Some("test-all-events-key"),
-                req.headers
-                    .get("test-header")
-                    .and_then(|v| v.to_str().ok()),
+                req.headers.get("test-header").and_then(|v| v.to_str().ok()),
                 "request {i}: expected test-header to carry test-all-events-key"
             );
 

@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use ruagent_core::Context;
 
 use super::error::Error;
-use super::lock::{DEFAULT_FILE_LOCK_MODE, StoreFileLockMode};
+use super::lock::{StoreFileLockMode, DEFAULT_FILE_LOCK_MODE};
 
 /// Go `authBaseURL`: the OAuth issuer. Variable so tests can point the flow
 /// at a local test server.
@@ -194,9 +194,7 @@ fn listener_lock() -> &'static RwLock<Option<CallbackListenerFactory>> {
 
 /// Go `setBrowserOpenerForTests`.
 #[cfg(test)]
-pub fn set_browser_opener_for_tests(
-    opener: BrowserOpener,
-) -> Box<dyn Fn() + Send + Sync> {
+pub fn set_browser_opener_for_tests(opener: BrowserOpener) -> Box<dyn Fn() + Send + Sync> {
     install(opener_lock(), Some(opener))
 }
 
@@ -252,9 +250,7 @@ fn login_timeout_lock() -> &'static RwLock<std::time::Duration> {
 /// Test-only shortening of the login wait budget (no Go equivalent; the
 /// Go suite has no timeout test).
 #[cfg(test)]
-pub fn set_login_timeout_for_tests(
-    timeout: std::time::Duration,
-) -> Box<dyn Fn() + Send + Sync> {
+pub fn set_login_timeout_for_tests(timeout: std::time::Duration) -> Box<dyn Fn() + Send + Sync> {
     install(login_timeout_lock(), timeout)
 }
 

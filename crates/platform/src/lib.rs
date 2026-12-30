@@ -49,8 +49,8 @@ pub mod modelsdev;
 pub mod promptattach;
 pub mod telemetry;
 pub mod upstream;
-pub mod userconfig;
 pub mod useragent;
+pub mod userconfig;
 pub mod workspacemedia;
 
 #[cfg(test)]

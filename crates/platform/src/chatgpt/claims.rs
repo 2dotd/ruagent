@@ -37,7 +37,8 @@ pub fn parse_claims(token: &str) -> TokenClaims {
     // jwt.ParseUnverified requires the three dot-separated parts and a
     // decodable JSON object payload.
     let mut parts = token.split('.');
-    let (Some(_header), Some(payload), Some(_signature)) = (parts.next(), parts.next(), parts.next())
+    let (Some(_header), Some(payload), Some(_signature)) =
+        (parts.next(), parts.next(), parts.next())
     else {
         return out;
     };
@@ -101,7 +102,8 @@ pub(crate) fn make_jwt(claims: &Value) -> String {
     use base64::Engine;
     let header =
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
-    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(claims).unwrap());
     format!("{header}.{payload}.sig")
 }
 
@@ -139,7 +141,11 @@ mod tests {
         let diff = (expires.timestamp() - exp).abs();
         assert!(diff <= 5, "exp within 5s of input: {diff}");
 
-        assert_eq!(parse_claims(""), TokenClaims::default(), "empty token yields zero claims");
+        assert_eq!(
+            parse_claims(""),
+            TokenClaims::default(),
+            "empty token yields zero claims"
+        );
         assert_eq!(
             parse_claims("not-a-jwt"),
             TokenClaims::default(),
@@ -162,11 +168,16 @@ mod tests {
         // payload, non-object payload, wrong claim types.
         assert_eq!(parse_claims("a.b"), TokenClaims::default());
         assert_eq!(parse_claims("a.b.c.d"), TokenClaims::default());
-        let not_json =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("not json");
-        assert_eq!(parse_claims(&format!("e30.{not_json}.sig")), TokenClaims::default());
+        let not_json = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("not json");
+        assert_eq!(
+            parse_claims(&format!("e30.{not_json}.sig")),
+            TokenClaims::default()
+        );
         let arr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("[1,2]");
-        assert_eq!(parse_claims(&format!("e30.{arr}.sig")), TokenClaims::default());
+        assert_eq!(
+            parse_claims(&format!("e30.{arr}.sig")),
+            TokenClaims::default()
+        );
         let bad_types = json!({
             "email": 42,
             "exp": "soon",

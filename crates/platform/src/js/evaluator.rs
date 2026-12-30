@@ -11,6 +11,8 @@ use boa_engine::{
 use ruagent_core::tools::{NoopRuntime, Tool, ToolCall};
 use ruagent_core::Context;
 
+use super::braces::find_closing_brace;
+
 #[derive(Clone)]
 struct Bindings {
     ctx: Context,
@@ -235,7 +237,7 @@ fn sort_json_keys(value: &mut serde_json::Value) {
     }
 }
 
-fn run_expansion(js: &mut JsContext, text: &str) -> String {
+pub(crate) fn run_expansion(js: &mut JsContext, text: &str) -> String {
     let escaped = text.replace('\\', "\\\\").replace('`', "\\`");
     let script = format!("`{escaped}`");
     match js.eval(Source::from_bytes(script.as_bytes())) {
@@ -274,40 +276,6 @@ fn value_to_string(value: &JsValue, js: &mut JsContext) -> Option<String> {
         .to_string(js)
         .ok()
         .map(|value| value.to_std_string_escaped())
-}
-
-fn find_closing_brace(text: &str, start: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut depth = 1usize;
-    let mut quote = None;
-    let mut index = start;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if let Some(active) = quote {
-            if byte == b'\\' && index + 1 < bytes.len() {
-                index += 2;
-                continue;
-            }
-            if byte == active {
-                quote = None;
-            }
-            index += 1;
-            continue;
-        }
-        match byte {
-            b'\'' | b'"' | b'`' => quote = Some(byte),
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(index);
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    None
 }
 
 #[cfg(test)]

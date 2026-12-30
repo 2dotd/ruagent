@@ -77,7 +77,9 @@ const ADAPTIVE_ONLY_OPUS_PREFIXES: [&str; 4] = [
 
 fn bare_claude(model_id: &str) -> String {
     let n = normalize(model_id);
-    bedrock_claude_model_name(&n).map(str::to_owned).unwrap_or(n)
+    bedrock_claude_model_name(&n)
+        .map(str::to_owned)
+        .unwrap_or(n)
 }
 
 fn is_adaptive_only_opus(model_id: &str) -> bool {
@@ -193,17 +195,47 @@ mod tests {
             ("claude-mythos-5", m(false, false, true, false, false)),
             ("claude-mythos-5-1", m(false, false, false, false, false)),
             ("claude-mythos-5-2", m(false, true, false, false, false)),
-            ("anthropic.claude-opus-5-5", m(false, true, false, false, false)),
-            ("us.anthropic.claude-sonnet-5-5-v1:0", m(false, true, false, false, false)),
-            ("global.anthropic.claude-fable-5-1", m(false, true, false, false, false)),
-            ("global.anthropic.claude-fable-5-2", m(false, true, false, false, false)),
-            ("us.anthropic.claude-mythos-5-2-v1:0", m(false, true, false, false, false)),
-            ("claude-mythos-5-2@20261101", m(false, true, false, false, false)),
-            ("claude-opus-5-5@20261001", m(false, true, false, false, false)),
-            ("vendor/claude-fable-5-1", m(false, true, false, false, false)),
+            (
+                "anthropic.claude-opus-5-5",
+                m(false, true, false, false, false),
+            ),
+            (
+                "us.anthropic.claude-sonnet-5-5-v1:0",
+                m(false, true, false, false, false),
+            ),
+            (
+                "global.anthropic.claude-fable-5-1",
+                m(false, true, false, false, false),
+            ),
+            (
+                "global.anthropic.claude-fable-5-2",
+                m(false, true, false, false, false),
+            ),
+            (
+                "us.anthropic.claude-mythos-5-2-v1:0",
+                m(false, true, false, false, false),
+            ),
+            (
+                "claude-mythos-5-2@20261101",
+                m(false, true, false, false, false),
+            ),
+            (
+                "claude-opus-5-5@20261001",
+                m(false, true, false, false, false),
+            ),
+            (
+                "vendor/claude-fable-5-1",
+                m(false, true, false, false, false),
+            ),
             ("claude-opus-5.6", m(false, true, false, false, true)),
-            ("anthropic/claude-sonnet-5.6", m(false, true, false, false, true)),
-            ("anthropic/claude-haiku-5.5", m(true, true, false, true, false)),
+            (
+                "anthropic/claude-sonnet-5.6",
+                m(false, true, false, false, true),
+            ),
+            (
+                "anthropic/claude-haiku-5.5",
+                m(true, true, false, true, false),
+            ),
             ("CLAUDE-HAIKU-5-5", m(true, true, false, true, false)),
         ];
         for (id, want) in known {
@@ -387,8 +419,15 @@ mod tests {
             ("claude-fable-5", true),
             ("claude-sonnet-5", true),
         ] {
-            assert_eq!(super::super::supports_deferred_tools("anthropic", id), want, "{id}");
+            assert_eq!(
+                super::super::supports_deferred_tools("anthropic", id),
+                want,
+                "{id}"
+            );
         }
-        assert!(!super::super::supports_deferred_tools("anthropic-proxy", "claude-opus-4-6"));
+        assert!(!super::super::supports_deferred_tools(
+            "anthropic-proxy",
+            "claude-opus-4-6"
+        ));
     }
 }

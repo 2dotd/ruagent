@@ -21,8 +21,8 @@ use ruagent_core::Context;
 use crate::hubauth::cache;
 use crate::hubauth::clock::now;
 use crate::hubauth::credentials::{fingerprint, is_access_token};
+use crate::hubauth::exchange::{self, exchange_disabled, exchange_with_retry, seams};
 use crate::hubauth::expiry::{expiring, renew_at};
-use crate::hubauth::exchange::{self, seams, exchange_disabled, exchange_with_retry};
 use crate::hubauth::HubError;
 
 /// How long a minted token is served before the credential store is consulted
@@ -116,9 +116,7 @@ pub async fn token(ctx: &Context) -> Result<String, HubError> {
 
         // A fresh, recently-confirmed token serves every caller.
         if !state.token.is_empty()
-            && state
-                .renew_at
-                .is_some_and(|renew_at| current < renew_at)
+            && state.renew_at.is_some_and(|renew_at| current < renew_at)
             && state
                 .cred_checked_at
                 .is_some_and(|checked| current < checked + CRED_CHECK_TTL)
@@ -162,11 +160,11 @@ pub async fn token(ctx: &Context) -> Result<String, HubError> {
             let detached = ctx.without_cancel();
             let spawn_inflight = Arc::clone(&inflight);
             tokio::spawn(async move {
-                let outcome =
-                    match tokio::time::timeout(MINT_BUDGET, fresh_token(&detached)).await {
-                        Ok(outcome) => outcome,
-                        Err(_) => Err(HubError::other("token exchange exceeded the mint budget")),
-                    };
+                let outcome = match tokio::time::timeout(MINT_BUDGET, fresh_token(&detached)).await
+                {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(HubError::other("token exchange exceeded the mint budget")),
+                };
                 let result = match &outcome {
                     Ok((token, _)) => Ok(token.clone()),
                     Err(err) => Err(err.clone()),
@@ -207,10 +205,7 @@ pub fn invalidate(token: &str) {
 /// than the attempt's own return value: a usable token from before the attempt
 /// serves the caller even when the attempt itself failed (a failed renewal
 /// must not deny callers the token they already have).
-async fn await_inflight(
-    ctx: &Context,
-    inflight: &Inflight,
-) -> Result<String, HubError> {
+async fn await_inflight(ctx: &Context, inflight: &Inflight) -> Result<String, HubError> {
     let mut rx = inflight.tx.subscribe();
     loop {
         // Read the retained result first: a value sent before we subscribed is
@@ -296,9 +291,7 @@ async fn fresh_token(ctx: &Context) -> Outcome {
         let state = state();
         let cached = state.token.clone();
         let same_credentials = cred_hash == state.cred_hash;
-        let due_for_renewal = state
-            .renew_at
-            .is_none_or(|renew_at| now() >= renew_at);
+        let due_for_renewal = state.renew_at.is_none_or(|renew_at| now() >= renew_at);
         if !cached.is_empty() && same_credentials && !due_for_renewal {
             return Ok((cached, cred_hash));
         }
@@ -319,11 +312,7 @@ async fn fresh_token(ctx: &Context) -> Outcome {
 /// .Second)` does for the cooldown message.
 fn rounded_wait(delta: chrono::TimeDelta) -> Duration {
     let millis = delta.num_milliseconds();
-    let secs = if millis > 0 {
-        (millis + 500) / 1000
-    } else {
-        0
-    };
+    let secs = if millis > 0 { (millis + 500) / 1000 } else { 0 };
     Duration::from_secs(secs.max(0) as u64)
 }
 
@@ -374,7 +363,7 @@ mod tests {
     use crate::hubauth::credentials::TOKEN_PREFIX;
     use crate::hubauth::test_helpers::{
         expire_credential_check, expire_renewal, install_fake_hub, install_secret, long_lived,
-        new_server, reset_state, Credentials, HubRequest, HubReply, TEST_TOKEN,
+        new_server, reset_state, Credentials, HubReply, HubRequest, TEST_TOKEN,
     };
     use crate::hubauth::test_lock::lock;
     use std::sync::mpsc;
@@ -437,7 +426,11 @@ mod tests {
 
             let second = token(&Context::background()).await.expect("no error");
             assert_eq!(first, second);
-            assert_eq!(hub.received().len(), 1, "same credentials and token still fresh");
+            assert_eq!(
+                hub.received().len(),
+                1,
+                "same credentials and token still fresh"
+            );
         }
 
         // a credential change mints a new token
@@ -514,7 +507,11 @@ mod tests {
 
             let err = token(&Context::background()).await.unwrap_err();
             assert!(err.to_string().contains("before retrying"), "{err}");
-            assert_eq!(hub.received().len(), 1, "no new exchange while cooling down");
+            assert_eq!(
+                hub.received().len(),
+                1,
+                "no new exchange while cooling down"
+            );
         }
 
         // a refused access token backs off for longer
@@ -597,10 +594,7 @@ mod tests {
             std::env::set_var(exchange::ENV_NO_EXCHANGE, "1");
 
             let err = token(&Context::background()).await.unwrap_err();
-            assert!(
-                err.to_string().contains(exchange::ENV_NO_EXCHANGE),
-                "{err}"
-            );
+            assert!(err.to_string().contains(exchange::ENV_NO_EXCHANGE), "{err}");
             assert!(hub.received().is_empty());
 
             match saved {

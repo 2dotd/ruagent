@@ -62,7 +62,8 @@ fn result_cost_json() {
 
 #[test]
 fn terminal_errors_are_detected_through_context() {
-    let e = anyhow::Error::new(TerminalError(anyhow::anyhow!("budget exhausted"))).context("evaluate");
+    let e =
+        anyhow::Error::new(TerminalError(anyhow::anyhow!("budget exhausted"))).context("evaluate");
     assert!(is_terminal(&e));
     assert!(!is_terminal(&anyhow::anyhow!("transient")));
     assert!(probability_sum_within(0.9995, 1e-3));

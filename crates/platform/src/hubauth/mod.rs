@@ -38,7 +38,9 @@ pub use identity::{identity_from_token, Identity};
 pub enum HubError {
     /// Docker refused the stored access token (revoked, or never had access):
     /// retrying won't help until the user signs in again.
-    #[error("the stored access token was refused, sign in again with `docker login` (HTTP {status})")]
+    #[error(
+        "the stored access token was refused, sign in again with `docker login` (HTTP {status})"
+    )]
     Rejected { status: u16 },
     /// A server-side failure worth retrying (429 / 5xx), carrying the HTTP status.
     #[error("temporary failure: exchanging access token: HTTP {status}")]
@@ -61,7 +63,10 @@ pub enum HubError {
 
 impl HubError {
     pub fn is_transient(&self) -> bool {
-        matches!(self, HubError::Transient { .. } | HubError::TransientCause { .. })
+        matches!(
+            self,
+            HubError::Transient { .. } | HubError::TransientCause { .. }
+        )
     }
     pub fn is_rejected(&self) -> bool {
         matches!(self, HubError::Rejected { .. })

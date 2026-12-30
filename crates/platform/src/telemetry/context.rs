@@ -97,17 +97,20 @@ mod tests {
     #[test]
     fn client_context_round_trip() {
         let ctx = Context::background();
-        assert!(from_context(&ctx).is_none(), "FromContext is nil when unset");
+        assert!(
+            from_context(&ctx).is_none(),
+            "FromContext is nil when unset"
+        );
 
         let client = Arc::new(Client::default());
         let with = with_client(&ctx, client.clone());
         let got = from_context(&with).expect("WithClient stores the client");
-        assert!(Arc::ptr_eq(&got, &client), "FromContext returns the same client");
+        assert!(
+            Arc::ptr_eq(&got, &client),
+            "FromContext returns the same client"
+        );
         // Child/detached contexts keep the value (ruagent_core Context).
-        assert!(Arc::ptr_eq(
-            &from_context(&with.child()).unwrap(),
-            &client
-        ));
+        assert!(Arc::ptr_eq(&from_context(&with.child()).unwrap(), &client));
         assert!(Arc::ptr_eq(
             &from_context(&with.without_cancel()).unwrap(),
             &client

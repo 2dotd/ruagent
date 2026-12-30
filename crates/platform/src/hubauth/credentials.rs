@@ -52,8 +52,7 @@ pub(crate) fn docker_config_credentials() -> Result<(String, String), HubError> 
         .ok()
         .and_then(|data| serde_json::from_slice(&data).ok())
         .unwrap_or_default();
-    resolve_in(&cfg, INDEX_SERVER)
-        .ok_or_else(|| HubError::other("reading Docker credentials"))
+    resolve_in(&cfg, INDEX_SERVER).ok_or_else(|| HubError::other("reading Docker credentials"))
 }
 
 /// Go `docker/cli` `config.Load(config.Dir())`: `$DOCKER_CONFIG/config.json`,
