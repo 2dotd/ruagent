@@ -1,4 +1,4 @@
-LOGIC: 167/168 Go funcs (pkg/app/**, pkg/replay; non-test) = 99%. Not migrated: CurrentModelConfigs: agents hold `core::Provider`s, which expose no `contracts.Config` and cannot be downcast, so this needs a core change, which is coordinator-owned. PrepareSideQuery migrated (runtime `side_query` port; the deviations are that option overrides and `/btw` usage accounting are not applied; App maps unsupported to Go's "not available" error; `side_query_runner` bridges to the TUI dialog). ContextBreakdown migrated (runtime `context_breakdown` port, with catalogue-only context limits). RunSkillFork migrated (runtime `run_skill_fork_for_session` + App drain/synthesize-stop/error reporting; tests port `TestApp_SlashSkill_ForkContext_DispatchesToRunSkillFork` and `TestApp_RunSkillFork_SynthesizesStreamStoppedWhenMissing`).
+LOGIC: 168/168 Go funcs (pkg/app/**, pkg/replay; non-test) = 100%. CurrentModelConfigs migrated: `Runtime::current_agent_handle` (Go's `CurrentAgent()` probe; LocalRuntime only) + the additive core `Provider::base_config_any` (Go `BaseConfig()`, type-erased; model providers return their `contracts::Config`, read back by `contracts::base_config_of`). PrepareSideQuery migrated (runtime `side_query` port; the deviations are that option overrides and `/btw` usage accounting are not applied; App maps unsupported to Go's "not available" error; `side_query_runner` bridges to the TUI dialog). ContextBreakdown migrated (runtime `context_breakdown` port, with catalogue-only context limits). RunSkillFork migrated (runtime `run_skill_fork_for_session` + App drain/synthesize-stop/error reporting; tests port `TestApp_SlashSkill_ForkContext_DispatchesToRunSkillFork` and `TestApp_RunSkillFork_SynthesizesStreamStoppedWhenMissing`).
 
 # Port ledger: `pkg/app` → `crates/app`
 
@@ -287,7 +287,7 @@ method + impls), `fork_session`/`branch_session` + `generate_fork_title`/
   - The versioned title event carries no agent context in Go — the Rust
     `Event::SessionTitle` requires one; root-scoped via `AgentContext::new("")`
     (same pattern as the bang events).
-  - `AgentConfigInfo` and `CurrentModelConfigs` are NOT ported: both read
+  - (Superseded: both are now ported.) `AgentConfigInfo` and `CurrentModelConfigs` were NOT ported: both read
     optional runtime capability interfaces (`agentConfigProvider`,
     `CurrentAgent() *agent.Agent`) the frozen trait lacks (PENDING #2).
 - **Residual title-flow test ports (2026-12-26)**:

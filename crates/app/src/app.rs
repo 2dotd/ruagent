@@ -1339,6 +1339,21 @@ impl App {
         Self::block_on(self.runtime.agent_config_info(ctx, agent_name)).unwrap_or_default()
     }
 
+    /// Go `CurrentModelConfigs`: the base configs of the current agent's
+    /// effective models; empty when the runtime holds no local agent.
+    pub fn current_model_configs(&self) -> Vec<ruagent_model::provider::contracts::Config> {
+        let Some(current) = self.runtime.current_agent_handle() else {
+            return Vec::new();
+        };
+        current
+            .effective_models()
+            .iter()
+            .filter_map(|model| {
+                ruagent_model::provider::contracts::base_config_of(model.as_ref()).cloned()
+            })
+            .collect()
+    }
+
     /// Go `InjectUserMessage`: delivers `content` to the TUI as a `SendMsg`
     /// so it runs through the normal send path (shown in the transcript,
     /// queued if busy, run immediately if idle). The recall flag comes from
