@@ -55,6 +55,12 @@ pub trait Provider: Send + Sync {
     fn as_reranking(&self) -> Option<&dyn RerankingProvider> {
         None
     }
+    /// Go `contracts.Provider.BaseConfig()`, type-erased: core cannot name
+    /// the model crate's `contracts::Config`, which model providers return
+    /// here (`ruagent_model::provider::contracts::base_config_of` downcasts).
+    fn base_config_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 
     async fn create_chat_completion_stream(
         &self,
