@@ -21,6 +21,7 @@ pub mod state_path_via_paths_package;
 pub mod tool_arguments_via_aijson;
 pub mod toolset_schema_registry_sync;
 pub mod tui;
+pub mod tui_animation_duration;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -237,6 +238,7 @@ pub fn cops() -> Vec<&'static dyn Cop> {
         &otel_tracer_name::OtelTracerName,
         &tui::TuiViewPurity,
         &tui::TuiKeyBindings,
+        &tui_animation_duration::TuiAnimationDuration,
         &silent_limited_read::SilentLimitedRead,
         &session_state_accessors::SessionStateAccessors,
     ]

@@ -1,4 +1,4 @@
-LOGIC: 19/20 applicable Go source files = 95% (lint runner, scopes and 17 cops incl. HookConfigSync, OTelTracerName, SessionStateAccessors, SilentLimitedRead, TUIViewPurity, TUIKeyBindings; scripts/gotestreport). Not ported: tui_animation_duration.go (needs type-aware inter-procedural analysis). N/A, excluded (16 of 36): Go-concurrency cops (channel_direction, split_goroutine_lifetime, bounded_command_pipe_lifetime, drain_run_stream_before_release, exclusive_stream_lease), Go-only config/layout cops (config_package_name, config_version_constant, config_version_import, config_latest_tag_consistency, configpath), runtime_session_scoped, and scripts/wasmpack + scripts/wasmsmall (4 files) — see triage below.
+LOGIC: 20/20 applicable Go source files = 100% (lint runner, scopes and 18 cops incl. HookConfigSync, OTelTracerName, SessionStateAccessors, SilentLimitedRead, TUIViewPurity, TUIKeyBindings, TUIAnimationDuration; scripts/gotestreport). N/A, excluded (16 of 36): Go-concurrency cops (channel_direction, split_goroutine_lifetime, bounded_command_pipe_lifetime, drain_run_stream_before_release, exclusive_stream_lease), Go-only config/layout cops (config_package_name, config_version_constant, config_version_import, config_latest_tag_consistency, configpath), runtime_session_scoped, and scripts/wasmpack + scripts/wasmsmall (4 files) — see triage below.
 
 # `crates/xtask` — port of docker-agent `lint/` and `scripts/*`
 
@@ -65,7 +65,7 @@ toolchain artefacts that rustc does not produce).
 | SessionStateAccessors | ported | `session_state_accessors`: `agent_model_overrides` / `custom_models_used` only through the accessors outside `crates/runtime/src/session` |
 | TUIViewPurity | ported | `tui::TuiViewPurity`: Rust `view(&mut self) -> String` can mutate, so the contract needs the cop; `Vec::new()`/`vec![]`/`Default::default()` cache resets allowed |
 | TUIKeyBindings | ported | `tui::TuiKeyBindings`: `x.to_string()`/`.string()` compared with or matched on a named key (or a modifier combo) in `crates/tui`/`crates/leantui`; use `key::matches` |
-| TUIAnimationDuration | not ported (applicable) | needs a type-aware, inter-procedural link from tick handlers to renderers; no syn equivalent. The one applicable cop left |
+| TUIAnimationDuration | adapted | `tui_animation_duration::TuiAnimationDuration` on `crates/{tui,leantui,board}` (not `tui/src/animation`): reads of `TickMsg.frame`, and fixed counter steps (`+= C`, `x = (x + C) % n`, `wrapping_add(C)`) inside tick handlers (`fn f(t: &TickMsg)`, `if let Some(t) = msg.downcast_ref::<T>()`, `msg.is::<T>()`, `select!` arm or loop on an `interval(..).tick()`) when the counter feeds a visual index (`frames[i]`, `.get(i)`, `"·".repeat(n)`, lean `screen.frame`/`transcript.lines`) or, after `mark_dirty()`, a `view()` layout term or a frame/spinner/phase name. Syntactic and crate-wide instead of Go's type-checked package pass: fields by name, locals by declaration, timer messages by the crate type a `tea::tick`/`tea::every` callback returns |
 | ChannelDirection | dropped | Go channel capabilities; Rust splits `Sender`/`Receiver` by type |
 | SplitGoroutineLifetime (disabled in Go too), BoundedCommandPipeLifetime, DrainRunStreamBeforeRelease, ExclusiveStreamLease | dropped | Go goroutine/channel/pipe lifetime analyses; tokio tasks, `JoinHandle`, owned receivers and `Drop` cover these by construction |
 | SilentLimitedRead | adapted | `silent_limited_read`: `Read::take(n)` into a buffer later `fs::write`n with no `len()` check; `take(limit + 1)` probes allowed (per-function, syntactic instead of Go's CFG walk) |
@@ -162,7 +162,7 @@ toolchain artefacts that rustc does not produce).
 | toolset_schema_registry_sync_test.go | TestToolsetSchemaRegistrySyncFlagsMissingSchema | `toolset_sync_flags_both_directions` | adapted | Go only checks "no panic"; Rust checks both directions against a temp schema |
 | toolset_schema_registry_sync_test.go | TestToolsetSchemaRegistrySyncIgnoresOtherFiles | `toolset_sync_ignores_other_files` | ported |  |
 | toolset_schema_registry_sync_test.go | TestToolsetRegistryKeysExtraction | `toolset_registry_keys_extraction` | ported |  |
-| tui_animation_duration_test.go | TestTUIAnimationDuration | — | skipped | dropped: bubbletea tick-counter rule; ratatui port has no equivalent API |
+| tui_animation_duration_test.go | TestTUIAnimationDuration | — | not written (lane rule: no new tests) | the Go fixture, translated to Rust and run through `xtask lint` as a throwaway probe, gave exactly the 9 expected offenses and none of the allowed cases |
 | tui_key_bindings_test.go | TestTUIKeyBindingsFlagsNamedKeyStringCases | `tui_key_bindings` | adapted | rows folded into one Rust test |
 | tui_key_bindings_test.go | TestTUIKeyBindingsFlagsModifiedNamedKeyStringCases | `tui_key_bindings` | adapted | rows folded into one Rust test |
 | tui_key_bindings_test.go | TestTUIKeyBindingsAllowsRuneKeyStringCases | `tui_key_bindings` | adapted | rows folded into one Rust test |
@@ -173,7 +173,7 @@ toolchain artefacts that rustc does not produce).
 
 Rust-only tests (no Go counterpart): `hook_config_sync_reports_both_directions`, `tui_view_purity_flags_receiver_writes`, `atomic_write_binding_is_function_scoped`, `http_ignores_unrelated_client_types`, `config_versions_ignores_other_files`, `hook_builtins_documented_reports_schema_gaps`, `allow_marker_suppresses_offense`, `baseline_filters_known_offenses`, `repo_is_lint_clean` (the Go `task lint` integration run).
 
-Totals: 95 Go funcs (91 `Test*`, 4 `Benchmark*`): 29 ported, 23 adapted, 43 skipped with reason (3 of them are fixture snippets, not tests).
+Totals: 95 Go funcs (91 `Test*`, 4 `Benchmark*`): 29 ported, 23 adapted, 42 skipped with reason (3 of them are fixture snippets, not tests), 1 not written (TestTUIAnimationDuration).
 
 ## Baseline (offenses in other crates, at port time)
 
@@ -182,6 +182,8 @@ Totals: 95 Go funcs (91 `Test*`, 4 `Benchmark*`): 29 ported, 23 adapted, 43 skip
 - AtomicStateWrite: `platform/modelsdev/internal/gen.rs` (generator — Go exempts these with a disable comment).
 - StatePathViaPathsPackage: `leantui/shims/history.rs`, `tui/history.rs`.
 - ToolArgumentsViaAIJSON: `runtime/toolexec/dispatcher.rs` (`hooks_input_for` decodes `tool_input` leniently with `.ok()`); `tools/builtin/shell/script_shell.rs:105` (added by 557592e after the cop landed; Go `script_shell.go:224` uses `tools.UnmarshalToolArguments`, so this is a real deviation for the tools owner).
+- Added later (code landed after the cops by other lanes): SessionStateAccessors `acp/agent.rs` (reads `stored.agent_model_overrides` directly when restoring), StatePathViaPathsPackage `support/history.rs`, HTTPClientTransport `teamloader/codingharness/opencode.rs`.
+- TUIAnimationDuration: no offenses in the tree.
 - ToolsetSchemaRegistrySync: schema types `background_jobs, datetime, git, lsp, mcp, open_url, rag, script, session_context` are not yet in `default_toolset_creators()`.
 
 ## Deviations

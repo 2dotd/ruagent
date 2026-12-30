@@ -19,3 +19,7 @@ Lint/TUIViewPurity crates/tui/src/components/tabbar/mod.rs
 Lint/TUIViewPurity crates/tui/src/components/workblock/mod.rs
 Lint/TUIViewPurity crates/tui/src/dialog/elicitation.rs
 Lint/TUIViewPurity crates/tui/src/dialog/settings.rs
+# Added after the cops landed by other lanes (fix in the owning crate).
+Lint/SessionStateAccessors crates/acp/src/agent.rs
+Lint/StatePathViaPathsPackage crates/support/src/history.rs
+Lint/HTTPClientTransport crates/teamloader/src/codingharness/opencode.rs
