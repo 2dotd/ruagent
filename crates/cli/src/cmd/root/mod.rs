@@ -1,6 +1,7 @@
 //! Port of `cmd/root/root.go`: the root command, its persistent flags, the
 //! command tree, and `Execute`.
 
+pub mod agent_picker;
 pub mod alias;
 pub mod askpass;
 pub mod board;

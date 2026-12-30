@@ -135,7 +135,7 @@ impl RunCmd {
         let mut printer = Printer::new(&mut *io.stdout, stdout_tty);
 
         let use_tui = !f.exec && (f.force_tui || stdout_tty);
-        let use_lean_tui = f.lean;
+        let use_lean_tui = flags.lean;
         let use_any_tui = use_tui || use_lean_tui;
         if f.session_read_only && !use_any_tui {
             return Err(CliError::usage(

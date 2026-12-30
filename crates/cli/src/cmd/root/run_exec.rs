@@ -60,6 +60,56 @@ impl RunCmd {
             .build()
             .map_err(CliError::Io)?;
 
+        // Go run.go:350-382: --agent-picker chooses the agent up front, so
+        // its own sandbox/alias defaults apply as if passed positionally.
+        let mut picked_lean = None;
+        let picked_args;
+        let positional: &[String] = if ctx.changed.get("agent_picker") {
+            use super::agent_picker::{parse_agent_picker_refs, select_agent_ref, Selection};
+            let refs = parse_agent_picker_refs(&f.agent_picker);
+            super::run::apply_theme(&f.theme);
+            // Seed the checkbox with the lean state the run would use.
+            let initial_lean = f.lean
+                || (!ctx.changed.get("lean")
+                    && ruagent_platform::userconfig::get().lean
+                    && !f.tour);
+            let env: ruagent_platform::environment::DynProvider = std::sync::Arc::new(
+                super::debug_oauth::EnvBridge(rc.env_provider().map_err(CliError::Runtime)?),
+            );
+            let selection = tokio_rt
+                .block_on(select_agent_ref(
+                    &ctx.context,
+                    &refs,
+                    &env,
+                    initial_lean,
+                    &rc.flavors,
+                ))
+                .map_err(CliError::Runtime)?;
+            match selection {
+                Selection::Cancelled => {
+                    let mut printer =
+                        Printer::new(&mut *ctx.io.stdout, std::io::stdout().is_terminal());
+                    printer.println("Agent selection cancelled.");
+                    return Ok(());
+                }
+                Selection::StartBoard => {
+                    drop(tokio_rt);
+                    return super::board::BoardCmd {}.run(ctx);
+                }
+                Selection::Agent { agent_ref, lean } => {
+                    // The checkbox is explicit: it wins over --lean and the
+                    // user-config default.
+                    picked_lean = Some(lean);
+                    picked_args = std::iter::once(agent_ref)
+                        .chain(self.args.iter().cloned())
+                        .collect::<Vec<_>>();
+                    &picked_args
+                }
+            }
+        } else {
+            &self.args
+        };
+
         // Go runRunCommand (run.go:384-422): with no positional ref,
         // discover the project default config; resolve the alias /
         // runtime-declared sandbox opt-in (an explicit --sandbox always
@@ -67,9 +117,9 @@ impl RunCmd {
         // run before anything else is loaded. An empty ref falls through
         // to the built-in default agent.
         let (args, discovered) = if f.cloud {
-            (self.args.clone(), false)
+            (positional.to_vec(), false)
         } else {
-            f.discover_run_agent_args(&self.args)
+            f.discover_run_agent_args(positional)
         };
         let mut sandbox = f.sandbox;
         if !ctx.changed.get("sandbox") && !f.cloud {
@@ -135,8 +185,12 @@ impl RunCmd {
         // as a clear validation error, not a quiet reset.
         let user_cfg = userconfig::load()
             .map_err(|e| CliError::Runtime(format!("loading user config: {e}")))?;
-        let agent_ref = self.args.first().map(String::as_str).unwrap_or("");
+        let agent_ref = positional.first().map(String::as_str).unwrap_or("");
         let mut flags = RunFlags::from_cli(f, &ctx.changed, &rc.working_dir);
+        if let Some(lean) = picked_lean {
+            flags.lean = lean;
+            flags.lean_changed = true;
+        }
         // Apply global user settings first (lowest priority); alias options
         // next, which outrank them (run.go:474-495).
         flags.apply_user_settings(&user_cfg.get_settings());
@@ -376,7 +430,9 @@ impl RunCmd {
         // Go handleExecMode (run.go:1145): a read-only session needs the TUI
         // to display anything.
         let use_tui = !f.exec && (f.force_tui || stdout_tty);
-        let use_lean_tui = f.lean;
+        // Go reads f.lean after applyUserSettings/alias options and the
+        // picker; RunFlags carries that resolved value.
+        let use_lean_tui = flags.lean;
         let use_any_tui = use_tui || use_lean_tui;
         if f.session_read_only && !use_any_tui {
             return Err(CliError::usage(
