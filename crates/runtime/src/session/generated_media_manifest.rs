@@ -205,16 +205,15 @@ impl InMemorySessionStore {
     /// Go `deleteGeneratedFiles` + `deleteGeneratedBlobs`: prunes every
     /// record owned by `session_id`.
     pub(super) fn delete_generated_media(&self, session_id: &str) {
-        let prefix = generated_file_key(session_id, "");
-        self.generated_files
-            .lock()
-            .unwrap()
-            .retain(|k, _| !k.starts_with(&prefix));
-        self.generated_blobs
-            .lock()
-            .unwrap()
-            .retain(|k, _| !k.starts_with(&prefix));
+        delete_generated_keys(&mut self.generated_files.lock().unwrap(), session_id);
+        delete_generated_keys(&mut self.generated_blobs.lock().unwrap(), session_id);
     }
+}
+
+/// Go `deleteGeneratedKeys`: drops every entry keyed under `session_id`.
+fn delete_generated_keys<T>(entries: &mut std::collections::HashMap<String, T>, session_id: &str) {
+    let prefix = generated_file_key(session_id, "");
+    entries.retain(|k, _| !k.starts_with(&prefix));
 }
 
 #[async_trait]

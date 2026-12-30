@@ -506,6 +506,27 @@ impl LocalRuntime {
         result
     }
 
+    /// Go `configureToolsetHandlers`: every elicitation-capable toolset of
+    /// `a` asks through the request's handler scope, and OAuth-capable ones
+    /// follow this runtime's OAuth mode.
+    pub(crate) fn configure_toolset_handlers(&self, a: &crate::agent::Agent) {
+        let scoped: ruagent_tools::elicitation::ElicitationHandler =
+            Arc::new(|ctx: Context, req: ElicitParams| {
+                Box::pin(async move {
+                    ruagent_tools::elicitation::scoped_elicitation_handler(&ctx, req).await
+                })
+            });
+        for ts in a.tool_sets() {
+            ruagent_tools::capabilities::configure_handlers(
+                &ts,
+                Some(scoped.clone()),
+                None,
+                self.inner.managed_oauth,
+                &self.inner.unmanaged_oauth_redirect_uri,
+            );
+        }
+    }
+
     /// The request-scoped elicitation handler the run's toolsets use (Go
     /// `configureToolsetHandlers` wires `elicitationHandler`).
     pub(crate) fn scoped_elicitation_handler(

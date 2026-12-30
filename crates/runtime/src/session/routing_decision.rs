@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use super::{Item, Session};
 
 /// Go `RoutingDecision`: one routing step of a hook-routed conversation.
+/// Go `cloneRoutingDecision` is the derived deep `Clone` (the optional
+/// probability is an owned value).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutingDecision {
     pub id: String,

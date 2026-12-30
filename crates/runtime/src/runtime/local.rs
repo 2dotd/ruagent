@@ -239,6 +239,10 @@ pub(crate) struct Inner {
     pub(crate) tool_start_timeout: Duration,
     /// Go `responseCacheBypass`: sessions kept out of the response cache.
     pub(crate) response_cache_bypass: Option<ResponseCacheBypass>,
+    /// Go `managedOAuth` / `unmanagedOAuthRedirectURI`, handed to every
+    /// OAuth-capable toolset by `configure_toolset_handlers`.
+    pub(crate) managed_oauth: bool,
+    pub(crate) unmanaged_oauth_redirect_uri: String,
     /// Go `harnessFactory` (`WithHarnessFactory`): `None` = the global
     /// driver, `Some(None)` = harnesses disabled.
     pub(crate) harness_factory: Option<Option<super::harness::HarnessFactory>>,
@@ -308,6 +312,8 @@ pub struct LocalRuntimeBuilder {
     tool_list_timeout: Duration,
     tool_start_timeout: Duration,
     response_cache_bypass: Option<ResponseCacheBypass>,
+    managed_oauth: bool,
+    unmanaged_oauth_redirect_uri: String,
     command_evaluator: Option<Option<super::commands::CommandEvaluatorFactory>>,
     model_resolver: Option<Arc<dyn ModelResolver>>,
 }
@@ -478,6 +484,18 @@ impl LocalRuntimeBuilder {
     }
     /// Go `WithTelemetry` (runtime.go): tests inject a recording
     /// implementation; production keeps [`DefaultTelemetry`].
+    /// Go `WithManagedOAuth` (default on): the runtime runs the OAuth flow
+    /// (state, PKCE, DCR) and elicits only the authorization URL.
+    pub fn with_managed_oauth(mut self, managed: bool) -> Self {
+        self.managed_oauth = managed;
+        self
+    }
+    /// Go `WithUnmanagedOAuthRedirectURI`: the redirect URI of the
+    /// client-driven OAuth contract used when managed OAuth is off.
+    pub fn with_unmanaged_oauth_redirect_uri(mut self, uri: impl Into<String>) -> Self {
+        self.unmanaged_oauth_redirect_uri = uri.into();
+        self
+    }
     /// Go `WithResponseCacheBypass`: keeps the sessions `bypass` reports
     /// out of the agents' response cache, lookup and storage alike; the
     /// cache keys on the question alone, which does not determine their
@@ -634,6 +652,8 @@ impl LocalRuntimeBuilder {
                 command_evaluator: self.command_evaluator,
                 tool_start_timeout: self.tool_start_timeout,
                 response_cache_bypass: self.response_cache_bypass,
+                managed_oauth: self.managed_oauth,
+                unmanaged_oauth_redirect_uri: self.unmanaged_oauth_redirect_uri,
             }),
         })
     }
@@ -678,6 +698,8 @@ impl LocalRuntime {
             command_evaluator: None,
             tool_start_timeout: ruagent_tools::startable::DEFAULT_START_TIMEOUT,
             response_cache_bypass: None,
+            managed_oauth: true,
+            unmanaged_oauth_redirect_uri: String::new(),
         }
     }
 

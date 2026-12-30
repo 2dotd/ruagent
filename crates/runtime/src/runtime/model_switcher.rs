@@ -56,13 +56,15 @@ pub struct ModelSwitcher {
     team: Arc<Team>,
     cfg: ModelSwitcherConfig,
     installed: Mutex<HashMap<String, Installed>>,
+    /// Go `deferChatGPTAuth` (`WithDeferredChatGPTAuth`).
+    defer_chatgpt_auth: std::sync::atomic::AtomicBool,
 }
 
 /// The platform env provider seen through the model crate's mirror trait
 /// (teamloader's `ModelEnvBridge`).
-struct ModelEnvBridge {
-    ctx: Context,
-    inner: DynProvider,
+pub(crate) struct ModelEnvBridge {
+    pub(crate) ctx: Context,
+    pub(crate) inner: DynProvider,
 }
 
 #[async_trait::async_trait]
@@ -113,7 +115,16 @@ impl ModelSwitcher {
             team,
             cfg,
             installed: Mutex::new(HashMap::new()),
+            defer_chatgpt_auth: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Go `WithDeferredChatGPTAuth`: ChatGPT providers built by later
+    /// switches sign in on first use instead of at construction, so a
+    /// picker switch never blocks on a login prompt.
+    pub fn with_deferred_chatgpt_auth(&self) {
+        self.defer_chatgpt_auth
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn config(&self) -> &ModelSwitcherConfig {
@@ -133,6 +144,12 @@ impl ModelSwitcher {
             options::with_encrypted_config(self.cfg.encrypted_config.clone()),
             options::with_providers(self.cfg.providers.clone()),
         ];
+        if self
+            .defer_chatgpt_auth
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            opts.push(options::with_deferred_chatgpt_auth());
+        }
         if let Some(max) = cfg.max_tokens {
             opts.push(options::with_max_tokens(max));
         }

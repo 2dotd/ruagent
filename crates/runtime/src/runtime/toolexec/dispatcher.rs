@@ -631,7 +631,8 @@ impl<'a> Call<'a> {
     }
 
     /// Go `dispatchHook`: while the call's input is hidden the events carry
-    /// no hook text (the hooks executor honours `tool_input_hidden`).
+    /// no hook text. The hooks executor honours `tool_input_hidden`, which
+    /// is what Go's `hookDispatcher.DispatchQuiet` does.
     async fn dispatch_hook(
         &self,
         ctx: &Context,
@@ -644,7 +645,9 @@ impl<'a> Call<'a> {
     }
 
     /// Go `notifyApproval`: forwards the resolved approval decision to the
-    /// HookDispatcher, when one is configured.
+    /// HookDispatcher, when one is configured. The call holds the hook
+    /// dispatcher directly, so this is also the runtime's
+    /// `executeOnToolApprovalDecisionHooks`.
     async fn notify_approval(&mut self, ctx: &Context, decision: &str, source: &str) {
         tracing::debug!(
             tool = %self.tc.function.name,
@@ -1212,7 +1215,7 @@ impl<'a> Call<'a> {
             return false;
         }
         if safety::is_command_tool(&self.tc.function.name) {
-            return command_allow_covers_call(&self.tc.function.name, &perms.allow, Some(&hargs));
+            return command_grant_covers_call(&self.tc.function.name, &perms.allow, &hargs);
         }
         true
     }
@@ -1893,6 +1896,16 @@ enum PermissionRequestHook {
 }
 
 /// Go `cmp.Or`.
+/// Go `commandGrantCoversCall` (shell_grant.go): whether a session allow
+/// grant also covers every command the shell call would run.
+fn command_grant_covers_call(
+    tool_name: &str,
+    allow_patterns: &[String],
+    args: &HashMap<String, Value>,
+) -> bool {
+    command_allow_covers_call(tool_name, allow_patterns, Some(args))
+}
+
 fn or_first(a: &str, b: &str) -> String {
     if a.is_empty() {
         b.to_string()

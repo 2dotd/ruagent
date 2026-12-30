@@ -638,6 +638,13 @@ impl LocalRuntime {
     ) {
         let sid = Self::sid(sess);
         self.store_session_metadata(sess).await;
+        // Go loop.go:463: every team agent's toolsets ask through this run's
+        // handler scope.
+        for name in self.team().agent_names() {
+            if let Ok(configured) = self.team().agent(&name) {
+                self.configure_toolset_handlers(&configured);
+            }
+        }
         let mut a = self.resolve_session_agent(sess);
 
         // Announce and store the prompt the run answers.

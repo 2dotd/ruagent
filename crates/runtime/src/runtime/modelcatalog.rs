@@ -5,9 +5,9 @@
 //! `catalog_test.go` scenario.
 //!
 //! `AvailableModels` covers configured models (with context-window
-//! inheritance) and the models.dev catalogue. Deferred to their own slices:
-//! live gateway discovery, Docker Model Runner discovery, and the discovery
-//! caches. The platform models.dev record has no
+//! inheritance), live gateway discovery (falling back to the catalogue),
+//! Docker Model Runner discovery through the injected `list_dmr`, and the
+//! models.dev catalogue. The platform models.dev record has no
 //! pricing fields yet, so metadata prices remain zero until that type grows
 //! them; `catalog_test.go` does not exercise pricing.
 
@@ -17,9 +17,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use ruagent_config::latest::{self, ModelConfig, ProviderConfig};
 use ruagent_core::{Context, Result};
+use ruagent_model::provider::dmr::dmrmodels::{Metadata as DmrMetadata, Model as DmrModel};
 use ruagent_platform::environment::{DynProvider, NoEnvProvider, Provider as EnvProvider};
 use ruagent_platform::modelsdev::{self, Model};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 /// Go `modelcatalog.ModelChoice`.
 ///
@@ -173,6 +175,62 @@ impl Store for modelsdev::Store {
 pub struct Catalog {
     pub config: Option<Config>,
     pub store: Option<Arc<dyn Store>>,
+}
+
+/// Go `Catalog.ListDMR` plus the `gatewayModels` / `dmrModels` discovery
+/// caches. Deviation: kept beside the [`Catalog`] (whose literal shape
+/// tests pin) and passed to [`Catalog::available_models_with`]; keep one per
+/// catalogue so results are reused for their TTL.
+#[derive(Clone, Default)]
+pub struct Discovery {
+    /// Lists the models pulled in Docker Model Runner; `None` skips DMR
+    /// discovery (Go's nil).
+    pub list_dmr: Option<ListDmr>,
+    gateway_models: Arc<DiscoveryCache<Vec<String>>>,
+    dmr_models: Arc<DiscoveryCache<Vec<DmrModel>>>,
+}
+
+/// Go `Catalog.ListDMR`.
+pub type ListDmr = Arc<
+    dyn Fn(Context) -> futures::future::BoxFuture<'static, Result<Vec<DmrModel>>> + Send + Sync,
+>;
+
+/// Go `gatewayModelsTTL`.
+const GATEWAY_MODELS_TTL: Duration = Duration::from_secs(5 * 60);
+/// Go `dmrModelsTTL`.
+const DMR_MODELS_TTL: Duration = Duration::from_secs(60);
+
+/// Go `discoveryCache`: caches results and failures, never a caller's
+/// cancellation. Concurrent misses are serialised, like Go's singleflight.
+struct DiscoveryCache<T> {
+    state: tokio::sync::Mutex<Option<(Instant, std::result::Result<T, String>)>>,
+}
+
+impl<T> Default for DiscoveryCache<T> {
+    fn default() -> Self {
+        Self {
+            state: tokio::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl<T: Clone> DiscoveryCache<T> {
+    async fn get<F>(&self, ctx: &Context, ttl: Duration, fetch: F) -> std::result::Result<T, String>
+    where
+        F: std::future::Future<Output = std::result::Result<T, String>>,
+    {
+        let mut state = self.state.lock().await;
+        if let Some((at, value)) = state.as_ref() {
+            if at.elapsed() < ttl {
+                return value.clone();
+            }
+        }
+        let value = fetch.await;
+        if value.is_ok() || !ctx.is_cancelled() {
+            *state = Some((Instant::now(), value.clone()));
+        }
+        value
+    }
 }
 
 /// Go `DecorateModelChoices`: marks the active selection with `is_current`
@@ -457,6 +515,17 @@ impl Catalog {
     /// configured models gateway falls back to the catalogue like Go does
     /// when the gateway exposes no `/v1/models`.
     pub async fn available_models(&self, ctx: &Context, agent_name: &str) -> Vec<ModelChoice> {
+        self.available_models_with(ctx, agent_name, &Discovery::default())
+            .await
+    }
+
+    /// [`Catalog::available_models`] with gateway and DMR discovery state.
+    pub async fn available_models_with(
+        &self,
+        ctx: &Context,
+        agent_name: &str,
+        discovery: &Discovery,
+    ) -> Vec<ModelChoice> {
         let Some(config) = &self.config else {
             tracing::debug!("Runtime available models skipped; model switching not configured");
             return Vec::new();
@@ -490,8 +559,249 @@ impl Catalog {
             self.apply_configured_context_window(&mut choice, cfg);
             choices.push(choice);
         }
+        // Prefer live gateway discovery: the picker then shows only what the
+        // gateway serves. Without `/v1/models`, fall back to the catalogue.
+        if !config.models_gateway.is_empty() {
+            if let Some(gateway) = self.build_gateway_choices(ctx, discovery).await {
+                choices.extend(gateway);
+                return choices;
+            }
+        }
+        // Models pulled in Docker Model Runner are not in models.dev.
+        let dmr = self.build_dmr_choices(ctx, discovery).await;
+        self.populate_dmr_choices(ctx, discovery, &mut choices)
+            .await;
+        choices.extend(dmr);
         choices.extend(self.build_catalog_choices(ctx).await);
         choices
+    }
+
+    /// Go `listGatewayModels`: the gateway's `/v1/models`, cached.
+    async fn list_gateway_models(
+        &self,
+        ctx: &Context,
+        discovery: &Discovery,
+    ) -> std::result::Result<Vec<String>, String> {
+        let Some(config) = &self.config else {
+            return Ok(Vec::new());
+        };
+        let env: Arc<dyn ruagent_model::config::environment::Provider> =
+            Arc::new(super::model_switcher::ModelEnvBridge {
+                ctx: ctx.clone(),
+                inner: config.env_provider.clone(),
+            });
+        let started = Instant::now();
+        let models = discovery
+            .gateway_models
+            .get(ctx, GATEWAY_MODELS_TTL, async {
+                ruagent_model::provider::modelsgateway::discovery::list_models(
+                    ctx,
+                    &config.models_gateway,
+                    Some(env),
+                )
+                .await
+                .map_err(|e| e.to_string())
+            })
+            .await;
+        tracing::debug!(duration = ?started.elapsed(), models = models.as_ref().map_or(0, Vec::len), error = ?models.as_ref().err(), "Gateway model discovery completed");
+        models
+    }
+
+    /// Go `buildGatewayChoices`: the gateway's models, deduplicated against
+    /// the configured ones. `None` (unreachable, unsupported or empty)
+    /// means fall back to the models.dev catalogue.
+    async fn build_gateway_choices(
+        &self,
+        ctx: &Context,
+        discovery: &Discovery,
+    ) -> Option<Vec<ModelChoice>> {
+        use ruagent_model::provider::modelsgateway::normalize::{
+            Metadata, MetadataFunc, normalize_ids,
+        };
+        let config = self.config.as_ref()?;
+        let ids = match self.list_gateway_models(ctx, discovery).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::debug!(error = %e, "Gateway model discovery failed, falling back to catalog");
+                return None;
+            }
+        };
+        if ids.is_empty() {
+            tracing::debug!("Gateway returned no models, falling back to catalog");
+            return None;
+        }
+        // The normaliser's lookup is synchronous: resolve catalogue entries
+        // first, splitting IDs the way it does.
+        let mut metas: std::collections::HashMap<String, Model> = std::collections::HashMap::new();
+        if let Some(store) = &self.store {
+            for id in &ids {
+                let (prov, model) = id.split_once('/').unwrap_or(("openai", id));
+                let key = format!("{}/{model}", prov.to_lowercase());
+                if metas.contains_key(&key) {
+                    continue;
+                }
+                if let Ok(m) = store
+                    .get_model(ctx, &modelsdev::new_id(&prov.to_lowercase(), model))
+                    .await
+                {
+                    metas.insert(key, m);
+                }
+            }
+        }
+        let snapshot = Arc::new(metas);
+        let lookup_metas = snapshot.clone();
+        let lookup: MetadataFunc = Arc::new(move |_: &Context, prov: &str, model: &str| {
+            lookup_metas
+                .get(&format!("{prov}/{model}"))
+                .map(|m| Metadata {
+                    family: m.family.clone(),
+                    output_modalities: m.modalities.output.clone(),
+                })
+        });
+        let lookup = self.store.as_ref().map(|_| lookup);
+        let refs = normalize_ids(ctx, &ids, lookup.as_ref());
+        let mut existing = configured_model_refs(&config.models);
+        let mut choices = Vec::with_capacity(refs.len());
+        for r in refs {
+            let model_ref = r.to_string();
+            if !existing.insert(model_ref.clone()) {
+                continue;
+            }
+            let mut choice = ModelChoice {
+                name: r.model.clone(),
+                r#ref: model_ref.clone(),
+                provider: r.provider,
+                model: r.model,
+                is_catalog: true,
+                ..Default::default()
+            };
+            if let Some(meta) = snapshot.get(&model_ref) {
+                if !meta.name.is_empty() {
+                    choice.name = meta.name.clone();
+                }
+                apply_catalog_metadata(&mut choice, meta);
+            }
+            choices.push(choice);
+        }
+        tracing::debug!(count = choices.len(), "Built gateway model choices");
+        Some(choices)
+    }
+
+    /// Go `listDMRModels`: the models pulled in Docker Model Runner, cached.
+    async fn list_dmr_models(
+        &self,
+        ctx: &Context,
+        discovery: &Discovery,
+    ) -> std::result::Result<Vec<DmrModel>, String> {
+        let Some(list) = &discovery.list_dmr else {
+            return Ok(Vec::new());
+        };
+        let started = Instant::now();
+        let models = discovery
+            .dmr_models
+            .get(ctx, DMR_MODELS_TTL, async {
+                list(ctx.clone()).await.map_err(|e| e.to_string())
+            })
+            .await;
+        tracing::debug!(duration = ?started.elapsed(), models = models.as_ref().map_or(0, Vec::len), error = ?models.as_ref().err(), "DMR model discovery completed");
+        models
+    }
+
+    /// Go `buildDMRChoices`: one choice per pulled DMR model not already
+    /// configured; empty when DMR is not installed or unreachable.
+    async fn build_dmr_choices(&self, ctx: &Context, discovery: &Discovery) -> Vec<ModelChoice> {
+        let Some(config) = &self.config else {
+            return Vec::new();
+        };
+        let models = match self.list_dmr_models(ctx, discovery).await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::debug!(error = %e, "DMR model discovery failed, skipping DMR picker entries");
+                return Vec::new();
+            }
+        };
+        let mut existing = configured_model_refs(&config.models);
+        let mut choices = Vec::with_capacity(models.len());
+        for model in models {
+            let id = model.id.clone();
+            // DMR IDs ("ai/qwen3:latest") contain slashes; the ref cuts on
+            // the first one, so it round-trips to provider dmr.
+            let model_ref = format!("dmr/{id}");
+            // Resolve metadata first so a catalogue embedding family is
+            // filtered even when the ID does not say "embed".
+            let meta = match &self.store {
+                Some(store) => store
+                    .get_model(ctx, &modelsdev::new_id("dmr", &id))
+                    .await
+                    .ok(),
+                None => None,
+            };
+            let family = meta.as_ref().map_or("", |m| m.family.as_str());
+            if is_embedding_model(family, &id) || !existing.insert(model_ref.clone()) {
+                continue;
+            }
+            let mut choice = ModelChoice {
+                name: id.clone(),
+                r#ref: model_ref,
+                provider: "dmr".into(),
+                model: id,
+                // Discovered, so it groups with gateway/catalogue entries.
+                is_catalog: true,
+                ..Default::default()
+            };
+            if let Some(meta) = &meta {
+                if !meta.name.is_empty() {
+                    choice.name = meta.name.clone();
+                }
+                apply_catalog_metadata(&mut choice, meta);
+            }
+            apply_dmr_metadata(&mut choice, model.metadata.as_ref());
+            choices.push(choice);
+        }
+        tracing::debug!(count = choices.len(), "Built DMR model choices");
+        choices
+    }
+
+    /// Go `populateDMRChoices`: configured dmr models at the default
+    /// endpoint take the runner's metadata; explicit endpoints never
+    /// inherit another runner's.
+    async fn populate_dmr_choices(
+        &self,
+        ctx: &Context,
+        discovery: &Discovery,
+        choices: &mut [ModelChoice],
+    ) {
+        let Some(config) = &self.config else { return };
+        if !config.models_gateway.is_empty() {
+            return;
+        }
+        let Ok(models) = self.list_dmr_models(ctx, discovery).await else {
+            return;
+        };
+        let metadata: std::collections::HashMap<&str, Option<&DmrMetadata>> = models
+            .iter()
+            .map(|m| (m.id.as_str(), m.metadata.as_ref()))
+            .collect();
+        for choice in choices.iter_mut() {
+            let Some(cfg) = config.models.get(&choice.r#ref) else {
+                continue;
+            };
+            if cfg.provider != "dmr" || !cfg.base_url.is_empty() {
+                continue;
+            }
+            let meta = metadata
+                .get(cfg.model.as_str())
+                .copied()
+                .flatten()
+                .or_else(|| {
+                    metadata
+                        .get(format!("{}:latest", cfg.model).as_str())
+                        .copied()
+                        .flatten()
+                });
+            apply_dmr_metadata(choice, meta);
+            self.apply_configured_context_window(choice, cfg);
+        }
     }
 
     /// Go `applyConfiguredContextWindow`: a declared context window (or a
@@ -518,6 +828,19 @@ impl Catalog {
             choice.context_limit = n;
         }
     }
+}
+
+/// Go `applyDMRMetadata`: the runner's packaging details; a declared
+/// context window wins over the catalogue's.
+fn apply_dmr_metadata(choice: &mut ModelChoice, metadata: Option<&DmrMetadata>) {
+    let Some(m) = metadata else { return };
+    if m.context_window > 0 {
+        choice.context_limit = i64::from(m.context_window);
+    }
+    choice.architecture = m.architecture.clone();
+    choice.parameters = m.parameters.clone();
+    choice.quantization = m.quantization.clone();
+    choice.size = m.size.clone();
 }
 
 /// Go `configuredModelRefs`: configured names and their literal
